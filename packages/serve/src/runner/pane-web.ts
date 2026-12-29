@@ -11,12 +11,12 @@ import { fetchAskOf, fetchFor, WEB_FETCH_TOOL } from "../web-fetch.js";
 import { fetchOptions } from "../web-run.js";
 import { searchFor } from "../web-search.js";
 
-export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, unknown>, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
-  const answer = await searchFor(env, args, signal);
+export async function paneSearch(env: NodeJS.ProcessEnv, args: Record<string, unknown>, signal: AbortSignal, redactGuard?: (text: string) => string): Promise<{ ok: boolean; text: string }> {
+  const answer = await searchFor(env, args, signal, undefined, redactGuard);
   return { ok: !("error" in answer), text: searchText(answer) };
 }
 
-export async function paneFetch(env: NodeJS.ProcessEnv, args: { url?: unknown; offset?: unknown; max_chars?: unknown; objective?: unknown }, signal: AbortSignal): Promise<{ ok: boolean; text: string }> {
+export async function paneFetch(env: NodeJS.ProcessEnv, args: { url?: unknown; offset?: unknown; max_chars?: unknown; objective?: unknown }, signal: AbortSignal, redactGuard: (text: string) => string): Promise<{ ok: boolean; text: string }> {
   // The part asked for, as a headless run's web_fetch asks it (fetchAskOf: `part`, or with an objective `find` and its
   // `fallback`); the Web refuses an offset or max_chars given beside it.
   const page = await fetchFor(env, args.url, {
@@ -26,7 +26,7 @@ export async function paneFetch(env: NodeJS.ProcessEnv, args: { url?: unknown; o
       ...(typeof args.max_chars === "number" ? { maxChars: args.max_chars } : {}),
       objective: args.objective,
     }),
-    signal,
+    signal, redactGuard,
   });
   return { ok: (page as { ok?: boolean }).ok !== false, text: webFetchText(page, WEB_FETCH_TOOL) };
 }

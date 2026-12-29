@@ -64,9 +64,12 @@ export interface SandboxSpawnOptions {
   isolatedCommands?: boolean;
 }
 
-/** Whether `path` is a resume dir the SDK made (a `claude-resume-*` directly under `os.tmpdir()`). */
+/** Whether `path` is a resume dir the SDK made: `<os.tmpdir()>/claude-resume-<uuid>/.claude/claude-resume-<the uuid's first eight>`. */
 export function isResumeDir(path: string): boolean {
-  return resolve(dirname(path)) === resolve(tmpdir()) && basename(path).startsWith("claude-resume-");
+  const home = dirname(path);
+  const outer = dirname(home);
+  const id = /^claude-resume-([0-9a-f]{8})$/.exec(basename(path))?.[1];
+  return id !== undefined && basename(home) === ".claude" && resolve(dirname(outer)) === resolve(tmpdir()) && basename(outer).startsWith(`claude-resume-${id}-`);
 }
 
 /** Why a resume dir holds more than the transcript (`projects/**`, regular files), if it does. */

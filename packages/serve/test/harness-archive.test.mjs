@@ -325,3 +325,45 @@ test("a format this installer does not unpack is refused before anything downloa
   await assert.rejects(installArchive(cursorOf(served.url, release, { format: "7z" }), dir, { platform: PLATFORM }), (error) => error.code === "HARNESS_PLATFORM_UNSUPPORTED" && /tar\.bz2, tar\.gz and zip/.test(error.message));
   assert.deepEqual(served.asked, []);
 });
+
+test("a release pinned as a bare binary (Muse's) is put at its path as it downloaded, by its one digest, read-only and runnable; a rerun downloads nothing, and another download is refused before it is placed", async (t) => {
+  const body = "#!/bin/sh\necho fake muse\n";
+  const bytes = Buffer.from(body);
+  const served = await origin(t, bytes, "/muse-x86-linux");
+  const harness = (digest) => ({ id: "muse", label: "Muse Code", retry: RETRY, pin: { version: "1.5.1", archives: { [PLATFORM]: { url: `${served.url}/muse-x86-linux`, format: "binary", sha256: digest, cmd: "./muse", binarySha256: digest } } } });
+  const { harnesses, dir } = await place(t);
+  const steps = [];
+  assert.deepEqual(await installArchive(harness(sha256(bytes)), dir, { platform: PLATFORM, onStep: (step) => void steps.push(step) }), { installed: "now", binary: join(dir, "muse") });
+  assert.deepEqual(steps, ["downloaded", "unpacked", "verified"]);
+  assert.deepEqual(readdirSync(dir), ["muse"]);
+  assert.equal(readFileSync(join(dir, "muse"), "utf8"), body);
+  assert.equal(statSync(join(dir, "muse")).mode & 0o777, 0o555, "read-only, and runnable by its user and every other");
+  assert.equal(spawnSync(join(dir, "muse"), { encoding: "utf8" }).stdout, "fake muse\n");
+  assert.deepEqual(await installArchive(harness(sha256(bytes)), dir, { platform: PLATFORM }), { installed: "already", binary: join(dir, "muse") });
+  assert.deepEqual(served.asked, ["/muse-x86-linux"], "downloaded once");
+  const other = join(harnesses, "other");
+  await assert.rejects(installArchive(harness("0".repeat(64)), other, { platform: PLATFORM }), failsWith("HARNESS_ARCHIVE_MISMATCH"));
+  assert.equal(existsSync(other), false);
+});
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), every folder an install makes holds no group or other write: the harnesses folder it makes too", async (t) => {
+  const release = await fakeRelease(t);
+  const served = await origin(t, release.bytes);
+  const { harnesses, dir } = await place(t);
+  assert.equal(existsSync(harnesses), false, "the install makes the harnesses folder");
+  const done = await underUmask(0o002, () => installArchive(harnessOf(served.url, release), dir, { platform: PLATFORM }));
+  assert.deepEqual(done, { installed: "now", binary: join(dir, "goose") });
+  assert.equal(statSync(harnesses).mode & 0o022, 0, `the harnesses folder: ${(statSync(harnesses).mode & 0o777).toString(8)}`);
+  assert.equal(statSync(dir).mode & 0o022, 0, "the install's folder");
+  assert.equal(statSync(done.binary).mode & 0o022, 0, "its binary");
+});

@@ -139,7 +139,7 @@ test("prepareImage builds the box snapshot once in the key's account: a VM of `b
 	const commands = [...vendor.commands.values()];
 	assert.deepEqual(commands.map(({ uid, state, exitCode }) => [uid, state, exitCode]), [[DATA_PLANE_UID, "exited", 0], [0, "exited", 0]]);
 	const [write, install] = commands.map(({ cmd }) => cmd);
-	for (const file of ["install.sh", "agentrun-archil"]) {
+	for (const file of ["install.sh", "agentrun-archil", "op"]) {
 		const bytes = readFileSync(new URL(`../box/${file}`, import.meta.url)).toString("base64");
 		assert.ok(write[2].includes(bytes), `the build writes box/${file} whole`);
 	}

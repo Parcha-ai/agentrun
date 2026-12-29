@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { IMAGE_TYPES } from "@/components/ArtifactView";
 import { ArtifactViewer } from "@/components/RunFiles";
 import { RunResult } from "@/components/RunResult";
 import { embedKind, FRAME_CSP, framedPage, pageAsset, problemWords } from "@/lib/artifact";
@@ -22,6 +23,11 @@ const completed = (artifact: unknown, final_answer = "Done.") => ({ kind: "agent
 describe("lib/artifact", () => {
   it("draws a file by its extension; never an SVG as an image", () => {
     expect(["a.png", "v.MP4", "s.mp3", "site/index.html", "d.pdf", "deck.pptx", "i.svg"].map(embedKind)).toEqual(["image", "video", "audio", "html", "pdf", "file", "file"]);
+  });
+
+  it("plays every audio file the server serves inline: FLAC, AAC and Opus too", () => {
+    expect(["clean.flac", "SFX.AAC", "voice.opus", "voice.ogg", "a.wav", "a.m4a"].map(embedKind)).toEqual(["audio", "audio", "audio", "audio", "audio", "audio"]);
+    expect(["clean.flac", "sfx.aac", "voice.opus"].map((path) => IMAGE_TYPES[path.split(".").pop()!])).toEqual(["audio/flac", "audio/aac", "audio/ogg"]);
   });
 
   it("says why a named main artifact is not shown", () => {
@@ -97,6 +103,11 @@ describe("a report's embedded run files", () => {
     expect([...doc.querySelectorAll("img")].map((i) => i.getAttribute("src"))).toEqual(["/v2/runs/r1/files/media/poster.png", "https://cdn.example/x.png"]);
     const open = doc.querySelector("button[data-run-file]");
     expect([open?.getAttribute("data-run-file"), open?.textContent]).toEqual(["site/index.html", "The site"]);
+  });
+
+  it("a FLAC a report embeds plays from its route", () => {
+    const doc = new DOMParser().parseFromString(markdown("![Cleaned](media/clean.flac)", { paths: ["media/clean.flac"], url: fileUrl }), "text/html");
+    expect([doc.querySelector("audio")?.getAttribute("src"), doc.querySelector("audio")?.hasAttribute("controls")]).toEqual(["/v2/runs/r1/files/media/clean.flac", true]);
   });
 
   it("with no file route (a share), nothing loads: a shared report draws no image", () => {

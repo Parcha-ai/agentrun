@@ -25,6 +25,8 @@ export type TemplateImportDeps = {
   store: Pick<Store, "importedTemplates" | "settings">;
   /** Where GitHub is read (template-source.ts GithubReach): GitHub's hosts and this server's App token when it has one. */
   reach: (signal: AbortSignal) => Promise<GithubReach>;
+  /** The harness ids a package on this server may name (harness-table.ts tableIds); built-in ones when absent. */
+  harnesses?: readonly string[];
   /** The API-only profile: an upload is taken, a GitHub source refused (its backend sends the package). */
   apiOnly?: boolean;
 };
@@ -38,8 +40,8 @@ export class TemplateNames {
   readonly #tails = new Map<string, Promise<void>>();
   readonly #waiting = new Map<string, number>();
 
-  async hold<T>(name: string, work: () => Promise<T>): Promise<T> {
-    const id = nameIn(workspaceNow() ?? null, name);
+  async hold<T>(name: string, work: () => Promise<T>, workspace: string | null = workspaceNow() ?? null): Promise<T> {
+    const id = nameIn(workspace, name);
     const before = this.#tails.get(id);
     let release!: () => void;
     const mine = new Promise<void>((resolve) => { release = resolve; });
@@ -58,6 +60,11 @@ export class TemplateNames {
       release();
       if (this.#tails.get(id) === tail) this.#tails.delete(id);
     }
+  }
+
+  /** Whether a call here holds `name` in `workspace`. */
+  held(name: string, workspace: string | null): boolean {
+    return this.#tails.has(nameIn(workspace, name));
   }
 
   /** How many calls wait for `name` in `workspace` (the request's by default) behind the one that holds it. */
@@ -128,27 +135,62 @@ function uploadFiles(raw: unknown): Map<string, Buffer> {
 }
 
 /** An imported package read from its files, checked whole, with its id and origin: PackageError when it does not check. */
-export function importedPackage(id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>): Package {
-  const read = readPackage(memoryFiles(nameOf(id), `${id}@${origin.sha}`, files));
+export function importedPackage(id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>, { harnesses }: { harnesses?: readonly string[] } = {}): Package {
+  const read = readPackage(memoryFiles(nameOf(id), `${id}@${origin.sha}`, files), harnesses ? { harnesses } : undefined);
   return { ...read, id, origin };
 }
 
 /** importedPackage, a workflow package's workflow checked too (checkWorkflowPackage, which loads the DSL): what every
  *  import, upload and load of a kept package serves. */
-const checkedImport = (id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>): Promise<Package> =>
-  checkWorkflowPackage(importedPackage(id, origin, files), `${id}@${origin.sha}`);
+const checkedImport = (id: string, origin: { source: string; sha: string; publisher: string }, files: ReadonlyMap<string, Buffer>, harnesses?: readonly string[]): Promise<Package> =>
+  checkWorkflowPackage(importedPackage(id, origin, files, harnesses ? { harnesses } : undefined), `${id}@${origin.sha}`);
 
 /** The packages the store keeps, put in the registry beside the bundled ones, each in its workspace; one this build no
- *  longer takes is left out, said through `skipped`, never a stop of the start. */
-export async function loadImported(deps: Pick<TemplateImportDeps, "registry" | "store">, skipped: (id: string, why: string) => void): Promise<void> {
-  for (const row of await deps.store.importedTemplates.list()) {
+ *  longer takes is left out, said through `skipped`, never a stop of the start. Answers how to bring the registry in step
+ *  with the store again, for what another server on it imported, replaced or deleted since (settings-follow.ts). */
+export async function loadImported(deps: Pick<TemplateImportDeps, "registry" | "store" | "harnesses">, skipped: (id: string, why: string) => void): Promise<() => Promise<void>> {
+  const { registry, store: { importedTemplates } } = deps;
+  /** The sha of each package left out, so it is read and said once, not at every look. */
+  const left = new Map<string, string>();
+  const load = async (row: Awaited<ReturnType<typeof importedTemplates.list>>[number]) => {
     try {
       const files = new Map(Object.entries(row.files).map(([path, data]) => [path, Buffer.from(data, "base64")]));
-      deps.registry.put(await checkedImport(row.id, { source: row.source, sha: row.sha, publisher: row.publisher }, files), row.workspace);
+      registry.put(await checkedImport(row.id, { source: row.source, sha: row.sha, publisher: row.publisher }, files, deps.harnesses), row.workspace);
+      left.delete(nameIn(row.workspace, row.id));
     } catch (error) {
+      registry.remove(row.id, row.workspace);
+      left.set(nameIn(row.workspace, row.id), row.sha);
       skipped(row.id, error instanceof PackageError ? error.problems.join("; ") : (error as Error).message);
     }
-  }
+  };
+  for (const row of await importedTemplates.list()) await load(row);
+
+  return async () => {
+    const inStep = (id: string, workspace: string | null, sha: string | undefined) =>
+      (registry.get(id, workspace)?.origin?.sha ?? left.get(nameIn(workspace, id))) === sha;
+    const stored = (id: string, workspace: string | null) => importedTemplates.stamp(id, workspace ?? undefined).then((row) => row?.sha);
+    const known = [...await importedTemplates.keys(), ...registry.everywhere().map(({ workspace, pkg }) => ({ id: pkg.id, workspace }))];
+    const moved: typeof known = [];
+    for (const { id, workspace } of new Map(known.map((one) => [nameIn(one.workspace, one.id), one])).values()) {
+      if (!inStep(id, workspace, await stored(id, workspace))) moved.push({ id, workspace });
+    }
+    if (!moved.length) return;
+    const rows = new Map((await importedTemplates.list()).map((row) => [nameIn(row.workspace, row.id), row]));
+    // Each under its name, as an import and a delete here are, and judged again there: one of them may have ended since.
+    // One under way here is not waited for (an apply can take long, and other settings are read after this): it puts the
+    // registry in step itself, and what another server did meanwhile is read within FOLLOW_ALL_MS.
+    for (const { id, workspace } of moved) {
+      if (templateNames(registry).held(id, workspace)) continue;
+      await templateNames(registry).hold(id, async () => {
+        const sha = await stored(id, workspace);
+        if (inStep(id, workspace, sha)) return;
+        const row = rows.get(nameIn(workspace, id));
+        if (sha === undefined) registry.remove(id, workspace);
+        // Stored again since the rows were read: its mark moved with it, so the next look reads that one.
+        else if (row?.sha === sha) await load(row);
+      }, workspace);
+    }
+  };
 }
 
 /** The uploads served here, in any workspace, whose row the store no longer keeps (an agent's purge removed it:
@@ -221,7 +263,7 @@ async function uploadTemplate(deps: TemplateImportDeps, raw: unknown, dryRun: bo
     files = uploadFiles(raw);
     const name = manifestOf(files.get(MANIFEST)?.toString("utf8") ?? "")?.name;
     const id = `${UPLOAD_PREFIX}${typeof name === "string" ? name : ""}`;
-    pkg = await checkedImport(id, { source: id, sha: uploadSha(files), publisher: "" }, files);
+    pkg = await checkedImport(id, { source: id, sha: uploadSha(files), publisher: "" }, files, deps.harnesses);
   } catch (error) {
     refusalOf(error);
   }
@@ -246,7 +288,7 @@ export async function importTemplate(deps: TemplateImportDeps, raw: unknown, sig
     const reach = await deps.reach(read);
     const sha = await resolveSha(source, reach, read);
     files = await fetchPackageFiles(source, sha, reach, read);
-    pkg = await checkedImport(source.id, { source: source.source, sha, publisher: source.owner }, files);
+    pkg = await checkedImport(source.id, { source: source.source, sha, publisher: source.owner }, files, deps.harnesses);
   } catch (error) {
     refusalOf(error);
   }
@@ -287,7 +329,7 @@ async function kept(deps: Pick<TemplateImportDeps, "registry" | "store">, pkg: P
  *  but only while the row is still the one this call kept: an import of the same id meanwhile (POST /v2/templates/import)
  *  stands. It holds the package's name (TemplateNames) from the keep to the registry's change. */
 export async function applyImported<T>(
-  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; apply: (pkg: Package) => Promise<T> },
+  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; harnesses?: readonly string[]; apply: (pkg: Package) => Promise<T> },
   id: string,
   origin: { source: string; sha: string; publisher: string },
   files: ReadonlyMap<string, Buffer>,
@@ -296,12 +338,12 @@ export async function applyImported<T>(
 }
 
 async function keptAndApplied<T>(
-  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; apply: (pkg: Package) => Promise<T> },
+  deps: { registry: Pick<TemplateRegistry, "put">; store: { importedTemplates: Pick<Store["importedTemplates"], "list" | "put" | "remove"> }; harnesses?: readonly string[]; apply: (pkg: Package) => Promise<T> },
   id: string,
   origin: { source: string; sha: string; publisher: string },
   files: ReadonlyMap<string, Buffer>,
 ): Promise<T> {
-  const pkg = await checkedImport(id, origin, files);
+  const pkg = await checkedImport(id, origin, files, deps.harnesses);
   const templates = deps.store.importedTemplates;
   const workspace = workspaceNow();
   const row = async () => (await templates.list()).find((one) => one.id === pkg.id && one.workspace === (workspace ?? null));

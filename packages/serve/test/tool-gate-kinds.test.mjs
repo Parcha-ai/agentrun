@@ -13,7 +13,9 @@ import { KIND_KEYS, permissionsOf, settingsIssues } from "../dist/tool-plane.js"
 import { builtinKeyOf, runnerGate, storedSettings } from "./gate-support.mjs";
 
 test("the computer's tools are the desktop's and the phone's, each under its kind's key, by every harness's name for it", () => {
-  assert.deepEqual([...KIND_KEYS], ["desktop", "phone"]);
+  assert.deepEqual([...KIND_KEYS], ["desktop", "phone", "embedded"]);
+  assert.deepEqual(computerToolDefs("embedded", ["wasm"]).map((def) => [def.name, def.settingsKey]), [["computer_wasm_run", "embedded"]]);
+  for (const harness of ["pi", "claude-agent", "codex", "opencode"]) assert.equal(builtinKeyOf(harness, "computer_wasm_run"), "embedded");
   assert.deepEqual(computerToolDefs("desktop", []).map((def) => [def.name, def.settingsKey]), COMPUTER_TOOLS.map((name) => [name, "desktop"]));
   assert.deepEqual(computerToolDefs("phone", []).map((def) => [def.name, def.settingsKey]), COMPUTER_TOOLS.map((name) => [name, "phone"]));
   for (const name of COMPUTER_TOOLS) {
@@ -22,13 +24,14 @@ test("the computer's tools are the desktop's and the phone's, each under its kin
   }
 });
 
-test("the kind keys are allow or deny, allowed by default; a settings map may name them", () => {
+test("desktop and phone default to allow, embedded requires an agent grant", () => {
   for (const key of KIND_KEYS) assert.deepEqual(permissionsOf(key), ["allow", "deny"], key);
   assert.deepEqual(settingsIssues({ desktop: { permission: "deny" }, phone: { permission: "allow" } }), []);
   assert.deepEqual(settingsIssues({ desktop: { permission: "ask" } }).map((issue) => [issue.field, issue.reason]), [["desktop.permission", "not_an_option"]]);
   const gate = runnerGate();
   assert.equal(gate.policy("computer_observe"), "allow", "an observe never asks");
   assert.equal(gate.policy("computer_act"), "allow");
+  assert.equal(gate.policy("computer_wasm_run"), "deny");
 });
 
 test("desktop set to deny refuses every computer tool at the gate, before it runs", async () => {

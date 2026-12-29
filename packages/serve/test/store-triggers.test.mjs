@@ -3,6 +3,7 @@
 // transaction, so a firing never names a run that is not there and no run is started by a firing that is not recorded.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import * as stored from "../dist/store/store.js";
 
 const { StoreConstraint } = stored;
@@ -354,4 +355,20 @@ for (const mode of ["queue", "reopen"]) test(`host delivery checks the deadline 
     assert.equal((await store.commands(runId, 0)).length, 1);
     assert.deepEqual((await store.runs.launch(runId)).sealed, new Uint8Array([7]));
   });
+});
+
+test("a trigger's delivery to a run paused idle is written, and makes the run claimable", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await withTrigger(store);
+  const due = (key) => ({ key, by: "webhook", nominalAt: clock.now, status: "due", attrs: {} });
+  await store.triggers.record("trg-1", [due("k-1")]);
+  await store.triggers.fire({ triggerId: "trg-1", key: "k-1", by: "webhook", nominalAt: clock.now }, { id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
+  await store.release(claim);
+  await store.triggers.record("trg-1", [due("k-2")]);
+  await store.triggers.settle("trg-1", "k-2", { status: "sent", runId: "run-1", startBy: clock.now + 600_000 }, { reset: true });
+  const sent = await store.triggers.message({ triggerId: "trg-1", key: "k-2" }, "run-1", { kind: "steer", body: { text: "More.", answers: false } }, { max: 5, reason: "full" });
+  assert.equal(sent?.sent, true, JSON.stringify(sent));
+  assert.deepEqual(await store.runs.claimable(), ["run-1"]);
 });

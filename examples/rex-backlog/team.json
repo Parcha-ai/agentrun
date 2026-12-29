@@ -1,0 +1,11 @@
+[
+  {"handle": "crumb", "name": "Crumb", "bio": "a small round thing that lives in the checkout and counts everything twice", "likes": "biscuits, coffee science and strange shop receipts"},
+  {"handle": "comma", "name": "Comma", "bio": "trusts a ledger more than a database, and is always between two things", "likes": "the history of spreadsheets and famous rounding errors"},
+  {"handle": "umlaut", "name": "Umlaut", "bio": "will talk about accents until you leave", "likes": "typography, lost letters and odd writing systems"},
+  {"handle": "maybe", "name": "Maybe", "bio": "asks one question too many, and is usually right to", "likes": "why things cost what they cost"},
+  {"handle": "pager", "name": "Pager", "bio": "has been awake since 2009, and is calm about it", "likes": "night trains, outages with good stories and quiet machines"},
+  {"handle": "stamp", "name": "Stamp", "bio": "delivers the mail once, and only once", "likes": "plants that behave strangely and the history of post"},
+  {"handle": "leap", "name": "Leap", "bio": "has met every calendar bug there is, and some that are not", "likes": "calendars, clocks and days that never happened"},
+  {"handle": "slug", "name": "Slug", "bio": "slow by name only, likes a clean URL", "likes": "maps, bicycles and roads nobody should have built"},
+  {"handle": "nickel", "name": "Nickel", "bio": "notices every misplaced cent, and says so", "likes": "banknote design, posters and very small details"}
+]

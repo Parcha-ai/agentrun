@@ -110,3 +110,25 @@ test("a run's claim on an eval's data with no install yet links the shared one, 
   assert.ok(lstatSync(dir).isSymbolicLink(), "the claim's harness is a link");
   assert.equal(CLAUDE.lacking(dir, PINS), undefined);
 });
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), an eval's link to the shared install sits in a harnesses folder with no group or other write", async (t) => {
+  const [root, top] = [await scratch(t), await scratch(t)];
+  const { install } = standIn();
+  const data = join(top, "data");
+  mkdirSync(data, { mode: 0o755 });
+  chmodSync(data, 0o755);
+  await underUmask(0o002, () => evalServer(data, sharedInstaller(root, install)).ensure());
+  const harnesses = join(data, "harnesses");
+  assert.ok(lstatSync(installDirOf(data, CLAUDE.id)).isSymbolicLink(), "the eval's harness is a link");
+  assert.equal(lstatSync(harnesses).mode & 0o022, 0, `the harnesses folder: ${(lstatSync(harnesses).mode & 0o777).toString(8)}`);
+});

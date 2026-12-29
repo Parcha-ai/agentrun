@@ -38,7 +38,7 @@ const PYTHON = 'python/agentrun/_generated.py';
 const TYPES = 'apps/console/src/lib/api.generated.ts';
 // Words the launcher keeps for itself or for the server it starts, and the CLI's own commands of one word, which take
 // any word after them as their argument: no command may begin with one.
-const RESERVED = ['api', 'help', 'import', 'reset-password', ...LOCAL.filter(({ command }) => command.length === 1).map(({ command }) => command[0])];
+const RESERVED = ['api', 'connect', 'help', 'import', 'reset-password', ...LOCAL.filter(({ command }) => command.length === 1).map(({ command }) => command[0])];
 // The CLI's hand-written commands: none may be a generated one too.
 const HAND = { flags: FLAGS, all: ALL, wait: WAIT, local: LOCAL };
 // The audiences an operation may be for (packages/serve/src/audience.ts AUDIENCES).
@@ -105,6 +105,12 @@ function bodyProperties(doc, schema) {
     return Object.entries(schema?.properties ?? {}).map(([name, value]) => property(name, value, schema.required?.includes(name) ?? false));
   const variants = schema.oneOf.map(variant => deref(doc, variant));
   if (!variants.length || variants.some(variant => variant?.type !== 'object' || variant.additionalProperties !== false || !variant.properties || variant.oneOf || variant.anyOf || variant.allOf)) return [];
+  // A closed empty alternative permits workflow control without a payload.
+  // Preserve the other form's flags, all optional until a field is supplied.
+  const named = variants.filter(variant => Object.keys(variant.properties).length);
+  if (variants.length === 2 && named.length === 1) {
+    return bodyProperties(doc, named[0]).map(field => ({ ...field, branchRequired: field.required, required: false }));
+  }
   const discriminated = Object.keys(variants[0].properties).some(name => {
     if (!variants.every(variant => variant.required?.includes(name))) return false;
     const seen = new Set();
@@ -160,6 +166,16 @@ function typeOf(doc, schema) {
   if (shaping) throw new Error(`generate-clients: the client's types cannot express ${shaping}${name ? ` (in ${name})` : ''}; teach typeOf and scripts/clients/typescript.mjs to`);
   const types = (Array.isArray(s.type) ? s.type : s.type === undefined ? [] : [s.type]).filter((type) => !SCHEMA_TYPES.includes(type));
   if (types.length) throw new Error(`generate-clients: the client's types know no type ${types.join(', ')}${name ? ` (in ${name})` : ''}`);
+  // Project the message condition into the two client types. The CLI reads the original scalar fields.
+  if (name === 'MessageCreate' && s.if?.required?.includes('answers')) {
+    const { answers, ...plain } = s.properties;
+    const { content, said, ...answer } = s.properties;
+    const branch = (name, properties, required) => ({ name, ...typeOf(doc, { type: 'object', additionalProperties: false, properties, required }) });
+    return { oneOf: [
+      branch(name, plain, s.else.required),
+      branch('QuestionAnswerCreate', { ...answer, ...s.then.properties }, [...s.if.required, ...s.then.required]),
+    ] };
+  }
   const out = name ? { name } : {};
   for (const key of ['type', 'enum', 'const', 'required', 'x-agentrun-python-preserve-object']) if (s[key] !== undefined) out[key] = s[key];
   if (s.properties) out.properties = Object.fromEntries(Object.entries(s.properties).map(([key, value]) => [key, typeOf(doc, value)]));
@@ -351,7 +367,7 @@ export function commandsOf(ops, map) {
     // What a body made of flags alone carries besides them: each required field the document fixes to one value (its
     // const), and what the map fills (an MCP request's id). A whole --body is sent as given.
     const bodyFill = secretBody ? {} : {
-      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => p.required && p.const !== undefined).map((p) => [p.name, p.const])),
+      ...Object.fromEntries((op.body?.properties ?? []).filter((p) => (p.required || p.branchRequired) && p.const !== undefined).map((p) => [p.name, p.const])),
       ...(map.bodyFill?.[op.operationId] ?? {}),
     };
     entries.push({
@@ -377,7 +393,7 @@ export function commandsOf(ops, map) {
 export const consoleTypesText = (doc) => typesText(typesOf(doc));
 
 /** The skill's guides written by hand, by their path under its folder: never generated, and held to the CLI as SKILL.md is. */
-const GUIDES = ['references/scheduled-report.md'];
+const GUIDES = ['references/limits.md', 'references/scheduled-report.md'];
 
 /** The skill's files, by their path under its folder, and what its text and its guides name that the CLI does not have. */
 export function skillFiles(ops, map) {
@@ -404,6 +420,16 @@ export function tableText(ops, map) {
   ].join('\n');
 }
 
+// TypeScript allows fields from either union member together unless the other member excludes them with never.
+function forTypeScript(op) {
+  if (op.operationId !== 'sendMessage' || op.body?.type?.oneOf?.[1]?.name !== 'QuestionAnswerCreate') return op;
+  const copy = structuredClone(op);
+  const [plain, answer] = copy.body.type.oneOf;
+  plain.properties.answers = { not: {} };
+  answer.properties.content = answer.properties.said = { not: {} };
+  return copy;
+}
+
 async function main() {
   const { values } = parseArgs({ options: { check: { type: 'boolean' }, out: { type: 'string' }, skill: { type: 'string' }, client: { type: 'string' }, python: { type: 'string' }, resources: { type: 'string' }, document: { type: 'string' }, types: { type: 'string' } } });
   const map = { secretBody: [], omit: {}, multiSegment: {}, publicFields: {}, bodyFill: {}, rawBody: [], ...JSON.parse(await readFile(resolve(root, values.resources ?? RESOURCES), 'utf8')) };
@@ -421,7 +447,7 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const outputs = [[values.out ?? OUTPUT, tableText(ops, map)], ...Object.entries(skill.files).map(([file, text]) => [join(values.skill ?? SKILL, file), text]), [values.client ?? CLIENT, clientText(ops, map, commandOf)], [values.python ?? PYTHON, pythonText(ops, map, commandOf)], [values.types ?? TYPES, consoleTypesText(doc)]];
+  const outputs = [[values.out ?? OUTPUT, tableText(ops, map)], ...Object.entries(skill.files).map(([file, text]) => [join(values.skill ?? SKILL, file), text]), [values.client ?? CLIENT, clientText(ops.map(forTypeScript), map, commandOf)], [values.python ?? PYTHON, pythonText(ops, map, commandOf)], [values.types ?? TYPES, consoleTypesText(doc)]];
   if (values.check) {
     const stale = [];
     for (const [file, text] of outputs) if (await readFile(resolve(root, file), 'utf8').catch(() => '') !== text) stale.push(file);

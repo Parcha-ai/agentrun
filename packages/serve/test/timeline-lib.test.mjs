@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { callWords, CAPS, foldLabel, groupTimeline, HOST_PHASE, registerLabel, registerTurnEnding, renderText, REQUEST_COST, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, timelineOf, timelineReducer, TOOL_COST, TOOL_STARTED } from "../dist/timeline/index.js";
+import { callWords, CAPS, COMPUTE_CHARGE, foldLabel, groupTimeline, HOST_PHASE, registerLabel, registerTurnEnding, renderText, REQUEST_COST, REQUEST_ENDED, REQUEST_REFUSED, REQUEST_STARTED, timelineOf, timelineReducer, TOOL_COST, TOOL_STARTED } from "../dist/timeline/index.js";
 import { assistant, call, custom, inConv, result, user } from "./timeline-lib-support.mjs";
 import { piShaped } from "../dist/store-reads/journal.js";
 import { KINDS as JOURNAL } from "../dist/runner/journal-kinds.js";
@@ -331,7 +331,7 @@ for (const [label, id, parent, expected] of [
   assert.deepEqual(rows.map(row => [row.kind, row.parent_tool_use_id]), [["tool_use", expected], ["tool_result", expected]]);
 });
 
-test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut keeps reading failed", () => {
+test("a recorded call the run's end closed (withRun) reads interrupted with no status, never failed; one a crash cut reads interrupted too and keeps its status, failed", () => {
   const shaped = piShaped([
     { kind: JOURNAL.callStart, data: { callId: "exec", tool: "exec", input: {}, nests: true } },
     { kind: JOURNAL.callEnd, data: { callId: "exec", status: "interrupted", withRun: true } },
@@ -343,7 +343,7 @@ test("a recorded call the run's end closed (withRun) reads interrupted with no s
   assert.deepEqual([end.tool_status, end.summary, end.refused], [null, "Using tool: exec interrupted", undefined]);
   assert.match(end.tool_result_preview, /^interrupted: /);
   assert.equal(rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "cut").tool_status, "failed");
-  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +failed/);
+  assert.match(text(rows), /Using tool: exec +interrupted\n.*Read x +interrupted/);
 });
 
 test("a subagent's rows sit under the call that spawned it", () => {
@@ -399,8 +399,8 @@ test("a message after a tool round that ends the turn is the person's next messa
   ]);
   assert.deepEqual(
     rows.filter((r) => r.kind === "user_message").map((r) => r.summary),
-    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You (steer): Yes", "You: Paris, Monday"],
-    "a round that only partly ends the turn goes on, so what comes in it steers; one whose tools all end it does not",
+    ["You: Pick a region", "You: EU", "You (steer): Use pnpm", "You: Yes", "You: Paris, Monday"],
+    "a round that asked the person ends the turn, whatever calls stood beside the question; one that did not goes on, so what comes in it steers",
   );
 });
 
@@ -540,6 +540,20 @@ test("cost: a tool's own request, marked with its label as a compaction is, is a
   assert.deepEqual(timelineOf([started, a, searching, searching]).at(-1).usage, { usd: 0.01, requests: 3 }, "two searches in flight at once, neither cut");
   assert.deepEqual(timelineOf([started, a, searching, searching, priced(0.012)]).at(-1).usage, { usd: 0.022, requests: 3 }, "one priced, the other still in flight");
   assert.deepEqual(timelineOf([started, a, searching, searching, priced(0.012)], { settled: true }).at(-1).usage, { usd: null, requests: 3, so_far_usd: 0.022, unpriced: 1 }, "settled with one never priced");
+});
+
+test("cost: the run's computer time is in its cost and no tool call: its charges add to the usage row's cost, never to its metered tool calls", async () => {
+  const { COMPUTE_TOOL } = await import("../dist/cap.js");
+  assert.equal(COMPUTE_CHARGE, COMPUTE_TOOL, "the tool computer time is booked under");
+  const a = assistant([{ type: "text", text: "a" }], 0);
+  // One stretch of the computer's time, booked per priced resource, under no call.
+  const time = [custom(TOOL_COST, { tool: COMPUTE_TOOL, charged_by: "archil", tag: "memory", usd: 0.002 }), custom(TOOL_COST, { tool: COMPUTE_TOOL, charged_by: "archil", tag: "vcpu", usd: 0.001 })];
+  const usageOf = (entries) => timelineOf(entries).findLast((row) => row.kind === "usage");
+  assert.deepEqual([usageOf([a, ...time]).summary, usageOf([a, ...time]).usage], ["Cost so far: $0.0130 over 1 model request", { usd: 0.013, requests: 1 }]);
+  const paid = custom(TOOL_COST, { tool: "monid:faux/person/enrich", charged_by: "monid", usd: 0.003, call: "c1" });
+  assert.equal(usageOf([a, ...time, paid]).summary, "Cost so far: $0.0160 over 1 model request and 1 metered tool call", "a paid tool's call still counts");
+  assert.deepEqual(usageOf(time)?.usage, { usd: 0.003, requests: 0 }, "a cost of computer time alone still has its row");
+  assert.equal(usageOf(time).summary, "Cost so far: $0.0030 over 0 model requests", "and says its cost, never \"no model request sent\"");
 });
 
 test("cost: a paid tool's charge is summed with the requests and shown on a line of its own; an unknown one makes the cost unknown; it is no request", () => {
@@ -810,7 +824,7 @@ test("a snapshot taken mid-run shows its partial answer, its wait, its queue and
     nestedTools: [{ callId: "p/1", parentCallId: "p", parentTaskId: 3, taskId: 4, name: "read", status: "running", arguments: { path: "a.md" } }],
     agent: {},
   }]);
-  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Ran a script"].sort());
+  assert.deepEqual(summaries(out.rows).sort(), ["Cost so far: $0.0100 over 1 model request", "Retrying in 5 s: overloaded", "1 message queued", "Working on it", "Read a.md", "Running a script"].sort());
   assert.equal(out.rows.find((row) => row.tool_use_id === "p/1").parent_tool_use_id, "p");
 });
 
@@ -1114,4 +1128,22 @@ test("a computer call in words, as the run page and a movie's caption say it: th
     "Pressed ⌃A, pressed ⌃S",
   ]);
   assert.equal(callWords(call({ method: "ui.act", steps: [{ do: "nav", nav: "back" }, { do: "press", error: "stale" }] })), "Went back, could not press an element");
+});
+
+test("a command at work says so, and says what it ran once its result is in or it was cut off", () => {
+  const summaryOf = (rows) => rows.filter((r) => r.kind === "tool_use").map((r) => r.summary);
+  const asked = assistant([call("a", "bash", { command: "npm test" }), call("b", "codemode", { code: "1" }), call("c", "bash", { command: "make" }), call("d", "read", { path: "x" })], 0);
+  assert.deepEqual(summaryOf(timelineOf([asked])), ["Running `npm test`", "Running a script", "Running `make`", "Read x"]);
+  const ended = [asked, result("a", "bash", "ok", 60), result("b", "codemode", "2", 61)];
+  assert.deepEqual(summaryOf(timelineOf(ended)), ["Ran `npm test`", "Ran a script", "Running `make`", "Read x"]);
+  const settled = timelineOf(ended, { settled: true });
+  assert.deepEqual(summaryOf(settled), ["Ran `npm test`", "Ran a script", "Ran `make`", "Read x"]);
+  assert.equal(settled.find((r) => r.interrupted)?.summary, "Ran `make` interrupted");
+
+  // Live, a client that keeps the rows it was given gets the call's row again with its new words, under the same id.
+  const reducer = timelineReducer({ conversationId: 1 });
+  const first = reducer.apply([{ type: "message_end", entry: asked }]).rows.find((r) => r.tool_use_id === "c");
+  assert.equal(first.summary, "Running `make`");
+  const then = reducer.apply([{ type: "tool_execution_end", toolCallId: "c", toolName: "bash" }]).rows;
+  assert.deepEqual(then.filter((r) => r.tool_use_id === "c").map((r) => [r.kind, r.id === first.id, r.summary]), [["tool_use", true, "Ran `make`"], ["tool_result", false, "Ran `make` interrupted"]]);
 });

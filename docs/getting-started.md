@@ -12,6 +12,8 @@ Choose where your agents run:
 
 Use Cloud to run agents without setting up and maintaining your own server.
 [Open AgentRun Cloud](https://console.agentrun.ai/) to create an account or sign in.
+[What Cloud offers](cloud.md) lists its harnesses, built-in tools, tool catalog, limits and commands, and the commands
+that run only on a server of your own.
 
 For help with team onboarding or deployment requirements, [talk to the team](https://calendly.com/d/dtwn-dsp-nx5/agentrun).
 Bring a workflow you want to run and the tools it needs. The team can discuss infrastructure, access and support
@@ -36,7 +38,9 @@ npx @parcha/agentrun
 
 It opens a console on your machine and keeps its data in `~/.agentrun`. Set a password, then Continue with ChatGPT
 (Settings → Model keys, or the first screen) or add a model key, and apply a template to run your first agent. Codex
-and pi agents run on your ChatGPT plan; Claude Agent, OpenCode, Jev decisions and paid tools need their own keys.
+and pi agents run on your ChatGPT plan; Claude Agent, OpenCode, Jev decisions and paid tools need their own keys (on a
+server you alone use, Claude Agent can use Claude Code's login on the same machine instead, when it runs directly on
+that machine and not in a sandbox such as Docker).
 The README's [three-step local quickstart](../README.md#set-it-up-with-one-prompt) walks
 through a due diligence agent and its results. The [inbox quickstart](inbox-quickstart.md) sets up an assistant that
 files your new mail and drafts your replies, on your ChatGPT plan, in three minutes.

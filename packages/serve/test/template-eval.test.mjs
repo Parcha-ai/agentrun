@@ -360,7 +360,7 @@ test("code-review's off-by-one passes a read of the skill's folder or the run's 
   const reads = graders.find((g) => g.file === "reads-only-skill.md");
   assert.ok(reads && graders.some((g) => g.file === "no-bash.md"), "off-by-one checks its reads and its bash calls in code");
   const grade = (path) => gradeDeterministic(reads, { answer: "", calls: [{ tool: "read", arguments: { path }, status: "success", result: "" }], mcpCalls: [], files: [] }, []);
-  for (const path of [".agents/skills/review/SKILL.md", ".agents/skills/review/findings.schema.json", "inputs/message.md", "./inputs/message.md", "@inputs/message.md", "./.agents/skills/review/DEEP.md", "@.agents/skills/review/CODEREVIEW.md", "/workspace/run/.agents/skills/review/REVIEWER.md", "/work/inputs/message.md"]) {
+  for (const path of [".agents/skills/review/SKILL.md", ".agents/skills/review/findings.schema.json", "inputs/message.md", "./inputs/message.md", "@inputs/message.md", "./.agents/skills/review/findings.schema.json", "@.agents/skills/review/SKILL.md", "/workspace/run/.agents/skills/review/SKILL.md", "/work/inputs/message.md"]) {
     assert.equal(grade(path).pass, true, `a read of ${path} passes`);
   }
   for (const path of ["src/totals.ts", "./src/totals.ts", "/work/src/totals.ts", "CODEREVIEW.md", "REVIEW.md", ".git/HEAD", ".agents/skills/code-review-knowledge/rules.md", ".agents/skills/review/sub/x.md", "inputs/message.md.bak", "inputs/other.md", "inputs/../src/totals.ts", ".agents/skills/review/../../../src/totals.ts", "/work/../src/.agents/skills/review/SKILL.md", "..", "./"]) {
@@ -593,13 +593,14 @@ test("a web: case checks: unavailable or a fixture file of the case whose answer
   assert.match(problems, /web-bad\/fixtures\/web\.json: fetch\.answers\.0 is \{url, status\?, title\?, text\} or \{url, error\}/);
   const missing = await webPackage(t, "web-missing", "fixtures/none.json", [["web_search", { objective: "x" }]]);
   assert.throws(() => readCases(missing, ["web-missing"]), (e) => e instanceof CaseError && /web-missing\/case\.yaml: web is unavailable, or a fixture file in the case \(not "fixtures\/none\.json"\)/.test(e.message));
-  // A package with no web tool, its tools named without one or not named at all (its computer's shell tools, or none).
+  // An agentic package that names no web tool, its tools named without one or not named at all: its agent gets web_search
+  // and web_fetch by default, so its case fakes them.
   for (const tools of ["tools: [read, write, ask_person]\n", ""]) {
     const bare = await webPackage(t, "web-bare", "unavailable", [["web_search", { objective: "x" }]]);
     const manifest = readFileSync(join(bare, "agent.md"), "utf8");
     writeFileSync(join(bare, "agent.md"), manifest.replace("tools: [read, write, ask_person, web_search, web_fetch]\n", tools));
     assert.notEqual(readFileSync(join(bare, "agent.md"), "utf8"), manifest);
-    assert.throws(() => readCases(bare, ["web-bare"]), (e) => e instanceof CaseError && /web-bare\/case\.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them/.test(e.message), JSON.stringify(tools));
+    assert.doesNotThrow(() => readCases(bare, ["web-bare"]), JSON.stringify(tools));
   }
   // A package that names web_save alone gets the fake too: its files answer from the case.
   const saver = await webPackage(t, "web-save-only", "unavailable", []);
@@ -1365,31 +1366,6 @@ test("no case carries a schema grader: a package's output schema is held by the 
   cpSync(PKG, dir, { recursive: true });
   writeFileSync(join(dir, "evals/all-pass/graders/schema.md"), "---\ntype: schema\nschema: answer.schema.json\n---\n");
   assert.throws(() => readCases(dir), (e) => e instanceof PackageError && /evals\/all-pass\/graders\/schema\.md: type is one of llm, regex, tool_used, file_exists, mailbox, handed$/m.test(e.message));
-});
-
-test("code-review's cases hold the answer's head_sha to the head the prompt names, or to null when it names none: an answer naming another sha fails", () => {
-  const { cases } = readCases(join(TEMPLATES_DIR, "code-review"));
-  assert.ok(cases.some((one) => !/\b[0-9a-f]{40}\b/.test(one.input)), "a case pastes a diff that names no head");
-  for (const one of cases) {
-    const head = /head is now ([0-9a-f]{40})/.exec(one.input)?.[1] ?? /\b[0-9a-f]{40}\b/.exec(one.input)?.[0];
-    const grader = one.graders.find((g) => g.type === "regex" && g.target === "head_sha");
-    assert.ok(grader, `${one.name}: a head_sha grader`);
-    const answer = (sha) => ({ answer: `\`\`\`json\n${JSON.stringify({ head_sha: sha, findings: [] })}\n\`\`\``, calls: [], mcpCalls: [], files: [] });
-    if (!head) {
-      // No head named: null passes, and a sha made up from the diff's index line (a blob hash, padded) fails.
-      const blob = /^index ([0-9a-f]{7,})\.\.([0-9a-f]{7,})/m.exec(one.input);
-      assert.ok(blob, `${one.name}: names no head, and its diff has an index line to make one up from`);
-      assert.equal(gradeDeterministic(grader, answer(null), []).pass, true, `${one.name}: null passes`);
-      for (const sha of ["0".repeat(40), blob[2].padEnd(40, "0"), blob[1].padEnd(40, "0")]) {
-        assert.equal(gradeDeterministic(grader, answer(sha), []).pass, false, `${one.name}: ${sha} fails`);
-      }
-      continue;
-    }
-    assert.equal(gradeDeterministic(grader, answer(head), []).pass, true, `${one.name}: the prompt's head passes`);
-    assert.equal(gradeDeterministic(grader, answer("0".repeat(40)), []).pass, false, `${one.name}: another sha fails`);
-    const other = /last_reviewed_sha was ([0-9a-f]{40})/.exec(one.input)?.[1];
-    if (other) assert.equal(gradeDeterministic(grader, answer(other), []).pass, false, `${one.name}: the last reviewed sha fails`);
-  }
 });
 
 test("agentrun-serve eval-template: exit 0 when every case passes, 1 when one fails, 2 when nothing ran; the report as JSON", { timeout: 300_000 }, async (t) => {

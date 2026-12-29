@@ -1,0 +1,17 @@
+body { margin: 0; font: 17px/1.5 system-ui, sans-serif; color: #2a211b; background: #fbf6ef; }
+header { display: flex; align-items: center; gap: 24px; padding: 18px 32px; border-bottom: 1px solid #e5d8c7; }
+header form { flex: 1; }
+input { width: 260px; padding: 8px 12px; border: 1px solid #d8c7b1; background: #fff; font: inherit; }
+nav a { margin-left: 20px; }
+a { color: inherit; }
+.logo { font-weight: 800; text-decoration: none; }
+main { max-width: 960px; margin: 40px auto; padding: 0 32px; }
+.tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+.tile { display: flex; flex-direction: column; gap: 6px; padding: 20px; background: #fff; border: 1px solid #e5d8c7; text-decoration: none; }
+.art { font-size: 64px; }
+.product { display: flex; gap: 48px; }
+.product .art { font-size: 180px; line-height: 1; }
+.price { font-size: 22px; font-weight: 700; }
+button { padding: 12px 22px; border: 0; background: #2a211b; color: #fff; font: inherit; }
+table { width: 100%; border-collapse: collapse; }
+td { padding: 10px 0; border-bottom: 1px solid #e5d8c7; }

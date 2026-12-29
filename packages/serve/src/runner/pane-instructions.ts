@@ -2,7 +2,7 @@
 // driver writes the result into its own CLI's file (claude's instructions.md, codex's developer_instructions, pi's
 // appended system prompt, agy's told file), so what one CLI is told, every CLI is told.
 //
-// In order: the agent's own instructions (its revision's, as a headless run of it is given them), what the claim made
+// In order: the operator section, the agent's own instructions (its revision's, as a headless run of it is given them), what the claim made
 // of its repository, then the layers people write on the workspace disk (the workspace's desk/AGENTS.md, the agent's
 // agents/<agent>/AGENTS.md), the repository's own instruction file, and last the sections the server generates (a
 // SectionSource each). With none of the later layers, the text is the agent's instructions and the repository note
@@ -123,8 +123,8 @@ export async function generatedSections(sources: readonly SectionSource[], conte
 export const LAYERS_LEAD = "Instructions people wrote for this workspace follow. Where they disagree, the repository's file wins over the agent's, and the agent's over the workspace's.";
 
 /** A pane's instructions, put together in order (this module's header). Empty parts are left out. */
-export function composePaneInstructions(parts: { agent?: string; repoNote?: string; layers?: InstructionLayers; generated?: readonly GeneratedSection[] }): string {
-  const head = [parts.agent?.trim() ?? "", parts.repoNote?.trim() ?? ""].filter(Boolean);
+export function composePaneInstructions(parts: { operatorSystem?: string | undefined; agent?: string; repoNote?: string; layers?: InstructionLayers; generated?: readonly GeneratedSection[] }): string {
+  const head = [parts.operatorSystem, parts.agent?.trim() ?? "", parts.repoNote?.trim() ?? ""].filter(Boolean);
   const layers = parts.layers ?? {};
   const people: string[] = [];
   if (layers.workspace?.trim()) people.push(`## Workspace instructions (desk/AGENTS.md)\n\n${layers.workspace.trim()}`);

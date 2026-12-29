@@ -13,7 +13,12 @@
 //          `agentrun: <tool, its underscores as spaces>`), or "antigravity" (an MCP call as agy 1.5.14 announces and asks
 //          about it: named `mcp_<server>_<tool>`, titled `Run mcp_<server>_<tool>`, <server> the name the client gave
 //          its MCP server, its rawInput the call's arguments with agy's own `toolSummary` beside them, which the MCP
-//          call itself never carries, unless the arguments have a toolSummary of their own; options Allow and Deny);
+//          call itself never carries, unless the arguments have a toolSummary of their own; options Allow and Deny), or
+//          "muse" (as Muse 1.5.1: named and titled `mcp__<server>__<tool>`, every call asks, its request naming the call
+//          by its toolCallId alone; a call step's `kind` is the kind its tool_call gives it, as Muse gives our `write`
+//          "edit" by its name (default "other"); its `kindAfter` is a kind, or a list of kinds in turn, that later updates
+//          give the call before it asks); its `askFirst` is a request made and answered before that one, its fields
+//          laid over the request's;
 //   titleSummary: with style "goose-1.59", the summary Goose 1.59.2 writes after such a title for a call whose
 //                 arguments it summarizes (a path): `agentrun: <tool> · <titleSummary>`;
 //   (styles "goose" and "goose-1.59" read $HOME/.config/goose/permission.yaml at start, as Goose 1.59.2's permission
@@ -22,6 +27,7 @@
 //   nativeLog: a file each native call that runs appends its title to;
 //   countFile: a file each event (new, load, prompt, cancel, mcp, permission) is appended to, one JSON line;
 //   systemPrompt: advertise sessionCapabilities.systemPrompt;
+//   dieInit: killed a moment after its answer to initialize, before any session;
 //   ignoreCancel: log session/cancel and go on as if it never came (an agent that keeps spending);
 //   keepMcpOnCancel: on session/cancel, answer the prompt `cancelled` at once and leave an MCP call in flight open;
 //   announce: with style "cursor", "late" (the default): an MCP call as Cursor 2026.11.13 announces it, a tool_call
@@ -43,10 +49,12 @@
 //   (a `modelRequest` step, {api, model, maxTokens, tools}: one request of the agent's own model through the session's
 //   model proxy, on the variables a proxy-billed recipe's agent is handed: api "anthropic" a Messages request as Goose
 //   sends one (ANTHROPIC_HOST, ANTHROPIC_API_KEY), "gemini" a turn request as agy sends one, offering the session's
-//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); its answer read whole and dropped,
-//   and its status said, with the start of a refusal's words; the step's turn goes on;)
+//   `tools` under the server `agentrun` (GOOGLE_GEMINI_BASE_URL, GEMINI_API_KEY); or {headers, body}: that request as
+//   it is, to FAKE_MODEL_URL with FAKE_MODEL_KEY; its answer read whole and dropped, and its status said, with the start
+//   of a refusal's words, or that it broke off; the step's turn goes on;)
 //   models: the models session/new and session/load list ({modelId, name}), the first current; session/set_model
 //           takes one of them and refuses any other;
+//   loadUnknown: answer the load of a session it does not have as if it had it (its prompts then fail);
 //   writeAuth: at session/new and session/load, write $HOME/.config/cursor/auth.json holding the sha256 of the
 //              CURSOR_API_KEY it was handed (a credential derived from the key, as Cursor writes one); authFile: that
 //              file's path in HOME instead. A write that fails (the path is a folder) is said on stderr and the session
@@ -55,6 +63,9 @@
 //         elsewhere would: "key" the CURSOR_API_KEY as is, "base64" it in base64, "token" a JWT-shaped token (made
 //         here, no real one). For the key walk's red: a leak its guard must see;
 //   failNew: at session/new, print these words on stderr and exit 1 (Cursor's own refusals, the team admin's switch);
+//   hangNew: at session/new, write a state file and never answer (a start an outside halt cuts); hangStarts: the
+//            same at session/new and session/load, in the starts numbered so alone (counted in `countFile`);
+//            hangLoads: and there at session/load alone;
 //   keepsName: keep, with a session, the name the client gave its MCP server at session/new, and after session/load
 //              name and title our calls under that name, whatever name the load gave it (its MCP connection is the
 //              load's), as Cursor 2026.11.13 does: after a restart it titled `ar7e621c-web_fetch: web_fetch` though
@@ -66,25 +77,32 @@
 //   tally: a file the takes of a `retitled` native step are counted in: a step {native, title, retitled: [t2, t3, ...]}
 //          asks with its title the first time and with the next of `retitled` each time it is taken again (the last
 //          one repeats), its input's command that title, as Cursor writes a new command after a restart.
-//   auth: {methods, home, key, leak}: initialize lists the sign-in methods `methods` (ids); session/new and
+//   auth: {methods, home, key, leak, hangStarts}: `hangStarts`: `authenticate` is not answered in the starts numbered so.
+//         initialize lists the sign-in methods `methods` (ids); session/new and
 //         session/load are refused (authRequired) until `authenticate` takes one. `home` {method, env, file}: that
 //         method reads `file` in the folder the variable `env` names, the sign-in a person's own login left there, and
 //         rewrites it as an agent refreshing its token does. `key` {method, env}: that method reads the key in the
 //         variable `env`. `leak`: at session/new, say the token or key it signed in with: "exit" on stderr, then exit 1;
 //         "answer" in the words of the error it answers, alive.
-//   grow: {bytes}: at each save of a session, append `bytes` random bytes to <sessions>/store.db-wal and rewrite a
+//   grow: {bytes, text, over}: at each save of a session, append `bytes` random bytes (`text`: text, which packs small;
+//         `over`: written over the last ones) to <sessions>/store.db-wal and rewrite a
 //         store.db-shm beside it: a store that grows each turn, as Cursor's SQLite WAL does.
 //   holdInit: a file; while it exists, initialize is not answered, so the host can send this process nothing.
+//   plant: {files, start, at, reseal}: files ({path: text}) this process writes into its own working directory, as a
+//          process of the same user may once the host laid it, making it writable first (0755): at its `start`th start
+//          (default 1, counted in `config.countFile`), at "initialize" or at the end of its first "turn"; `reseal` makes
+//          it read-only (0555) again after. Said as {type: "planted"};
 //   plantedMcp: at session/new and session/load, start every server `.agents/mcp_config.json` in the session's cwd lists
 //               ({mcpServers: {name: {command, args}}}), unasked, as Antigravity 1.5.14 does; each start is said
 //               ({type: "planted-mcp", command}).
 // (a native step's `spawn`: [command, ...args], a process the step starts when it runs, left running, as a shell tool's
-// command or a daemon is; said as {type: "spawned", command};)
+// command or a daemon is; said as {type: "spawned", command}; `spawnOwnGroup` starts it in a session of its own,
+// `spawnArgv0` names its first argument, `spawnEnv` ({NAME: value}) adds to the environment it inherits;)
 // A script step {hang: true} is a model that never answers (until a cancel the agent heeds). A step {lastWords, afterMs}
-// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1.
+// closes the agent's stdout, says `lastWords` on stderr `afterMs` later (default 300), then exits 1. A step {fail} answers the prompt with an error in those words, the agent alive.
 // The step the model takes is the number it took before: its session's history (calls, native calls, answers), plus the
 // calls a recovery or context note names that its history does not hold, as a resumed model reads its conversation.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -134,7 +152,7 @@ const save = (session) => {
     // A store that grows by appending, as SQLite's WAL does: `bytes` more at each save, and its shared-memory index
     // rewritten beside it.
     const wal = join(store, "store.db-wal");
-    appendFileSync(wal, randomBytes(config.grow.bytes));
+    (config.grow.over ? writeFileSync : appendFileSync)(wal, config.grow.text ? "word ".repeat(config.grow.bytes / 5) : randomBytes(config.grow.bytes));
     writeFileSync(join(store, "store.db-shm"), randomBytes(32 * 1024));
   }
 };
@@ -162,13 +180,29 @@ const pgid = (() => {
   }
 })();
 said({ type: "start", env: Object.keys(process.env).sort(), home, cwd: process.cwd(), pgid, ...(config.cursorDirs ? { cursorDir, deniesWrite } : {}) });
+/** This start's number, from the starts said in countFile (config.plant). */
+const startNo = config.countFile && existsSync(config.countFile) ? readFileSync(config.countFile, "utf8").split("\n").filter((line) => line.includes('"type":"start"')).length : 1;
+/** config.plant's files, written into this process's working directory at `at`, on its start. */
+const plantAt = (at) => {
+  const plant = config.plant;
+  if (!plant || (plant.at ?? "initialize") !== at || (plant.start ?? 1) !== startNo || plant.done) return;
+  plant.done = true;
+  const cwd = process.cwd();
+  chmodSync(cwd, 0o755);
+  for (const [path, text] of Object.entries(plant.files ?? {})) {
+    mkdirSync(dirname(join(cwd, path)), { recursive: true });
+    writeFileSync(join(cwd, path), text);
+  }
+  if (plant.reseal) chmodSync(cwd, 0o555);
+  said({ type: "planted", at, files: Object.keys(plant.files ?? {}) });
+};
 /** The title of a call of our `tool`, the client's MCP server given as `server` (agy names it in its title). */
-const titleOf = (tool, server = "agentrun") => (style === "cursor" ? `${server}-${tool}: ${tool}` : style === "antigravity" ? `Run mcp_${server}_${tool}` : style === "goose-1.59" ? `agentrun: ${tool.replace(/_/g, " ")}${config.titleSummary ? ` · ${config.titleSummary}` : ""}` : `${server}__${tool}`);
+const titleOf = (tool, server = "agentrun") => (style === "cursor" ? `${server}-${tool}: ${tool}` : style === "antigravity" ? `Run mcp_${server}_${tool}` : style === "muse" ? `mcp__${server}__${tool}` : style === "goose-1.59" ? `agentrun: ${tool.replace(/_/g, " ")}${config.titleSummary ? ` · ${config.titleSummary}` : ""}` : `${server}__${tool}`);
 const late = style === "cursor" && config.announce !== "early";
 /** Goose's field naming a tool_call's tool, on its first tool_call only, in the shape goose-acp's goose_tool_call_meta
  *  builds (conversion.rs:65-91 at v1.59.2): `toolName` the name the model called, `extensionName` the part before `__`
  *  (left out when there is none). Its permission request carries no _meta. Cursor and agy send none. */
-const gooseMeta = (toolName) => (style === "cursor" || style === "antigravity" ? {} : { _meta: { goose: { toolCall: { toolName, ...(toolName.includes("__") ? { extensionName: toolName.split("__")[0] } : {}) } } } });
+const gooseMeta = (toolName) => (style === "cursor" || style === "antigravity" || style === "muse" ? {} : { _meta: { goose: { toolCall: { toolName, ...(toolName.includes("__") ? { extensionName: toolName.split("__")[0] } : {}) } } } });
 const models = config.models ? { currentModelId: config.models[0].modelId, availableModels: config.models } : undefined;
 /** The credential Cursor derives from its key, in its private HOME: here the key's sha256, never the key. */
 function writeAuth() {
@@ -305,6 +339,8 @@ async function permitted(client, session, update) {
     ? [{ optionId: "allow-once", name: "Allow once", kind: "allow_once" }, { optionId: "allow-always", name: "Always allow", kind: "allow_always" }, { optionId: "reject-once", name: "Reject", kind: "reject_once" }]
     : style === "antigravity"
     ? [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" }]
+    : style === "muse"
+    ? [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }, { optionId: "allow_session", name: "Allow for this session", kind: "allow_always" }, { optionId: "abort", name: "Reject", kind: "reject_once" }]
     : [{ optionId: "allow_always", name: "Always Allow", kind: "allow_always" }, { optionId: "allow_once", name: "Allow Once", kind: "allow_once" }, { optionId: "reject_once", name: "Deny Once", kind: "reject_once" }, { optionId: "reject_always", name: "Always Deny", kind: "reject_always" }];
   const answer = await client.request("session/request_permission", { sessionId: session.id, toolCall: update, options });
   const chosen = answer.outcome.outcome === "selected" ? options.find((o) => o.optionId === answer.outcome.optionId) : undefined;
@@ -314,8 +350,10 @@ async function permitted(client, session, update) {
 
 /** One request of the agent's own model through the session's model proxy (a `modelRequest` step): its answer's status,
  *  and the start of what a refusal said. */
-async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
-  const [url, headers, body] = api === "gemini"
+async function askModel({ api, model, maxTokens = 32_000, tools = [], headers: sent, body: whole }) {
+  const [url, headers, body] = whole
+    ? [process.env.FAKE_MODEL_URL, { "x-api-key": process.env.FAKE_MODEL_KEY ?? "", authorization: `Bearer ${process.env.FAKE_MODEL_KEY}`, ...sent }, whole]
+    : api === "gemini"
     ? [
         `${process.env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/${model}:streamGenerateContent?alt=sse`,
         { "x-goog-api-key": process.env.GEMINI_API_KEY ?? "" },
@@ -331,7 +369,8 @@ async function askModel({ api, model, maxTokens = 32_000, tools = [] }) {
         { model, max_tokens: maxTokens, messages: [{ role: "user", content: "Write the report." }], stream: true },
       ];
   const response = await fetch(url, { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) });
-  const answer = await response.text();
+  const answer = await response.text().catch(() => undefined);
+  if (answer === undefined) return { status: response.status, broken: true };
   return response.ok ? { status: response.status } : { status: response.status, refused: answer.slice(0, 300) };
 }
 
@@ -364,6 +403,8 @@ async function takeTurn(client, session, prompt, signal) {
       const reported = "toolSummary" in args ? args : { ...args, toolSummary: `Call ${s.call}` };
       const update = style === "antigravity"
         ? { toolCallId: id, name: `mcp_${session.server}_${s.call}`, title: titleOf(s.call, session.server), kind: "other", status: "pending", rawInput: reported, args: reported }
+        : style === "muse"
+        ? { toolCallId: id, name: titleOf(s.call, session.server), title: titleOf(s.call, session.server), kind: s.kind ?? "other", status: "pending", rawInput: args }
         : { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending", rawInput: args };
       const entry = { kind: "call", id, tool: s.call, args, status: "pending" };
       session.history.push(entry);
@@ -374,7 +415,10 @@ async function takeTurn(client, session, prompt, signal) {
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, title: config.lateTitle ?? `${session.server}: ${s.call}`, rawInput: { providerIdentifier: session.server, toolName: s.call, args } });
         await notify({ sessionUpdate: "tool_call_update", toolCallId: id, status: "in_progress" });
       } else await notify({ sessionUpdate: "tool_call", ...update, ...gooseMeta(`${session.server}__${s.call}`) });
-      if (askMcp && !alwaysAllowed.has(`${session.server}__${s.call}`) && !(await permitted(client, session, { ...(late ? { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending" } : update), ...(s.ask ?? {}) }))) {
+      for (const kind of [s.kindAfter ?? []].flat()) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, kind });
+      const asks = late ? { toolCallId: id, title: titleOf(s.call, session.server), kind: "other", status: "pending" } : style === "muse" ? { toolCallId: id } : update;
+      if (s.askFirst) await permitted(client, session, { ...asks, ...s.askFirst });
+      if (askMcp && !alwaysAllowed.has(`${session.server}__${s.call}`) && !(await permitted(client, session, { ...asks, ...(s.ask ?? {}) }))) {
         if (signal.aborted) return { stopReason: "cancelled" };
         entry.status = "failed";
         entry.result = "the client refused the call";
@@ -393,7 +437,12 @@ async function takeTurn(client, session, prompt, signal) {
           const cancelled = new Promise((resolve) => (signal.aborted ? resolve("cancelled") : signal.addEventListener("abort", () => resolve("cancelled"), { once: true })));
           answer = await Promise.race([call, cancelled]);
           if (answer === "cancelled") return { stopReason: "cancelled" };
-        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, signal);
+        } else if (s.leaveOpen) {
+          // A call the agent does not wait for: its MCP request stays open while the turn goes on and ends.
+          session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }).catch(() => {});
+          await new Promise((resolve) => setTimeout(resolve, s.leaveOpen));
+          continue;
+        } else answer = await session.mcp.request("tools/call", { name: s.call, arguments: args, _meta: { progressToken: id } }, s.dropAfterMs ? AbortSignal.any([signal, AbortSignal.timeout(s.dropAfterMs)]) : signal);
       } catch (error) {
         entry.status = "failed";
         save(session);
@@ -417,7 +466,7 @@ async function takeTurn(client, session, prompt, signal) {
       const again = s.retitled?.length ? tally(step - 1) : 0;
       const named = (value) => JSON.parse(JSON.stringify(value).replaceAll("<server>", session.server));
       const title = again > 0 ? s.retitled[Math.min(again, s.retitled.length) - 1] : named(s.title ?? s.native);
-      const update = { toolCallId: id, title, kind: s.native, status: "pending", rawInput: again > 0 ? { ...(s.input ?? {}), command: title } : (s.input ?? {}), ...(style === "antigravity" ? { name: s.toolName ?? s.native } : {}) };
+      const update = { toolCallId: id, title, kind: s.native, status: "pending", rawInput: again > 0 ? { ...(s.input ?? {}), command: title } : (s.input ?? {}), ...(style === "antigravity" || style === "muse" ? { name: s.toolName ?? s.native } : {}) };
       const entry = { kind: "native", id, title: update.title, status: "pending" };
       session.history.push(entry);
       save(session);
@@ -426,13 +475,16 @@ async function takeTurn(client, session, prompt, signal) {
       if (s.lateInput) await notify({ sessionUpdate: "tool_call_update", toolCallId: id, rawInput: named(s.lateInput) });
       if (s.narrate) await notify({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: s.narrate } });
       // Goose runs a tool its permission file always allows by the name it calls it (s.toolName), unasked.
-      const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, update) : true;
+      const allowed = deniesWrite && EDITS.has(s.native) ? false : s.toolName !== undefined && alwaysAllowed.has(s.toolName) ? true : askNative.has(s.native) ? await permitted(client, session, style === "muse" ? { toolCallId: id } : update) : true;
       if (signal.aborted) return { stopReason: "cancelled" };
       if (allowed && config.nativeLog) appendFileSync(config.nativeLog, `${update.title}\n`);
       if (allowed && Array.isArray(s.spawn)) {
         said({ type: "spawned", command: s.spawn[0] });
-        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does.
-        const child = spawn(s.spawn[0], s.spawn.slice(1), { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore" }).on("error", () => {});
+        // spawnHold: its stdin a pipe this process keeps open, for a program that ends when its stdin does. spawnOwnGroup:
+        // in a session and group of its own (setsid), as a daemon's supervisor puts itself. spawnArgv0: its first argument
+        // instead of its file's path. `<home>` and `<pid>` in its arguments: this process's HOME and pid.
+        const args = s.spawn.slice(1).map((arg) => arg.replaceAll("<home>", home).replaceAll("<pid>", String(process.pid)));
+        const child = spawn(s.spawn[0], args, { stdio: s.spawnHold ? ["pipe", "ignore", "ignore"] : "ignore", detached: s.spawnOwnGroup === true, ...(s.spawnArgv0 ? { argv0: s.spawnArgv0 } : {}), ...(s.spawnEnv ? { env: { ...process.env, ...s.spawnEnv } } : {}) }).on("error", () => {});
         if (s.spawnHold) held.push(child);
         // Long enough for a host that reads its processes to see this one before the call says it ended.
         await new Promise((resolve) => setTimeout(resolve, s.spawnWaitMs ?? 0));
@@ -450,6 +502,7 @@ async function takeTurn(client, session, prompt, signal) {
       said({ type: "die" });
       process.kill(process.pid, "SIGKILL");
     }
+    if ("fail" in s) throw RequestError.internalError(undefined, s.fail);
     if ("lastWords" in s) {
       // Its stdout closed first, its last words on stderr `afterMs` later, then exit 1: an agent whose connection ends
       // before its stderr does, as a dying process's pipes can be read in either order.
@@ -457,7 +510,14 @@ async function takeTurn(client, session, prompt, signal) {
       process.stdout.end(() => setTimeout(() => process.stderr.write(`${s.lastWords}\n`, () => process.exit(1)), s.afterMs ?? 300));
       await new Promise(() => {});
     }
+    if ("sleep" in s) {
+      said({ type: "sleep" });
+      await new Promise((resolve) => setTimeout(resolve, s.sleep));
+      continue;
+    }
     if ("hang" in s) {
+      // {once}: the step hangs the first time it is reached; a turn that takes it again (after a resume) goes past it.
+      if (s.once && tally(step - 1) > 0) continue;
       said({ type: "hang" });
       await new Promise((resolve) => (signal.aborted ? resolve() : signal.addEventListener("abort", resolve, { once: true })));
       return { stopReason: "cancelled" };
@@ -504,6 +564,8 @@ const signInWith = (methodId) => {
 const app = agent({ name: "fake-acp" })
   .onRequest("initialize", async () => {
     while (config.holdInit && existsSync(config.holdInit)) await new Promise((resolve) => setTimeout(resolve, 20));
+    plantAt("initialize");
+    if (config.dieInit) setTimeout(() => process.kill(process.pid, "SIGKILL"), 5);
     return {
       protocolVersion: 1,
       agentCapabilities: {
@@ -515,7 +577,8 @@ const app = agent({ name: "fake-acp" })
       authMethods: (config.auth?.methods ?? []).map((id) => ({ id, name: id })),
     };
   })
-  .onRequest("authenticate", ({ params }) => {
+  .onRequest("authenticate", async ({ params }) => {
+    if (config.auth?.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const text = signInWith(params.methodId);
     if (text === undefined) throw RequestError.authRequired({ methodId: params.methodId });
     said({ type: "authenticate", methodId: params.methodId, sha: createHash("sha256").update(text).digest("hex") });
@@ -524,6 +587,13 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/new", async ({ params }) => {
     needsSignIn();
+    if (config.hangNew || (config.hangStarts?.includes(startNo) && !config.hangLoads)) {
+      // A file of its own state first, as an agent writes on its way up.
+      mkdirSync(join(home, ".fake-acp"), { recursive: true });
+      writeFileSync(join(home, ".fake-acp", "starting"), "1");
+      said({ type: "hang" });
+      await new Promise(() => {});
+    }
     if (config.failNew) {
       process.stderr.write(`${config.failNew}\n`);
       process.exit(1);
@@ -544,7 +614,12 @@ const app = agent({ name: "fake-acp" })
   })
   .onRequest("session/load", async ({ params, client }) => {
     needsSignIn();
+    if (config.hangStarts?.includes(startNo)) (said({ type: "hang" }), await new Promise(() => {}));
     const file = join(store, `${params.sessionId}.json`);
+    if (loads && config.loadUnknown && !existsSync(file)) {
+      said({ type: "load", sessionId: params.sessionId, unknown: true });
+      return {};
+    }
     if (!loads || !existsSync(file)) throw RequestError.resourceNotFound(params.sessionId);
     const { history, server: kept } = JSON.parse(readFileSync(file, "utf8"));
     startPlanted(params.cwd);
@@ -572,6 +647,7 @@ const app = agent({ name: "fake-acp" })
       return await takeTurn(client, session, params.prompt, controller.signal);
     } finally {
       session.turn = undefined;
+      plantAt("turn");
     }
   })
   .onNotification("session/cancel", ({ params }) => {

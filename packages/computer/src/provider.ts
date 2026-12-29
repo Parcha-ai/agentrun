@@ -292,6 +292,7 @@ export const KIND_SHAPES: Readonly<Record<ComputerKind, { os: readonly ComputerO
 	ios: { os: ["ios"], daemon: ["none"] },
 	// A browser: the provider answers it, its CDP target the connection's cdp.
 	browser: { os: ["linux"], daemon: ["none"] },
+	embedded: { os: ["esp-idf"], daemon: ["none"] },
 };
 
 /** Why kind, os and daemon are not a valid pair, in words; none when they are. */
@@ -467,6 +468,13 @@ export interface CreatedComputer extends ComputerRef {
 	 * holds every answer of the computer's until it settles, and ends its use of the computer on a failure.
 	 */
 	tripwire?: Promise<Result<void>>;
+	/**
+	 * What attach answers of this computer, begun once its init was started (nothing after that changes its network, its user
+	 * or its mount) and beside create's own checks, where the caller asked (CreateContext.attachAhead) and the provider can:
+	 * the vendor's record of it, read again, and its daemon's answers on a connection of its own. It reads from inside only
+	 * once create's checks passed. A caller puts nothing in the computer before it answers ok, and ends it on a failure.
+	 */
+	attached?: Promise<Result<AttachedComputer>>;
 }
 
 /** A computer attach found: its ref, and the spec read back from it, so a caller sees what it attached to (root, open). */
@@ -531,11 +539,17 @@ export interface KeyChoice {
  * the create's own steps as it ends (CreateMark).
  */
 export interface CreateContext extends CallContext {
+	/** One launch's server-selected offer. Never supplied by the computer program. */
+	choice?: CapacityChoice;
 	requestId: string;
 	mark?: CreateMark;
+	/** A change in the vendor's boot phase, for the run timeline. */
+	onProgress?: (words: string) => void;
 	/** EXPERIMENTAL. An agent's workspace on a workspace disk (a mount with view) found held at its mount: the server's
 	 *  takeover of a dead box's hold (mount-archil.ts ArchilTakeOver). None, and such a held folder is refused. */
 	archilTakeOver?: ArchilTakeOver;
+	/** Asks create to begin attach's read of the computer it makes, beside its own checks (CreatedComputer.attached). */
+	attachAhead?: true;
 }
 
 /**
@@ -573,7 +587,17 @@ export function requestIdProblem(requestId: unknown): string | undefined {
 /** attach's context: with a claim, an agent's computer is brought back and taken by that run, under that epoch. */
 export interface AttachContext extends CallContext {
 	claim?: ComputerClaim;
+	/** Told once when the computer is still being paused, before attach waits for the pause to end and resumes it. */
+	onParking?: () => void;
+	/**
+	 * The daemon version the caller itself recorded putting in this computer, when an earlier version of this provider made
+	 * it: hello must report exactly it. Absent: the provider's own version.
+	 */
+	daemonVersion?: string;
 }
+
+/** connect's context: daemonVersion as attach's. */
+export type ConnectContext = Pick<AttachContext, "daemonVersion">;
 
 /**
  * How release ends or lets go of a computer. stop: stopped and kept, until deleted. delete: gone. detach: an agent's
@@ -604,10 +628,58 @@ export interface ComputerConnection {
 	 * result, a report or an error.
 	 */
 	cdp?: { url: string };
+	/**
+	 * From here the connection stays on the one socket it was made on: once the machine dials in on another, every call is
+	 * refused as never sent (goneReason not_connected), not the first alone, so nothing reaches the machine before its
+	 * holder has connected again and checked it. Only on a connection over a socket the machine dialed, whose calls go
+	 * over the next one otherwise; every other connection ends with its stream.
+	 */
+	stay?(): void;
+	/**
+	 * Which end a connection that ended by itself had, once known: the way to the computer was lost (connection), or it
+	 * stands and the program on the computer that answers ended (program). Undefined while it lives, when its holder
+	 * closed it, and when it can't be told. For a log line.
+	 */
+	endedBy?(): "connection" | "program" | undefined;
+}
+
+export interface AvailabilityContext {
+	signal: AbortSignal;
+	deadline: number;
+	cpus?: number;
+	memoryGb?: number;
+	size?: string;
+}
+
+export interface AvailabilityRow {
+	type: string;
+	/** False for a vendor offer the adapter cannot launch. Omitted means startable. */
+	startable?: boolean;
+	gpu?: GpuSpec;
+	aliases?: string[];
+	cpus?: number;
+	memory_gb?: number;
+	arch?: "amd64" | "arm64";
+	/** null means unknown. Only a successful check can report an empty list. */
+	regions_with_capacity: string[] | null;
+	usd_per_hour?: number;
+	billing?: string;
+	observed_at?: string;
+}
+
+export interface CapacityChoice {
+	row: AvailabilityRow;
+	expires: number;
 }
 
 export interface ComputerProvider {
+	/** A read-only observation, never a reservation. */
+	available?(context: AvailabilityContext): Promise<AvailabilityRow[]>;
 	readonly id: string;
+	/**
+	 * The version its computers' hello must report: the daemon's (daemon-version.ts) where they run computerd, else this
+	 * package's. A kept computer's record holds it (ConnectContext.daemonVersion).
+	 */
 	readonly version: string;
 	capabilities(): ComputerCapabilities;
 	check(spec: ComputerSpec): Refusal[];
@@ -636,7 +708,14 @@ export interface ComputerProvider {
 	/** Reads the network back; with a policy, sets it, or refuses in words when it cannot. Never wider than asked. */
 	network(ref: ComputerRef, policy?: NetworkSpec, context?: CallContext): Promise<Result<NetworkPolicy>>;
 	/** Checks hello against this provider's version, kind and groups, and refuses on a mismatch. */
-	connect(ref: ComputerRef): Promise<Result<ComputerConnection>>;
+	connect(ref: ComputerRef, context?: ConnectContext): Promise<Result<ComputerConnection>>;
+	/**
+	 * Has the vendor close the way to a computer this provider connected to before and open it again, for one that runs
+	 * and whose way in takes no connection (ComputerError.refusal). The computer, its programs and its time stay as they
+	 * are. ok says only that the vendor gave a new way: a connect, which takes that one alone, says whether it answers. A
+	 * failure with standing failed left no way to it. One whose release has begun gets none.
+	 */
+	renewLine?(ref: ComputerRef, context?: CallContext): Promise<Result<void>>;
 	/**
 	 * Idempotent: a computer already gone is ok. A "stop" capabilities().release does not declare is refused in words. A
 	 * "detach" is refused in words, the computer as it was, on a provider with no persistence and on a run's computer.
@@ -687,6 +766,12 @@ export interface ComputerProvider {
 	 * key. Optional.
 	 */
 	testConnection?(context?: CallContext): Promise<Result<{ detail: string }>>;
+	/**
+	 * What is left of the account's prepaid credit, in whole US cents: one read of the account that spends nothing. A
+	 * vendor whose credit runs out starts no computer, so the janitor's sweep writes it to the log. Optional: a provider
+	 * whose vendor bills afterwards, or doesn't say, has none.
+	 */
+	credit?(context?: CallContext): Promise<Result<{ cents: number }>>;
 	/**
 	 * The values Settings offers for a key a person picks rather than types (its descriptor key's `picked`), by the
 	 * create() option it fills, read from the vendor with the provider's other keys and never making a computer: Orgo's

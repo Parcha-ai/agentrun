@@ -16,10 +16,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { agent, follow, runRecordOf, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, runRecordOf, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { chosenTools } = await import("../dist/runner/subagent.js");
+const { TOO_LONG } = await import("../dist/too-long.js");
 
 const FAUX_SUBAGENT = new URL("./fixtures/faux-subagent.mjs", import.meta.url).pathname;
 /** What each request costs under the fixture: 1,000 input and 100 output tokens at $1 and $10 a million. */
@@ -48,10 +49,10 @@ async function setup(t, { mcp = false, sandbox, runner = true, strong = "faux-st
     }
   };
   /** A new agent `id` (its definition's `extra` beside the suite's) started on `content`: its run's id. */
-  const start = async (id, extra, content, { max_cost_usd } = {}) => {
-    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", ...extra }));
+  const start = async (id, extra, content, { max_cost_usd, operator_system } = {}) => {
+    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", tool_settings: NO_WEB, ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, ...(max_cost_usd ? { max_cost_usd } : {}) });
+    const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, operator_system, ...(max_cost_usd ? { max_cost_usd } : {}) });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     return started.body.run_id;
   };
@@ -77,6 +78,16 @@ const rowsNow = async (api, runId) => (await api("GET", `/runs/${runId}/timeline
 
 const delegate = (calls) => `Delegate ${JSON.stringify(calls)}`;
 const resultsOf = (rows) => rows.filter((row) => row.kind === "tool_result" && row.tool_name === "subagent");
+
+test("operator instructions precede the environment for children on both the default and named model", async (t) => {
+  const { start, ended, lines, data } = await setup(t, { runner: false });
+  const id = await start("children", { tools: ["subagent", "read"] }, delegate([{ prompt: "Say one" }, { prompt: "Say two", model: "strong", tools: ["read"] }]), { operator_system: "Use headings." });
+  t.after(await startInProcessRunner(data, { faux: FAUX_SUBAGENT }));
+  assert.equal((await ended(id)).last.status, "completed");
+  const children = lines().filter((line) => line.child);
+  assert.deepEqual(children.map((line) => line.model).sort(), ["faux-1", "faux-strong"]);
+  for (const child of children) assert.match(child.system.trimStart(), /^<instructions>\nUse headings\.\n\nToday is /);
+});
 
 test("subagent is refused unless granted: an agent without it never starts a child, and a deny on it refuses the call", { timeout: 240_000 }, async (t) => {
   const { run, lines } = await setup(t);
@@ -132,14 +143,17 @@ test("past the deferral threshold, a child is offered the catalog tools it was g
   assert.equal(offered.answer, "Results: Offered: mcp__fake__add", "the child is offered the tool it was given");
 });
 
-test("an MCP server's wildcard is no grant: the save refuses mcp:<server>/*, so no subagent is ever handed one", async (t) => {
-  const { api } = await setup(t, { mcp: true, runner: false });
-  const refused = await api("POST", "/agents", agent("wildcard", { tools: ["read", "mcp:fake/*", "subagent"] }));
-  assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.equal(refused.body.error.code, "input_invalid");
-  assert.deepEqual(refused.body.error.fields.map(({ field, reason }) => [field, reason]), [["definition.tools[1]", "not_an_option"]]);
-  assert.match(refused.body.error.fields[0].message, /^mcp:fake\/\* is not an MCP tool's name: mcp:<server>\/<tool>/);
-  assert.equal((await api("GET", "/agents/wildcard")).status, 404, "nothing saved");
+test("under an MCP server's wildcard grant, a child is given one of its tools by catalog name, or the whole server by the wildcard; never a tool its pin does not hold", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t, { mcp: true });
+  const tools = ["read", "mcp:fake/*", "subagent"];
+  const one = await run("wild-one", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/add"], model: "strong" }]));
+  assert.equal(one.last.status, "completed", JSON.stringify(one.view));
+  assert.equal(one.answer, "Results: Offered: mcp__fake__add", "the child is offered the one tool it was given");
+  const all = await run("wild-all", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/*"], model: "strong" }]));
+  assert.equal(all.last.status, "completed", JSON.stringify(all.view));
+  assert.deepEqual(all.answer.replace(/^Results: Offered: /, "").split(",").sort(), ["mcp__fake__add", "mcp__fake__delete_thing", "mcp__fake__paid", "mcp__fake__slow_write"], all.answer);
+  const outside = await run("wild-outside", { tools }, delegate([{ prompt: "Tools?", tools: ["mcp:fake/not_listed"], model: "strong" }]));
+  assert.match(outside.answer, /mcp:fake\/not_listed is not one of this agent's tools, so no subagent may have it/);
 });
 
 test("a session name gives the child that one tool alone; its catalog name gives every tool of it", () => {
@@ -275,6 +289,36 @@ test("a child mid-turn when its runner goes is the same child on the next claim:
   assert.deepEqual(resultsOf(done.rows).map((row) => row.tool_status), ["success", "success"]);
 });
 
+test("a child's command that its runner's stop cut: the runner closes, the next one finds the same child, which is told the command may still be running, and it ran once", { timeout: 240_000 }, async (t) => {
+  let data;
+  // Letting the computer go takes a while: the run's journal takes its last commits until it has.
+  const computerForClaim = async (launch) => {
+    const got = streamingSandbox(runFolder(data, "child-cut", launch.runId));
+    return { ...got, release: () => new Promise((resolve) => setTimeout(resolve, 1_000)).then(got.release) };
+  };
+  const { start, ended, ...server } = await setup(t, { runner: false, sandbox: computerForClaim });
+  data = server.data;
+  const closeFirst = await startInProcessRunner(data, { faux: FAUX_SUBAGENT, computerForClaim });
+  let firstClosed = false;
+  t.after(() => (firstClosed ? undefined : closeFirst()));
+  const runId = await start("child-cut", { tools: ["bash", "subagent"] }, delegate([{ prompt: 'Call bash with {"command":"echo ran >> times.txt; exec sleep 120"}', tools: ["bash"] }]));
+  const times = join(runFolder(data, "child-cut", runId), "times.txt");
+  await until(() => existsSync(times), "the child's command at work");
+  const from = Date.now();
+  await closeFirst();
+  firstClosed = true;
+  const closedIn = Date.now() - from;
+  assert.ok(closedIn < 15_000, `the held call never keeps the runner: closed in ${closedIn} ms`);
+  const closeSecond = await startInProcessRunner(data, { faux: FAUX_SUBAGENT, computerForClaim });
+  t.after(() => closeSecond());
+  const done = await ended(runId, ["completed", "failed", "cancelled"]);
+  assert.equal(done.last.status, "completed", JSON.stringify(done.view));
+  assert.match(done.answer, /^Results: Tool said: [^|]*may still be running, or may have ended[^|]*$/);
+  assert.equal(readFileSync(times, "utf8"), "ran\n", "the command ran once");
+  assert.equal(done.rows.filter((row) => row.kind === "subagent_started").length, 1, "one child");
+  assert.equal(resultsOf(done.rows).length, 1, "the parent got one answer");
+});
+
 test("cancelling a run stops its children: their requests are aborted and nothing more is asked", { timeout: 240_000 }, async (t) => {
   const { start, ended, lines, api } = await setup(t);
   const runId = await start("cancel", { tools: ["read", "subagent"] }, delegate([{ prompt: "Hold one" }, { prompt: "Hold two" }]));
@@ -296,6 +340,15 @@ test("a child's answer cut at its model's output limit fails its call, saying so
   const [result] = resultsOf(cut.rows);
   assert.equal(result?.tool_status, "failed", JSON.stringify(cut.rows.map((row) => [row.kind, row.tool_name, row.tool_status])));
   assert.match(cut.answer, /^Results: subagent: its answer is unfinished: [^\n]+\nWhat it wrote before the cut:\nhalf an ans$/);
+});
+
+test("a child refused by its provider for its length fails its call in plain words, without the provider's", { timeout: 240_000 }, async (t) => {
+  const { run } = await setup(t);
+  const done = await run("too-long", { tools: ["read", "subagent"] }, delegate([{ prompt: "Too long" }]));
+  assert.equal(done.answer, `Results: subagent: it stopped before it answered: ${TOO_LONG}`);
+  assert.doesNotMatch(JSON.stringify([resultsOf(done.rows), done.view]), /raw provider detail/, "the agent reads our words alone");
+  const refused = done.rows.find((row) => row.kind === "error");
+  assert.ok(refused?.text.includes(`${TOO_LONG} The provider's words: `), `the child's own row says both: ${JSON.stringify(refused)}`);
 });
 
 test("a tier with no model of its own (no model_tiers, no AGENT_MODEL_STRONG) runs its child on the agent's own model", { timeout: 240_000 }, async (t) => {

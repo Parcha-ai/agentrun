@@ -128,7 +128,9 @@ as a synced folder in its `/workspace` (Mode 2; Mode 1 runs a sandbox only on Do
   KILL to its process group, waited for up to 5 s, the box refused if one outlives it), empties `/workspace` of what
   an earlier run left (each entry removed, a link never followed; the box refused, in words naming what was left, when
   one can't be), then pushes the run's folder in. Each change goes back to the run's folder before the call that made it answers, and once
-  more at release, through the claim's epoch fence: a run that has lost the box can't write the folder. The next run
+  more before the run's end or park is written, through the claim's epoch fence: a run that has lost the box can't write
+  the folder. That last sync is cut after 15 s; one that fails or is cut is said on the run's timeline, and the run
+  ends or parks as it would have. The next run
   on the box finds its folder as the run's folder holds it, never as the box was left.
 - **Only under `/workspace`.** On a person's own machine the synced folder writes only under its workspace directory,
   never through a link. Init extracts a push opening each name `O_NOFOLLOW` from `/workspace` down, and refuses an
@@ -259,18 +261,29 @@ A person's installed app updates on its own schedule, so it can lag the server. 
 | `1000` | Closed on purpose. | Dials again. |
 | `1001` | The server is restarting, or the driver is quitting. | Dials again. |
 | `1003`, `1009` | A binary frame; a frame over the limit. | Dials again. |
-| `1008` | The server's relay to a runner held more than 16 MiB for one side that was not reading. | Dials again. |
-| `4400` | Its `hello` is not what it paired as: another kind, os or arch. | Stops: the person pairs it again. |
+| `1008` | The server's relay to a runner held more than 16 MiB for one side that was not reading; or the computer sent more than 1,000 frames, or 4 MiB of them, that answer no request ([`wire.md`](wire.md#requests-replies-and-order)). | Dials again. |
+| `4400` | Its `hello` is not what it paired as: another kind, os or arch; or its connections brought too many frames that answer no request: two were closed for them, or all together brought more than 2,000, or 8 MiB. | Stops: the person pairs it again. |
 | `4401` | Its token is unknown or revoked. | Stops: the person pairs it again. |
 | `4408` | Nothing heard for 60 s. | Dials again. |
 | `4409` | The same computer dialed again. | Dials again (the newer socket is already up). |
+| `4410` | Sent by the driver: the person at the computer pressed Stop. The server stops the run that holds it, as a Stop on the run's page does. | Stops: only the person at the computer lets it dial again. |
 | `4426` | It speaks a protocol the server does not take ([Versions](#versions)), or its `hello` lacks a group its kind needs. | Stops: the person updates the driver. |
+
+A Stop pressed while the line is down is told at the next contact: the driver dials once more and closes that socket
+with `4410` before it answers `hello`, or anything else. A driver that quits, or that has no Stop, closes with `1001` as
+before, and its run goes on.
 
 An upgrade the server refuses before the socket opens is taken as its code: `401` as `4401`, `426` as `4426`.
 
 Any other code, or a drop with none (`1006`), is redialed. A driver waits 1 s before its first redial, doubling each
 time to at most 60 s, less up to a fifth at random so a fleet that lost the server together does not return together
 (`redialDelay`). A socket that stayed up for 60 s resets the count.
+
+The server's answer to an upgrade may name a shorter longest wait, in whole seconds: `Agentrun-Redial-Max: 10`. It does
+for every hosted machine ([Hosted machines that dial](#hosted-machines-that-dial)), as a run that has one waits 90 s for it to come
+back, and never for a paired computer. The driver keeps it until its next socket opens, also while the server is away; the waits still
+double up to it, less up to a fifth at random. One dial, its upgrade's answer included, takes no longer than that either:
+a server that takes the connection and says nothing costs one such wait. A driver that does not know the header waits as above.
 
 ## A drop, and what was in flight
 

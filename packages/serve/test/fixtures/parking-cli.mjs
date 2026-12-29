@@ -14,7 +14,7 @@ export const CATALOG = "mcp:srv/write";
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
 
-function parkingCli(said) {
+export function parkingCli(said) {
   return {
     id: "stand-in-cli",
     check: () => [],

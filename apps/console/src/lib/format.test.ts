@@ -108,7 +108,30 @@ describe("a cost that is an upper bound", () => {
     expect(costOfCap(bound, 1)).toBe("at most $0.25 est. of $1.00");
     expect(chargeWords({ usd: 0.25, upper_bound: true }, { ended: true })).toBe("at most $0.25");
   });
+  it.each([
+    [0.2349, "$0.24"],
+    [0.00123, "$0.0013"],
+    [0.00004, "$0.0001"],
+    [0.00996, "$0.01"],
+    [1.230000000001, "$1.24"],
+    [1234.560000000001, "$1234.57"],
+  ])("rounds %s up, so the figure is never below the bound", (usd, said) => {
+    expect(cost({ ...bound, usd })).toBe(`at most ${said} est.`);
+    expect(costOfCap({ ...bound, usd }, 1)).toBe(`at most ${said} est. of $1.00`);
+    expect(chargeWords({ usd, upper_bound: true })).toBe(`at most ${said}`);
+  });
+  it.each([
+    [0.25, "$0.25"],
+    [0.07, "$0.07"],
+    [0.29, "$0.29"],
+    [1.1, "$1.10"],
+    [0.1 + 0.2, "$0.30"],
+  ])("a guard: %s already fits its places and stays", (usd, said) => {
+    expect(chargeWords({ usd, upper_bound: true })).toBe(`at most ${said}`);
+    expect(chargeWords({ usd })).toBe(said);
+  });
   it("a guard: a cost the server does not mark reads as before", () => {
+    expect(chargeWords({ usd: 0.2349 })).toBe("$0.23");
     expect(cost({ ...bound, upper_bound: undefined })).toBe("$0.25 est.");
     expect(chargeWords({ usd: 0.25 })).toBe("$0.25");
   });
@@ -301,5 +324,75 @@ describe("markdown links", () => {
     const srcs = [...div.querySelectorAll("img")].map((i) => i.getAttribute("src"));
     expect(srcs).toContain("https://example.com/i.png");
     expect(srcs.filter((s) => s !== null && /script/i.test(s))).toEqual([]);
+  });
+});
+
+describe("workspace Markdown", () => {
+  const files = { paths: ["change.patch", "chart.png"], url: (path: string) => `/files/${path}` };
+
+  describe.each(["sandbox:/workspace/", "/workspace/"])("%s", (root) => {
+    it("opens change.patch with the relative file button", () => {
+      const answer = markdown(`[change.patch](${root}change.patch)`, files);
+      expect(answer).toContain('<button type="button" title="Open change.patch" data-run-file="change.patch">change.patch</button>');
+      expect(answer).toBe(markdown("[change.patch](change.patch)", files));
+    });
+
+    it("embeds chart.png from the run", () => {
+      expect(markdown(`![chart](${root}chart.png)`, files)).toContain('<img src="/files/chart.png" alt="chart" data-run-embed="chart.png">');
+    });
+
+    it.each([
+      ["missing file", { paths: ["workspace/change.patch", "workspace/chart.png"] }],
+      ["absent files", undefined],
+      ["empty list", { paths: [] }],
+      ["shared run", { paths: [], images: false }],
+    ] as const)("shows the label and alt text for %s", (_, available) => {
+      expect(markdown(`[patch](${root}change.patch) ![chart](${root}chart.png)`, available).trim()).toBe("<p>patch chart</p>");
+    });
+  });
+
+  it("keeps the width an answer gives a file's image", () => {
+    expect(markdown('<img src="/workspace/chart.png" width="300" alt="chart">', files)).toContain('width="300"');
+  });
+
+  it("reads an HTML image or link of a workspace file as the Markdown ones", () => {
+    const html = markdown(`<img src="sandbox:/workspace/chart.png" alt="chart"> <a href='sandbox:/workspace/change.patch'>patch</a>`, files);
+    expect(html).toContain('<img src="/files/chart.png" alt="chart" data-run-embed="chart.png">');
+    expect(html).toContain('data-run-file="change.patch">patch</button>');
+    expect(markdown('<img src="sandbox:/workspace/none.png" alt="none"> <img src="sandbox:/other/chart.png" alt="other">', files)).not.toMatch(/src=|data-run-/);
+  });
+
+  it("distinguishes a relative workspace directory from the workspace root", () => {
+    const div = document.createElement("div");
+    div.innerHTML = markdown("[a](workspace/x) [b](/workspace/x) [c](sandbox:/workspace/workspace/x)", { paths: ["x", "workspace/x"] });
+    expect([...div.querySelectorAll("button")].map(b => b.dataset.runFile)).toEqual(["workspace/x", "x", "workspace/x"]);
+  });
+
+  it("resolves only relative links from the document folder", () => {
+    const div = document.createElement("div");
+    div.innerHTML = markdown("[a](x) [b](sandbox:/workspace/x)", { paths: ["x", "notes/x"], from: "notes" });
+    expect([...div.querySelectorAll("button")].map(b => b.dataset.runFile)).toEqual(["notes/x", "x"]);
+  });
+
+  it.each([
+    "other:/workspace/x", "sandbox://host/workspace/x", "sandbox:/other/x", "/other/x",
+    "/workspace/../x", "sandbox:/workspace/%2e%2e/x", "/workspace/x?q=y", "sandbox:/workspace/x#section",
+  ])("rejects %s", (href) => {
+    const div = document.createElement("div");
+    div.innerHTML = markdown(`[label](${href})`, { paths: ["x", "workspace/x", "other/x"] });
+    expect(div.textContent?.trim()).toBe("label");
+    expect(div.querySelector("[href], [data-run-file]")).toBeNull();
+  });
+
+  it("keeps mailto and report citations beside a file", () => {
+    const html = markdown("[mail](mailto:a@example.com) [S1] [patch](sandbox:/workspace/change.patch)", files, new Set(["S1"]));
+    expect(html).toContain('href="mailto:a@example.com"');
+    expect(html).toContain('data-cites="S1"');
+    expect(html).toContain('data-run-file="change.patch"');
+  });
+
+  it("drops forged file attributes and unsafe addresses", () => {
+    const html = markdown('<span data-run-file="missing" data-run-embed="missing">text</span> [x](javascript:alert(1)) [y](unknown:link)', files);
+    expect(html).not.toMatch(/data-run-|href=/);
   });
 });

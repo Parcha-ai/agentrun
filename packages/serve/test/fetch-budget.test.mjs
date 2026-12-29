@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { openDrive } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, toolBridge } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
-import { fetchBudgets, forgetFetchBudgets, RUN_FETCH_BUDGET, runnerAdmit, WORKSPACE_FETCH_BUDGET } from "../dist/fetch-budget.js";
+import { fetchBudgets, forgetFetchBudgets, RUN_FETCH_BUDGET, runnerAdmit, runnerWait, WORKSPACE_FETCH_BUDGET } from "../dist/fetch-budget.js";
 import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import { FAUX_WEB_ENV } from "../dist/web-run.js";
 import { webFetchTool } from "../dist/web-fetch.js";
@@ -170,6 +170,75 @@ async function dialledFile(t) {
   withEnv(t, { FAUX_WEB_LOG: file });
   return async () => (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean);
 }
+
+// Exercise the runner's protected webFetch entry with real store scopes and
+// direct reads on the fake network. No provider or host payment is needed.
+async function scopedFetches(t) {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { bookedIn } = await import("../dist/paid-calls.js");
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const dialled = await dialledFile(t);
+  const revision = { kind: "agentic", body: { instructions: "Read.", tools: ["web_fetch"], toolSettings: { web_fetch: { permission: "allow" } } } };
+  await store.agents.create({ id: "reader", name: "Reader" }, { id: "rev", ...revision });
+  const hostScope = { id: "example", version: "1" };
+  const claimed = { AGENTRUN_SERVE_FAUX: FAUX, [FAUX_WEB_ENV]: FAUX_WEB };
+  let now = START;
+  forgetFetchBudgets({ run: { minute: 4, hour: 10 }, workspace: { minute: 3, hour: 10 },
+    now: () => now, sleep: async ms => { now += ms; }, log() {} });
+  t.after(() => forgetFetchBudgets());
+  async function run(id, scope, protectedRun = true) {
+    const run = { id, agentId: "reader", revisionId: "rev" };
+    await store.runs.create({ ...run, ...scope });
+    const scopeOf = () => store.runs.fetchScope(id);
+    const child = runnerAdmit(id, scopeOf);
+    const wait = runnerWait(id, scopeOf);
+    if (!protectedRun) return { child, wait };
+    const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+    const launch = { plane: { web_fetch: "direct" }, input: { content: "Read." }, features: { tool_admission_v1: true }, hostScope };
+    const side = heldFor({ store, sealKey: Buffer.alloc(32), env: {},
+      directTools: (_, runner) => ({ runner, journal: { pending: async () => [] }, key: { run_id: id, claim_epoch: claim.epoch, host_scope: hostScope } }) },
+      { claim, run, launch, revision, claimed }, heldRedactor(text => text), () => {});
+    t.after(() => side.release());
+    const page = async path => (await bookedIn({ call: "read-" + path, paid: {} },
+      () => side.held.webFetch({ url: "http://public.example/" + path }))).answer;
+    return { child, wait, page };
+  }
+  return { run, dialled };
+}
+
+for (const by of ["workspace", "fetchGroup"]) test(`protected web_fetch shares the store's ${by} budget across claims`, async t => {
+  const { run, dialled } = await scopedFetches(t);
+  const first = await run("first", { [by]: "team:one" });
+  const second = await run("second", { [by]: "team:one" });
+  const other = await run("other", { [by]: "team:two" });
+  assert.ok((await first.page("")).ok);
+  assert.ok((await second.page("")).ok);
+  assert.ok((await other.page("")).ok);
+  assert.ok((await first.page("notes.txt")).ok);
+  const refused = await second.page("notes.txt");
+  assert.equal(refused.ok, false);
+  assert.match(refused.refused, by === "workspace" ? /^refused: this workspace's runs together/ : /^refused: this account's runs together/);
+  assert.equal(refused.refused, "refused: " + await second.child(HOST));
+  assert.ok((await other.page("notes.txt")).ok);
+  assert.equal((await dialled()).length, 5);
+});
+
+test("protected web_fetch, child reads and MCP waits use one workspace counter", async t => {
+  const { run, dialled } = await scopedFetches(t);
+  const parent = await run("protected", { workspace: "team:one" });
+  const plain = await run("plain", { workspace: "team:one" }, false);
+  assert.equal(await plain.child(HOST), undefined);
+  assert.ok((await parent.page("")).ok);
+  assert.equal(await plain.child(HOST), undefined);
+  assert.match(await plain.child(HOST), /^this workspace's runs together/);
+  assert.equal((await parent.page("notes.txt")).ok, false);
+  assert.equal((await dialled()).length, 1);
+  const waited = await plain.wait(HOST, { mostMs: 120_000 });
+  assert.ok(waited.waitedMs > 0);
+  assert.equal(waited.refused, undefined);
+});
 
 // Where a run's tools run: in the runner beside the server (a test's and the template eval's runner), its Web counts in
 // this process; in a process of its own (the CLI's start, the runner subcommand), its Web asks the runner across the

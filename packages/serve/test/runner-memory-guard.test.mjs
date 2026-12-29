@@ -270,6 +270,83 @@ test("under the host's cgroup namespace, the memory is read in the process's own
   assert.deepEqual(containerMemory("/cg", ownFuller, () => "0::/a\n"), reading("v2:/a", 95, 100, { "v2:/a": 95, "v2:/": 200 }, { "v2:/a": 100, "v2:/": 1024 }), "the container's own when it is the fuller");
 });
 
+// The server fixture removes its data in an after hook. Close this separately started runner in the test body,
+// including on failure, so its claim and run writes have stopped before that hook runs.
+async function withRunner(runner, body) {
+  try {
+    return await body();
+  } finally {
+    await runner.close();
+  }
+}
+
+test("a failed test waits for a real runner's input write before removing its data", { timeout: 90_000 }, async (t) => {
+  const { rm, readFile, stat } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { agent, serve } = await import("./support.mjs");
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const { localWorkspace, localFolderOf } = await import("../dist/workspace/local.js");
+  const { within } = await import("./runner-support.mjs");
+  const server = await serve(t, { runner: false });
+  assert.equal((await server.api("POST", "/agents", agent("coder"))).status, 201);
+
+  let releaseWrite;
+  let startedWrite;
+  const held = new Promise((resolve) => { releaseWrite = resolve; });
+  const started = new Promise((resolve) => { startedWrite = resolve; });
+  let inputFolder;
+  let writeFinished = false;
+  const prototype = Object.getPrototypeOf(localWorkspace(server.data));
+  const write = prototype.write;
+  const spy = t.mock.method(prototype, "write", async function (path, ...args) {
+    const folder = localFolderOf(this);
+    if (path === "inputs/message.md" && folder?.startsWith(`${server.data}/`)) {
+      inputFolder = folder;
+      startedWrite();
+      await held;
+      await write.call(this, path, ...args);
+      writeFinished = true;
+      return;
+    }
+    return write.call(this, path, ...args);
+  });
+  const runner = await runnerBeside(server.data, { env: process.env, drainMs: 0, readMemory: () => undefined, onLine: () => {} });
+  let closing;
+  const close = () => (closing ??= runner.close());
+  let bodyEnded = false;
+  const failure = new Error("test failure");
+  const result = withRunner({ close }, async () => {
+    const launched = await server.api("POST", "/agents/coder/runs", { input: { content: "Input to save." } });
+    assert.equal(launched.status, 202);
+    await within(started, "the input write starts", 30_000);
+    bodyEnded = true;
+    throw failure;
+  });
+  // Observe rejection immediately, including if an earlier assertion fails.
+  let bodySettled = false;
+  const observed = result.then(() => { bodySettled = true; }, (error) => { bodySettled = true; return error; });
+  try {
+    await until(() => bodyEnded && closing !== undefined, "runner shutdown begins", 30_000);
+    let closed = false;
+    void closing.then(() => { closed = true; }, () => { closed = true; });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(writeFinished, false, "the actual input write is held");
+    assert.equal(closed, false, "shutdown waits for the in-flight input write");
+    assert.equal(bodySettled, false, "the test cannot finish and start fixture cleanup yet");
+  } finally {
+    releaseWrite();
+    await observed;
+    await close();
+    spy.mock.restore();
+  }
+  assert.equal(await observed, failure, "the test failure returns after shutdown");
+  assert.equal(writeFinished, true, "the write finishes before shutdown returns");
+  assert.equal(await readFile(join(inputFolder, "inputs", "message.md"), "utf8"), "Input to save.");
+  await server.stop();
+  await rm(server.data, { recursive: true });
+  await assert.rejects(stat(server.data), { code: "ENOENT" });
+});
+
 test("the runner beside a server (the CLI's start) pauses on its container's memory as the runner subcommand does: its run waits, a launch is taken, and below 80% it claims", { timeout: 90_000 }, async (t) => {
   const { agent, serve } = await import("./support.mjs");
   const { runnerBeside } = await import("../dist/runner/beside.js");
@@ -278,15 +355,30 @@ test("the runner beside a server (the CLI's start) pauses on its container's mem
   let pct = 90;
   const lines = [];
   const runner = await runnerBeside(server.data, { env: process.env, readMemory: () => ({ usedBytes: pct * MIB, limitBytes: 100 * MIB }), onLine: (line) => lines.push(line) });
-  t.after(() => runner.close());
-  const first = await server.api("POST", "/agents/coder/runs", { input: { content: "Say hi." } });
-  assert.equal(first.status, 202, JSON.stringify(first.body));
-  // Past two of the server's sweeps of runs no runner here can take (server.ts REFUSED_SWEEP_MS, 2 s).
-  await new Promise((resolve) => setTimeout(resolve, 5_000));
-  assert.equal((await server.api("GET", `/runs/${first.body.run_id}`)).body.status, "queued", "the run waits: no runner refused it");
-  const second = await server.api("POST", "/agents/coder/runs", { input: { content: "Say hi again." } });
-  assert.equal(second.status, 202, "a launch is taken while the runner pauses");
-  assert.ok(lines.some((line) => line.includes("claims nothing for now") && line.includes(MEMORY_HIGH)), "said once, as a pause");
-  pct = 10;
-  await until(async () => (await server.api("GET", `/runs/${first.body.run_id}`)).body.status !== "queued", "claimed below 80%", 30_000);
+  await withRunner(runner, async () => {
+    const first = await server.api("POST", "/agents/coder/runs", { input: { content: "Say hi." } });
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    // Past two of the server's sweeps of runs no runner here can take (server.ts REFUSED_SWEEP_MS, 2 s).
+    await new Promise((resolve) => setTimeout(resolve, 5_000));
+    assert.equal((await server.api("GET", `/runs/${first.body.run_id}`)).body.status, "queued", "the run waits: no runner refused it");
+    const second = await server.api("POST", "/agents/coder/runs", { input: { content: "Say hi again." } });
+    assert.equal(second.status, 202, "a launch is taken while the runner pauses");
+    assert.ok(lines.some((line) => line.includes("claims nothing for now") && line.includes(MEMORY_HIGH)), "said once, as a pause");
+    pct = 10;
+    await until(async () => (await server.api("GET", `/runs/${first.body.run_id}`)).body.status !== "queued", "claimed below 80%", 30_000);
+  });
+});
+
+test("the runner beside a server (the CLI's start) says its gauge line as the runner subcommand does, a log record at info", { timeout: 60_000 }, async (t) => {
+  const { serve } = await import("./support.mjs");
+  const { runnerBeside } = await import("../dist/runner/beside.js");
+  const server = await serve(t, { runner: false });
+  const lines = [];
+  const runner = await runnerBeside(server.data, { env: process.env, gaugeEveryMs: 50, onLine: (line, level) => lines.push([line, level]) });
+  await withRunner(runner, async () => {
+    await until(async () => lines.some(([line]) => line.includes("event=runner_gauge ")), "a gauge line", 20_000);
+    const [line, level] = lines.find(([said]) => said.includes("event=runner_gauge "));
+    assert.equal(level, "info", "a log record at info, where logs are sent");
+    assert.ok("loop_delay_ms" in fieldsOf(line), line);
+  });
 });

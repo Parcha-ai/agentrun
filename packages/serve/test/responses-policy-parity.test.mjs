@@ -19,7 +19,7 @@ const capture = (name, value) => {
 const event = (type, rest = {}) => `data: ${JSON.stringify({ type, ...rest })}\n\n`;
 
 test("the Responses policies share their common callbacks", () => {
-  for (const name of ["outputAsked", "effortOf", "reasoningBytesOf", "contentBytesOf", "limitOutput", "addNote"]) {
+  for (const name of ["outputAsked", "effortOf", "reasoningBytesOf", "contentBytesOf", "contentTokensOf", "limitOutput", "addNote"]) {
     assert.equal(policies.OpenCode[name], policies.Codex[name], `${name} must use one implementation`);
   }
 });
@@ -76,6 +76,13 @@ test("the Responses stream counters measure UTF-8 content and reasoning bytes", 
     for (const read of [p.reasoningBytesOf, p.contentBytesOf]) {
       assert.throws(() => read("data: {bad JSON}\n\n"), SyntaxError);
     }
+  }
+});
+
+test("the Responses policies estimate the tokens of reasoning, text and tool arguments", () => {
+  const cases = [["response.reasoning_summary_text.delta", "abcd", 1], ["response.output_text.delta", "漢字", 1.25], ["response.function_call_arguments.delta", '{"a":"b"}', 2.25], ["response.output_item.added", "abcd", 0]];
+  for (const p of Object.values(policies)) {
+    for (const [type, delta, tokens] of cases) assert.equal(p.contentTokensOf(event(type, { delta })), tokens, `${p.id} ${type}`);
   }
 });
 

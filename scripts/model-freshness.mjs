@@ -10,16 +10,20 @@
 // the issue open with the failure in it: only a run whose every configured check succeeds and finds nothing behind
 // closes it.
 //
-// npm's latest pi-ai is code nobody here has reviewed, so it is never imported where a key is. `--catalog-out` reads its
-// ids alone and writes them as JSON, in a job with no secrets (the workflow's first job); the report reads that JSON
-// (`--catalog`). Run with neither, the report starts that reading in a child process with an empty environment.
+// npm's latest pi-ai is code nobody here has reviewed, so it is never imported where a key, a home folder or a network
+// is. `--catalog-out` imports it and writes its ids alone as JSON, only in a GitHub Actions job (the workflow's first
+// job, which holds no secret); the report reads that JSON (`--catalog`). Run with neither, the report installs it here
+// with its scripts off, which runs none of its code, and imports it only in a Docker container with no network, no
+// home, no capability and a read-only filesystem. With no Docker it is not read, and the report says how to get it.
 //   node scripts/model-freshness.mjs                          the report, on stdout
 //   node scripts/model-freshness.mjs --against 1.5.2          the same, with that release in place of npm's latest
-//   node scripts/model-freshness.mjs --catalog-out <file>     npm's latest catalog ids, as JSON, and nothing else
+//   node scripts/model-freshness.mjs --catalog <file>         the same, with a workflow run's latest-catalog artifact
+//   node scripts/model-freshness.mjs --catalog-out <file>     npm's latest catalog ids, as JSON (GitHub Actions only)
 //   GH_TOKEN=... node scripts/model-freshness.mjs --catalog <file> --issue --run-url <the run's URL>
 // The report prices the gateway's models with serve's own lookup, so it needs serve built (packages/serve/dist).
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,10 +37,21 @@ const SHOWN = 40;
 
 /** Each provider's chat model ids in a catalog (pi-ai's getModels()), sorted. */
 export function catalogIds(models) {
-  const by = {};
+  const by = Object.create(null);
   for (const model of models) if ((model.type ?? 'chat') === 'chat') (by[model.provider] ??= []).push(model.id);
   for (const ids of Object.values(by)) ids.sort();
-  return by;
+  return { ...by };
+}
+
+/** The models a container read (`data`, its JSON), each `{ provider, id, type? }` of strings, else an error saying what
+ *  is wrong: they come from code nobody reviewed, so nothing else is taken from them. */
+export function modelsOf(data) {
+  if (!Array.isArray(data)) throw new Error('the container listed no models');
+  return data.map((model, at) => {
+    const { provider, id, type } = model ?? {};
+    if (typeof provider !== 'string' || typeof id !== 'string' || (type !== undefined && typeof type !== 'string')) throw new Error(`the container's model ${at} is not { provider, id, type } of strings`);
+    return type === undefined ? { provider, id } : { provider, id, type };
+  });
 }
 
 /** `data` (a `--catalog` file's JSON) as `{ latest, ids }`, else an error saying what is wrong with it: it comes from a job
@@ -45,23 +60,23 @@ export function readCatalog(data) {
   const { latest, ids } = data ?? {};
   if (typeof latest !== 'string' || !/^\d+\.\d+\.\d+(?:-[\w.]+)?$/.test(latest)) throw new Error('the latest catalog names no version');
   if (!ids || typeof ids !== 'object' || Array.isArray(ids)) throw new Error('the latest catalog lists no ids');
-  const out = {};
+  const out = Object.create(null);
   for (const [provider, list] of Object.entries(ids)) {
     if (!Array.isArray(list) || !list.every(id => typeof id === 'string')) throw new Error(`the latest catalog's ${provider} ids are not a list of ids`);
     out[provider] = [...list].sort();
   }
-  return { latest, ids: out };
+  return { latest, ids: { ...out } };
 }
 
 /** Per provider, the ids `later` lists and `pinned` does not (`added`) and the other way (`removed`): only providers with either. */
 export function diffCatalogs(pinned, later) {
-  const out = {};
+  const out = Object.create(null);
   for (const provider of [...new Set([...Object.keys(pinned), ...Object.keys(later)])].sort()) {
-    const was = new Set(pinned[provider] ?? []), now = new Set(later[provider] ?? []);
+    const was = new Set(Object.hasOwn(pinned, provider) ? pinned[provider] : []), now = new Set(Object.hasOwn(later, provider) ? later[provider] : []);
     const added = [...now].filter(id => !was.has(id)).sort(), removed = [...was].filter(id => !now.has(id)).sort();
     if (added.length || removed.length) out[provider] = { added, removed };
   }
-  return out;
+  return { ...out };
 }
 
 /** A vendor's models that are not chat models (an embedding, speech, transcription, image, video or moderation model):
@@ -161,10 +176,31 @@ export async function gatewayIds(base, key) {
   }
 }
 
-const catalogAt = async dir => catalogIds((await import(pathToFileURL(join(dir, 'node_modules', PI_AI, 'dist/providers/all.js')).href)).builtinModels().getModels());
+const ALL = 'dist/providers/all.js';
+const catalogAt = async dir => catalogIds((await import(pathToFileURL(join(dir, 'node_modules', PI_AI, ALL)).href)).builtinModels().getModels());
 
-/** npm's latest pi-ai (or `against`): `{ latest, ids }`, its ids read in a directory of its own. */
-async function latestCatalog(against) {
+/** Why this process may not import npm's latest pi-ai (`--catalog-out`), or undefined where it may: a GitHub Actions job,
+ *  which the workflow gives no secret, no write permission and no credential in its checkout. */
+export function unreviewedImportRefusal(env) {
+  if (env.GITHUB_ACTIONS === 'true') return undefined;
+  return `--catalog-out imports npm's latest ${PI_AI}, code nobody here has reviewed, so it runs only in the workflow's latest-catalog job (GitHub Actions). Run without it to read the catalog in a Docker container with no network, or pass --catalog <file>, a workflow run's latest-catalog artifact (gh run download <run> --name latest-catalog)`;
+}
+
+/** The script a container runs: the catalog's models, as JSON on stdout, and nothing else. */
+const READ_IN_CONTAINER = `const m = await import('/catalog/node_modules/${PI_AI}/${ALL}'); process.stdout.write(JSON.stringify(m.builtinModels().getModels().map(({ provider, id, type }) => ({ provider, id, type }))));`;
+
+/** docker's arguments to read the catalog installed in `dir` in `image`, as the container `name`: no network, no home
+ *  folder of this machine's, no capability, a read-only root, the install mounted read-only, as nobody. */
+export function isolatedReadArgs(dir, image, name) {
+  return [
+    'run', '--rm', '--name', name, '--network', 'none', '--read-only', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
+    '--user', '65534:65534', '--memory', '1g', '--pids-limit', '256', '--tmpfs', '/tmp', '--env', 'HOME=/tmp', '--workdir', '/tmp',
+    '--mount', `type=bind,src=${dir},dst=/catalog,readonly`, '--entrypoint', 'node', image, '--input-type=module', '-e', READ_IN_CONTAINER,
+  ];
+}
+
+/** npm's latest pi-ai (or `against`) installed with its scripts off, so none of its code runs: `{ latest, dir }`. */
+function installLatest(against) {
   let latest = against;
   if (!latest) {
     const view = npmSpawnSync(['view', PI_AI, 'version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
@@ -172,11 +208,44 @@ async function latestCatalog(against) {
     latest = String(view.stdout).trim();
   }
   const dir = mkdtempSync(join(tmpdir(), 'model-freshness-'));
+  const install = npmSpawnSync(['install', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', dir, `${PI_AI}@${latest}`], { stdio: ['ignore', 'ignore', 'inherit'] });
+  if (install.status !== 0) {
+    rmSync(dir, { recursive: true, force: true });
+    throw new Error(`npm install of ${PI_AI}@${latest} failed (${install.error?.message ?? `status ${install.status}`})`);
+  }
+  return { latest, dir };
+}
+
+/** npm's latest pi-ai (or `against`): `{ latest, ids }`, imported in this process (`--catalog-out`, GitHub Actions only). */
+async function latestCatalog(against) {
+  const { latest, dir } = installLatest(against);
   try {
-    const install = npmSpawnSync(['install', '--no-save', '--ignore-scripts', '--no-audit', '--no-fund', '--prefix', dir, `${PI_AI}@${latest}`], { stdio: ['ignore', 'ignore', 'inherit'] });
-    if (install.status !== 0) throw new Error(`npm install of ${PI_AI}@${latest} failed (${install.error?.message ?? `status ${install.status}`})`);
     return { latest, ids: await catalogAt(dir) };
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** npm's latest pi-ai (or `against`): `{ latest, ids }`, imported only in a Docker container (isolatedReadArgs). With no
+ *  Docker, an error that says how to get the catalog instead. */
+function isolatedCatalog(against) {
+  const docker = spawnSync('docker', ['version', '--format', '{{.Server.Version}}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (docker.status !== 0) {
+    throw new Error(`it is code nobody here has reviewed, so it is read only in a Docker container with no network, and Docker is not available here (${docker.error?.message ?? (String(docker.stderr).trim().split('\n')[0] || `status ${docker.status}`)}). Start Docker, or pass --catalog <file>, a workflow run's latest-catalog artifact (gh run download <run> --name latest-catalog)`);
+  }
+  const { latest, dir } = installLatest(against);
+  // Named, so it is removed by name below: the timeout stops the docker client, and the daemon would keep running a
+  // container whose client died.
+  const name = `model-freshness-${randomBytes(6).toString('hex')}`;
+  try {
+    chmodSync(dir, 0o755); // mkdtemp's 0700 would keep nobody out
+    const image = `node:${process.versions.node.split('.')[0]}-slim`;
+    const read = spawnSync('docker', isolatedReadArgs(dir, image, name), { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 300_000, stdio: ['ignore', 'pipe', 'inherit'] });
+    if (read.status !== 0) throw new Error(`the container that reads it failed (${read.error?.message ?? `status ${read.status}`})`);
+    return { latest, ids: catalogIds(modelsOf(JSON.parse(read.stdout))) };
+  } finally {
+    // Gone already after a clean exit (--rm); force-removed, still running, after a timeout or a failed client.
+    spawnSync('docker', ['rm', '--force', name], { stdio: 'ignore', timeout: 60_000 });
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -188,6 +257,11 @@ if (isMain(import.meta)) {
   const against = argOf(args, '--against');
   const out = argOf(args, '--catalog-out');
   if (out) {
+    const refusal = unreviewedImportRefusal(process.env);
+    if (refusal) {
+      console.error(refusal);
+      process.exit(2);
+    }
     writeFileSync(out, `${JSON.stringify(await latestCatalog(against))}\n`);
     process.exit(0);
   }
@@ -195,22 +269,13 @@ if (isMain(import.meta)) {
   const pinned = JSON.parse(readFileSync(join(root, 'node_modules', PI_AI, 'package.json'), 'utf8')).version;
   const current = await catalogAt(root);
   const given = argOf(args, '--catalog');
-  const scratch = given ? undefined : mkdtempSync(join(tmpdir(), 'model-freshness-catalog-'));
   let latest, release = {}, catalogFailed;
   try {
-    const file = given ?? join(scratch, 'latest.json');
-    if (scratch) {
-      // Read where no key is: a child whose environment is only the PATH and HOME npm needs.
-      const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), '--catalog-out', file, ...(against ? ['--against', against] : [])], { stdio: ['ignore', 'inherit', 'inherit'], env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } });
-      if (child.status !== 0) throw new Error(`reading it failed (${child.error?.message ?? `status ${child.status}`})`);
-    }
-    const read = readCatalog(JSON.parse(readFileSync(file, 'utf8')));
+    const read = given ? readCatalog(JSON.parse(readFileSync(given, 'utf8'))) : readCatalog(isolatedCatalog(against));
     latest = read.latest;
     if (latest !== pinned) release = diffCatalogs(current, read.ids);
   } catch (error) {
     catalogFailed = error.code === 'ENOENT' ? 'the job that reads it wrote nothing' : error.message;
-  } finally {
-    if (scratch) rmSync(scratch, { recursive: true, force: true });
   }
   const vendors = {};
   for (const [vendor, { key, list }] of Object.entries(VENDORS)) {

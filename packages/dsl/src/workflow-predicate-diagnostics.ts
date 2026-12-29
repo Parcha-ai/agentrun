@@ -75,11 +75,24 @@ export function unusedImageTokens(images: unknown, texts: unknown[]): string[] {
   return Object.keys(images).filter((token) => token.trim() && !haystack.includes(JSON.stringify(token).slice(1, -1)));
 }
 
-export function resultPathMissing(shape: unknown, dotted: string): boolean {
-  let cursor: any = shape;
+const SCALAR_TYPES: ReadonlySet<unknown> = new Set(["string", "number", "integer", "boolean", "null"]);
+
+/** Whether no result of `schema` can hold a value at `dotted`, read as `getPath` reads it: an object by a property its
+ *  schema lists, a list by a position. A part the schema leaves open (a `$ref`, an object that lists no properties, a
+ *  union) could hold anything, so a path into one is not missing. */
+export function resultPathMissing(schema: unknown, dotted: string): boolean {
+  let cursor: unknown = schema;
   for (const segment of dotted.split(".")) {
-    if (!isRecord(cursor) || !(segment in cursor)) return true;
-    cursor = cursor[segment];
+    if (!isRecord(cursor)) return false;
+    const { properties, items, type } = cursor;
+    const types: unknown[] = Array.isArray(type) ? type : [type];
+    if (isRecord(properties)) {
+      if (!Object.hasOwn(properties, segment)) return true;
+      cursor = properties[segment];
+    } else if (isRecord(items) || types.includes("array")) {
+      if (!types.includes("object") && !/^(0|[1-9][0-9]*)$/.test(segment)) return true;
+      cursor = types.includes("object") ? undefined : items;
+    } else return types.every((name) => SCALAR_TYPES.has(name));
   }
   return false;
 }

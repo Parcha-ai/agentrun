@@ -59,8 +59,8 @@ RUN install -d /tmp/x /opt/android-sdk/platforms /opt/android-sdk/build-tools/35
 
 # The narrow inputs later stages take in place of whole files or folders (docker/build-inputs.mjs): the pnpm version
 # package.json pins, the files `pnpm install` reads (the lockfiles, the workspace's settings, each package's package.json
-# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which the daemon's
-# and phoned's builds stamp. This stage runs again for any change to the context, but its output changes only when one
+# and, of each bin it links, the mode and `#!` line alone), and the computer package's version alone, which phoned's
+# build stamps. This stage runs again for any change to the context, but its output changes only when one
 # of those does, so the stages that copy from it are reused for every other edit.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS inputs
 COPY --from=node /opt/node/ /usr/local/
@@ -68,7 +68,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 RUN --mount=type=bind,target=/ctx node /ctx/packages/serve/docker/build-inputs.mjs /ctx /out
 
 # The computer daemon (computerd), built for both architectures into the computer package's dist, where a computer finds
-# it, from packages/computer/daemon and the package's version alone: its build stamps that version and records the source
+# it, from packages/computer/daemon and the daemon's own version (src/daemon-version.ts) alone, so a release that leaves
+# both as they were ships the same bytes: its build stamps that version and records the source
 # it came from (dist/computerd.json). Go 1.26.11, the version both go.mod files name, from the official image pinned by
 # digest (a multi-arch index). The toolchain stays in this stage; GOTOOLCHAIN=local fetches no other. The runtime copies
 # dist as this stage leaves it, so it ends readable by all and writable by root alone (a+rX,go-w), as the build's tree
@@ -79,8 +80,8 @@ RUN --mount=from=node,source=/usr/lib,target=/n for f in /n/*-linux-gnu/libatomi
 COPY --from=golang:1.26.11-trixie@sha256:f9e99477a80ccd7adfb69780510b22c7249ce9169885f18aa762cd886e75e018 /usr/local/go /usr/local/go
 ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local GOPATH=/tmp/go CGO_ENABLED=0
 WORKDIR /src/packages/computer
-COPY --from=inputs /out/computer/package.json ./
 COPY packages/computer/scripts/build-daemon.mjs packages/computer/scripts/daemon-source.mjs scripts/
+COPY packages/computer/src/daemon-version.ts src/
 COPY packages/computer/daemon daemon/
 RUN --mount=type=cache,id=agentrun-go-build,target=/root/.cache/go-build \
     node scripts/build-daemon.mjs \
@@ -155,6 +156,8 @@ COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
 COPY packages/serve/src/tool-names.ts packages/serve/src/
+COPY packages/serve/src/questions.ts packages/serve/src/
+COPY packages/serve/src/runner/failure-cause.ts packages/serve/src/runner/
 COPY packages/serve/src/redact/shapes.json packages/serve/src/redact/
 COPY packages/web/src/text-urls.ts packages/web/src/
 COPY packages/pi-browser/src/core packages/pi-browser/src/core
@@ -194,11 +197,12 @@ RUN node packages/serve/scripts/copy-page.mjs && test -f packages/serve/dist/con
 # claude-agent,codex; none by default, so the image ships no coding-agent CLI): each laid by the first use's own `npm ci`
 # from the lock serve ships, at its adapter's pin, every package held to its sha512, into /opt/harnesses (outside the
 # tree image-check.sh reads), root's and read-only, each sealed beside it (<id>@<version>-<platform>.seal.json: the
-# digest of its files and of its lock). The server links its data's harness folder to the one at its pin only while it
-# matches its seal, looked at again at every claim (AGENTRUN_BAKED_HARNESSES, below), and a run loads it from here, never
-# through that link; one here that no longer matches is refused, never replaced from npm. An API-only server fetches no
-# harness at run time: one this image lacks fails on first use, and OpenCode, which installs its plugin from npm each time
-# it starts, is off there. Each harness's programs (Codex and the programs it starts, the Claude CLI) are left 0711, so a
+# digest of its files and of its lock). Each claim verifies the install at the pin and loads it directly
+# from here (AGENTRUN_BAKED_HARNESSES, below), without a link from the data volume. A refused install cannot be
+# replaced from npm. An API-only server fetches no harness at run time. A missing harness fails on first use.
+# OpenCode (opencode) is baked the same way and adds about 205 MiB (80 MB compressed). An API-only server runs it only from
+# here, and only where AGENTRUN_SERVE_HARNESSES names it.
+# Each harness's programs (Codex and the programs it starts, the Claude CLI, OpenCode) are left 0711, so a
 # process the server's user starts from one is not dumpable; the seal holds their sha256, mode and size, which the server
 # checks without reading them. Nothing after the seal adds read back: only group and other write come off.
 # npm's cache is a cache mount: a rebuild on a builder that keeps it fetches no package again, and npm checks each one
@@ -225,6 +229,7 @@ RUN --mount=type=cache,id=agentrun-npm-cache,target=/root/.npm,sharing=locked \
 # archives its verify job checked and the publish job uploads (--build-context packed=.release/packages), so a released
 # image runs the bytes npm serves.
 FROM build AS pack
+COPY connector connector
 COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/
 RUN node scripts/pack-packages.mjs /packed
 
@@ -256,8 +261,8 @@ RUN node /tmp/lay/packages/serve/docker/lay-packages.mjs /tmp/packed /src \
       $(node --input-type=module -e 'console.log((await import("/tmp/lay/scripts/pack-packages.mjs")).PACKED_DIRECTORIES.join(" "))') \
  && rm -rf /tmp/packed /tmp/lay
 COPY packages/serve/docker packages/serve/docker
-COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/
-# dial-conformance.mjs and bundle-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
+COPY packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/
+# dial-conformance.mjs, bundle-runner.mjs and compile-runner.mjs ask scripts/is-main.mjs whether they are the command: the one file of the
 # repository's scripts/ the image keeps.
 COPY scripts/is-main.mjs scripts/
 # The runner's own bundle (bundle-runner.mjs: the runner and a run's process, their dependencies and the workspace's
@@ -315,7 +320,14 @@ RUN case "$TARGETARCH" in amd64) a=x86_64 s="$DOCKER_SHA256_AMD64" ;; arm64) a=a
 FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS ffmpeg
 ARG BUILDARCH
 ARG TARGETARCH
-ADD --checksum=sha256:8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz /tmp/ffmpeg.tar.xz
+# Fetched by curl, five tries with a pause: ADD has one, and a connection its server drops fails the whole build.
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ca-certificates curl >/dev/null \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --retry-delay 5 --retry-all-errors --connect-timeout 30 \
+      -o /tmp/ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz \
+ && echo "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  /tmp/ffmpeg.tar.xz" | sha256sum -c - \
+ && chmod 600 /tmp/ffmpeg.tar.xz
 ADD --checksum=sha256:de68ca43d0c6e09baeb86a38ed5cde86b0a84a21d6babcc569804201dc9df133 https://snapshot.debian.org/archive/debian/20261101T000000Z/pool/main/x/x264/x264_0.165.3223%2Bgit20250910.0480cb0.orig.tar.xz /tmp/x264.tar.xz
 ADD --checksum=sha256:4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz /tmp/zlib.tar.xz
 RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) echo "no ffmpeg for $TARGETARCH" >&2; exit 1 ;; esac \
@@ -342,6 +354,37 @@ RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64
  && "$t-strip" -o /opt/ffmpeg/bin/ffmpeg ffmpeg \
  && cp LICENSE.md COPYING.GPLv2 /opt/ffmpeg/share/doc/ffmpeg/ \
  && cp /tmp/x/COPYING /opt/ffmpeg/share/doc/ffmpeg/COPYING.x264 && cp /tmp/z/LICENSE /opt/ffmpeg/share/doc/ffmpeg/LICENSE.zlib
+
+# The audio reader is a separate executable. Build the same pinned sources again
+# with no protocols and no CLI. Only the MOV demuxer and AAC decoder are linked.
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu a=x86_64 ;; arm64) t=aarch64-linux-gnu a=aarch64 ;; *) exit 1 ;; esac \
+ && mkdir /tmp/audio && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/audio --strip-components=1 && cd /tmp/audio \
+ && ./configure --enable-cross-compile --arch="$a" --target-os=linux --cross-prefix="$t-" \
+      --disable-everything --disable-autodetect --disable-doc --disable-debug --disable-network --disable-programs \
+      --disable-avdevice --disable-swresample --disable-swscale --disable-avfilter --disable-protocols \
+      --disable-x86asm --enable-demuxer=mov --enable-decoder=aac >/dev/null \
+ && make -j"$(nproc)" libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a >/dev/null \
+ && cp COPYING.LGPLv2.1 /opt/ffmpeg/share/doc/ffmpeg/
+COPY packages/serve/docker/audio-samples.c /tmp/audio/
+RUN case "$TARGETARCH" in amd64) t=x86_64-linux-gnu ;; arm64) t=aarch64-linux-gnu ;; *) exit 1 ;; esac \
+ && cd /tmp/audio && "$t-gcc" -std=c17 -O2 -static -s -I. audio-samples.c \
+      libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+      -lm -pthread -o /opt/ffmpeg/bin/agentrun-audio-samples \
+ && /usr/bin/test -s /opt/ffmpeg/bin/agentrun-audio-samples
+# A native build also checks the process limits and syscall allowlist at
+# the first input read. The instrumented executable stays in this stage.
+COPY packages/serve/docker/audio-samples-limits.c /tmp/audio/
+RUN if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+      cd /tmp/audio && gcc -std=c17 -O2 -static -I. audio-samples.c audio-samples-limits.c \
+        -Wl,--wrap=setrlimit,--wrap=alarm,--wrap=av_max_alloc,--wrap=fread \
+        libavformat/libavformat.a libavcodec/libavcodec.a libavutil/libavutil.a \
+        -lm -pthread -o limits || exit 1; \
+      rc=0; ./limits </dev/null || rc=$?; test "$rc" = 73 || exit 1; \
+      if [ "$TARGETARCH" = amd64 ]; then \
+        rc=0; CHECK_COMPAT_ARCH=1 ./limits </dev/null || rc=$?; \
+        test "$rc" = 159; \
+      fi; \
+    fi
 
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
 COPY --from=node /opt/node/ /usr/local/
@@ -372,10 +415,10 @@ RUN s=0 && while [ "$s" -lt 256 ]; do \
 # The build then checks that the libatomic Node loads is that package's file (dpkg -S on ldd's path), not another copy.
 # /data is the server's, and a run's process (another uid) crosses it to its own folders without listing it (0711).
 RUN apt-get update -qq \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 >/dev/null \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends tini git ca-certificates libcap2-bin libatomic1 openssh-client >/dev/null \
  && rm -rf /var/lib/apt/lists/* \
  && a="$(readlink -f "$(ldd /usr/local/bin/node | awk '/libatomic/{print $3}')")" \
- && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null \
+ && dpkg -S "$a" | grep -q '^libatomic1:' && node --version >/dev/null && ssh -V \
  && install -d -o node -g node -m 0711 /data
 RUN v="$(git --version | cut -d' ' -f3)" && dpkg --compare-versions "$v" ge 2.40 \
  || { echo "git $v is older than 2.40" >&2; exit 1; }
@@ -393,7 +436,7 @@ RUN [ "$(dpkg --print-architecture)" != amd64 ] || [ "$(command -v adb)" = /usr/
 # The Docker client on PATH (the docker stage), the one docker in the image.
 COPY --from=docker /opt/docker/docker /usr/local/bin/docker
 RUN [ "$(command -v docker)" = /usr/local/bin/docker ] && docker --version | grep -qF 'Docker version 29.10.1, '
-# The recorder's ffmpeg on PATH, with its licence files (the ffmpeg stage). It is checked below, once the recorder is in.
+# The recorder and the protocol-free audio helper, with their respective GPL and LGPL licences.
 COPY --from=ffmpeg /opt/ffmpeg/ /usr/local/
 # The run helper (the runas stage): root:node 0750, so only the server's user starts it, with the file capabilities
 # it switches to a slot's uid by (setuid, setgid), empties the run's bounding set with (setpcap) and gives a run's folders
@@ -433,6 +476,12 @@ RUN sh /opt/agentrun/packages/serve/docker/image-check.sh /opt/agentrun
 RUN [ "$(node --version)" = v26.13.0 ] && [ "$(command -v node)" = /usr/local/bin/node ] \
  && other="$(find / -xdev -type f -name node ! -path /usr/local/bin/node -print)" \
  && { [ -z "$other" ] || { printf 'another node binary in the image:\n%s\n' "$other" >&2; exit 1; }; }
+# What a run's process compiles at its start, compiled once here (compile-runner.mjs) and kept beside the runner's bundle in
+# dist/runner-bundle/compiled/: root's, readable by every run and written by none (src/runner/run-compiled.ts). Made on this
+# tree and by this node, since Node keeps an entry under its file's path and its own version, and with no later step that
+# changes a file of the bundle; one that did not match its file would be compiled again, never used.
+RUN node /opt/agentrun/packages/serve/scripts/compile-runner.mjs \
+ && [ -z "$(find /opt/agentrun/packages/serve/dist/runner-bundle/compiled \( ! -user root -o -perm /022 \) -print -quit)" ]
 # The package's own command on PATH, so the words the console and the CLI give work in the image's shell as written
 # (`agentrun-serve reset-password --data /data`, on Render's Shell too). The launcher finds dist/cli.js beside itself through
 # its real path, so a link to it runs the same server CLI.
@@ -441,6 +490,7 @@ RUN ln -s /opt/agentrun/packages/serve/launcher/agentrun-serve /usr/local/bin/ag
 # The build fails unless the recorder, run on the ffmpeg above, turns PNG frames and then JPEG frames into H.264 files
 # (docker/ffmpeg-check.mjs).
 RUN [ "$(command -v ffmpeg)" = /usr/local/bin/ffmpeg ] && node /opt/agentrun/packages/serve/docker/ffmpeg-check.mjs
+RUN node /opt/agentrun/packages/serve/docker/audio-samples-check.mjs
 # The programs that hold a secret while they run are root's and 0711: their users may execute them, not read them.
 # node is the server, its runner and each run's process; sh is the launcher and docker/start.sh; tini is PID 1, which
 # keeps the launcher's pipe; perl is the subreaper shim each run's process starts under where runs share the server's

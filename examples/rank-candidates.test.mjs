@@ -6,7 +6,10 @@ import { createScriptedJudge, fitScores, request } from './rank-candidates-fixtu
 import { main } from './run-rank-candidates.mjs';
 
 test('ranks the proposals: best first, a duplicate and a full bucket cut with their reasons', async () => {
-  assert.deepEqual(validateWorkflow(rankCandidates, { input: request }), { ok: true });
+  const check = validateWorkflow(rankCandidates, { input: request });
+  assert.equal(check.ok, true);
+  assert.equal(check.warnings.length, 1);
+  assert.ok(check.warnings[0].startsWith('SIFT_KEEP_UNSET at /root/steps/0:'));
   const { runJudge, requests } = createScriptedJudge();
   const result = await runWorkflow(rankCandidates, request, { runJudge });
   assert.equal(result.status, 'complete');
@@ -38,7 +41,10 @@ test('another workflow calls it as one step', async () => {
       { node: 'code', label: 'plan', code: 's => ({ plan: { talks: s.ranking.ranked.map(r => r.title) } })' },
     ] },
   };
-  assert.deepEqual(validateWorkflow(parent, { input: request }), { ok: true });
+  const check = validateWorkflow(parent, { input: request });
+  assert.equal(check.ok, true);
+  assert.equal(check.warnings.length, 1);
+  assert.ok(check.warnings[0].startsWith('SIFT_KEEP_UNSET at /root/steps/0/workflow/root/steps/0:'));
   const result = await runWorkflow(parent, request, { runJudge: createScriptedJudge().runJudge });
   assert.equal(result.status, 'complete');
   assert.equal(result.output.talks.length, 5);

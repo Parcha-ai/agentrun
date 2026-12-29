@@ -4,6 +4,7 @@
 import { AssistantEntry, ToolResultEntry, UserEntry } from "@earendil-works/pi-durable";
 import type { Session, Turn } from "@parcha/agentrun-import";
 import type { EntryLike } from "./timeline/index.js";
+import { IMPORTED_API } from "./message-api.js";
 
 /** A turn's transcript entry, with the source's ids of the records it was read from (`record_uuids`) and of a request's
  *  later parts (`record_keys`, Turn.keys): a later import counts a copy of them once. */
@@ -52,7 +53,7 @@ const entryOf = (turn: Turn, model: string | undefined): { entry: typeof UserEnt
     model: {
       role: "assistant",
       content: turn.error !== undefined ? [] : [...(turn.text ? [{ type: "text", text: turn.text }] : []), ...turn.calls],
-      api: "imported",
+      api: IMPORTED_API,
       provider,
       model: id.join("/") || provider,
       // The source's own id for the response: a later import counts it once, whichever file holds it.

@@ -10,7 +10,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, PARALLEL_KEYLESS, scratch, serve, startedWithout, withEnv } from "./support.mjs";
 
 const KEYED_PARALLEL = new URL("./fixtures/faux-parallel-keys.mjs", import.meta.url).pathname;
 /** Every variable a case here sets or must find unset: no key of the machine's reaches a run. */
@@ -66,10 +66,11 @@ async function answersOf(api, runId) {
 }
 
 test("a run carries the Parallel key its web search reads: the search goes out on that key, and the value is in no store file, answer or log line", { timeout: 120_000 }, async (t) => {
-  const { api, data, logs, sent } = await setup(t);
+  const { api, data, logs, sent, store } = await setup(t);
   assert.equal((await api("POST", "/agents", SEARCHER("searcher"))).status, 201);
-  const refused = await api("POST", "/agents/searcher/runs", { input: { content: "Search the web for widgets." } });
-  assert.deepEqual([refused.status, refused.body.error?.code], [409, "agent_not_runnable"], "no key here and none carried");
+  // No key here and none carried: the run starts without web_search, saying why, and nothing reaches Parallel.
+  await startedWithout(api, store, "searcher", "web_search", PARALLEL_KEYLESS, { input: { content: "Search the web for widgets." } });
+  assert.deepEqual(sent(), [], "no key here and none carried: no search");
 
   const key = newKey();
   const started = await api("POST", "/agents/searcher/runs", { input: { content: "Search the web for widgets." }, keys: { PARALLEL_API_KEY: key } });

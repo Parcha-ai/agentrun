@@ -118,15 +118,33 @@ test("a Python script's worker process holds none of the server's environment", 
   const sentinel = "AGENTRUN_TEST_SENTINEL";
   process.env[sentinel] = "not-a-secret";
   const seen = [];
+  // A child listed may end before it is read (a worker an earlier test killed): it has no arguments then, or no files.
+  const argvOf = (pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+    } catch (error) {
+      if (error.code === "ESRCH" || error.code === "ENOENT") return [""];
+      throw error;
+    }
+  };
   try {
     // While the script waits on its call, its worker is this process's `monty` child, or, jailed, its script host (and
     // the idle one kept for the next script): what each was started with.
     const nested = {
       call: async () => {
         for (const pid of childrenOf(process.pid)) {
-          const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+          const argv = argvOf(pid);
           if (argv[0].split("/").pop() !== "monty" && !argv.some((arg) => arg.endsWith("/script-host.js"))) continue;
-          seen.push(readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))));
+          let environ, refused;
+          try {
+            environ = readFileSync(`/proc/${pid}/environ`, "utf8");
+          } catch (error) {
+            refused = error;
+          }
+          // Ended by now: what was read, or refused, is no living worker's.
+          if (argvOf(pid)[0] === "") continue;
+          if (refused) throw refused;
+          seen.push(environ.split("\0").filter(Boolean).map((pair) => pair.slice(0, pair.indexOf("="))));
         }
         return { text: "ran", fresh: true };
       },
@@ -320,6 +338,43 @@ test("codemode's language is javascript or python: any other is refused before a
   assert.match(answer.text, /language is javascript \(the default\) or python\. Nothing was run\./);
   assert.deepEqual(calls, []);
   assert.deepEqual(codemodeOf().inputSchema.properties.language.enum, ["javascript", "python"]);
+});
+
+// Beside a harness whose own code mode runs the model's JavaScript and has no Python (Codex's exec on a code-mode model),
+// codemode is Python alone: the model's one way to run Python with no computer, so it never looks for one elsewhere.
+const pythonOnlyOf = () => metaTools({ tools: () => TOOLS, granted: async () => true, codemode: "python", discovery: { search: false, call: false } })[0];
+
+test("codemode beside a harness's own JavaScript code mode is Python alone: its schema asks for python, and its description says so and sends JavaScript to the harness's own", async () => {
+  const codemode = pythonOnlyOf();
+  assert.equal(codemode.name, CODEMODE);
+  assert.deepEqual(codemode.inputSchema.properties.language.enum, ["python"]);
+  assert.deepEqual(codemode.inputSchema.required, ["script", "language"], "the model always names the language");
+  assert.match(codemode.description, /^Run a Python script/, codemode.description);
+  assert.match(codemode.description, /JavaScript runs in your own code mode, not here/, codemode.description);
+  assert.doesNotMatch(codemode.description, /Run a JavaScript script|ALL_TOOLS/, "nothing of the JavaScript engine's");
+  assert.match(codemode.inputSchema.properties.script.description, /Python/, "the script is Python");
+});
+
+test("codemode beside a harness's own JavaScript code mode refuses a JavaScript script, or one that names no language, before anything runs", async () => {
+  for (const args of [{ script: "await tools.read_file({})", language: "javascript" }, { script: "await tools.read_file({})" }]) {
+    const { calls, nested } = nestedCalls();
+    const answer = await pythonOnlyOf().call(args, { signal: new AbortController().signal, nested });
+    assert.equal(answer.isError, true, JSON.stringify(args));
+    assert.equal(answer.text, `${CODEMODE} runs Python only here: run JavaScript in your own code mode. Nothing was run.`, JSON.stringify(args));
+    assert.deepEqual(calls, [], `nothing was called: ${JSON.stringify(args)}`);
+  }
+});
+
+test("codemode beside a harness's own JavaScript code mode runs a Python script whose tool calls are nested calls of the run's tools, and its tools hold no codemode to run another script from", async () => {
+  const { calls, nested } = nestedCalls((name) => ({ text: JSON.stringify({ body: `${name} said hi` }) }));
+  const ran = await python(pythonOnlyOf(), 'a = await tools.read_file({"path": "a.md"})\nreturn sum(range(10)) + len(a["body"])', nested);
+  assert.equal(ran.isError, undefined, ran.text);
+  assert.equal(ran.structured, 45 + "read_file said hi".length, ran.text);
+  assert.deepEqual(calls.map(([name]) => name), ["read_file"]);
+  const inner = nestedCalls();
+  const again = await python(pythonOnlyOf(), `try:\n    await tools.${CODEMODE}({"script": "1", "language": "python"})\n    return "ran"\nexcept Exception as error:\n    return "no"`, inner.nested);
+  assert.equal(again.structured, "no", again.text);
+  assert.deepEqual(inner.calls, [], "no nested call was made: a script's tools hold no codemode");
 });
 
 /** A pi run of a Python codemode `script` over the suite's tools on a runner (its gate `gate(call)`, else the suite's: ask

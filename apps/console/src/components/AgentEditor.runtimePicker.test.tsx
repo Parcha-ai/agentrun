@@ -136,4 +136,36 @@ describe("AgentEditor runtime and thinking pickers", () => {
     expect(sent[0].thinking).toBeUndefined();
     expect(sent[0]).toMatchObject({ harness: "pi", model: "custom/model", tools: ["read"], max_cost_usd: 2.5, instructions: "Check the result." });
   });
+
+  it("shows a saved level the model no longer offers and lets the user clear it", async () => {
+    const { host, save, sent } = mount(agentOn("pi", "high"), { ...caps, harnesses: [
+      { id: "pi", available: true, effort_levels: ["high"], model_effort_levels: { "custom/model": [] } },
+    ] });
+    const field = picker(host, "Thinking")!;
+    expect(valueOf(field)).toBe("high");
+    expect((await optionsOf(field)).map(o => [o.value, o.disabled])).toEqual([["", false], ["high", true]]);
+    expect(save().disabled).toBe(true);
+    await pick(field, "");
+    await act(async () => save().click());
+    expect(sent).toHaveLength(1);
+    expect(sent[0].thinking).toBeUndefined();
+  });
+
+  it("keeps compatible thinking across models and clears it on a runtime that cannot apply it", async () => {
+    const { host, save, sent } = mount(agentOn("pi", "high"), { ...caps, harnesses: [
+      { id: "pi", available: true, models: ["custom/model", "custom/next"], effort_levels: ["low"],
+        model_effort_levels: { "custom/model": ["high"], "custom/next": ["high", "xhigh"] } },
+      { id: "claude-agent", available: true, effort_levels: ["high"], model_effort_levels: { "custom/next": ["high"] } },
+    ] });
+    const field = picker(host, "Thinking")!;
+    expect((await optionsOf(field)).map(o => o.value)).toEqual(["", "high"]);
+    await pick(picker(host, "Model")!, "custom/next");
+    expect(valueOf(field)).toBe("high");
+    await pick(field, "xhigh");
+    await pick(picker(host, "Runtime")!, "claude-agent");
+    expect(valueOf(field)).toBe("");
+    await act(async () => save().click());
+    expect(sent[0]).toMatchObject({ harness: "claude-agent", model: "custom/next" });
+    expect(sent[0].thinking).toBeUndefined();
+  });
 });

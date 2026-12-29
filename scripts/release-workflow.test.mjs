@@ -2,9 +2,10 @@
 // approval holds, and how AgentRun Server's image is built and released. The publish step itself is run in
 // release-publish-step.test.mjs; the pypi and box jobs' own steps in python-release.test.mjs and box-recipe.test.mjs.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { test } from 'node:test';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -51,6 +52,31 @@ test('a gate job checks the tag and its CI run before anything else starts', () 
   assert.equal(checkout.with['persist-credentials'], false);
 });
 
+// Git waits for a silent server without end. The two settings are git's own, and reach every git in every job of both workflows.
+test('a fetch that brings nothing ends by itself, in the release and in the cut before it', async () => {
+  const cut = parse(readFileSync(new URL('../.github/workflows/release-cut.yml', import.meta.url), 'utf8'));
+  for (const [name, { env }] of Object.entries({ release: workflow, 'release-cut': cut })) {
+    assert.deepEqual(env, { GIT_HTTP_LOW_SPEED_LIMIT: '1000', GIT_HTTP_LOW_SPEED_TIME: '60' }, name);
+  }
+  // Answers the request, promises a body and never sends it.
+  const server = createServer((request, response) => { response.writeHead(200, { 'content-length': '5000' }); response.flushHeaders(); });
+  await new Promise(listening => server.listen(0, 'localhost', listening));
+  const directory = await mkdtemp(join(tmpdir(), 'stalled-fetch-'));
+  try {
+    await exec('git', ['init', '-q', directory]);
+    await assert.rejects(
+      exec('git', ['-C', directory, 'fetch', `http://localhost:${server.address().port}/repository`], {
+        env: { ...process.env, ...workflow.env, GIT_HTTP_LOW_SPEED_TIME: '1', GIT_TERMINAL_PROMPT: '0' }, timeout: 30_000,
+      }),
+      /Operation too slow/,
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 // Every job a job waits for, and every job those wait for.
 const upstream = (name, seen = new Set()) => { for (const dep of needs(name)) if (!seen.has(dep)) { seen.add(dep); upstream(dep, seen); } return seen; };
 
@@ -61,7 +87,7 @@ test('every job but the verify job starts after the gate; publish and box wait f
   // The verify job builds beside the gate: it publishes nothing and holds no secret, no OIDC token and no write permission.
   assert.deepEqual(needs('verify'), [], 'the verify job waits for nothing, and starts with the gate');
   assert.equal(jobs.verify.environment, undefined);
-  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read' }, 'it reads; nothing it runs before the gate passes can write');
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read', deployments: 'read' }, 'it reads; nothing it runs before the gate passes can write');
   assert.ok(!JSON.stringify(jobs.verify).includes('secrets.'), 'and it reads no secret');
   for (const name of ['box', 'publish']) assert.deepEqual(needs(name).sort(), ['gate', 'verify'], `${name} waits for the gate and the verify job, and nothing else, so it asks for approval with the other`);
   for (const name of Object.keys(jobs)) if (upstream(name).has('verify')) assert.ok(upstream(name).has('gate'), `${name}, after the verify job, is after the gate too`);
@@ -134,7 +160,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-index', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -148,30 +174,32 @@ test('the publish job publishes everything, the launcher at next while hosted is
   const launcher = step('Publish the launcher once npm lists its pins').run;
   // One publish command in the release packages step, every package but the launcher under the tag its check picked; one in the
   // launcher step, the launcher under the holding tag: at once when npm accepted every other upload, so npm lists it while it lists
-  // serve, and after a refused upload only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
+  // serve, and after a refused upload it pins only once npm serves what it pins, so a pin that never comes leaves no launcher naming it. The
   // launcher step alone moves tags: its own tag to the version uploaded once npm serves it and its pins, then the holding tag off it.
-  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload');
-  assert.equal((run.match(/\bnpm publish\b/g) ?? []).length, 1, 'one publish command');
-  assert.match(run, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
+  assert.match(launcher, /if \[ -s \.release\/publish\/refused \]; then\n\s*pinned="\$\(node scripts\/release-pins\.mjs "\$1" \.release\/publish\/refused\)" \|\| pinned=unread\n\s*if \[ -n "\$pinned" \]; then\n\s*node scripts\/verify-published\.mjs --package "\$1" --pins \|\| return\n\s*fi\n\s*fi\n/, 'the wait for the pins before the upload is only after a refused upload it pins, or pins it can\'t read');
+  // serve is held back only for a refused package it pins (beta.603 and beta.604 held it back for workflow-ui, which it does not).
+  assert.match(run, /pinned="\$\(node scripts\/release-pins\.mjs "\$package" \.release\/publish\/refused\)" \|\| pinned="[^"\n]+"\n\s*if \[ -n "\$pinned" \]; then\n[^\n]*held back[^\n]*\n\s*echo "\$package" >> \.release\/publish\/refused\n\s*continue\n/, 'serve is held back only for a refused package it pins, or pins it can\'t read');
+  assert.equal((run.match(/\bnpm publish\b|npm-publish-signed\.sh/g) ?? []).length, 1, 'one publish command');
+  assert.match(run, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$tag" --provenance --registry=https:\/\/registry\.npmjs\.org\//);
   assert.match(run, /^ *tag="\$\(cat "\.release\/check\/\$1\/tag"\)"$/m, 'each under the tag its check picked');
-  assert.match(run, /\[\[ "\$first" != \*" \$package "\* && "\$after_pins" != \*" \$package "\* \]\] \|\| continue\n\s*upload "\$package" &/, 'the launcher is not among the uploads at once');
+  assert.match(run, /\[\[ "\$last" != \*" \$package "\* && "\$after_pins" != \*" \$package "\* \]\] \|\| continue\n\s*upload "\$package" &/, 'the launcher is not among the uploads at once');
   assert.doesNotMatch(run, /\$hold\b/, 'nothing goes up under the holding tag here');
   assert.doesNotMatch(run, /^\s*[^#\s].*\bnpm dist-tag\b/m, 'it runs no dist-tag command');
-  assert.equal((launcher.match(/^\s*npm publish\b.*$/gm) ?? []).length, 1, 'the launcher step uploads the launcher, once');
-  assert.match(launcher, /npm publish "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
+  assert.equal((launcher.match(/^\s*(npm publish|bash scripts\/npm-publish-signed\.sh)\b.*$/gm) ?? []).length, 1, 'the launcher step uploads the launcher, once');
+  assert.match(launcher, /bash scripts\/npm-publish-signed\.sh "\.release\/packages\/\$archive" --ignore-scripts --access public --tag "\$hold" --provenance --registry=https:\/\/registry\.npmjs\.org\/ \|\| return/);
   const deps = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins || return');
-  const upload = launcher.indexOf('npm publish ".release/packages/$archive"');
+  const upload = launcher.indexOf('bash scripts/npm-publish-signed.sh ".release/packages/$archive"');
   const self = launcher.indexOf('node scripts/verify-published.mjs --package "$1" --pins --self || return');
   assert.ok(deps >= 0 && deps < upload && upload < self && self < launcher.indexOf('npm dist-tag add'), '(after a refused upload, npm serves the pins), then the launcher goes up, then npm serves it and its pins, then its tag moves');
-  assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"']);
+  assert.deepEqual(launcher.match(/^\s*npm dist-tag .*$/gm)?.map(line => line.trim().split(' --registry')[0]), ['npm dist-tag add "$spec" "$tag"', 'npm dist-tag rm "${spec%@*}" "$hold"', 'npm dist-tag add "$move" latest'], 'the launcher\'s moves, then latest for packages npm left behind (release-latest-lag.mjs)');
   // The holding tag is the run's own, and never a version or a range, which npm would not take as a tag.
   assert.match(launcher, /^ *hold="release-\$\{GITHUB_RUN_ID:-local\}"$/m);
   for (const { name, run: each = '' } of publish.steps) if (name !== 'Publish the launcher once npm lists its pins') assert.doesNotMatch(each, /^\s*(if !\s*)?npm dist-tag\b/m, `no other step moves a tag: ${name}`);
-  // serve goes up alone first: npm listed it last in each release measured, and the launcher waits for it.
-  const { firstUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
-  assert.deepEqual(firstUploads, ['serve']);
-  assert.ok(firstUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
-  assert.match(run, /import \{ firstUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
+  // serve goes up after the others, once npm accepted them all: it pins them exactly and goes out as latest.
+  const { lastUploads, releasePackages, ownVersionPackages } = await import('./release-preflight.mjs');
+  assert.deepEqual(lastUploads, ['serve']);
+  assert.ok(lastUploads.every(each => releasePackages.includes(each) && !ownVersionPackages.includes(each)), 'a package the release packages step publishes');
+  assert.match(run, /import \{ lastUploads \} from '\.\/scripts\/release-preflight\.mjs'/);
   // A re-run's verify step reads the tag each launcher went out under from the earlier attempts' publish logs: the step that
   // uploads it logs the record, and the verify step reads it with the job's token, which may read the run's jobs.
   const verify = publish.steps.find(step => step.name === 'Verify every package published against the registry');
@@ -181,11 +209,11 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-release chart chart-public', 'box is watched, not waited for');
+  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release chart chart-public', 'box is watched, not waited for');
 });
 
-test('the server image is built natively per architecture from the start, pushed by digest alone, and tagged only after the approved publish passes', () => {
-  const { image, 'image-release': release, publish } = jobs;
+test('the server image is built natively per architecture from the start, pushed by digest alone, made one image of the commit at once, and tagged as the release once npm lists its serve', async () => {
+  const { image, 'image-index': index, 'image-release': release, publish } = jobs;
   assert.deepEqual(needs('image').sort(), ['gate', 'verify'], 'it lays the archives verify checked, never reads npm, so it does not wait for publish');
   assert.equal(image.environment, undefined);
   assert.equal(image.if, publish.if);
@@ -216,24 +244,47 @@ test('the server image is built natively per architecture from the start, pushed
   assert.equal(build.with.outputs, 'type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true');
   const buildx = image.steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
   assert.match(buildx.with['driver-opts'], /@sha256:[0-9a-f]{64}$/, 'BuildKit by digest');
+  // Docker Hub refused the runners' anonymous pulls (beta.956's image never reached ghcr): every builder's own image comes
+  // from mirror.gcr.io, and each build reads Docker Hub images (its FROM lines) through it.
+  for (const name of ['image', 'image-index', 'image-release', 'box']) {
+    const setup = jobs[name].steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
+    assert.match(setup.with['driver-opts'], /^image=mirror\.gcr\.io\/moby\/buildkit:[^@]+@sha256:[0-9a-f]{64}$/, `${name}: BuildKit from the mirror`);
+    if (name === 'image-index' || name === 'image-release') continue;
+    assert.match(setup.with['buildkitd-config-inline'], /^\[registry\."docker\.io"\]\n\s+mirrors = \["mirror\.gcr\.io"\]\n$/, `${name}: FROM through the mirror`);
+  }
   const kept = image.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? ''));
   assert.equal(kept.with.name, 'image-digest-${{ matrix.arch }}');
   const evidence = publish.steps.find(step => /^actions\/upload-artifact@/.test(step.uses ?? '') && /^beta-release-/.test(step.with.name));
-  assert.equal(kept.with['retention-days'], evidence.with['retention-days'], 'kept as long as the release evidence, so a re-run of image-release days later still finds the digests');
+  assert.equal(kept.with['retention-days'], evidence.with['retention-days'], 'kept as long as the release evidence, so a re-run of image-index days later still finds the digests');
 
-  assert.deepEqual(needs('image-release').sort(), ['fresh-install', 'image'], 'tagged once the approved packages are published and a fresh installation of them passed, and both builds are pushed');
+  // The commit's image waits for the builds alone: no approval, nothing on npm. A host that pins the image by digest starts there.
+  assert.deepEqual(needs('image-index'), ['image']);
+  assert.equal(index.if, publish.if);
+  assert.equal(index.environment, undefined);
+  assert.deepEqual(index.permissions, { packages: 'write' });
+  assert.equal(index.env.IMAGE, image.env.IMAGE);
+  pinned(index.steps);
+  const fetched = index.steps.find(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
+  assert.equal(fetched.with.pattern, 'image-digest-*');
+  assert.equal(fetched.with['merge-multiple'], true);
+  const joined = index.steps.find(step => step.id === 'index');
+  assert.match(joined.run, /\[ "\$#" -eq 2 \] \|\|/, 'exactly the two architectures');
+  assert.deepEqual(joined.run.match(/^\s*docker buildx imagetools create .*$/gm).map(line => line.trim()), ['docker buildx imagetools create --tag "$IMAGE:commit-$GITHUB_SHA" "${refs[@]}"'], 'the commit\'s tag alone: an install reads the release\'s, which waits for npm');
+  assert.equal(index.outputs.digest, '${{ steps.index.outputs.digest }}');
+
+  assert.deepEqual(needs('image-release').sort(), ['fresh-install', 'image-index'], 'tagged once the approved packages are published and a fresh installation of them passed, and the commit\'s image is made');
   assert.equal(release.environment, undefined, 'it runs only after the approved publish job, with this run\'s GITHUB_TOKEN');
-  assert.equal(release.if, publish.if);
+  // Once npm lists the release's serve: after a passed fresh installation, or after publish failed on another package (fresh-install
+  // skipped) once image-serve.mjs finds serve on npm (beta.581 to beta.610 tagged nothing while npm's latest serve named 602).
+  assert.equal(release.if, `${publish.if} && !cancelled() && needs.image-index.result == 'success' && (needs.fresh-install.result == 'success' || needs.fresh-install.result == 'skipped')`);
+  assert.doesNotMatch(release.if, /always\(\)|failure/, 'a failed fresh installation, or a cancelled run, tags nothing');
   assert.deepEqual(release.permissions, { contents: 'read', packages: 'write' });
   assert.equal(release.env.IMAGE, image.env.IMAGE);
   assert.equal(image.env.IMAGE, 'ghcr.io/parcha-ai/agentrun-server');
   pinned(release.steps);
-  const fetched = release.steps.find(step => /^actions\/download-artifact@/.test(step.uses ?? ''));
-  assert.equal(fetched.with.pattern, 'image-digest-*');
-  assert.equal(fetched.with['merge-multiple'], true);
   const tag = release.steps.find(step => /imagetools create/.test(step.run ?? ''));
-  assert.match(tag.run, /\[ "\$#" -eq 2 \] \|\|/, 'exactly the two architectures');
-  assert.match(tag.run, /^\s*docker buildx imagetools create --tag "\$IMAGE:\$RELEASE_TAG" "\$\{refs\[@\]\}"$/m, 'the release tag, always, and nothing else');
+  assert.equal(tag.env.DIGEST, '${{ needs.image-index.outputs.digest }}');
+  assert.deepEqual(tag.run.match(/^\s*docker buildx imagetools create .*$/gm).map(line => line.trim()), ['docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "$IMAGE@$DIGEST"'], 'the release tag, on the commit\'s image and no other');
   assert.doesNotMatch(tag.run, /:beta/);
   // :beta follows npm's latest serve, which only moves forward: an older release's run that ends late never takes it back. No group:
   // a newer job would cancel a pending one, and that release would lose its chart and GitHub release.
@@ -241,7 +292,24 @@ test('the server image is built natively per architecture from the start, pushed
   const steps = release.steps;
   const tagged = steps.findIndex(step => /^actions\/checkout@/.test(step.uses ?? ''));
   const moves = steps.findIndex(step => step.name === 'Move beta forward');
-  assert.ok(tagged >= 0 && steps.indexOf(tag) < moves && moves === steps.length - 1, 'beta moves last, once the release tag exists');
+  const published = steps.findIndex(step => step.name === "Check that npm lists the release's serve");
+  assert.equal(steps[published].run, 'node scripts/image-serve.mjs published --tag "$RELEASE_TAG"');
+  assert.equal(steps[published].if, undefined, 'a serve npm does not list fails the job: nothing is tagged, and no chart goes out');
+  assert.ok(tagged < published && published < steps.indexOf(tag), 'it runs from the checkout, before anything is tagged');
+  // The image holds the verified archives: with fresh-install skipped, this alone compares npm's serve tarball with them.
+  const archives = steps.findIndex(step => step.with?.name === 'release-verified');
+  assert.equal(steps[archives].with.path, '.release');
+  const bytes = steps.findIndex(step => step.name === 'Check that npm serves the verified serve');
+  assert.equal(steps[bytes].run, 'node scripts/verify-published.mjs --package serve');
+  assert.equal(steps[bytes].if, undefined, 'a serve npm serves with other bytes fails the job: nothing is tagged');
+  assert.ok(tagged < archives && archives < bytes && bytes < steps.indexOf(tag), 'after the checkout (which would clean .release), before anything is tagged');
+  const pullable = steps.at(-1);
+  assert.equal(pullable.name, "Check that npm's latest serve has an image that pulls");
+  assert.equal(pullable.if, 'always()', 'whatever happened before it in the job');
+  assert.equal(pullable.run, 'node scripts/image-serve.mjs pullable --tag "$RELEASE_TAG"');
+  assert.ok(tagged >= 0 && steps.indexOf(tag) < moves && moves === steps.length - 2, 'beta moves once the release tag exists, then the check that npm\'s latest serve pulls');
+  const { IMAGE: checked } = await import('./image-serve.mjs');
+  assert.equal(checked, release.env.IMAGE, 'the check reads the image the job tags');
   assert.equal(steps[tagged].with.ref, '${{ inputs.tag }}');
   assert.equal(steps[tagged].with['persist-credentials'], false);
   assert.ok(steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
@@ -334,7 +402,7 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
   assert.equal(checkout.with['persist-credentials'], false);
   assert.ok(chart.steps.some(step => step.run === 'test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), 'the checkout is the provenance commit');
   const packaged = stepAt('chart', /^helm lint deploy\/helm\/agentrun\nhelm package deploy\/helm\/agentrun --destination "\$RUNNER_TEMP\/chart"\n$/);
-  const pushed = stepAt('chart', /helm push "\$RUNNER_TEMP\/chart\/agentrun-\$\{RELEASE_TAG#v\}\.tgz" "\$CHART"\n\s*helm registry logout ghcr\.io/);
+  const pushed = stepAt('chart', /helm push "\$RUNNER_TEMP\/chart\/agentrun-\$\{RELEASE_TAG#v\}\.tgz" "\$CHART"[^]*\n\s*helm registry logout ghcr\.io/);
   assert.ok(packaged >= 0 && pushed > packaged, 'packaged at Chart.yaml\'s version (no --version or --app-version: the release pull request\'s CI holds it to the tag), then pushed and logged out');
   const push = chart.steps[pushed];
   assert.equal(push.env.GH_TOKEN, '${{ secrets.GITHUB_TOKEN }}', 'only the push step holds the token');
@@ -349,6 +417,28 @@ test('the Helm chart is packaged from Chart.yaml as it stands and pushed once it
   assert.ok(stepAt('chart-public', /^helm show chart "\$CHART\/agentrun" --version "\$\{RELEASE_TAG#v\}"/) >= 0);
   assert.equal(read.env.CHART, chart.env.CHART);
   for (const name of Object.keys(jobs)) assert.ok(!upstream(name).has('chart-public'), `${name} never waits for the package's visibility`);
+});
+
+test('the chart push is tried again while the registry does not find what it took, and fails after five', () => {
+  const { run } = jobs.chart.steps[stepAt('chart', /helm push /)];
+  const dir = mkdtempSync(join(tmpdir(), 'chart-push-'));
+  try {
+    const fake = (name, body) => writeFileSync(join(dir, name), `#!/bin/sh\n${body}`, { mode: 0o755 });
+    fake('sleep', 'exit 0\n');
+    fake('helm', 'echo "$1 $2" >> "$CALLS"\n[ "$2" != login ] || cat > /dev/null\n[ "$1" = push ] || exit 0\n[ "$(grep -c ^push "$CALLS")" -gt "$FAILS" ]\n');
+    const push = fails => {
+      const calls = join(dir, `calls-${fails}`);
+      const done = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', run], {
+        encoding: 'utf8',
+        env: { PATH: `${dir}:${process.env.PATH}`, CALLS: calls, FAILS: String(fails), RUNNER_TEMP: dir, RELEASE_TAG: 'v0.1.0-beta.1', CHART: 'oci://registry.example/charts', GH_TOKEN: 'none', GITHUB_ACTOR: 'none' },
+      });
+      const lines = readFileSync(calls, 'utf8').trim().split('\n');
+      return { status: done.status, pushes: lines.filter(line => line.startsWith('push ')).length, last: lines.at(-1) };
+    };
+    assert.deepEqual(push(0), { status: 0, pushes: 1, last: 'registry logout' });
+    assert.deepEqual(push(4), { status: 0, pushes: 5, last: 'registry logout' });
+    assert.deepEqual(push(5), { status: 1, pushes: 5, last: 'registry logout' }, 'logged out, and the job still fails');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 const raw = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8');
@@ -483,7 +573,7 @@ test('the verify job takes the queue\'s verified archives with the same action, 
   assert.equal(preflight.run, 'node scripts/release-preflight.mjs --tag "$RELEASE_TAG" ${QUEUE_VERIFIED:+--queue-verified}');
   assert.equal(preflight.env.QUEUE_VERIFIED, "${{ steps.archives.outputs.queue-verified == 'true' && 'true' || '' }}", 'it repacks a build, and checks the queue\'s tree instead when nothing was built');
   assert.equal(steps.filter(step => /^pnpm run (?:build|verify:packages)/.test(step.run ?? '')).length, 0, 'the job builds nothing outside the action');
-  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read' }, 'actions: read, to read the queue\'s run and download its artifact; attestations: read, to check its pack job signed them; no OIDC token');
+  assert.deepEqual(jobs.verify.permissions, { contents: 'read', actions: 'read', attestations: 'read', deployments: 'read' }, 'actions: read, to read the queue\'s run and download its artifact; attestations: read, to check its pack job signed them; no OIDC token');
 });
 
 test('the gate waits for nothing of the queue\'s: its checks only, in 10 minutes', () => {

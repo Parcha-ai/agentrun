@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { answerText } from "../dist/question-answers.js";
+import { pendingOf } from "../dist/run-view.js";
+import { askPerson } from "../dist/tools.js";
+
+const options = [{ label: "Move" }, { label: "Stay" }];
+const one = { question: "Where?", options };
+const ask = async (...questions) => (await askPerson.execute({ questions })).details.questions;
+const bad = async (change) => (await ask({ ...one, ...change }))[0];
+
+test("1. a plain ask keeps its result", async () => {
+  assert.deepEqual(await askPerson.execute({ question: "Where?" }), {
+    details: { question: "Where?" }, control: { terminate: true },
+    output: [{ type: "text", text: "Asked the person: Where?. Waiting for their answer." }],
+  });
+});
+
+const plain = question => ({ question, multiSelect: false });
+const choice = { ...one, multiSelect: false };
+const introduction = "The person answered the agent's questions:";
+
+async function checkAsk(input, questions, text) {
+  const { details } = await askPerson.execute(input);
+  const pending = pendingOf([{ kind: "waiting", text: details.question, questions: details.questions }]);
+  assert.deepEqual(details.questions, questions);
+  assert.deepEqual(pending.questions, questions);
+  assert.equal(details.question, text);
+  assert.equal(pending.question, text);
+}
+
+for (const question of ["Where?", "  Where? "]) {
+  test(`draw only the choices for ${JSON.stringify(question)} and keep both places`, async () => {
+    await checkAsk({ question, questions: [one] }, [plain(question), choice], "Where? [Move, Stay]");
+  });
+
+  test(`report the pick at place 1 once for ${JSON.stringify(question)}`, () => {
+    assert.equal(answerText([plain(question), choice], [{ question: 1, picked: ["Stay"] }]),
+      [introduction, 'Question 1: "Where?"', 'Picked: "Stay"'].join("\n"));
+  });
+}
+
+test("the third question keeps place 2 when drawn second", async () => {
+  const questions = [plain("Where?"), choice, plain("Why?")];
+  await checkAsk({ question: "Where?", questions: [one, { question: "Why?" }] }, questions,
+    "1. Where? [Move, Stay]\n\n2. Why?");
+  assert.equal(answerText(questions, [{ question: 2, text: "Nearer" }, { question: 1, picked: ["Move"] }]),
+    [introduction, 'Question 1: "Where?"', 'Picked: "Move"', 'Question 2: "Why?"', 'Text: "Nearer"'].join("\n"));
+});
+
+test("report a reply at the plain place, including when both places were answered", () => {
+  const questions = [plain("Where?"), choice];
+  const first = { question: 0, text: "Here" };
+  const said = [introduction, 'Question 1: "Where?"', 'Text: "Here"'];
+  assert.equal(answerText(questions, [first]), said.join("\n"));
+  assert.equal(answerText(questions, [first, { question: 1, picked: ["Stay"] }]),
+    [...said, 'Question 2: "Where?"', 'Picked: "Stay"'].join("\n"));
+});
+
+test("a reply at the plain place stands for the next copy alone: a further set of choices reads as not answered", () => {
+  const letters = (...labels) => ({ ...choice, options: labels.map((label) => ({ label })) });
+  assert.equal(answerText([plain("Where?"), letters("A", "B"), letters("C", "D")], [{ question: 0, text: "Here" }]),
+    [introduction, 'Question 1: "Where?"', 'Text: "Here"', 'Question 2: "Where?"', "not answered"].join("\n"));
+});
+
+test("keep single questions, distinct wording, headers and separate sets of choices", async () => {
+  await checkAsk({ question: "Where?" }, undefined, "Where?");
+  await checkAsk({ questions: [one] }, [choice], "Where? [Move, Stay]");
+  for (const question of ["Why?", "where?", "Where", "Whe re?"]) {
+    await checkAsk({ question, questions: [one] }, [plain(question), choice], `1. ${question}\n\n2. Where? [Move, Stay]`);
+  }
+  for (const first of [{ ...plain("Where?"), header: "Start" }, { ...choice, options: [{ label: "A" }, { label: "B" }] }]) {
+    await checkAsk({ questions: [first, one] }, [first, choice],
+      `1. Where?${first.options ? " [A, B]" : ""}\n\n2. Where? [Move, Stay]`);
+  }
+});
+
+test("3. ask_person takes either form, ignores answers and keeps the first four places", async () => {
+  const schema = askPerson.parameters;
+  assert.ok(schema.properties.questions);
+  assert.ok(!schema.required?.length && !schema.oneOf && !schema.anyOf && !schema.allOf);
+  await assert.rejects(askPerson.execute({}));
+  const result = await askPerson.execute({ question: "First?", questions: [one, one, one, one], answers: ["Stay"], metadata: {}, annotations: {} });
+  assert.equal(result.control.terminate, true);
+  assert.deepEqual(result.details.questions, [
+    { question: "First?", multiSelect: false }, ...[one, one].map(q => ({ ...q, multiSelect: false })),
+    { ...one, question: "Where?\nWhere?", multiSelect: false },
+  ]);
+  assert.deepEqual(await bad({ options: [...options, { label: "Other" }] }), { ...one, multiSelect: false });
+});
+
+test("3. a broken list leaves the question, a bad optional field goes alone", async () => {
+  for (const list of [null, {}, [], options.slice(1), [...options, ...options, ...options], [null, ...options],
+    ...[undefined, 1, "Move", "", " ", "a\nb", "a\rb", "a\u2028b", "a\u200bb", "a\u202eb", "a\tb", " a", "a ", "!?", "x".repeat(121)].map(label => [options[0], { label }])]) {
+    assert.deepEqual(await bad({ options: list }), { question: "Where?", multiSelect: false });
+  }
+  const cut = await bad({ question: "x".repeat(2001) });
+  assert.equal(cut.question.length, 2000);
+  assert.equal(cut.options, undefined);
+  for (const header of [5, "h".repeat(61)]) assert.deepEqual(await bad({ header }), { ...one, multiSelect: false });
+  const cleaned = await bad({ header: "a\u202eb", question: "a\u200bb", options: [{ label: "A", description: "a\n\tb", preview: "a\n\0b" }, options[1]] });
+  assert.deepEqual(cleaned, { header: "ab", question: "ab", options: [{ label: "A", description: "a\nb", preview: "a\nb" }, options[1]], multiSelect: false });
+});
+
+test("11. dropped fields and a shared limit, last preview first", async () => {
+  for (const [multiSelect, description, preview, left_out] of [
+    [true, "ok", "x", ["preview"]], [false, 1, 2, ["description", "preview"]],
+    [false, "d".repeat(1001), "ok", ["description"]], [false, "ok", "p".repeat(8001), ["preview"]],
+  ]) {
+    const [first] = (await bad({ multiSelect, options: [{ label: "Move", description, preview }, options[1]] })).options;
+    assert.deepEqual(first.left_out, left_out);
+    for (const key of left_out) assert.ok(!(key in first));
+  }
+  const big = { ...one, options: options.map(o => ({ ...o, preview: "x".repeat(8000) })) };
+  const all = await ask(big, big, big, big);
+  assert.deepEqual(all.flatMap(q => q.options.map(o => o.preview?.length ?? o.left_out)), [8000,8000,8000,8000,8000,["preview"],["preview"],["preview"]]);
+});

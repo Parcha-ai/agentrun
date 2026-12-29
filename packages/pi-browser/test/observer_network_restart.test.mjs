@@ -40,7 +40,7 @@ async function fakeBrowser() {
     });
   });
   const answer = (m) => {
-    commands.push({ method: m.method, params: m.params });
+    commands.push({ method: m.method, params: m.params, sessionId: m.sessionId });
     if (m.method === "Target.getTargets") return send({ id: m.id, result: { targetInfos: [{ targetId: "T1", type: "page", url: "http://fake.test/" }] } });
     if (m.method === "Target.attachToTarget") {
       send({ id: m.id, result: { sessionId: "S1" } });
@@ -71,7 +71,9 @@ async function fakeBrowser() {
     responded: (requestId) => send({ sessionId: "S1", method: "Network.responseReceived", params: { requestId, type: "Fetch", response: { status: 200 } } }),
     pauseAt: (requestId, networkId, origin, path) => send({ sessionId: "S1", method: "Fetch.requestPaused", params: { requestId, networkId, resourceType: "Fetch", request: { method: "POST", url: `${origin}${path}`, headers: {} } } }),
     announce: (requestId, path = "/api/order") => send({ sessionId: "S1", method: "Network.requestWillBeSent", params: { requestId, type: "Fetch", request: { method: "POST", url: `${url(path)}?card=4111` } } }),
-    pause: (requestId, networkId, path = "/api/order") => send({ sessionId: "S1", method: "Fetch.requestPaused", params: { requestId, networkId, resourceType: "Fetch", request: { method: "POST", url: url(path), headers: {} } } }),
+    attach: (sessionId, targetId) => send({ method: "Target.attachedToTarget", params: { sessionId, targetInfo: { targetId, type: "page", url: "http://fake.test/" }, waitingForDebugger: false } }),
+    detach: (sessionId) => send({ method: "Target.detachedFromTarget", params: { sessionId } }),
+    pause: (requestId, networkId, path = "/api/order", sessionId = "S1") => send({ sessionId, method: "Fetch.requestPaused", params: { requestId, networkId, resourceType: "Fetch", request: { method: "POST", url: url(path), headers: {} } } }),
     /** A form's intent, before its request exists, then its Document request and pause. */
     formIntent: (frameId) => send({ sessionId: "S1", method: "Page.frameRequestedNavigation", params: { frameId, reason: "formSubmissionPost", url: url("/submit"), disposition: "currentTab" } }),
     announceForm: (requestId, frameId = "FR1") => send({ sessionId: "S1", method: "Network.requestWillBeSent", params: { requestId, frameId, type: "Document", request: { method: "POST", url: url("/submit") } } }),
@@ -513,4 +515,113 @@ test("run tells the model the browser lost a request and it was NOT sent, names 
   assert.doesNotMatch(said, /reached/, "the preflight may have reached the site: the notice says only that the request was not sent");
   assert.deepEqual(out.details.lost, [{ method: "POST", url: "https://shop.test/api/order" }]);
   assert.equal(out.details.sent, undefined);
+});
+
+for (const stage of ["pending", "allowed", "denied"]) {
+  for (const end of ["cancel", "detach"]) {
+    test(`${end} releases a stalled ${stage} save and the next page can proceed`, { timeout: 5000 }, async (t) => {
+      const { browser, observer } = await rig(t, async request => ({ allow: stage !== "denied" || request.path === "/next", verdict: null }));
+      const saving = Promise.withResolvers();
+      const commit = Promise.withResolvers();
+      const rows = [];
+      observer.record(async row => {
+        rows.push(row.held);
+        if (row.held === stage) { saving.resolve(); await commit.promise; }
+      });
+      browser.attach("S2", "T2");
+      browser.pause("F1", "R1");
+      await saving.promise;
+      if (end === "detach") browser.detach("S1");
+      await observer.flush(end === "cancel" ? AbortSignal.abort() : undefined);
+      const refused = end === "cancel" || stage === "denied";
+      assert.equal(rows.at(-1), refused ? "denied" : stage);
+      const next = [];
+      observer.record(row => next.push([row.requestId, row.held]));
+      browser.pause("F2", "R2", "/next", "S2");
+      await observer.flush(undefined, 100);
+      // Let the original save finish only after a different page completed its decision.
+      commit.resolve();
+      await observer.flush();
+      assert.deepEqual(next, [["R2", "pending"], ["R2", "allowed"]]);
+      const commands = browser.commands.filter(c => c.method.startsWith("Fetch.") && c.params.requestId);
+      assert.deepEqual(commands.map(c => [c.method, c.params.requestId]), [
+        ...(refused ? [["Fetch.failRequest", "F1"]] : []), ["Fetch.continueRequest", "F2"],
+      ]);
+    });
+  }
+}
+
+test("only one decision is applied to a pause, and a finished request ignores a late approval", { timeout: 5000 }, async (t) => {
+  const decision = Promise.withResolvers();
+  const asked = Promise.withResolvers();
+  let count = 0;
+  const { browser, observer } = await rig(t, () => { count++; asked.resolve(); return decision.promise; });
+  browser.pause("F1", "R1");
+  await asked.promise;
+  browser.pause("F1", "R1");
+  browser.failed("R1");
+  // The round trip puts the cancellation before the delayed decision.
+  await observer.flush(undefined, 100);
+  decision.resolve({ allow: true, verdict: null });
+  await observer.flush();
+  assert.equal(count, 1);
+  assert.equal(browser.commands.filter(c => c.method === "Fetch.continueRequest").length, 0);
+});
+
+test("detaching a page ends its unanswered decision without reporting a denial", { timeout: 5000 }, async (t) => {
+  const asked = Promise.withResolvers();
+  const { browser, observer, rows } = await rig(t, () => { asked.resolve(); return new Promise(() => {}); });
+  browser.pause("F1", "R1");
+  await asked.promise;
+  browser.detach("S1");
+  await observer.flush();
+  assert.deepEqual(rows, ["R1 POST /api/order pending"]);
+  assert.equal(browser.commands.some(c => c.params.requestId === "F1"), false);
+});
+
+for (const stage of ["pending", "allowed"]) {
+  test(`closing during a stalled ${stage} save leaves the outcome uncertain`, { timeout: 5000 }, async (t) => {
+    const { browser, observer } = await rig(t, effectDecider("allow"));
+    const rows = [];
+    const saving = Promise.withResolvers();
+    observer.record(row => {
+      rows.push(row.held);
+      if (row.held === stage) { saving.resolve(); return new Promise(() => {}); }
+    });
+    browser.pause("F1", "R1");
+    await saving.promise;
+    await browser.close();
+    await observer.flush(undefined, 100);
+    assert.equal(observer.closed, true);
+    assert.equal(rows.at(-1), stage);
+    assert.equal(browser.commands.some(c => c.params.requestId === "F1"), false);
+  });
+
+  test(`a rejected ${stage} save refuses the request`, { timeout: 5000 }, async (t) => {
+    const { browser, observer } = await rig(t, effectDecider("allow"));
+    observer.record(async row => {
+      if (row.held === stage) throw new Error("The browser action is no longer active");
+    });
+    browser.pause("F1", "R1");
+    await observer.flush();
+    assert.deepEqual(browser.commands.filter(c => c.params.requestId === "F1").map(c => c.method), ["Fetch.failRequest"]);
+  });
+}
+
+test("two pages can decide the same Fetch id independently without network ids", { timeout: 5000 }, async (t) => {
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const { browser, observer, rows } = await rig(t, request => {
+    if (request.path === "/first") return first.promise;
+    second.resolve();
+    return Promise.resolve({ allow: true, verdict: null });
+  });
+  browser.attach("S2", "T2");
+  browser.pause("F1", undefined, "/first");
+  browser.pause("F1", undefined, "/second", "S2");
+  await second.promise;
+  first.resolve({ allow: true, verdict: null });
+  await observer.flush(undefined, 100);
+  assert.deepEqual(browser.commands.filter(c => c.method === "Fetch.continueRequest").map(c => c.sessionId).sort(), ["S1", "S2"]);
+  assert.equal(new Set(rows.filter(row => row.endsWith(" allowed")).map(row => row.split(" ")[0])).size, 2);
 });

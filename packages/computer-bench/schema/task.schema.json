@@ -43,9 +43,9 @@
       "required": ["os", "kind"],
       "description": "What the task needs of the computer, never which tools the agent uses: the agent is given what the computer offers. The runner refuses a computer whose hello does not match, before anything runs.",
       "properties": {
-        "os": { "enum": ["macos", "android", "linux", "windows", "ios"] },
+        "os": { "enum": ["macos", "android", "linux", "windows", "ios", "esp-idf"] },
         "kind": {
-          "enum": ["desktop", "phone", "sandbox", "browser"],
+          "enum": ["desktop", "phone", "sandbox", "browser", "embedded"],
           "description": "The setting kind an agent is given (spec/computer/kinds.md)."
         },
         "groups": {
@@ -128,7 +128,7 @@
   },
   "$defs": {
     "group": {
-      "enum": ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads"]
+      "enum": ["exec", "files", "processes", "screen", "input.pointer", "input.keys", "input.touch", "apps", "apps.install", "ui", "cdp", "stream", "downloads", "wasm"]
     },
     "param": {
       "oneOf": [

@@ -59,7 +59,7 @@ test('official SDK transport retains all primitive answers, usage and model; no 
     const sent = JSON.parse(requestBody);
     assert.deepEqual(sent.questions, questions);
     assert.deepEqual(sent.state, calls === 1 ? params.state : { ticket: 'A different invoice issue' });
-    assert.equal(sent.model, 'jev-latest');
+    assert.equal(sent.model, 'jev-1.16.0');
     return response(payload());
   } });
   assert.equal(calls, 0);

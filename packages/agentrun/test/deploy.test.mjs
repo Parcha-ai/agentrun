@@ -13,6 +13,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startFakeComposio } from "../../serve/test/fixtures/fake-composio.mjs";
 import { serve, withEnv } from "../../serve/test/support.mjs";
 import { main } from "../lib/cli.mjs";
@@ -218,6 +219,29 @@ test("agentrun deploy exits 3 when the target lacks a key the package needs, wit
   assert.deepEqual((await b.api("GET", "/agents")).body.agents, []);
   assert.deepEqual((await b.api("GET", "/triggers")).body.triggers, []);
   assert.equal(existsSync(join(pkg, ".agentrun", "deploy.json")), false);
+});
+
+test("the deploy's plan prints each warning the apply would give, before it asks to apply: a model with no price under the package's budget, on a line of its own; an MCP need's is its tools row", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const b = await server(t, dir, env, "b");
+  const pkg = folder(dir);
+  // The target's plan for it, as a gateway host whose model the catalog does not list answers it (serve's own test,
+  // template-plan-warnings.test.mjs, makes the real one: these servers' faux model is never unpriced).
+  const priceless = { field: "definition.model", reason: "not_set_up_here", message: "The model not-a-catalog-model has no price here, so a run's spend cap cannot be kept on it.", fix: "Set its price." };
+  const unserved = { field: "mcp.slack", reason: "not_set_up_here", message: "No saved MCP server is composio slack, so the agent was made without its tools (SLACK_SEND_MESSAGE)." };
+  const plan = { action: "create", agent_id: null, current_revision_id: null, twins: [], missing_secrets: [], unmatched_mcp: [{ source: "composio", toolkit: "slack", required: false }], mcp_tools: [], triggers: [{ name: "daily", kind: "schedule", action: "create" }], computer: null, warnings: [priceless, unserved] };
+  const target = await recorder(t, b.base, { [`${new URL(b.base).pathname}/templates/${encodeURIComponent("upload:pr-alert")}/apply`]: { status: 200, body: { plan } } });
+  const result = await cli(env, ["deploy", pkg, "--to", target.base], { AGENTRUN_API_KEY: b.token });
+  assert.equal(result.code, 2, result.err);
+  assert.match(result.err, /Not applied: off a terminal/);
+  const lines = result.err.split("\n");
+  const at = lines.findIndex((line) => line.startsWith("Plan for "));
+  assert.ok(at >= 0, result.err);
+  assert.ok(lines.includes(`  ! Warning (definition.model): ${priceless.message}`), result.err);
+  assert.ok(lines.indexOf(`  ! Warning (definition.model): ${priceless.message}`) > at, "below the plan's header");
+  assert.match(result.err, /\? tools\s+slack \(composio\)\s+missing: the agent runs without them/);
+  assert.ok(!result.err.includes("Warning (mcp.slack)"), "an MCP need is said once, as its tools row");
+  assert.deepEqual((await b.api("GET", "/agents")).body.agents, [], "nothing was applied");
 });
 
 test("agentrun deploy refuses a folder holding a link, a missing --to, and --pause-source on a folder, before it sends anything", { timeout: 60_000 }, async () => {
@@ -1544,4 +1568,48 @@ test("a workflow path that could reach past the package (a backslash, absolute o
   const done = await cli(env, ["deploy", pkg, "--to", fake.base, "--yes"], { AGENTRUN_API_KEY: "not-a-secret" });
   assert.equal(done.code, 0, done.err);
   assert.deepEqual(fake.bodies["POST /templates/import"].files.map((file) => file.path), ["agent.md", "flows/main.workflow.json"]);
+});
+
+test("agentrun deploy accepts agy, a harness module id, and the four built-in harnesses when the target serves them, and refuses an unknown harness naming the served ids", { timeout: 180_000 }, async (t) => {
+  const { dir, env } = scratch();
+  const runnerIndex = pathToFileURL(fileURLToPath(new URL("../../serve/dist/runner/adapters/index.js", import.meta.url))).href;
+  const customModule = join(dir, "custom-harness.mjs");
+  writeFileSync(customModule, `import { RUNNER_HARNESSES } from ${JSON.stringify(runnerIndex)};
+export const entries = (builtins) => ({ "custom-mod": {
+  label: "Custom", steer: false, runMib: 64, oneAlwaysFits: false,
+  runs: () => true, onWire: () => false,
+  model: (env, ref, available) => builtins.pi.model(env, ref, available),
+  priceModel: (_env, model) => model,
+  refusal: async () => undefined,
+  runner: { adapter: (launch, extra) => RUNNER_HARNESSES.pi.adapter(launch, extra) },
+} });\n`);
+  const agyTable = join(dir, "agy-table.mjs");
+  writeFileSync(agyTable, `export const entries = () => ({ agy: {
+  hidden: () => undefined,
+  refusal: async () => undefined,
+} });\n`);
+  const target = await serve(t, { runner: false, harnessTable: agyTable, harnessModules: [customModule] });
+  const base = `${target.url}/v2`;
+  const caps = (await target.api("GET", "/capabilities")).body;
+  const servedIds = caps.harnesses.map((offer) => offer.id);
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    assert.ok(servedIds.includes(id), `target capabilities list ${id}: ${servedIds.join(", ")}`);
+  }
+
+  for (const id of ["pi", "claude-agent", "codex", "opencode", "agy", "custom-mod"]) {
+    const pkg = folder(dir, { name: `deploy-${id}`, extra: [`harness: [${id}]`] });
+    const done = await cli(env, ["deploy", pkg, "--to", base, "--yes"], { AGENTRUN_API_KEY: target.token });
+    assert.equal(done.code, 0, `${id}: ${done.err}`);
+    const deployed = done.json();
+    assert.equal(deployed.status, "deployed", id);
+    const agent = (await target.api("GET", `/agents/${deployed.agent_id}`)).body;
+    assert.equal(agent.definition.harness, id);
+  }
+
+  const badPkg = folder(dir, { name: "deploy-unknown", extra: ["harness: [no-such-harness]"] });
+  const refused = await cli(env, ["deploy", badPkg, "--to", base, "--yes"], { AGENTRUN_API_KEY: target.token });
+  assert.equal(refused.code, 2, refused.err);
+  for (const id of servedIds) {
+    assert.match(refused.err, new RegExp(`\\b${id}\\b`), `refusal names ${id}: ${refused.err}`);
+  }
 });

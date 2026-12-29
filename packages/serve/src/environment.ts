@@ -7,6 +7,7 @@
 //
 // The line carries no hour: it changes once a day, so a prompt cache holds within the day. The hour comes from the
 // model's clock tool or a trigger's own line (triggers.ts inputOf).
+import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 
@@ -37,15 +38,27 @@ export async function runZone(
   return serverZone();
 }
 
+/** The date alone for a workflow node, which need not have a workspace. */
+export function dayLine(now: Date, zone: string = serverZone()): string {
+  const named = known(zone);
+  return `Today is ${dayIn(now, named)} (${named}).`;
+}
+
 /**
  * The environment line on `now`'s day in `zone` (default: this server's zone, UTC when that is not valid). `folder`, the
  * run's folder by its absolute name, is told when the shell's home is elsewhere (a computer's own home, such as /work), so
  * a file the run keeps is written in the folder rather than in the home directory, where no one reads it.
  */
 export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string): string {
-  const named = known(zone);
   const where = folder === undefined
     ? "your workspace is your working directory, and file paths are relative to it."
     : `your workspace is your working directory, ${folder}, and file paths are relative to it. Only files under ${folder} are the run's files: save what the run keeps there, not in your home directory.`;
-  return `Today is ${dayIn(now, named)} (${named}). You are running on AgentRun; ${where}`;
+  return `${dayLine(now, zone)} You are running on AgentRun; ${where}`;
 }
+
+/**
+ * What a sub-agent of the run is told as it starts, where its harness gives it a system prompt of its own: that prompt has
+ * no environment line, and names the run's folder only by its path on the runner (`alias`).
+ */
+export const subagentFolderNote = (folder: string, alias: string): string =>
+  `${SERVER_NOTE_LABEL}you work in ${folder}, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with ${folder}: only files under it are the run's files.`;

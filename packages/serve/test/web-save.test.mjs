@@ -13,6 +13,10 @@ import * as webSaveModule from "../dist/web-save.js";
 import { CALL_TOOLS, NODE_TOOLS, TOOLS } from "../dist/tools.js";
 import { isAskable, isHostTool, isTableTool, isWebHostTool, replayOf } from "../dist/tool-list.js";
 import { buildToolHost, webHostTools } from "../dist/runner/adapter-run-spec.js";
+import * as sharedSlots from "../dist/runner/save-slots.js";
+import { runChannel } from "../dist/runner/run-child-host.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import * as big from "../dist/runner/big-writes.js";
 import { webFixtureOf } from "../dist/web-fake.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
@@ -590,10 +594,6 @@ test("a save waiting on its host's robots.txt stops at its caller's abort or its
 // a channel pair over a real Unix socket: the runner's side is the runner's own (run-child-host.ts runChannel, on a gate of
 // the test's), the run's side takes its slots as run-child.ts does (remoteSaveSlots).
 
-const sharedSlots = await import("../dist/runner/save-slots.js").catch(() => ({}));
-const { runChannel } = await import("../dist/runner/run-child-host.js");
-const { Channel } = await import("../dist/runner/run-channel.js");
-
 let socketCount = 0;
 /** A runner's channel to one run's process and the run's side of it, over a Unix socket pair in a scratch folder; both
  *  ended when the test ends. */
@@ -768,7 +768,6 @@ test("one run process may have at most SAVE_SLOTS_PER_RUN takes held or waiting 
 // of small frames over a real Unix socket; the runner hands a local Workspace with its pieced write, as heldFor's archil
 // hands the run's folder on its disk (run-child-held.test.mjs drives that one).
 
-const big = await import("../dist/runner/big-writes.js").catch(() => ({}));
 const FRAME = 256 * 1024;
 const PIECE = 64 * 1024;
 
@@ -1024,7 +1023,7 @@ test("a list saved as text is served back as text/csv or text/plain with X-Conte
     // The bytes as saved, a BOM included: Response.text() would decode it away.
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), text(body), path);
     const download = await fetch(`${baseUrl}/runs/${run_id}/files/${path}?download=1`, { headers: { authorization: `Bearer ${token}` } });
-    assert.equal(download.headers.get("content-disposition"), `attachment; filename="${path.split("/").at(-1)}"`, path);
+    assert.equal(download.headers.get("content-disposition"), `attachment; filename="${path.split("/").at(-1)}"; filename*=UTF-8''${path.split("/").at(-1)}`, path);
     assert.equal(download.headers.get("x-content-type-options"), "nosniff", path);
     await download.arrayBuffer();
   }
@@ -1051,4 +1050,15 @@ test("web_save sends AgentRun's User-Agent on every hop, a redirect's too", asyn
 
   assert.equal(saved.ok, true, JSON.stringify(saved));
   assert.deepEqual(sent, [["https://fal.example/r/1", AGENTRUN_UA], ["https://v3.cdn.example/files/a.png", AGENTRUN_UA]]);
+});
+
+test("binary glTF saves by its signature as model/gltf-binary at a .glb path, and is refused on a type it doesn't carry", async () => {
+  const { typeFor } = await import("../dist/web-save.js");
+  const glb = Uint8Array.from([0x67, 0x6c, 0x54, 0x46, 0x02, 0, 0, 0, 0x10, 0, 0, 0, 1, 2, 3, 4]);
+  assert.deepEqual(typeFor(glb, "model/gltf-binary", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.deepEqual(typeFor(glb, "application/octet-stream", "media/mesh.glb"), { type: "model/gltf-binary" });
+  assert.match(typeFor(glb, "", "media/mesh.bin").refused, /save it as media\/mesh\.glb/);
+  assert.match(typeFor(glb, "model/gltf-binary", "media/mesh.png").refused, /extension \.png is image\/png/);
+  assert.match(typeFor(new TextEncoder().encode("<html></html>"), "model/gltf-binary", "media/mesh.glb").refused, /bytes are not model\/gltf-binary/);
+  assert.match(typeFor(glb, "image/png", "media/mesh.glb").refused, /host says image\/png/);
 });

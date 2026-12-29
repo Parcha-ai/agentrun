@@ -195,7 +195,7 @@ export function journalHold(runId: string, computer: RunComputerHold, commit: (e
       try {
         if (hold.state() === "agent") return;
         // A row the journal refuses (a lost claim's fence) is the cut's to answer, not this wait's.
-        await write([phase(words.ending, now())]).catch(() => undefined);
+        await write([{ kind: COMPUTER_HOLD_KIND, data: { finishing: true } }, phase(words.ending, now())]).catch(() => undefined);
         await Promise.race([back, cut]);
       } finally {
         off();

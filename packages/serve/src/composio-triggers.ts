@@ -29,6 +29,7 @@ import { accountsUnder, type Ask, asking, type ComposioControl, managedConfig } 
 import type { Source } from "./trigger-adapter.js";
 import { COMPOSIO_HOOK, COMPOSIO_SECRET, CONFIG_SECRET, CONFIG_UNLISTED, configScope, configSecrets, MOVE_FIELD, SEALED_FIELD, SEALED_MASK, sealableValue, sealedConfigFields, sealedKept, sealedSchemaFields, shownSource } from "./trigger-composio.js";
 import type { TriggerUpstream } from "./triggers.js";
+import type { StoreTurn } from "./store-turn.js";
 import { isObject, type Json } from "./validate.js";
 
 /** Where the owner does by hand what this server could not do on Composio. */
@@ -57,6 +58,9 @@ type Sealed = { get(scope: string, field: string): string | undefined; set(scope
 type Subscription = { id: string; webhook_url: string; secret: string; enabled_events: string[] };
 
 export type ComposioTriggerDeps = {
+  /** A project's turn on the store (store-turn.ts), by the digest of its key, for its steps (serial). Without it they are
+   *  ordered on this server alone. */
+  onStore?: StoreTurn;
   control: ComposioControl;
   /** This server's public address, no trailing slash: the subscription's address starts with it. */
   publicUrl?: string;
@@ -397,7 +401,7 @@ export class ComposioTriggers implements TriggerUpstream {
 
   /** `step` in the turn of saved server `name`'s Composio project, when it is a Composio server (its key opens): a create
    *  still making its first trigger on it is saved, and counted, before `step` reads who uses it. Any other server's runs
-   *  at once. A save that moves the server off what its triggers stand on checks inUse in it (server.ts saveMcpServer). */
+   *  at once. A save that moves the server off what its triggers stand on checks inUse in it (routes/mcp-writes.ts saveMcpServer). */
   async inTurnOf<T>(name: string, step: () => Promise<T>): Promise<T> {
     const credential = await this.deps.credential(name, "route").catch(() => undefined);
     return credential ? this.serial(credential.key, step) : step();
@@ -505,10 +509,11 @@ export class ComposioTriggers implements TriggerUpstream {
   // ---- its steps ---------------------------------------------------------------------------------------------------------
 
   /** `step` run once the steps queued before it for the project of key `key` are done (failed or not), and before any
-   *  queued after it. The key is digested, never kept as it is. */
+   *  queued after it, in the project's turn on the store, so another server's steps wait too. The key is digested, never kept as it is. */
   private serial<T>(key: string, step: () => Promise<T>): Promise<T> {
+    const { onStore } = this.deps;
     const project = createHash("sha256").update(key).digest("hex");
-    const ran = (this.queues.get(project) ?? Promise.resolve()).then(step);
+    const ran = (this.queues.get(project) ?? Promise.resolve()).then(() => (onStore ? onStore(project, step) : step()));
     const done = ran.then(() => undefined, () => undefined);
     this.queues.set(project, done);
     void done.then(() => {

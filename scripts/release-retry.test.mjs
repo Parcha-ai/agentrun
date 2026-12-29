@@ -105,11 +105,24 @@ const bash = (dir, script, env) => {
 
 // The watchdog's steps in order, a step's `if` on an earlier step's output read as GitHub reads it, against the fake gh.
 // One or two reads of the jobs (WATCH_SECONDS 2 unless a test sets `watch`: the step counts whole seconds, so 1 can end before its first read);
-// QUEUED_LIMIT_SECONDS stays the job's own unless a test sets it.
+// QUEUED_LIMIT_SECONDS stays the job's own unless a test sets it. With `clock`, the step's clock moves only when it sleeps,
+// jq's `now` with it, and `elapsed` says how far it moved; `later` ({ after, jobs }) is the jobs list from that second on.
 const dogSteps = () => release.jobs['pypi-watchdog'].steps;
 const watchStep = () => dogSteps().find(step => /gh api/.test(step.run ?? ''));
 const cancelStep = () => dogSteps().find(step => /gh run cancel/.test(step.run ?? ''));
-const runDog = (jobs, { apiFails = false, limit, watch = 2 } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+const runDog = (jobs, { apiFails = false, limit, watch = 2, clock = false, poll = 1, attempt = 1, later } = {}) => withFakeGh(jobs, apiFails, (dir, calls) => {
+  const startedAt = Math.floor(Date.now() / 1000);
+  if (clock) {
+    writeFileSync(join(dir, 'clock'), String(startedAt));
+    writeFileSync(join(dir, 'date'), '#!/bin/bash\n[ "$*" = +%s ] || exit 9\ncat "$FAKE_DIR/clock"\n', { mode: 0o755 });
+    writeFileSync(join(dir, 'sleep'), '#!/bin/bash\nnow=$(cat "$FAKE_DIR/clock")\necho "$(( now + $1 ))" > "$FAKE_DIR/clock"\n[ ! -f "$FAKE_DIR/later.json" ] || [ "$(( now + $1 ))" -lt "$(cat "$FAKE_DIR/later-at")" ] || cp "$FAKE_DIR/later.json" "$FAKE_DIR/jobs.json"\n', { mode: 0o755 });
+    // The program is jq's last argument; the real jq is the next one on PATH.
+    writeFileSync(join(dir, 'jq'), '#!/bin/bash\nPATH=${PATH#*:}\nexec jq "${@:1:$#-1}" "def now: $(cat "$FAKE_DIR/clock"); ${!#}"\n', { mode: 0o755 });
+    if (later) {
+      writeFileSync(join(dir, 'later-at'), String(startedAt + later.after));
+      writeFileSync(join(dir, 'later.json'), JSON.stringify({ jobs: later.jobs }));
+    }
+  }
   const outputs = {};
   let stdout = '';
   let code = 0;
@@ -121,14 +134,15 @@ const runDog = (jobs, { apiFails = false, limit, watch = 2 } = {}) => withFakeGh
     }
     const output = join(dir, 'output');
     writeFileSync(output, '');
-    const out = bash(dir, step.run, { ...step.env, GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: '1', POLL_SECONDS: '1', WATCH_SECONDS: String(watch),
+    const out = bash(dir, step.run, { ...step.env, GH_REPO: 'Parcha-ai/agentrun', RUN_ID: '42', RUN_ATTEMPT: String(attempt), POLL_SECONDS: String(poll), WATCH_SECONDS: String(watch),
       GITHUB_OUTPUT: output, ...(limit === undefined ? {} : { QUEUED_LIMIT_SECONDS: String(limit) }) });
     stdout += out.stdout;
     code = out.status;
     if (code !== 0) break;
     if (step.id) outputs[step.id] = Object.fromEntries(readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => line.split(/=(.*)/s).slice(0, 2)));
   }
-  return { code, stdout, calls: calls(), cancelled: /^run cancel (\S+)/m.exec(calls())?.[1] ?? null };
+  const elapsed = clock ? Number(readFileSync(join(dir, 'clock'), 'utf8')) - startedAt : undefined;
+  return { code, stdout, elapsed, calls: calls(), cancelled: /^run cancel (\S+)/m.exec(calls())?.[1] ?? null };
 });
 
 // The jobs API's shape, with times relative to now (no fractional seconds, as the API writes them). A job that never ran
@@ -139,7 +153,7 @@ const stuck = (minutes = 20) => job('pypi', 'queued', null, { created_at: ago(mi
 const npmJob = (status, conclusion = null, startedMinutesAgo = 19) => job('publish', status, conclusion, { created_at: ago(20), started_at: ago(startedMinutesAgo) });
 const published = (startedMinutesAgo = 19) => npmJob('completed', 'success', startedMinutesAgo);
 const IMAGE_ARM = 'image (linux/arm64, arm64, ubuntu-24.04-arm)';
-const rest = () => ['gate', 'verify', 'fresh-install', 'pypi-build', 'pypi-smoke', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-release', 'chart', 'chart-public']
+const rest = () => ['gate', 'verify', 'fresh-install', 'pypi-build', 'pypi-smoke', 'box', 'image (linux/amd64, amd64, ubuntu-24.04)', IMAGE_ARM, 'image-index', 'image-release', 'chart', 'chart-public']
   .map(name => job(name, 'completed', 'success'));
 const writesNpm = () => Object.entries(release.jobs).filter(([, j]) => (j.steps ?? []).some(step => /\bnpm (publish|dist-tag|deprecate|unpublish)\b/.test(step.run ?? ''))).map(([name]) => name);
 
@@ -205,6 +219,34 @@ test('the watchdog starts once publish has passed and reads pypi\'s time in the 
   assert.equal(runDog([stuck(10), published(10), ...rest()]).cancelled, null, 'queued 10 minutes: no cancel yet');
 });
 
+// pypi asks for an approval of its own once publish has passed, and in a second attempt the passed publish job keeps the
+// started_at of the first as well. The jobs of either attempt over the job's own window, a read every minute.
+const attemptJobs = (status, publishedMinutesAgo) => [job('pypi', status, null, { created_at: ago(1), started_at: ago(1) }), published(publishedMinutesAgo), ...rest()];
+const watchAttempt = (attempt, approvedAfter, publishedMinutesAgo = attempt === 1 ? 1 : 60) => runDog(attemptJobs(approvedAfter === 0 ? 'queued' : 'waiting', publishedMinutesAgo),
+  { attempt, clock: true, poll: 60, watch: 1380, later: { after: approvedAfter, jobs: attemptJobs('queued', publishedMinutesAgo) } });
+
+for (const attempt of [1, 2]) {
+  test(`attempt ${attempt}: a pypi job approved 20 minutes late is not cancelled: its wait is not time in the queue`, () => {
+    const late = watchAttempt(attempt, 1200);
+    assert.equal(late.cancelled, null, 'approved 20 minutes after the watchdog began: no cancel');
+    assert.equal(late.code, 0);
+    assert.match(late.stdout, /^pypi: queued, queued 0s;/m, 'its queue time starts at the first read that finds it queued');
+    assert.match(late.stdout, /pypi-watchdog cancelled nothing/);
+  });
+
+  test(`attempt ${attempt}: a pypi job queued for 15 minutes after an approval the watchdog saw is cancelled at 15 minutes, not before`, () => {
+    const stuckAfter = watchAttempt(attempt, 300);
+    assert.equal(stuckAfter.cancelled, '42');
+    assert.equal(stuckAfter.elapsed, 300 + 900, 'approved after 5 minutes, cancelled 15 minutes later');
+  });
+
+  test(`attempt ${attempt}: a pypi job queued from the watchdog's first read is cancelled at 15 minutes by the jobs API's times`, () => {
+    const out = watchAttempt(attempt, 0);
+    assert.equal(out.cancelled, '42');
+    assert.equal(out.elapsed, 900 - 60, 'created a minute before the first read');
+  });
+}
+
 test('a cancel stops pypi alone: while any other job has not finished, the watchdog cancels nothing and says why', () => {
   const without = (name, replacement) => [stuck(), published(), ...rest().filter(j => j.name !== name), ...(replacement ? [replacement] : [])];
   const keeps = {
@@ -237,11 +279,13 @@ test('a cancel stops pypi alone: while any other job has not finished, the watch
 const boxJob = (status, minutes = 40) => job('box', status, null, { created_at: ago(minutes), started_at: ago(minutes) });
 const withBox = (box, pypi = job('pypi', 'completed', 'success')) => [pypi, box, published(), ...rest().filter(j => j.name !== 'box')];
 test('a box job the watchdog sees queued for its limit cancels the run once npm has published and every other job has finished', () => {
-  // It needs two reads a second apart; a 6-second window leaves a slow runner room, and the cancel ends the step at once.
-  const cancels = runDog(withBox(boxJob('queued')), { limit: 1, watch: 6 });
+  // The step reads the clock twice to count one read, and a real second can change in between: this clock moves only when the
+  // step sleeps, one second between two reads. The window has room for more reads than the two it needs.
+  const cancels = runDog(withBox(boxJob('queued')), { limit: 1, watch: 6, clock: true });
   assert.equal(cancels.cancelled, '42', 'box seen queued past the limit, pypi done, npm published, the rest finished: the run is cancelled');
   assert.equal(cancels.calls, 'workflow run release-retry.yml --ref main -f run_id=42\nrun cancel 42\n', 'release-retry dispatched for this run, then the cancel');
-  assert.match(cancels.stdout, /box: queued, seen queued 0s/, 'its first read starts the count');
+  assert.deepEqual(cancels.stdout.match(/^pypi: .*$/gm).map(line => /box: queued, seen queued (\d+)s/.exec(line)?.[1]), ['0', '1'],
+    'its first read starts the count, and the second, a second later, reaches the limit');
   assert.match(cancels.stdout, /box has been queued for 15 minutes or more, npm has published and every other job has finished; cancelling the run, which stops box alone/);
   const fresh = runDog(withBox(boxJob('queued', 180)));
   assert.equal(fresh.cancelled, null, 'created three hours ago but seen queued for seconds: a box just let go by the group is not stuck');

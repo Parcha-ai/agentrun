@@ -27,6 +27,7 @@ import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing'
 /** `sdk` with each user message the harness puts on the CLI's input recorded in `sent`. */
 const teed = (sdk, sent) => ({ ...sdk, query: (args) => sdk.query({ ...args, prompt: (async function* () { for await (const m of args.prompt) { sent.push(m); yield m; } })() }) });
 import { CLAUDE_BUILTINS, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
+import { durableEnv } from '../dist/env.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-pin-'));
@@ -42,25 +43,26 @@ const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
 /** The names of the CLI's env, every one: the list durableEnv builds (env.ts), for a drive on the session's proxy. */
 const ENV_NAMES = [
   'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'ANTHROPIC_DEFAULT_SONNET_MODEL',
-  'CLAUDE_AGENT_SDK_CLIENT_APP', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'CLAUDE_CODE_DISABLE_CRON',
-  'CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING', 'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', 'CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND',
-  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_DISABLE_WORKFLOWS', 'CLAUDE_CODE_PROJECT_DIR_NAME', 'CLAUDE_CONFIG_DIR',
+  'BUN_ENABLE_CRASH_REPORTING', 'CLAUDE_AGENT_SDK_CLIENT_APP', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY', 'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS', 'CLAUDE_CODE_DISABLE_CRON',
+  'CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING', 'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', 'CLAUDE_CODE_DISABLE_MCP_TASKS', 'CLAUDE_CODE_DISABLE_MCP_TASK_BACKGROUND',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'CLAUDE_CODE_DISABLE_WORKFLOWS', 'CLAUDE_CODE_PROJECT_DIR_NAME', 'CLAUDE_CODE_THINKING_DISPLAY_UPDATES',
+  'CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR',
   'DISABLE_AUTOUPDATER', 'DISABLE_ERROR_REPORTING', 'DISABLE_TELEMETRY', 'ENABLE_TOOL_SEARCH', 'HOME', 'MAX_MCP_OUTPUT_TOKENS', 'PATH', 'TMPDIR',
   'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME',
 ].sort();
 
-/** One drive of one turn, with what query() was handed and the config dir as the CLI would find it when handed it. */
-async function drive(t, store, provider, skills = [SKILL]) {
+/** One drive of one turn (on `login`, a login handed as its token, in the provider's place, when given), with what query() was handed and the config dir as the CLI would find it when handed it. */
+async function drive(t, store, provider, skills = [SKILL], login = undefined) {
   const seen = [];
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
-    provider: { origin: provider.url, credential: () => CREDENTIAL },
+    ...(login ? { login } : { provider: { origin: provider.url, credential: () => CREDENTIAL } }),
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir: join(ROOT, 'sessions'),
     standIn: { command: process.execPath },
     ...(skills.length ? { skills } : {}),
     sdk: fakeSdk({
-      remoteModel: true,
+      remoteModel: !login,
       onQuery: (options) => {
         const dir = options.env.CLAUDE_CONFIG_DIR;
         const plugin = options.plugins?.[0]?.path;
@@ -180,4 +182,34 @@ test("every user message on the CLI's input is client-composed: a run's prompt, 
   assert.equal(sent.length, 4, `a prompt, a follow-up, a steer and the recovery's turn: ${JSON.stringify(kinds)}`);
   assert.deepEqual(sent.map((m) => m.priority ?? 'turn'), ['turn', 'turn', 'next', 'turn'], JSON.stringify(kinds));
   assert.deepEqual(sent.filter((m) => m.client_composed !== true).map((m) => m.message?.content), [], 'each message is client-composed');
+});
+
+// On a login handed as its access token the CLI holds that token in its environment and calls the model itself, so the
+// controls that keep a command of the model's away from it matter most there: each is the same as on the session's proxy.
+test('on a login handed as its token, the CLI runs no built-in tool, no command hook, no skill shell, no settings file and no MCP server but the bridge', async (t) => {
+  const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
+  t.after(() => provider.close());
+  const token = 'not-a-secret-canary-pin-3';
+  const { options, skillMd } = await drive(t, memorySessionStore(), provider, [SKILL], { token: async () => token });
+  assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, token, 'the drive is on the login');
+  assert.equal(provider.requests.length, 0, 'and on no provider key');
+  assert.deepEqual(options.tools, ['Skill']);
+  for (const name of CLAUDE_BUILTINS_OFF.filter((n) => n !== 'Skill')) assert.ok(options.disallowedTools.includes(name), `the built-in ${name} is disallowed`);
+  assert.deepEqual(options.allowedTools, ['mcp__hands__lookup', 'mcp__hands__read_skill_file']);
+  assert.equal(options.permissionMode, 'dontAsk');
+  assert.equal(options.strictMcpConfig, true);
+  assert.deepEqual(Object.keys(options.mcpServers ?? {}), ['hands']);
+  assert.equal(options.mcpServers.hands.type, 'sdk', 'the bridge is served by this process: the CLI starts no server');
+  assert.deepEqual(options.settingSources, []);
+  assert.equal(options.settings?.disableAllHooks, true);
+  assert.equal(options.settings?.disableSkillShellExecution, true);
+  assert.equal(options.plugins.length, 1, "the session's own skills, and no other plugin");
+  assert.equal(skillMd, '---\nname: "probe"\ndescription: "A probe."\n---\nBody.\n');
+});
+
+test('a run on Opus 5.6 asks for 32K output, however its id is written, unless the app sets its own; no other model is held', () => {
+  const asked = (model, extra) => durableEnv({ home: '/h', configDir: '/h/c', tmpDir: '/t', cacheDir: '/h/x', baseUrl: 'http://127.0.0.1:1', token: 'k', model, ...(extra ? { extra } : {}) }).CLAUDE_CODE_MAX_OUTPUT_TOKENS;
+  for (const model of ['claude-opus-5-6', 'claude-opus-5-6[1m]', 'anthropic/claude-opus-5.6']) assert.equal(asked(model), '32000', model);
+  for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-opus-5']) assert.equal(asked(model), undefined, model);
+  assert.equal(asked('claude-opus-5-6', { CLAUDE_CODE_MAX_OUTPUT_TOKENS: '8000' }), '8000');
 });

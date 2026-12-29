@@ -1,9 +1,9 @@
 // The session machine's model proxy admits the session's key only from the process the machine spawns (Codex's
-// app-server), never from that process's children (Codex's code-mode host, where the model's code runs; a tool). The key
-// is in app-server's environment, which another process of the same user can read; that process, with the right key, is
-// refused, and the provider is never asked. Enforced here by the host's switch (PEER_CHECK_ENV); without it the check only
-// logs. No Codex binary: each caller is a node process (fixtures/peer-caller.cjs) asking the proxy as Codex does. The
-// provider is a fake fetch. proxy-peer-real.test.mjs runs the pinned Codex itself.
+// app-server), never from that process's children (Codex's code-mode host, where the model's code runs; a tool). The
+// key is in app-server's environment, which another process of the same user can read; that process, with the right
+// key, is refused, and the provider is never asked. Enforced by default; with the host's switch (PEER_CHECK_ENV) at log
+// the check only logs. No Codex binary: each caller is a node process (fixtures/peer-caller.cjs) asking the proxy as
+// Codex does. The provider is a fake fetch. proxy-peer-real.test.mjs runs the pinned Codex itself.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -30,12 +30,13 @@ const skip = (() => {
   }
 })();
 
-/** A machine whose proxy enforces the check, or only logs it (`enforce: false`, the default with no switch). */
+/** A machine whose proxy enforces the check (the default: no switch), or only logs it (`enforce: false`: the switch says
+ *  `log`). */
 async function machineFor(t, { enforce = true, watch } = {}) {
   const forwarded = [];
   const logged = [];
-  if (enforce) process.env[PEER_CHECK_ENV] = 'enforce';
-  else delete process.env[PEER_CHECK_ENV];
+  if (enforce) delete process.env[PEER_CHECK_ENV];
+  else process.env[PEER_CHECK_ENV] = 'log';
   const acquire = localMachine({ dir: mkdtempSync(join(ROOT, 'm-')), ...(watch ? { parentWatch: watch } : {}), proxy: {
     log: (message, detail) => logged.push(JSON.stringify([message, detail ?? null])),
     hooks: { beforeRequest: async () => {}, afterRequest: async () => {} },
@@ -90,7 +91,7 @@ test("the process the machine spawns is admitted with the session's key; its chi
   assert.equal(forwarded.length, 1, 'none of them reached the provider');
 });
 
-test("without the host's switch the check only logs: the outsider is admitted, and one would_refuse line names it, with no key", { skip, timeout: 60_000 }, async (t) => {
+test("with the host's switch at log the check only logs: the outsider is admitted, and one would_refuse line names it, with no key", { skip, timeout: 60_000 }, async (t) => {
   const { machine, forwarded, logged } = await machineFor(t, { enforce: false });
   assert.equal(await outsider(machine), '200');
   assert.equal(forwarded.length, 1);

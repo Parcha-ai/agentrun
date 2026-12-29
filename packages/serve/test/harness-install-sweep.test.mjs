@@ -10,14 +10,16 @@
 // npm here is a script of the test's (npm_execpath), which writes the package into the staging directory it is given.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { randomUUID } from "node:crypto";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { claudeAgentExecutable } from "@parcha/agentrun-harness-claude";
-import { serve } from "./support.mjs";
+import { scratch, serve } from "./support.mjs";
 
-const { HarnessInstall, installHoldOf, npmInstall, pidNamespace, processIdentity, releaseHold } = await import("../dist/harness-install.js");
+const { cleanInstallLinks, HarnessInstall, installHoldOf, npmInstall, pidNamespace, processIdentity, releaseHold, takeHold } = await import("../dist/harness-install.js");
 
 const PACKAGE = "probe-harness";
 const VERSION = "1.0.0";
@@ -231,4 +233,171 @@ test("a server's start sweeps what an earlier install left beside a harness it f
   writeFileSync(join(leftover, "node_modules", "half-written"), "");
   await serve(t, { data: first.data, runner: false });
   await until(() => !existsSync(leftover), "the leftover gone after the server's start");
+});
+
+test("startup retries a busy hold and a failed unlink, then confirms only links are gone", { skip: root }, async (t) => {
+  const data = await scratch(t);
+  const parent = join(data, "harnesses");
+  const dir = join(parent, "codex");
+  const real = join(parent, "claude-agent");
+  mkdirSync(real, { recursive: true });
+  writeFileSync(join(real, "keep"), "installed");
+  const before = lstatSync(real, { bigint: true });
+  symlinkSync(join(data, "gone"), dir);
+  const token = await takeHold(dir);
+  assert.ok(token);
+  const lines = [];
+  const server = await serve(t, { data, runner: false, log: (line) => lines.push(line) });
+  const seen = (event) => lines.some((line) => line.includes("harness=codex") && line.includes(event));
+  await until(() => seen("reason=busy"), "pending on the install hold");
+  assert.ok(lstatSync(dir).isSymbolicLink());
+  assert.ok(!seen("event=harness_links_clean "));
+  chmodSync(parent, 0o555);
+  try {
+    await releaseHold(dir, token);
+    await until(() => seen("reason=EACCES"), "unlink failure is visible");
+    assert.ok(lstatSync(dir).isSymbolicLink());
+    assert.ok(!seen("event=harness_links_clean "));
+  } finally {
+    chmodSync(parent, 0o755);
+  }
+  await until(() => seen("event=harness_links_clean "), "cleanup confirmed");
+  await server.stop();
+  assert.equal(lstatSync(dir, { throwIfNoEntry: false }), undefined);
+  assert.equal(existsSync(installHoldOf(dir)), false);
+  assert.deepEqual(lstatSync(real, { bigint: true }), before);
+  assert.equal(readFileSync(join(real, "keep"), "utf8"), "installed");
+  assert.ok(!lines.some((line) => line.includes("event=harness_links_") && line.includes(data)));
+});
+
+/** Fail only the operation on the published hold, never the installer's draft beside it. */
+function failRelease(t, hold, method, times = 1) {
+  const original = fs.promises[method];
+  let attempts = 0;
+  const spy = t.mock.method(fs.promises, method, async (path, ...args) => {
+    if (path === hold && ++attempts <= times) throw Object.assign(new Error("hold unavailable"), { code: "EIO" });
+    return original(path, ...args);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => attempts;
+}
+
+for (const method of ["readFile", "rm"]) {
+  test(`cleanup retries a failed hold ${method} before reporting clean or taking another hold`, async (t) => {
+    const dir = join(await scratch(t), "harnesses", "codex");
+    const hold = installHoldOf(dir);
+    failRelease(t, hold, method);
+    const reports = [];
+    const stop = new AbortController();
+    await cleanInstallLinks(dir, stop.signal, (reason) => {
+      reports.push([reason, existsSync(hold)]);
+      if (reports.length === 2) stop.abort();
+    });
+    assert.deepEqual(reports, [["EIO", true], [undefined, false]]);
+    const next = await takeHold(dir);
+    assert.ok(next, "another installer takes the hold");
+    await releaseHold(dir, next);
+  });
+}
+
+test("a hold replaced during a release retry belongs to the next installer", async (t) => {
+  const dir = join(await scratch(t), "harnesses", "codex");
+  const hold = installHoldOf(dir);
+  failRelease(t, hold, "rm");
+  const stop = new AbortController();
+  const reports = [];
+  await cleanInstallLinks(dir, stop.signal, (reason) => {
+    reports.push(reason);
+    if (reports.length === 1) writeFileSync(hold, JSON.stringify({ ...JSON.parse(readFileSync(hold, "utf8")), token: "other" }));
+    else stop.abort();
+  });
+  assert.deepEqual(reports, ["EIO", "busy"]);
+  assert.equal(JSON.parse(readFileSync(hold, "utf8")).token, "other");
+});
+
+test("shutdown makes one last release attempt even if the hold stays unreadable", { timeout: 5_000 }, async (t) => {
+  const dir = join(await scratch(t), "harnesses", "codex");
+  const hold = installHoldOf(dir);
+  const attempts = failRelease(t, hold, "readFile", Infinity);
+  const stop = new AbortController();
+  const reports = [];
+  await cleanInstallLinks(dir, stop.signal, (reason) => { reports.push(reason); stop.abort(); });
+  assert.deepEqual(reports, ["EIO"]);
+  assert.equal(attempts(), 2);
+  assert.ok(existsSync(hold));
+});
+
+test("a linked harnesses parent stays pending until shutdown, with no writes through it", async (t) => {
+  const data = await scratch(t);
+  const elsewhere = await scratch(t);
+  const link = join(elsewhere, "codex");
+  symlinkSync(join(data, "gone"), link);
+  symlinkSync(elsewhere, join(data, "harnesses"));
+  const lines = [];
+  const server = await serve(t, { data, runner: false, log: (line) => lines.push(line) });
+  await until(() => lines.some((line) => line.includes("event=harness_links_pending ") && line.includes("reason=unsafe_parent")), "unsafe parent refused");
+  await server.stop();
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.ok(!lines.some((line) => line.includes("event=harness_links_clean ")));
+});
+
+test("startup checks again under the hold when another link appears during cleanup", async (t) => {
+  const data = await scratch(t);
+  const parent = join(data, "harnesses");
+  const dir = join(parent, "codex");
+  const late = join(parent, `.codex-link-${randomUUID()}`);
+  const real = join(parent, `.codex-link-${randomUUID()}`);
+  mkdirSync(real, { recursive: true });
+  symlinkSync(join(data, "gone"), dir);
+  const unrelated = join(parent, ".codex-link-not-an-install");
+  symlinkSync(join(data, "gone"), unrelated);
+  const unlink = fs.unlinkSync;
+  const held = [];
+  const spy = t.mock.method(fs, "unlinkSync", (path) => {
+    if (path === dir || path === late) held.push(existsSync(installHoldOf(dir)));
+    unlink(path);
+    if (path === dir) symlinkSync(join(data, "gone"), late);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  const lines = [];
+  const server = await serve(t, { data, runner: false, log: (line) => {
+    if (line.includes("harness=codex") && line.includes("event=harness_links_")) lines.push(line);
+  } });
+  await until(() => lines.some((line) => line.includes("event=harness_links_clean ")), "second scan and retry");
+  await server.stop();
+  assert.match(lines[0], /reason=links_remain/);
+  assert.deepEqual(held, [true, true]);
+  assert.equal(lstatSync(late, { throwIfNoEntry: false }), undefined);
+  assert.ok(lstatSync(real).isDirectory());
+  assert.ok(lstatSync(unrelated).isSymbolicLink());
+});
+
+/** `fn` run with the process's umask `mask` (a regular Ubuntu user's default is 0o002, usergroups), then put back. */
+async function underUmask(mask, fn) {
+  const before = process.umask(mask);
+  try {
+    return await fn();
+  } finally {
+    process.umask(before);
+  }
+}
+
+test("under a umask that leaves group write on (0o002), a first use's install and the harnesses folder it makes hold no group or other write", { timeout: 60_000 }, async (t) => {
+  const { dir, entry, env, installs } = setup(t, "umask");
+  const harnesses = join(dir, "fresh", "harnesses");
+  const install = join(harnesses, "probe");
+  await underUmask(0o002, () => npmInstall(entry, install, { version: VERSION, platform: "any" }, { env: env(installs) }));
+  assert.equal(installed(install), VERSION);
+  for (const at of [join(dir, "fresh"), harnesses, install, join(install, "node_modules")]) assert.equal(statSync(at).mode & 0o022, 0, `${at}: ${(statSync(at).mode & 0o777).toString(8)}`);
+});
+
+test("under a umask that leaves group write on (0o002), a server's first use on a data folder not yet made makes the data folder, the harnesses folder and the install with no group or other write", { timeout: 60_000 }, async (t) => {
+  const { dir, entry, env, installs } = setup(t, "umask-claim");
+  const data = join(dir, "fresh-data");
+  const install = join(data, "harnesses", "probe");
+  await underUmask(0o002, () => installer(entry, install, env(installs)).ensure());
+  assert.equal(installed(install), VERSION);
+  for (const at of [data, join(data, "harnesses"), install]) assert.equal(statSync(at).mode & 0o022, 0, `${at}: ${(statSync(at).mode & 0o777).toString(8)}`);
 });

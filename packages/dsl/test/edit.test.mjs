@@ -95,13 +95,13 @@ const refuses = (run, code, path) => assert.throws(run, (error) => {
 
 // ---- the module ------------------------------------------------------------------------------------------------------
 
-test('the module bundles for a browser: it imports only the node-free graph and vocabulary modules', async () => {
+test('the module bundles for a browser: it imports only the node-free graph, vocabulary and code reader, whose parser is the one package in it', async () => {
   const at = here('../dist/edit.js');
   const text = readFileSync(at, 'utf8');
-  for (const line of text.match(/^\s*import\b.*$|^\s*export\b.*\bfrom\s*["'].*$/gm) ?? []) assert.match(line, /from "\.\/(graph|vocabulary)\.js";$/, line);
+  for (const line of text.match(/^\s*import\b.*$|^\s*export\b.*\bfrom\s*["'].*$/gm) ?? []) assert.match(line, /from "\.\/(graph|vocabulary|code-output)\.js";$/, line);
   assert.doesNotMatch(text, /\bimport\s*\(|\brequire\s*\(/);
   const result = await build({ entryPoints: [fileURLToPath(at)], bundle: true, platform: 'browser', format: 'esm', write: false, logLevel: 'silent', metafile: true });
-  assert.deepEqual(Object.keys(result.metafile.inputs).map((input) => input.replace(/^.*\//, '')).sort(), ['edit.js', 'graph.js', 'vocabulary.js']);
+  assert.deepEqual(Object.keys(result.metafile.inputs).map((input) => input.replace(/^.*\//, '')).sort(), ['acorn.mjs', 'code-output.js', 'edit.js', 'graph.js', 'vocabulary.js']);
   assert.doesNotMatch(result.outputFiles[0].text, /["']node:|\bBuffer\b|\beval\s*\(|new\s+Function\b/);
 });
 
@@ -462,6 +462,19 @@ test('rename carries a key its label writes to every reference in scope, and rep
   assert.deepEqual(renamed.mentions, ['/root/steps/2']);
   assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1', '/root/steps/3/body/steps/0', '/root/steps/4']);
   assert.deepEqual(validate(renamed.doc).issues ?? [], []);
+});
+
+test('rename carries a key its label writes to a judge\'s choicesFrom', () => {
+  const doc = {
+    v: 2, name: 'refund-desk', schemas: { Any: { type: 'object' }, Asked: { type: 'object' } }, output: { schemaId: 'Any', path: 'picked' },
+    root: { node: 'chain', steps: [
+      { node: 'extract', label: 'plan', state: { note: '{note}' }, instructions: 'List the invoices the note could mean, as one choice question.', out: 'Any' },
+      { node: 'judge', label: 'pickRefund', state: { note: '{note}' }, out: 'Asked', as: 'picked', choicesFrom: '{plan.questions}' },
+    ] },
+  };
+  const renamed = rename(doc, '/root/steps/0', 'draft');
+  assert.equal(at(renamed.doc, '/root/steps/1').choicesFrom, '{draft.questions}');
+  assert.deepEqual(renamed.changed.sort(), ['/root/steps/0', '/root/steps/1']);
 });
 
 test('rename inside a map body stops at the map, which reads it as resultPath; a node with as changes only its label', () => {

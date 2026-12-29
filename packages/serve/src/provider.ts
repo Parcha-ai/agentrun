@@ -15,13 +15,14 @@
 //   claude-agent on Claude Code's login on this machine (claude-login.ts), when the owner turned it on: an Anthropic
 //     model goes on the person's plan, from the CLI itself, with no key of ours and no proxy (`login`).
 import type { HarnessWire as Wire, ProxyWire } from "@parcha/agentrun-kernel";
-import { CredentialUnavailable, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
+import { CredentialUnavailable, type ModelProxyOptions, ROUTE_ORIGIN } from "@parcha/agentrun-kernel/host";
 import { CLAUDE_LOGIN_PROVIDER, onClaudeLogin, claudeLoginOf, loginServes, type RunLogin } from "./claude-login.js";
 import { chooseModel, FAUX_ENV, gatewayClaudeModel, harnessRuns, hostModel, MODEL_PROVIDER, type ModelNeeds, type ModelRef, ollamaWouldRun, START_OLLAMA } from "./model.js";
 import { modelWire, routed, routedId, translatesOnto, WIRES, wireOf } from "./wires.js";
 import { modelFormWhy } from "./model-form.js";
+import { hostLoginModel, hostModelLoginOf } from "./model-access.js";
 import { gatewayHeadersOf } from "./request-metadata.js";
-import { EXPIRED, PLAN_ORIGIN, PLAN_PROVIDER, planOf, SIGNED_OUT } from "./chatgpt-plan.js";
+import { EXPIRED, PLAN_ORIGIN, PLAN_PROVIDER, planOf, type PlanReader, SIGNED_OUT } from "./chatgpt-plan.js";
 
 // Each wire's own settings live in a leaf module (wires.ts), which the harness table reads as it loads.
 export { modelWire, WIRES, wireOf };
@@ -145,14 +146,20 @@ export function anthropicModelId(model: ModelRef): string {
  *  `who`: the harness, for a refusal's words. Throws a HarnessUnavailable where the run cannot go: a model of another
  *  vendor, a key that is not set (its `keys` name the ones that would fix it), or an endpoint a key may not go to. */
 /** `billing: "plan"`: a ChatGPT plan's route (chatgpt-plan.ts), billed to the plan, never priced here; its credential is
- *  the plan's token, asked at each request, and `refused` tells the plan OpenAI answered 401 to one it sent. */
+ *  the plan's token, asked at each request, and `refused` tells the plan OpenAI answered 401 to one it sent (a host's
+ *  login answers it with another, ModelProxyOptions.credentialRefused). */
 /** `login`: claude-agent on Claude Code's login on this machine (claude-login.ts): billed to the person's plan, its CLI
  *  calling Anthropic itself; `origin` and `credential` are never read (no proxy, no key). */
 /** `headers`: what each request on serve's own gateway carries beside its key (request-metadata.ts: the run, turn and
  *  attempt it was made for, as LiteLLM's spend-logs metadata); none on any other endpoint. */
+/** `gateway`: `litellm` where serve's gateway is LiteLLM by the host's configuration (AGENT_MODEL_GATEWAY_KIND): the
+ *  harness's proxy then counts what was seen of a stop on it, a stop before the first token included (run-adapters
+ *  proxy.ts gatewayKeepsNoStop), as LiteLLM keeps no record of a stream its client stopped. */
 /** `fetch`: the route's own, for a model it translates onto the wire (routedProvider): the harness's proxy forwards
  *  with it, to `origin` (ROUTE_ORIGIN), and nothing goes to the network but what the route sends. */
-export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: (credential: string) => Promise<void>; login?: RunLogin; headers?: Readonly<Record<string, string>>; fetch?: typeof fetch };
+/** `egress`: the jail that holds the harness's network to its own model proxy (runner/login-egress.ts), on a login the run's
+ *  host supplies where its network must be held; absent on every other route. */
+export type Provider = { origin: string; credential: () => string | Promise<string>; auth: "bearer" | "x-api-key"; modelId: string; priceModel: ModelRef; billing?: "plan"; refused?: ModelProxyOptions["credentialRefused"]; planRefused?: ModelProxyOptions["planRefused"]; egress?: { readonly jail: string }; login?: RunLogin; headers?: Readonly<Record<string, string>>; gateway?: "litellm"; fetch?: typeof fetch };
 
 /** The provider of a held run its model kept from running at its create (run-launch.ts hold.refused), on pi and on every
  *  CLI harness's proxy: its model's route chooses no model and reads no key, so a host with no key for its model still
@@ -190,10 +197,13 @@ function routedProvider(env: NodeJS.ProcessEnv, wire: ProxyWire, model: ModelRef
   return { origin: ROUTE_ORIGIN, credential: () => "model-route", auth: "x-api-key", modelId: wireId, priceModel: model, fetch: sent };
 }
 
-/** `env`'s gateway headers (gatewayHeadersOf), as a Provider's optional field. */
-const onGateway = (env: NodeJS.ProcessEnv): { headers?: Readonly<Record<string, string>> } => {
+/** The env naming what serve's gateway is: `litellm`, a LiteLLM gateway. Any other value, or none, says nothing. */
+export const GATEWAY_KIND_ENV = "AGENT_MODEL_GATEWAY_KIND";
+
+/** `env`'s gateway headers (gatewayHeadersOf) and the gateway's kind (GATEWAY_KIND_ENV), as a Provider's optional fields. */
+const onGateway = (env: NodeJS.ProcessEnv): Pick<Provider, "headers" | "gateway"> => {
   const headers = gatewayHeadersOf(env);
-  return headers ? { headers } : {};
+  return { ...(headers ? { headers } : {}), ...(env[GATEWAY_KIND_ENV] === "litellm" ? { gateway: "litellm" as const } : {}) };
 };
 
 /** OpenRouter's key, read per request, refused by name where it is not set. */
@@ -205,6 +215,9 @@ function openRouterKey(env: NodeJS.ProcessEnv, who: string, named: string): () =
 /** Serve's gateway (AGENT_MODEL_BASE_URL) on either wire: its base, its key (AGENT_MODEL_API_KEY, or none) as a bearer
  *  token, the model id as model.ts chose it, priced as runModels prices it. */
 const gatewayProvider = (env: NodeJS.ProcessEnv, model: ModelRef): Provider => ({ origin: modelGatewayBase(env.AGENT_MODEL_BASE_URL!), credential: () => env.AGENT_MODEL_API_KEY || "none", auth: "bearer", modelId: model.modelId, priceModel: model, ...onGateway(env) });
+
+/** OpenAI's Responses API on a ChatGPT plan's token, asked of `plan` for each request. */
+const planProvider = (plan: PlanReader, model: ModelRef, origin: string = PLAN_ORIGIN): Provider => ({ origin, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent, refusal) => plan.refused(sent, refusal), ...(plan.hostLogin ? { planRefused: plan.hostLogin.planRefused } : {}), ...(plan.hostLogin?.egress ? { egress: plan.hostLogin.egress } : {}) });
 
 /** A Gemini model OpenRouter serves, as OpenRouter names it: what the route translates onto Gemini's API. */
 const OPENROUTER_GEMINI = /^google\/gemini-[A-Za-z0-9.-]+$/;
@@ -225,6 +238,22 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   const named = `${model.provider}/${model.modelId}`;
   // A harness on its own plan (Cursor's) calls its vendor itself, on its owner's key: no route of ours is its.
   if (!modelWire(wire)) throw new HarnessUnavailable(`${who} runs its model on its own plan, never through a model route of AgentRun's; ${named} is not one to proxy.`);
+  // A run on a model login its host supplies (model-access.ts): Anthropic's own Claude model on that login, before any
+  // gateway, key or this machine's own login is looked at, so none of them ever takes its requests. Any other model or
+  // wire is refused: the login runs Claude alone, and nothing else may pay for the run.
+  const hostLogin = hostModelLoginOf(env);
+  if (hostLogin) {
+    const own = wire === "anthropic-messages" ? hostLoginModel(model) : undefined;
+    if (!own) throw new HarnessUnavailable(`${who} runs on a model login its host supplies, which runs Anthropic's own Claude models (anthropic/claude-...); the run's model is ${named}.`);
+    return { origin: ANTHROPIC_ORIGIN, credential: () => "", auth: "x-api-key", modelId: own.modelId, priceModel: { provider: CLAUDE_LOGIN_PROVIDER, modelId: own.modelId }, billing: "plan", login: hostLogin };
+  }
+  // A run on a ChatGPT login its host supplies, by the same rule: a ChatGPT plan's model on that login to OpenAI, before
+  // any gateway, key or route, and any other model or wire refused.
+  const hostPlan = planOf(env)?.hostLogin ? planOf(env) : undefined;
+  if (hostPlan) {
+    if (wire !== "openai-responses" || model.provider !== PLAN_PROVIDER || !hostPlan.models.includes(model.modelId)) throw new HarnessUnavailable(`${who} runs on a model login its host supplies, which runs ${hostPlan.models.map((id) => `${PLAN_PROVIDER}/${id}`).join(", ")} alone; the run's model is ${named}.`);
+    return planProvider(hostPlan, model, hostPlan.hostLogin?.testBaseUrl);
+  }
   // Gemini's API runs on serve's gateway (wires.ts): no Google key of the host's is read, and a model that is not the
   // gateway's is refused. With no gateway, a Gemini model OpenRouter serves runs through the route's translation onto
   // Gemini's API (TRANSLATED, gemini-chat-fetch.ts) on the server's OpenRouter key, for a caller whose proxy forwards with
@@ -282,7 +311,7 @@ export function providerFor(wire: Wire, env: NodeJS.ProcessEnv, model: ModelRef,
   if (model.provider === PLAN_PROVIDER) {
     const plan = planOf(env);
     if (plan?.state !== "signed_in") throw new HarnessUnavailable(plan?.state === "expired" ? EXPIRED : SIGNED_OUT);
-    return { origin: PLAN_ORIGIN, credential: () => plan.token(), auth: "bearer", modelId: model.modelId, priceModel: model, billing: "plan", refused: (sent) => plan.refused(sent) };
+    return planProvider(plan, model);
   }
   if (env.AGENT_MODEL_BASE_URL) return gatewayProvider(env, model);
   if (model.provider === "openrouter" && model.modelId.startsWith("openai/")) return { origin: OPENROUTER_BASE, credential: openRouterKey(env, who, named), auth: "bearer", modelId: model.modelId, priceModel: model };

@@ -16,6 +16,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { widestForm } from "../dist/held-form.js";
 import { cutPasses, redacted, redactedAnswer, withheldWhole } from "../dist/key-refusal.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
@@ -362,4 +363,28 @@ test("what a store's readers keep of their cuts is bounded in bytes: past the bu
   cut.redact(huge);
   cut.redact(huge);
   assert.equal(cutPasses.count, before + 2, "a text over the budget is not kept");
+});
+
+test("row previews reuse only the redactor's window, while whole checks still read the suffix", async (t) => {
+  const { store } = await storeOn(t);
+  const values = ["Zq8VbN3xLmT6pR2wYk9HsD4f"];
+  const cut = rowCutsOnce(store, "run-preview", { values }, servedSince(store));
+  const head = "x ".repeat(1500);
+  const safe = head + "ordinary text";
+  const secret = head + values[0];
+  const expected = redacted(secret, values);
+  assert.equal(cut.redact(safe), expected);
+  const before = cutPasses.count;
+  assert.equal(cut.redact(secret), expected);
+  assert.equal(cutPasses.count, before, "a different unseen suffix takes no second pass");
+  const whole = [withheldWhole(safe, values), withheldWhole(secret, values)];
+  const checks = cutPasses.count;
+  assert.deepEqual([cut.holds(safe), cut.holds(secret)], whole);
+  assert.equal(cutPasses.count, checks + 2, "whole checks have separate cache entries");
+
+  const exact = "x ".repeat(1000) + " ".repeat(widestForm(values));
+  const crossing = "x ".repeat(995) + values[0] + head;
+  for (const text of [exact, exact + "!", crossing, crossing.replace(values[0], values[0].slice(0, -1) + "!")]) {
+    assert.equal(cut.redact(text), redacted(text, values));
+  }
 });

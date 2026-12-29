@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cutShort } from "@/lib/cutShort.fixture";
 import { App } from "./App";
 import { ANALYTICS } from "@/components/AgentAnalytics.sample";
 
@@ -28,7 +29,7 @@ const STATS = {
   per_agent: [{ agent_id: "calc", name: "Calculator", runs: 12 }], cost: { usd: null, basis: null, unknown_runs: 12 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS,
 };
 
-function serve(state: { failed: unknown[]; total: number; statsReads: number } = { failed: FAILED, total: 10, statsReads: 0 }) {
+function serve(state: { short?: boolean; failed: unknown[]; total: number; statsReads: number } = { failed: FAILED, total: 10, statsReads: 0 }) {
   vi.stubGlobal("fetch", async (url: string) => {
     const u = new URL(url, "http://serve.test");
     if (u.pathname === "/v2/auth/session") return json(200, { password_set: true, signed_in: true });
@@ -38,7 +39,10 @@ function serve(state: { failed: unknown[]; total: number; statsReads: number } =
     if (u.pathname === "/v2/agents") return json(200, { agents: [], next_cursor: null });
     if (u.pathname === "/v2/runs") {
       const status = u.searchParams.get("status");
-      return json(200, { runs: status === "failed" ? state.failed : status ? [] : state.failed.slice(0, 3), next_cursor: null });
+      // `short`: a server that ends its pages early.
+      if (state.short) return json(200, cutShort(status && status !== "failed" ? [] : state.failed, u.searchParams.get("cursor")));
+      const runs = status === "failed" ? state.failed : status ? [] : state.failed.slice(0, 3);
+      return json(200, { runs, next_cursor: null });
     }
     return json(404, { error: { code: "not_found", message: `no route ${u.pathname}`, retryable: false } });
   });
@@ -64,6 +68,21 @@ describe("Mission Control's Failed tile and Needs you's Failed list", () => {
     expect(tile.querySelector("p")?.textContent).toBe("Failed · last 24 h");
     expect(tile.querySelectorAll("p")[1]?.textContent).toBe("4");
     expect(tile.textContent).toContain("See all 10");
+  });
+
+  it("count every failure, and list every recent run, when the server cuts its pages short", async () => {
+    const failed = Array.from({ length: 9 }, (_, i) => failedRun(`f${i}`, HOUR));
+    serve({ failed, total: 9, statsReads: 0, short: true });
+    location.hash = "#/";
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(App)));
+    const head = () => [...host.querySelectorAll('section[aria-label="Needs you"] p')].find((p) => /^Failed/.test(p.textContent ?? ""));
+    await wait(() => !!head(), "Needs you with its failures");
+    expect(head()!.querySelector("span")?.textContent).toBe("Failed in the last 24 h · 9");
+    const recent = () => [...host.querySelectorAll("section")].find((s) => s.querySelector("h2")?.textContent === "Recent runs");
+    await wait(() => !!recent()?.querySelector("li"), "the recent runs");
+    expect(recent()!.querySelectorAll("li")).toHaveLength(9);
   });
 
   it("a run that fails after the page opened: the next poll reads the total again, so the tile, the list and See all agree", async () => {

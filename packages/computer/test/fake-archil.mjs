@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 
 /** The first line of the preflight script, by which a fake knows it. */
 export const PREFLIGHT_MARK = "# agentrun-computer: archil preflight";
-/** The first line of the package's view script (mount-archil.ts VIEW): the whole workspace disk read-only at /ws. */
+/** The first line of the package's view script (mount-archil.ts VIEW): the workspace disk's shared folders at /ws. */
 export const VIEW_MARK = "# agentrun-computer: archil view";
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
 const HELPER_SHA = createHash("sha256").update(readFileSync(new URL("../box/agentrun-archil", import.meta.url))).digest("hex");
@@ -16,6 +16,7 @@ export const GOOD_PREFLIGHT = ["uid 0", `helper ${HELPER_SHA} -rwxr-xr-x 0 0`, "
 /** The verb of a root command: the helper's, or the preflight; undefined for any other command. */
 export function rootVerb(command) {
 	if (command?.[0] === ARCHIL_HELPER) return command[1];
+	if (command?.[0] === "/usr/bin/archil" && command[1] === "sync") return "sync";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${PREFLIGHT_MARK}\n`)) return "preflight";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${VIEW_MARK}\n`)) return "view";
 	return undefined;
@@ -54,10 +55,11 @@ export function mountsOf(box) {
 		const { disk, folder } = box.mounted;
 		lines.push(`${box.mountSource ?? `${disk}:/${folder}`} /workspace ${box.mountType ?? "fuse.archil"} rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
 	}
-	// The view script's mounts: the client's at its root-only folder, bound read-only at /ws.
+	// The view script's mounts: the client's at its root-only folder, and its shared folders bound read-only under /ws's tmpfs.
 	if (box.view) {
 		lines.push(`${box.view.disk}[${box.view.region}] /mnt/agentrun-view/disk fuse.archil rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
-		lines.push(`${box.view.disk}[${box.view.region}] /ws fuse.archil ro,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
+		lines.push("agentrun-view /ws tmpfs ro,nosuid,nodev,relatime 0 0");
+		for (const name of ["desk", "repos"]) lines.push(`${box.view.disk}[${box.view.region}] /ws/${name} fuse.archil ro,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
 	}
 	return `${lines.join("\n")}\n`;
 }

@@ -39,9 +39,12 @@ export const composioTokenNamespaced = (user: string): boolean => user.startsWit
  *  (composio-owners.ts ownersComposioUsers). Never names the user or the server. */
 export const COMPOSIO_OWNERS_USER_WORDS = `it is a Composio user this server's owner calls as here (the preset's default user, its tool-listing user, or the user an MCP server the owner saved calls as), and a run's binding on this API-only server never calls as the owner: name a Composio user of the run's own person`;
 
-/** Whether a connected account Composio answered is `user`'s: only one it names as that user's. One it answers under
- *  another user (a Composio answering every user's, whatever user_ids asks), or with no user_id, is never. */
-const accountOf = (user: string) => (one: unknown): one is Json => isObject(one) && one.user_id === user;
+/** Use the same toolkit spelling for the connection picker and for account lookups. */
+const accountToolkit = (account: Json): string | undefined =>
+  isObject(account.toolkit) ? text(account.toolkit.slug).trim().toLowerCase() || undefined : undefined;
+
+const accountOf = (one: unknown, user: string, toolkit: string): one is Json =>
+  isObject(one) && one.user_id === user && accountToolkit(one) === toolkit;
 
 /** Whether Composio lists the connected account `account` as an ACTIVE one under `user` for `toolkit`: `listed`,
  *  `unlisted` (none, or one started, expired or turned off: only an ACTIVE account calls as its user), or `unbounded`
@@ -53,7 +56,7 @@ export async function composioListsAccount(ask: Ask, user: string, toolkit: stri
   let cursor: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
     const listed = await ask("checking the run's connected account", "GET", `/api/v3/connected_accounts?user_ids=${encodeURIComponent(user)}&toolkit_slugs=${encodeURIComponent(toolkit)}&statuses=ACTIVE&limit=${ACCOUNT_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-    if ((Array.isArray(listed.items) ? listed.items : []).filter(accountOf(user)).some((one) => one.id === account && one.status === "ACTIVE")) return "listed";
+    if ((Array.isArray(listed.items) ? listed.items : []).some((one) => accountOf(one, user, toolkit) && one.id === account && one.status === "ACTIVE")) return "listed";
     cursor = text(listed.next_cursor) || undefined;
     if (!cursor) return "unlisted";
   }
@@ -287,7 +290,7 @@ export type ComposioConnection = { toolkit: string; user_id: string; auth_config
 async function composioConnected(ask: Ask): Promise<ComposioConnection[]> {
   const connectionOf = (item: unknown): ComposioConnection | undefined => {
     if (!isObject(item) || item.status !== "ACTIVE" || item.is_disabled === true) return undefined;
-    const toolkit = isObject(item.toolkit) ? text(item.toolkit.slug).trim().toLowerCase() : "";
+    const toolkit = accountToolkit(item) ?? "";
     const user = text(item.user_id);
     const config = isObject(item.auth_config) ? text(item.auth_config.id) : "";
     const account = text(item.id);
@@ -330,9 +333,15 @@ const labelOf = (account: Json): string | undefined =>
 export async function accountsUnder(ask: Ask, of: { user: string; toolkit: string; auth_config?: string }, active = false): Promise<Json[]> {
   if (!COMPOSIO_USER_ID.test(of.user)) return [];
   const enc = encodeURIComponent;
-  const listed = await ask("checking the connected account", "GET", `/api/v3/connected_accounts?user_ids=${enc(of.user)}&toolkit_slugs=${enc(of.toolkit)}${of.auth_config ? `&auth_config_ids=${enc(of.auth_config)}` : ""}${active ? "&statuses=ACTIVE" : ""}`);
-  return (Array.isArray(listed.items) ? listed.items : []).filter((a): a is Json =>
-    isObject(a) && a.user_id === of.user && (!of.auth_config || (isObject(a.auth_config) && a.auth_config.id === of.auth_config)) && (!active || a.status === "ACTIVE"));
+  const path = `/api/v3/connected_accounts?user_ids=${enc(of.user)}&toolkit_slugs=${enc(of.toolkit)}${of.auth_config ? `&auth_config_ids=${enc(of.auth_config)}` : ""}${active ? "&statuses=ACTIVE" : ""}&limit=${ACCOUNT_PAGE}`;
+  const { items, complete } = await pages(ask, "checking the connected account", path, MAX_PAGES, (a) => {
+    if (!accountOf(a, of.user, of.toolkit) || (active && a.status !== "ACTIVE")) return;
+    if (of.auth_config && (!isObject(a.auth_config) || a.auth_config.id !== of.auth_config)) return;
+    return a;
+  });
+  // A partial list cannot tell a trigger whether the selected account is the only one.
+  if (!complete) throw new ApiError("upstream_failed", "Composio did not return a complete list of connected accounts.");
+  return items;
 }
 
 /** The account of a saved Composio server's user for its toolkit, under its auth config (accountsUnder), as Composio
@@ -500,9 +509,9 @@ export async function composioSave<T extends { tools?: readonly { name: string }
           break;
         }
         const listed = await ask("checking the connected account", "GET", `/api/v3/connected_accounts?user_ids=${encodeURIComponent(user)}&toolkit_slugs=${encodeURIComponent(toolkit)}&auth_config_ids=${encodeURIComponent(authConfig)}&statuses=ACTIVE&limit=${ACCOUNT_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-        // Only this save's user's (the mapped one): an account Composio answers under another user, or with no user_id, is
-        // never counted.
-        actives.push(...((Array.isArray(listed.items) ? listed.items : []).filter((a) => isObject(a) && a.user_id === user && a.status === "ACTIVE" && isObject(a.auth_config) && a.auth_config.id === authConfig) as Json[]));
+        for (const a of Array.isArray(listed.items) ? listed.items : []) {
+          if (accountOf(a, user, toolkit) && a.status === "ACTIVE" && isObject(a.auth_config) && a.auth_config.id === authConfig) actives.push(a);
+        }
         cursor = text(listed.next_cursor) || undefined;
         if (!cursor) break;
       }

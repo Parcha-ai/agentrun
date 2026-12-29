@@ -1,0 +1,54 @@
+{
+  "description": "Validation rejects an output path no node writes and no input holds, though the workflow may escalate.",
+  "workflow": {
+    "v": 2,
+    "name": "bad-out-escalate",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      },
+      "V": {
+        "type": "object",
+        "properties": {
+          "stop": {
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "output": {
+      "schemaId": "Any",
+      "path": "nowhere"
+    },
+    "root": {
+      "node": "chain",
+      "steps": [
+        {
+          "node": "agent",
+          "label": "a",
+          "instructions": "Do it.",
+          "out": "V",
+          "as": "a"
+        },
+        {
+          "node": "escalate",
+          "label": "gate",
+          "when": {
+            "predicate": "field_true",
+            "path": "a.stop"
+          },
+          "kind": "review",
+          "stage": "gate",
+          "summary": "Stopped."
+        }
+      ]
+    }
+  },
+  "input": {
+    "q": 1
+  },
+  "script": {},
+  "expected": {
+    "valid": false
+  }
+}

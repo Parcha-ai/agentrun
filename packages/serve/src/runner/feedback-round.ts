@@ -13,7 +13,7 @@
 import { type Grade, markGradeRound, putGrade } from "../learn/promote.js";
 import type { RunPath } from "../learning-cost.js";
 import { readLaunchBody, type RunLaunch } from "../run-launch.js";
-import { type Command, RunFinal, type RunRow, type Store } from "../store/store.js";
+import { type Command, RunFinal, RunKeyNeeded, type RunRow, type Store } from "../store/store.js";
 import { type EndData, type JobEndData, KINDS } from "./journal-kinds.js";
 import { commandRequest } from "./loop.js";
 import { newestRootEntryOf } from "./journal-reader.js";
@@ -34,6 +34,8 @@ export interface KeptEnd {
   readonly outputTokens?: EndData["outputTokens"];
   /** A failed job's class (EndData.cause), as its end kept it: served while the run looks back as after. */
   readonly cause?: EndData["cause"];
+  /** A job's review (EndData.review), served while the run looks back as after. */
+  readonly review?: EndData["review"];
   readonly endedAt: number;
 }
 
@@ -83,7 +85,7 @@ export function jobEndOpen(entries: readonly { readonly kind: string }[]): boole
 export function keptEndOf(entries: readonly { readonly kind: string; readonly data?: unknown }[], commands: readonly Pick<Command, "kind" | "body" | "takenAt" | "refused">[]): KeptEnd | undefined {
   if (jobEndOpen(entries)) {
     const { end, endedAt } = entries.findLast((entry) => entry.kind === KINDS.jobEnd)!.data as JobEndData;
-    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.cause !== undefined ? { cause: end.cause } : {}), endedAt };
+    return { state: end.state, ...(end.summary !== undefined ? { summary: end.summary } : {}), ...(end.outcome !== undefined ? { outcome: end.outcome } : {}), ...(end.stop !== undefined ? { stop: end.stop } : {}), ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.cause !== undefined ? { cause: end.cause } : {}), ...(end.review !== undefined ? { review: end.review } : {}), endedAt };
   }
   const steer = commands.find((command) => command.kind === "steer" && command.takenAt === null && command.refused === null && feedbackOf(command.body) !== undefined);
   return steer ? feedbackOf(steer.body)!.kept : undefined;
@@ -172,13 +174,15 @@ export async function openFeedbackRound(store: Pick<Store, "runs" | "agents" | "
   // The row holds no end's stop: a run that ended on an answer the model's output limit cut keeps that (its newest end's
   // stop and output tokens), so the round's end writes it again and the run still reads it (result.cut).
   const end = run.state === "ended" ? ((await newestRootEntryOf(store.readJournal(run.id), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined) : undefined;
-  const kept: KeptEnd = { ...row, ...(end?.stop !== undefined ? { stop: end.stop } : {}), ...(end?.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}) };
+  const kept: KeptEnd = { ...row, ...(end?.stop !== undefined ? { stop: end.stop } : {}), ...(end?.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end?.review !== undefined ? { review: end.review } : {}) };
   const feedback = { round, correct: grade.correct, kept };
   try {
-    const steer = await store.runs.reopen(grade.run, { kind: "steer", body: { text: words, feedback } }, { endedAt: kept.endedAt });
+    const steer = await store.runs.reopen(grade.run, { kind: "steer", body: { text: words, feedback } }, {
+      endedAt: kept.endedAt, feedbackEpoch: run.epoch,
+    });
     return { round, command: steer.id };
   } catch (error) {
-    if (error instanceof RunFinal) return null;
+    if (error instanceof RunFinal || error instanceof RunKeyNeeded) return null;
     throw error;
   }
 }

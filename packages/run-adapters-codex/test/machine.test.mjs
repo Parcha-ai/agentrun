@@ -13,6 +13,10 @@ import { CODEX_ROUTES, gatewayHandler, isBrandedMachine } from '../dist/host/pro
 import { childEnv, confined, localMachine } from '../dist/host/machine.js';
 import { UNWATCHED } from '../dist/scripts.js';
 
+// Requests here come from this test's own process, never Codex's app-server: the peer check (PEER_CHECK_ENV), which
+// enforces by default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-machine-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 let n = 0;
@@ -141,6 +145,19 @@ test("a child that forks a grandchild leaves none alive after close()", async (t
   const left = await gone(grandchild);
   if (!left) process.kill(grandchild, 'SIGKILL');
   assert.ok(left, 'the grandchild outlived the machine');
+});
+
+test("a child that holds the platform's stop signals outlives them, and the machine's own kill still ends it", { skip: process.platform !== 'linux' && 'held on Linux alone' }, async (t) => {
+  const { machine } = await machineAt(t, scratch());
+  const proc = await machine.spawn({ command: '/bin/sh', args: ['-c', 'echo $$; exec sleep 60'], holdStops: true });
+  let pid;
+  for await (const line of proc.lines()) { pid = Number(line); break; }
+  t.after(() => processAlive(pid) && process.kill(pid, 'SIGKILL'));
+  for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.kill(pid, signal);
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.ok(processAlive(pid), 'ended by a signal it holds');
+  proc.kill();
+  assert.equal((await proc.exited).signal, 'SIGKILL');
 });
 
 // Two runs on one host, each with its session machine. A client of run A that reads run B's address (a config or a

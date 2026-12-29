@@ -12,8 +12,10 @@ import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, before, test } from "node:test";
+import { format } from "node:util";
+import { ApiError } from "../dist/errors.js";
 import { until } from "./runner-support.mjs";
-import { serve } from "./support.mjs";
+import { clientOwnerSession, serve, serverLog } from "./support.mjs";
 
 const { keepWarmChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
 const { MAX_SCRIPTS } = await import("../dist/mcp-code.js");
@@ -330,3 +332,166 @@ test("an answer's images each fill one {type: \"image\"} entry of its value that
   const end = await script.next();
   assert.deepEqual([end.t, end.text], ["end", `image:${pixels}:image/png`], JSON.stringify(end));
 });
+
+// The HTTP contract before the three operations reach the script engine. Use a fixed request id to
+// compare the full refusal, including its field order, without rewriting a response.
+const refused = (code, message, extra) =>
+  JSON.stringify({ error: { code, message, retryable: false, request_id: "script", ...extra } });
+const gone = refused("not_found", "No script here has this id: it ended, or it was never started here.");
+const backendOnly = refused("forbidden", "A script is a backend's: it takes this server's own token (AGENTRUN_TOKENS), sent for no person (no AgentRun-Caller). A key made in the console and the console's session are refused.");
+
+function noToken(text) {
+  assert.ok(!text.includes(OPERATOR), "the script token must stay private");
+}
+
+function scriptRequests(t, { url }, hidden = []) {
+  const messages = [];
+  const errors = t.mock.method(ApiError.prototype, "body");
+  const log = serverLog(t);
+  const warning = (error) => messages.push(error.message);
+  process.on("warning", warning);
+  t.mock.method(console, "warn", (...args) => messages.push(format(...args)));
+  t.after(() => {
+    process.off("warning", warning);
+    const recorded = log.text() + messages.join("\n") + errors.mock.calls.map((c) => c.this.message).join("\n");
+    noToken(recorded);
+    for (const value of hidden) assert.ok(!recorded.includes(value), "a fixture value reached the log");
+  });
+  return async (method, path, body, auth = headers(WORKSPACE)) => {
+    const response = await fetch(url + "/v2/scripts" + path, {
+      method,
+      headers: { ...auth, "x-request-id": "script", "content-type": "application/json" },
+      body,
+    });
+    const returned = JSON.stringify([...response.headers]);
+    noToken(returned);
+    for (const value of hidden) assert.ok(!returned.includes(value), "a fixture value reached a header");
+    assert.equal(response.headers.get("x-request-id"), "script");
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return response;
+  };
+}
+
+async function checkReply(response, status, expected) {
+  const text = await response.text();
+  noToken(text);
+  assert.equal(response.status, status, text);
+  assert.equal(response.headers.get("content-type"), status === 204 ? null : "application/json");
+  assert.equal(text, expected);
+}
+
+test("script HTTP: admission comes before a body read or script lookup on all three routes", async (t) => {
+  const request = scriptRequests(t, await hosted(t));
+  const unauthenticated = refused("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>");
+  const caller = { ...headers(WORKSPACE), "AgentRun-Caller": "reader" };
+  for (const [method, path] of [["POST", ""], ["POST", "/absent/answers"], ["DELETE", "/absent"]]) {
+    const missing = await request(method, path, "{", {});
+    assert.equal(missing.headers.get("www-authenticate"), "Bearer");
+    await checkReply(missing, 401, unauthenticated);
+    await checkReply(await request(method, path, "{", caller), 403, backendOnly);
+  }
+  const malformed = refused("bad_request", "the body is not JSON");
+  await checkReply(await request("POST", "", "{"), 400, malformed);
+  await checkReply(await request("POST", "/absent/answers", "{"), 400, malformed);
+  await checkReply(await request("DELETE", "/absent", "{"), 404, gone);
+});
+
+test("script HTTP: the owner's session and a key it created are distinct from the unscoped backend", async (t) => {
+  const server = await serve(t, { runner: false, accounts: true, openSetup: true, token: OPERATOR });
+  const owner = await clientOwnerSession(server);
+  const made = await fetch(server.baseUrl + "/settings/api-keys", {
+    method: "POST",
+    headers: { ...owner, "content-type": "application/json" },
+    body: JSON.stringify({ name: "script fixture" }),
+  });
+  assert.equal(made.status, 201);
+  const { api_key } = await made.json();
+  assert.ok(api_key);
+  const request = scriptRequests(t, server, [owner.cookie, api_key]);
+  const key = { authorization: "Bearer " + api_key };
+  for (const auth of [owner, key]) {
+    for (const [method, path] of [["POST", ""], ["POST", "/absent/answers"], ["DELETE", "/absent"]]) {
+      const response = await request(method, path, "{", auth);
+      const text = await response.text();
+      assert.ok(!text.includes(api_key) && !text.includes(owner.cookie));
+      assert.equal(response.status, 403);
+      assert.equal(text, backendOnly);
+    }
+  }
+  const backend = { authorization: "Bearer " + OPERATOR };
+  await checkReply(await request("POST", "", "{", backend), 400, refused("bad_request", "the body is not JSON"));
+  await checkReply(await request("POST", "/absent/answers", "{}", backend), 404, gone);
+  await checkReply(await request("DELETE", "/absent", "{", backend), 404, gone);
+});
+
+test("script HTTP: start and answer accept different body sizes, including the last byte", async (t) => {
+  const request = scriptRequests(t, await hosted(t));
+  // A JSON array gets as far as the object check without starting anything. A valid object for
+  // an absent script gets as far as its lookup. The same bytes plus one space must fail sooner.
+  for (const [path, limit, json, status, expected] of [
+    ["", 1_048_576, "[]", 400, refused("bad_request", "the body is not a JSON object")],
+    ["/absent/answers", 4_194_304, "{}", 404, gone],
+  ]) {
+    const body = json.padEnd(limit);
+    await checkReply(await request("POST", path, body), status, expected);
+    const over = refused("payload_too_large", "the body is over " + limit + " bytes", { details: { limit: "max_body_bytes" } });
+    await checkReply(await request("POST", path, body + " "), 413, over);
+  }
+});
+
+// Keep each newline, even if a read splits a line or delivers several. A tick can arrive while
+// waiting for an answer. Check its bytes and take the next non-tick line for the trace.
+async function* scriptLines(response) {
+  let buffered = "";
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    buffered += chunk;
+    for (let end; (end = buffered.indexOf("\n")) >= 0;) {
+      const line = buffered.slice(0, end + 1);
+      buffered = buffered.slice(end + 1);
+      noToken(line);
+      if (line !== '{"t":"tick"}\n') yield line;
+    }
+  }
+  assert.equal(buffered, "", "the last line also ends in a newline");
+}
+
+for (const action of ["answer", "stop"]) {
+  test("script HTTP: " + action + " in the original workspace finishes the stream once", { skip: !LINUX, timeout: 120_000 }, async (t) => {
+    jailed();
+    const request = scriptRequests(t, await hosted(t));
+    const body = JSON.stringify({ code: 'return await tools.echo({ word: "hi" });', calls: [ECHO] });
+    const response = await request("POST", "", body);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "application/x-ndjson");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    const lines = scriptLines(response);
+    try {
+      const first = (await lines.next()).value;
+      const { id } = JSON.parse(first);
+      assert.match(id, /^scr_[A-Za-z0-9_-]{22}$/);
+      assert.equal(first, JSON.stringify({ t: "script", id }) + "\n");
+      assert.equal((await lines.next()).value, '{"t":"call","n":1,"name":"echo","args":{"word":"hi"}}\n');
+
+      const post = "/" + id + "/answers";
+      const del = "/" + id;
+      const reply = JSON.stringify({ n: 1, ok: true, value: "hello" });
+      const other = headers("org:other");
+      await checkReply(await request("POST", post, reply, other), 404, gone);
+      await checkReply(await request("DELETE", del, undefined, other), 404, gone);
+
+      if (action === "answer") {
+        await checkReply(await request("POST", post, reply), 204, "");
+        assert.equal((await lines.next()).value, '{"t":"end","text":"hello","structured":"hello"}\n');
+      } else {
+        await checkReply(await request("DELETE", del, "{"), 204, "");
+        const text = "The script was stopped (DELETE /v2/scripts/" + id + "): nothing more of it runs, and a call it made that is still out gets no use of its answer.";
+        assert.equal((await lines.next()).value, JSON.stringify({ t: "end", text, is_error: true }) + "\n");
+      }
+      assert.deepEqual(await lines.next(), { done: true, value: undefined });
+      await checkReply(await request("POST", post, reply), 404, gone);
+      await checkReply(await request("DELETE", del), 404, gone);
+    } finally {
+      await lines.return();
+    }
+  });
+}

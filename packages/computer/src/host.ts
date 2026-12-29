@@ -10,7 +10,8 @@
 // members").
 import type { ProviderDescriptor } from "./descriptor.js";
 import type { ImageSpec } from "./image-spec.js";
-import type { BulkRecoveryFilter, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
+import type { LastingMachines } from "./lasting.js";
+import type { BulkRecoveryFilter, CapacityChoice, ComputerCapabilities, ComputerResources, ComputerSpec, GpuSpec, PortOpen, Refusal } from "./provider.js";
 import type { ComputerErrorCode } from "./result.js";
 
 /**
@@ -175,6 +176,14 @@ export interface MachineHost {
 	pause?(id: string, ctx: HostCall): Promise<void>;
 	/** With facts.parks "pause": runs a paused machine again, its processes as they were; one running already is ok. */
 	resume?(id: string, ctx: HostCall): Promise<void>;
+	/** With facts.keeps "pause": give an agent's running machine a fresh backstop when a claim takes it. */
+	backstop?(id: string, at: string, ctx: HostCall): Promise<void>;
+	/**
+	 * The vendor's machines that outlive a run (./lasting.ts), each a fork of a stopped template. Optional: a vendor that
+	 * can't deny a machine all outbound traffic, hold it to a time limit and take back a port's token has none. The adapter
+	 * calls none of it.
+	 */
+	readonly lasting?: LastingMachines;
 	/**
 	 * Makes images of the vendor's own that hold the daemon (./hosted/bake.ts): the adapter installs the daemon in a seed
 	 * machine made for that alone, then snapshot makes an image of it, which later creates name as MachineRequest.image.
@@ -267,10 +276,13 @@ export class HostError extends Error {
 	readonly code: ComputerErrorCode;
 	/** The HTTP status the vendor's API answered with, where the failure is such an answer (ComputerError.status). */
 	readonly status?: number;
-	constructor(code: ComputerErrorCode, message: string, status?: number) {
+	/** The vendor's rate limit refused the call past its waits (ComputerError.rateLimited). */
+	readonly rateLimited?: true;
+	constructor(code: ComputerErrorCode, message: string, status?: number, rateLimited?: boolean) {
 		super(message);
 		this.code = code;
 		if (status !== undefined) this.status = status;
+		if (rateLimited === true) this.rateLimited = true;
 	}
 }
 
@@ -278,6 +290,8 @@ export class HostError extends Error {
 export interface HostCall {
 	signal?: AbortSignal;
 	timeoutMs: number;
+	/** Only used by create(): report a change in boot phase. */
+	onProgress?: (words: string) => void;
 	/** Only used by list(): the create knows which version of the name it wrote. */
 	exactName?: true;
 	/** Only used by list(): filter by vendor name before opening a guest. */
@@ -289,6 +303,7 @@ export interface HostCall {
  * its image's refuses it in its own check.
  */
 export interface MachineRequest {
+	choice?: CapacityChoice;
 	/** computer-<12 hex digits>, from the create's request id: the vendor's native name, or a label it lists by. */
 	name: string;
 	/** The image or template, as the spec names it (host.check holds it to the vendor's rule). */
@@ -297,6 +312,8 @@ export interface MachineRequest {
 	labels: Record<string, string>;
 	/** The spec's lifetime: the vendor's timer (facts.lifetime "vendor"); a janitor's host may leave it. */
 	lifetimeMs: number;
+	/** An agent's own machine: a backstop pauses it with its processes kept. Absent for a run's machine. */
+	kept?: true;
 	/**
 	 * An ISO time a margin past the most the machine's deadline may reach: create + maxLifetimeMs + BACKSTOP_MARGIN_MS. A
 	 * janitor's host whose vendor has a delete or stop timer of its own sets it here, so the machine still ends when the
@@ -344,6 +361,8 @@ export interface Machine {
 	state: "starting" | "running" | "stopped" | "gone";
 	/** With facts.parks "pause": a stopped machine that is paused (its memory and processes kept), which resume runs again. */
 	parked?: true;
+	/** With parked: the pause is still under way, and the vendor takes no resume, stop or delete until it ends. */
+	parking?: true;
 	/** With facts.lifetime "vendor": when the vendor's timer ends it. */
 	endsAt?: Date;
 	/**
@@ -353,6 +372,8 @@ export interface Machine {
 	createdAt?: Date;
 	/** The vendor's words for a machine that is gone because it failed: a create stops in them. */
 	why?: string;
+	/** With state gone: the vendor is deleting it now, where the host can tell that from one that ended or failed. */
+	deleting?: true;
 	/** What the vendor's answer says the machine was given (its CPUs, memory, disk, GPUs), where it says it, or the
 	 *  limits its create set where the vendor reads none back and bills by use up to them (ComputerResources): a create
 	 *  returns these as its computer's resources. Absent where neither says any. */
@@ -371,6 +392,8 @@ export interface MachineProcess {
 	wait(): Promise<number>;
 	/** Ends it, best effort, and lets go of its streams; never throws. */
 	kill(): Promise<void>;
+	/** Where the host checks the signal, whether kill confirmed that the process was stopped. */
+	killConfirmed?(): boolean;
 }
 
 /**
@@ -399,6 +422,8 @@ export interface HostFacts {
 	arch: "amd64" | "arm64";
 	/** The TCP ports the vendor's own agent listens on inside the machine (E2B's envd 49983). */
 	vendorAgentPorts: number[];
+	/** The tunnel ends inside the machine, so its relay must accept connections on loopback alone. */
+	readonly loopbackPortRelay?: boolean;
 	/** Whether its desktops run a window manager (xfwm4, which its image has), which computerd starts (init --window-manager). Default none. */
 	windowManager?: boolean;
 	/** What spec.user may ask for, beside the daemon user: with it, the spec's user goes in MachineRequest.user. */
@@ -450,4 +475,6 @@ export interface HostFacts {
 	 * none.
 	 */
 	parks?: "pause";
+	/** With parks "pause" alone: keeps an agent's own machine across runs, paused at detach and at its backstop. */
+	keeps?: "pause";
 }

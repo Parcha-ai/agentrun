@@ -100,7 +100,7 @@ function bindRefusals(path: unknown): string[] {
 /** An Archil mount's refusals, by field: no value is ever in them, since the token may be in any field by mistake. */
 function archilRefusals({ disk, region, folder, token, view, viewToken }: Record<string, unknown>): string[] {
 	const found: string[] = [];
-	if (view !== undefined && typeof view !== "boolean") found.push("mount.view is true or false: whether the whole disk is mounted read-only at /ws too");
+	if (view !== undefined && typeof view !== "boolean") found.push("mount.view is true or false: whether the workspace disk's shared folders are mounted read-only at /ws too");
 	if (!filled(disk)) found.push("mount.disk is required: the Archil disk's name");
 	else if (disk.includes("\0")) found.push(`mount.disk: ${NUL}`);
 	if (!filled(region)) found.push("mount.region is required: the Archil disk's region");
@@ -111,7 +111,7 @@ function archilRefusals({ disk, region, folder, token, view, viewToken }: Record
 	else if (folder.split("/").includes("..")) found.push('mount.folder must stay inside the disk: no ".." part');
 	if (!filled(token)) found.push("mount.token is required: the disk's token, a non-empty string");
 	else if (token.includes("\0")) found.push(`mount.token: ${NUL}`);
-	// The view (the whole disk at /ws) mounts with a read-only disk user of its own, never the folder's token.
+	// The view (/ws) mounts with a read-only disk user of its own, never the folder's token.
 	if (view === true) {
 		if (!filled(viewToken)) found.push("mount.viewToken is required with mount.view: the token of a read-only disk user of its own, never mount.token");
 		else if (viewToken.includes("\0")) found.push(`mount.viewToken: ${NUL}`);

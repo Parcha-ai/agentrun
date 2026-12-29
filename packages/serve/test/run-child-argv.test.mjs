@@ -5,12 +5,13 @@
 // starts from the bundle, so it holds one instance of them. A merge that drops any of them from either mode fails here.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { childArgv, RUN_CHILD_BUNDLE, RUN_CHILD_BUNDLE_ENV, RUN_SEMI_SPACE_ENV } from "../dist/runner/run-child-host.js";
 import { RUN_OOM_SCORE_ENV, runOomScore } from "../dist/runner/oom-score.js";
+import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const PACKAGE = fileURLToPath(new URL("../", import.meta.url));
@@ -34,17 +35,30 @@ test("a run's process's command line, bundle on and off: the semi-space cap at t
       const where = `${mode}, ${RUN_SEMI_SPACE_ENV}=${semi}: ${JSON.stringify(argv)}`;
       const root = bundle ? BUNDLE : join(PACKAGE, "dist");
       const file = (name) => join(root, bundle ? name.replace(/^runner\//, "") : name);
-      assert.deepEqual(argv, [process.execPath, `--max-semi-space-size=${mib}`, "--import", file("runner/run-child-oom.js"), "--import", file("secrets.js"), file("runner/run-child.js")], where);
+      const preload = (name) => pathToFileURL(file(name)).href;
+      assert.deepEqual(argv, [process.execPath, `--max-semi-space-size=${mib}`, "--import", preload("runner/run-child-oom.js"), "--import", preload("secrets.js"), file("runner/run-child.js")], where);
       // The same, piece by piece, so a failure says which piece a change dropped.
       assert.deepEqual(argv.filter((arg) => arg.startsWith("--max-semi-space-size")), [`--max-semi-space-size=${mib}`], `one young generation cap, the runner's size: ${where}`);
       assert.ok(argv.indexOf(`--max-semi-space-size=${mib}`) < argv.indexOf("--import"), `a V8 flag before any module: ${where}`);
       const imports = argv.flatMap((arg, at) => (argv[at - 1] === "--import" ? [arg] : []));
-      assert.equal(imports[0], file("runner/run-child-oom.js"), `the OOM score's module is imported first: ${where}`);
-      assert.equal(imports.includes(join(BUNDLE, "secrets.js")), bundle, `the bundle's own secrets.js under --import exactly when the bundle is on: ${where}`);
-      assert.equal(imports.includes(join(PACKAGE, "dist/secrets.js")), !bundle, `dist/secrets.js under --import exactly when the bundle is off: ${where}`);
-      for (const path of [...imports, argv.at(-1)]) assert.ok(existsSync(path), `${path} is built: ${where}`);
+      assert.equal(imports[0], preload("runner/run-child-oom.js"), `the OOM score's module is imported first: ${where}`);
+      assert.equal(imports.includes(pathToFileURL(join(BUNDLE, "secrets.js")).href), bundle, `the bundle's own secrets.js under --import exactly when the bundle is on: ${where}`);
+      assert.equal(imports.includes(pathToFileURL(join(PACKAGE, "dist/secrets.js")).href), !bundle, `dist/secrets.js under --import exactly when the bundle is off: ${where}`);
+      for (const path of [...imports.map((url) => fileURLToPath(url)), argv.at(-1)]) assert.ok(existsSync(path), `${path} is built: ${where}`);
     }
   }
+});
+
+test("a runner starts both preloads in order from a bundle path with spaces and a literal %41", async (t) => {
+  const folder = join(await scratch(t), "runner %41");
+  mkdirSync(folder);
+  for (const name of ["run-child-oom.js", "secrets.js", "run-child.js"]) {
+    writeFileSync(join(folder, name), `process.stdout.write("${name} ");`);
+  }
+  const [node, ...args] = childArgv({}, pathToFileURL(`${folder}/`).href);
+  const ran = spawnSync(node, args, { encoding: "utf8", timeout: 15_000 });
+  assert.equal(ran.status, 0, ran.stderr);
+  assert.equal(ran.stdout, "run-child-oom.js secrets.js run-child.js ");
 });
 
 /** A hook that says, on stderr, this process's oom_score_adj when run-child.js is loaded (before any module it imports). */

@@ -268,6 +268,8 @@ test('declared files are hashed when they commit and verified at every later ope
     root: { node: 'chain', steps: [shell('render', ['out.txt']), { node: 'artifact', label: 'deliver', type: 'text', path: 'out.txt' }] } };
   let calls = 0;
   const deps = { runEffect: async () => { calls += 1; writeFileSync(file, 'first bytes'); return { code: 0, stdout: '', stderr: '' }; } };
+  await assert.rejects(run(memoryStore(), workflow, { runEffect: async () => ({ code: 0, stdout: '', stderr: '' }) }, { files }),
+    fault('FROZEN_ARTIFACT_INVALID', 'Recovery artifact is missing from the workspace: out.txt'));
   const store = memoryStore(); const first = await run(store, workflow, deps, { files });
   assert.deepEqual([first.status, first.output], ['complete', { path: 'out.txt', filename: 'out.txt', type: 'text' }]);
   const journal = await operator(store, workflow);

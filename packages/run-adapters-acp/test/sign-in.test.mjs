@@ -168,6 +168,28 @@ test("no key is handed as, and no env sets, a variable that changes what the age
   for (const name of ['GEMINI_API_KEY', 'GEMINI_HOME', 'MY_ENV', 'NODEJS_HOME', 'PATHS']) assert.equal(launchEnv(name), false, `${name} is not`);
 });
 
+// The parent-death check's /bin/sh unsets PWD, sets OPTIND and PPID, and resets IFS before it execs the agent: a value
+// handed under one would never reach the agent, so the recipe is refused by name, never run without it.
+for (const name of ['PWD', 'OPTIND', 'PPID', 'IFS']) {
+  test(`no key is handed as, and no env sets, ${name}: the shell that starts the agent drops or rewrites it`, async () => {
+    const { shellEnv } = await import('@parcha/agentrun-kernel');
+    const base = { id: 'x', command: '/bin/true', declares: { load: false, mcp: 'http' }, billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 0 } };
+    assert.equal(shellEnv(name), true);
+    const dropped = new RegExp(`${name}, which the shell that starts the agent drops or rewrites`);
+    assert.match(recipeProblems({ ...base, keys: ['X_KEY'], keyEnv: { X_KEY: name } }).join(' '), dropped, 'a key handed as it');
+    assert.match(recipeProblems({ ...base, keys: [name] }).join(' '), dropped, 'a key under its own name');
+    assert.match(recipeProblems({ ...base, env: { [name]: 'x' } }).join(' '), dropped, 'env setting it');
+  });
+}
+
+test("an env name that is not a variable name is refused, never dropped by the shell that starts the agent", () => {
+  const base = { id: 'x', command: '/bin/true', declares: { load: false, mcp: 'http' }, billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 0 } };
+  for (const name of ['A-B', 'a.b', '1X', 'BASH_FUNC_x%%', '']) {
+    assert.match(recipeProblems({ ...base, env: { [name]: 'x' } }).join(' '), /which are not variable names/, JSON.stringify(name));
+  }
+  assert.deepEqual(recipeProblems({ ...base, env: { agent_home: 'x', GEMINI_HOME: 'y', _X: 'z' } }), []);
+});
+
 test("the adapter has no sign-in of its own: an agent's sign-in is the agent's, on its owner's terminal (serve's harness-sign-in)", async () => {
   const acp = await import('@parcha/agentrun-harness-acp');
   for (const name of ['signInAgent', 'SIGN_IN_MS']) assert.equal(name in acp, false, name);

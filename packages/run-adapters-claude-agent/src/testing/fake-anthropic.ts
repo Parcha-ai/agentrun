@@ -2,10 +2,8 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-claude-code/test/fake-anthropic.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 /**
- * A scripted Anthropic Messages API for the real Claude Code CLI (docs/workspaces.md
- * §11.4, "the restart-on-a-new-sandbox tests"): what `query()` and the pinned
- * `claude` binary talk to in CI, with no key and no network. Grown from
- * `harness-sandbox/probes/claude-code/spawn-and-resume.mjs`'s server.
+ * A scripted Anthropic Messages API for the real Claude Code CLI.
+ * Conformance and resume tests point the pinned binary at this server instead of the provider.
  *
  * It enforces the structure the real API enforces, and answers a request that
  * breaks it with the real API's 400 (`invalid_request_error`), so a resume
@@ -23,11 +21,9 @@
  *   repeated within a message.
  *
  * What it says is the test's `reply` script, per request. Every streamed
- * reply ends with the Gateway's cost in `message_delta`
- * (`provider_metadata.gateway`, P0.18), so the gateway handler's ledger is
- * charged a real figure. Every request is logged (`requests`): method, path,
- * query, header names, `anthropic-beta`, model, and the parsed body; never an
- * authorization header's value.
+ * reply reports the configured gateway cost in `message_delta` for the gateway ledger.
+ * The request capture includes method, path, query, header names, beta options, model and body.
+ * It omits authorization and API-key values.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -67,6 +63,7 @@ type Thought = { thinking?: string; redacted?: string };
 /** What the model says for one request. */
 export type FakeReply =
   | ({ text: string } & Thought)
+  /** A call's `input` given as a string is sent as it is: arguments broken off before their end. */
   | ({ tool: { name: string; input: unknown; id?: string }; text?: string } & Thought)
   /** Several calls in one answer, in this order (the model's parallel calls). */
   | ({ tools: { name: string; input: unknown; id?: string }[]; text?: string } & Thought)
@@ -74,6 +71,9 @@ export type FakeReply =
    *  `text`, with `searches` (default 1) in `usage.server_tool_use.web_search_requests`. */
   | { search: { query: string; results: { title: string; url: string }[]; text: string; searches?: number } }
   | { error: { status: number; type: string; message: string } }
+  /** The model refuses to answer (`stop_reason: "refusal"`), with the credit token a refusal carries under the
+   *  fallback-credit beta. */
+  | { refusal: { creditToken: string } }
   /** Hold the response open (after `message_start`) until `release` resolves, then say `then`. */
   | { hold: Promise<void>; then: FakeReply };
 
@@ -82,6 +82,11 @@ export interface FakeAnthropicOptions {
   reply: (request: FakeRequest) => FakeReply | Promise<FakeReply>;
   /** The Gateway's cost per response (`gatewayCost`). Default `'0.0001'`. */
   cost?: string;
+  /** Say each text block in pieces of this many characters, one `text_delta` each. Default: one piece. */
+  chunk?: number;
+  /** What a request is billed, over the default (its whole text as uncached input, 12 output tokens): a test of a
+   *  priced session says what the provider read from its cache and wrote to it. */
+  usage?: (request: FakeRequest) => { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number };
 }
 
 /** What the fake logged of a request, and what it answered. */
@@ -266,16 +271,17 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
       blocks.push({ type: 'web_search_tool_result', tool_use_id: id, content: reply.search.results.map((r) => ({ type: 'web_search_result', title: r.title, url: r.url, encrypted_content: 'ZmFrZQ==', page_age: null })) });
       blocks.push({ type: 'text', text: reply.search.text });
     }
-    const stopReason = calls.length ? 'tool_use' : 'end_turn';
+    const stopReason = calls.length ? 'tool_use' : 'refusal' in reply ? 'refusal' : 'end_turn';
+    const stopDetails = 'refusal' in reply ? { stop_details: { type: 'refusal', category: null, explanation: null, fallback_credit_token: reply.refusal.creditToken } } : {};
     // The real API's shape, nested objects included (a recorded response is in test/fixtures/).
     const searched = 'search' in reply ? { server_tool_use: { web_search_requests: reply.search.searches ?? 1 } } : {};
-    const usage = { input_tokens: Math.ceil(text.length / 4), cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 12, output_tokens_details: { thinking_tokens: 0 }, service_tier: 'standard', ...searched };
+    const usage = { input_tokens: Math.ceil(text.length / 4), cache_creation_input_tokens: 0, cache_read_input_tokens: 0, cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 }, output_tokens: 12, output_tokens_details: { thinking_tokens: 0 }, service_tier: 'standard', ...searched, ...options.usage?.(request) };
     const id = `msg_fake_${requests.length}`;
     const metadata = { gateway: { cost, gatewayCost: cost } };
 
     if (parsed.stream !== true) {
       res.writeHead(200, { 'content-type': 'application/json', 'request-id': `req_fake_${requests.length}` });
-      return void res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model: parsed.model, content: blocks, stop_reason: stopReason, stop_sequence: null, usage, provider_metadata: metadata }));
+      return void res.end(JSON.stringify({ id, type: 'message', role: 'assistant', model: parsed.model, content: blocks, stop_reason: stopReason, stop_sequence: null, ...stopDetails, usage, provider_metadata: metadata }));
     }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'request-id': `req_fake_${requests.length}` });
     const ev = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -290,16 +296,18 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'redacted_thinking', data: b.data } });
       } else if (b.type === 'text') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'text', text: '' } });
-        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: b.text } });
+        const text = String(b.text);
+        const size = options.chunk && options.chunk > 0 ? options.chunk : text.length || 1;
+        for (let at = 0; at < text.length || at === 0; at += size) ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'text_delta', text: text.slice(at, at + size) } });
       } else if (b.type === 'web_search_tool_result') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: b });
       } else {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: b.type, id: b.id, name: b.name, input: {} } });
-        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: typeof b.input === 'string' ? b.input : JSON.stringify(b.input) } });
       }
       ev('content_block_stop', { type: 'content_block_stop', index });
     });
-    ev('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: usage.input_tokens, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 12, output_tokens_details: { thinking_tokens: 0 }, ...searched }, provider_metadata: metadata });
+    ev('message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null, ...stopDetails }, usage: { input_tokens: usage.input_tokens, cache_creation_input_tokens: usage.cache_creation_input_tokens, cache_read_input_tokens: usage.cache_read_input_tokens, output_tokens: usage.output_tokens, output_tokens_details: { thinking_tokens: 0 }, ...searched }, provider_metadata: metadata });
     ev('message_stop', { type: 'message_stop' });
     res.end();
   }

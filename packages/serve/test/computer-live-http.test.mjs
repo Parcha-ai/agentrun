@@ -212,7 +212,7 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
   const get = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie: owner.cookie } })).json;
   assert.deepEqual(await get(), { state: "none", kind: "desktop", hold: "agent", session: "closed" });
   const rows = (await server.api("GET", `/runs/${runId}/timeline`)).body.rows ?? [];
-  const parkRow = rows.find((row) => row.kind === "phase" && row.summary === "The desktop is kept for 10 minutes while you decide.");
+  const parkRow = rows.find((row) => row.kind === "phase" && row.summary === "The desktop is kept for up to 10 minutes while the run waits.");
   assert.ok(parkRow, `the park's row: ${JSON.stringify(rows.map((row) => row.summary))}`);
   const at = Date.parse(parkRow.timestamp);
   assert.ok(at >= parkedAt - 1000 && at <= Date.now(), `the park's row at the park: ${parkRow.timestamp}`);
@@ -226,7 +226,7 @@ test("a desktop run parked on its question: GET /computer is none and closed, th
   assert.ok(row, "the keep's row");
   await server.store.settings.put(`computer_kept:${runId}`, { ...row, until: Date.now() - 1 });
   const lapsed = await get();
-  assert.deepEqual({ ...lapsed, ended: { ...lapsed.ended, at: undefined } }, { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: undefined, why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." } }, JSON.stringify(lapsed));
+  assert.deepEqual({ ...lapsed, ended: { ...lapsed.ended, at: undefined } }, { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: undefined, why: "The time to keep the desktop has expired. A new one starts when the run goes on." } }, JSON.stringify(lapsed));
   assert.ok(Date.parse(lapsed.ended.at) <= Date.now(), "ended at the keep's time");
   assert.equal((await server.api("POST", `/runs/${runId}/cancel`, {})).status < 300, true);
   await until(async () => ["stopped", "ended", "failed"].includes((await server.store.runs.get(runId))?.state), "the run stopped");

@@ -13,7 +13,11 @@ import { LINUX_DESKTOP, SANDBOX } from "./shared.js";
  */
 export const GROUNDBOX_OWN_IMAGE = "default";
 
-const GROUNDBOX_SIZES = { range: { cpus: { least: 1, most: 16, whole: true }, memoryGb: { least: 1, most: 64, whole: true }, memoryGbPerCpu: 4 } };
+// Groundbox's default for the box image (README, Groundbox). Its create omits both fields unless asked.
+const GROUNDBOX_SIZES = {
+	default: { name: "default", cpus: 2, memoryGb: 4 },
+	range: { cpus: { least: 1, most: 16, whole: true }, memoryGb: { least: 1, most: 64, whole: true }, memoryGbPerCpu: 4 },
+};
 
 export const GROUNDBOX = defineProvider({
 	id: "groundbox",

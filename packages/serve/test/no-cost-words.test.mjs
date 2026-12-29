@@ -13,7 +13,14 @@ import { assistant, custom, user } from "./timeline-lib-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-tools-cost.mjs", import.meta.url).pathname;
 const RUN_MODEL = "mcp:fal/run_model";
-const COST_WORDS = /\$|usd|cost/i;
+const COST_WORDS = /\$|\busd|\bcost/i;
+
+// A generated tool id can contain the letters "usd" or "cost" by chance.
+test("the billing row check distinguishes cost words from parts of an id", () => {
+  assert.doesNotMatch("1:paid:tool_123_rtusd8qiox#1", COST_WORDS);
+  assert.doesNotMatch("1:paid:tool_123_xcost9#1", COST_WORDS);
+  for (const text of ["Cost: 1", "charged 1 USD.", "paid $1", "costs 1", "costly", "Costing", "USD0.06"]) assert.match(text, COST_WORDS);
+});
 
 /** A run's billing rows (its usage row and each paid tool's charge row), read through GET /runs/{id}/timeline from a server
  *  started with `options`: one fal job at $0.03 an image, two images. */

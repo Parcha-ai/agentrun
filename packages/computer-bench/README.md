@@ -28,11 +28,11 @@ check ids are unique, regexes compile, `exit` only on `exec.run`, a task whose c
 | `needs` | `os`, `kind` (`desktop`, `phone`, `sandbox`, `browser`: serve's kinds), `osVersion` (a prefix of hello's), `groups` the computer must have only when the task can't be done without them (a drag needs `input.pointer`), `apps` and `capabilities` (below). A task never says which tools the agent uses: the agent is given what the computer offers (its file ops through `read` and `write` among the agent's tools, [Arms](#arms)), so one suite compares code-mode, tools and vendor computer-tool agents |
 | `needs.apps` | the apps the task can't be done without, by bundle id or package. Each entry is required; an entry that is a list is alternatives, any one of which will do (`[["com.google.android.deskclock", "com.android.deskclock", "com.sec.android.app.clockpackage"]]`: one clock, whoever made the phone). Read through `apps.list`, which lists the apps a person can open, so never a system service such as `com.android.systemui` |
 | `needs.capabilities` | probes, each written as a check (not `answer`) whose `id` names what it proves the computer can do (`camera`): `take-selfie`'s reads `dumpsys media.camera` for a camera device. Same for every seed, so no placeholders |
-| `exec` | `allow` (default) or `deny`: the task is done through the UI, so the agent is given no exec or processes group, and the oracle may use only `ui`, `input`, `screen` and `apps` (not `apps.install`), the path the agent must take. `loadTask` names the oracle call that breaks this |
+| `exec` | `allow` (default) or `deny`: the task is done through the UI, so the agent is given no exec, processes or wasm group, and the oracle may use only `ui`, `input`, `screen` and `apps` (not `apps.install`), the path the agent must take. `loadTask` names the oracle call that breaks this |
 | `params` | per-seed perturbations: `{pick: [...]}` (scalars, or objects read as `{{name.field}}`) or `{int: [lo, hi]}`; each param is picked from sha256(task, seed, name), so every arm sees the same values |
 | `setup`, `teardown`, `oracle` | protocol calls: `{method, params, why, allow (error kinds that count as done), exit (exec.run's good exit codes)}` |
 | `instruction` | what the agent is told |
-| `exec` | `allow` (default) or `deny`: a task done through the UI. The agent gets no `exec` or `processes` group and no shell (on serve, its own agent with `computer.exec: false`). Every "In the X app, ..." task says deny |
+| `exec` | `allow` (default) or `deny`: a task done through the UI. The agent gets no `exec`, `processes` or `wasm` group and no shell (on serve, its own agent with `computer.exec: false`). Every "In the X app, ..." task says deny |
 | `budget` | `steps` (computer calls, not tool calls: a code-mode script of six calls spends six), `usd`, `wall_s` |
 | `checks` | stage 1 (below) |
 | `sufficient` | default true: the checks decide alone. False: the grader decides a run whose checks pass (a failing check still fails it), and `rubric` is required |
@@ -172,6 +172,10 @@ A person labels a queued run in `labels.jsonl` (`{run, verdict: pass|fail|infra,
 The judge is a seam (`Judge`); `messagesJudge` calls an Anthropic Messages endpoint and asks once more when the answer
 isn't the JSON, then says unknown.
 
+Setup and oracle calls to `wasm.run` require a completed receipt for the uploaded bytes. A lost
+reply, a reported rejection or an invalid completion leaves execution unconfirmed. The bench refuses that attempt without
+scoring or automatically repeating it. Only agent calls count toward `exec_calls`.
+
 ## The report
 
 `computer-bench report <out>` writes `report.md` and `report.json`. Arms are in bench.json's order (the arms file's): the
@@ -183,7 +187,7 @@ narrower than Wilson's at the task count), the paired difference against the fir
 arms scored, tasks passed on every seed (pass^k), median computer steps, median model turns, median wall seconds, $ per
 pass, budget stops, infra re-runs and final, refusals, the queue, the route mix (semantic, page, background,
 foreground, raw input, error), stale steps per run, no-op acts and verified steps, the passes that ran a program
-(exec.run, a process, a shell tool, counted once it started: a command its timeout cut or a shell call that failed ran
+(exec.run, wasm.run, a process, a shell tool, counted once it started: a command its timeout cut or a shell call that failed ran
 one, a call refused or stopped before it started did not), and the failure loci.
 
 For a reader first, one table per platform, a row per arm, then that platform's tasks (exec allow or deny, passed /

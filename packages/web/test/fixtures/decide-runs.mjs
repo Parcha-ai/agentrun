@@ -43,7 +43,8 @@ export function scoringProvider(scores = SCORES) {
       async decide(request, ctx) {
         asked.push({ request, ctx });
         const answers = Object.fromEntries(Object.keys(request.questions).map((id) => {
-          const given = scores[id] ?? 0.5;
+          // The guard's disclosure question answers low unless a test scores it, so its injection score decides.
+          const given = scores[id] ?? (id === "disclosure" ? 0.01 : 0.5);
           return [id, typeof given === "object" ? given : { type: "noul", noul: given }];
         }));
         return { answers, evidence: [], model: "fake-1", usage: { input_tokens: 100, output_tokens: 4 }, cost_usd: 0.0001, cost_basis: "estimate", provider_request_id: null };

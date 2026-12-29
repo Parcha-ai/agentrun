@@ -90,6 +90,40 @@ describe("AgentEditor, the Computer step", () => {
   const kindRadio = (host: HTMLElement, kind: string) => host.querySelector(`input[name="computer-kind"][value="${kind}"]`) as HTMLInputElement | null;
   const providerRadio = (host: HTMLElement, id: string) => host.querySelector(`input[name="computer-provider"][value="${id}"]`) as HTMLInputElement | null;
 
+  const boards = { ...caps, computers: [...KINDS, {
+    kind: "embedded", offered: true, groups: ["wasm"], tools: ["computer_wasm_run"], settings: [], record: { available: false },
+    providers: ["cmp-first", "cmp-second"].map((id) => ({ id, name: id, secrets: [], required: [], ready: true })),
+  }] };
+  const device = { kind: "embedded", provider: "cmp-first" };
+  const grant = 'input[name="allow-embedded"]';
+  const other = { bash: { permission: "deny" } };
+
+  it("selecting a device grants nothing until the agent is explicitly allowed to run code", async () => {
+    const { host, click, input, save, saved } = mount({ agent: agent({ tool_settings: other }), caps: boards, step: "computer" });
+    expect(input(grant)).toBeNull();
+    click(kindRadio(host, "embedded"));
+    expect(input(grant)?.checked).toBe(false);
+    click(input(grant));
+    await save();
+    expect(saved()).toMatchObject({ computer: device });
+    expect(saved()?.tool_settings).toEqual({ ...other, embedded: { permission: "allow" } });
+  });
+
+  for (const change of ["revoke", "switch device", "leave embedded"]) {
+    it(`clears the saved permission on ${change} and preserves unrelated settings`, async () => {
+      const { host, click, input, save, saved } = mount({
+        agent: agent({ computer: device, tool_settings: { ...other, embedded: { permission: "allow" } } }), caps: boards, step: "computer",
+      });
+      expect(input(grant)?.checked).toBe(true);
+      if (change === "revoke") click(input(grant));
+      else if (change === "switch device") click(providerRadio(host, "cmp-second"));
+      else click(kindRadio(host, "none"));
+      expect(input(grant)?.checked ?? false).toBe(false);
+      await save();
+      expect(saved()?.tool_settings).toEqual(other);
+    });
+  }
+
   it("shows each kind the server lists, in its order; a kind not offered is greyed with the server's why and a link to the Computers settings", () => {
     const { host } = mount({ agent: agent(), caps: listed, step: "computer" });
     expect([...host.querySelectorAll('input[name="computer-kind"]')].map((x) => (x as HTMLInputElement).value)).toEqual(["none", "sandbox", "desktop", "phone", "browser"]);

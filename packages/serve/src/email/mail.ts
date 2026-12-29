@@ -49,6 +49,11 @@ export class MailError extends Error {
   }
 }
 
+/** Check at each write, after any mailbox lookup. A write already started keeps its own outcome. */
+export function checkMailActive(signals?: readonly AbortSignal[]): void {
+  if (signals?.some((signal) => signal.aborted)) throw new MailError("failed", "The mail operation was cancelled.");
+}
+
 /** The error codes of a server that could not be reached, imapflow's and nodemailer's. */
 const UNREACHABLE = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ECONNRESET", "EPIPE", "CONNECT_TIMEOUT", "GREETING_TIMEOUT", "UPGRADE_TIMEOUT", "NoConnection", "ECONNECTION", "ESOCKET", "EDNS", "ETIMEOUT"]);
 
@@ -212,7 +217,7 @@ const SKIPPED = new Set(["\\Junk", "\\Trash"]);
 /** One signed-in IMAP session. */
 export class ImapSession {
   private listed?: ListResponse[];
-  constructor(private readonly client: ImapFlow) {}
+  constructor(private readonly client: ImapFlow, private readonly signals?: readonly AbortSignal[]) {}
 
   /** The account's mailboxes, listed once a session. */
   async mailboxes(): Promise<ListResponse[]> {
@@ -313,6 +318,7 @@ export class ImapSession {
   /** The folder (or Gmail label) `path`, created when the account has none of that name; whether it was. */
   async ensure(path: string): Promise<boolean> {
     if ((await this.mailboxes()).some((box) => box.path === path)) return false;
+    checkMailActive(this.signals);
     const made = await this.client.mailboxCreate(path);
     this.listed = undefined;
     return made?.created !== false;
@@ -321,18 +327,21 @@ export class ImapSession {
   /** Gmail labels `labels` added to (or, `remove`, taken off) message `uid` of the open mailbox. */
   async label(uid: number, labels: string[], remove = false): Promise<void> {
     const options = { uid: true, useLabels: true } as const;
+    checkMailActive(this.signals);
     const done = remove ? await this.client.messageFlagsRemove(String(uid), labels, options) : await this.client.messageFlagsAdd(String(uid), labels, options);
     if (!done) throw new MailError("failed", `The mail server did not ${remove ? "take the label off" : "label"} the message.`);
   }
 
   /** Message `uid` of the open mailbox moved to `path` (UID MOVE, else UID COPY and UID EXPUNGE). */
   async move(uid: number, path: string): Promise<void> {
+    checkMailActive(this.signals);
     const done = await this.client.messageMove(String(uid), path, { uid: true });
     if (!done) throw new MailError("failed", `The mail server did not move the message to ${path}.`);
   }
 
   /** `raw` appended to `path` with `flags`. */
   async append(path: string, raw: Buffer, flags: string[]): Promise<void> {
+    checkMailActive(this.signals);
     const done = await this.client.append(path, raw, flags);
     if (done === false) throw new MailError("failed", `The mail server did not keep the message in ${path}.`);
   }
@@ -341,7 +350,7 @@ export class ImapSession {
 /** `work` in one IMAP session of `account`, signed in, then signed out, waiting on each answer `socketTimeoutMs` at most
  *  (SOCKET_TIMEOUT_MS by default). A failure is a MailError; a server that answers nothing for that long, one that says
  *  the server took too long. */
-export async function withImap<T>(account: OpenedAccount, work: (session: ImapSession) => Promise<T>, options: { socketTimeoutMs?: number } = {}): Promise<T> {
+export async function withImap<T>(account: OpenedAccount, work: (session: ImapSession) => Promise<T>, options: { socketTimeoutMs?: number; signals?: readonly AbortSignal[] } = {}): Promise<T> {
   const security = securityOf(account.imap);
   const socketTimeoutMs = testSocketTimeoutMs ?? options.socketTimeoutMs ?? SOCKET_TIMEOUT_MS;
   const client = new ImapFlow({
@@ -370,7 +379,7 @@ export async function withImap<T>(account: OpenedAccount, work: (session: ImapSe
     throw mailError(error, account.imap, "IMAP", account.password);
   }
   try {
-    return await work(new ImapSession(client));
+    return await work(new ImapSession(client, options.signals));
   } catch (error) {
     if (silent && !(error instanceof MailError)) throw new MailError("failed", `${account.imap.host} took too long to search: it answered nothing for ${Math.round(socketTimeoutMs / 1000)} s, so the connection was closed (IMAP). Try again later.`);
     throw mailError(error, account.imap, "IMAP", account.password);

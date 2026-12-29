@@ -1,6 +1,6 @@
 import { SettingsSection, settingsBodyClass, settingsIntroClass, settingsPageClass } from "@/components/Settings";
 import { pasteFromClipboard } from "@/lib/paste";
-import { ArrowUpRight, Monitor, Smartphone } from "lucide-react";
+import { ArrowUpRight, Monitor } from "lucide-react";
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { SecretRow } from "@/components/SecretRow";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -174,7 +174,7 @@ function RunningSection({ v2, kinds }: { v2: Client; kinds: ComputerKindView[] }
   }, [v2]);
   return (
     <SettingsSection label="Running now" title="Running now"
-      note={<p>Each run still going that has a computer. Open one, then its Screen tab, to watch it or take it over.</p>}>
+      note={<p>Open a run to see its Timeline. For a live view, choose Screen on a supported computer.</p>}>
       {problem && <p role="alert" className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text">The running computers could not be read: {problem}</p>}
       {runs === null ? (!problem && <ListSkeleton label="Loading the running computers" rows={1} />)
         : runs.length === 0 ? <p className="border bg-card p-4 text-body text-muted-foreground">No run with a computer is going now.</p>
@@ -221,6 +221,11 @@ function offersOf(computer: PairedComputer): string {
   // The server lists only true or {off}; anything else is skipped, so a driver's malformed hello never breaks the page.
   const off = Object.entries(computer.features ?? {}).flatMap(([name, value]) => (value !== true && typeof value?.off === "string" ? [`${name} off: ${value.off}`] : []));
   return [`Offers ${computer.groups.join(", ")}`, ...off].join(" · ");
+}
+
+function PairedIcon({ serves }: { serves: readonly string[] }) {
+  const Icon = serves.includes("embedded") ? KIND_ICONS.embedded : serves.includes("phone") ? KIND_ICONS.phone : Monitor;
+  return <Icon className="mt-1 size-4 shrink-0 text-muted-foreground" aria-hidden />;
 }
 
 /** The person's own computers: Pair a computer (a code, its countdown, and where to type it), then each paired computer
@@ -271,7 +276,7 @@ function PairedSection({ v2, paired, reload }: { v2: Client; paired: PairedCompu
 
   return (
     <SettingsSection label="Your computers" title="Your computers"
-      note={<p>A computer or phone of your own, attached by the driver you run on it. An agent can be given it as its computer.</p>}
+      note={<p>Pair your computer, phone or embedded device to use it with an agent.</p>}
       aside={!pairing && (
         <>
           <Button size="sm" variant="primary" onClick={() => void make()} disabled={making}>{making ? "Making…" : "Pair a computer"}</Button>
@@ -305,7 +310,7 @@ function PairedSection({ v2, paired, reload }: { v2: Client; paired: PairedCompu
             {paired.map((computer) => (
               <li key={computer.id} data-paired={computer.id} className="border-b p-4 last:border-b-0">
                 <div className="flex flex-wrap items-start gap-3">
-                  {computer.serves.includes("phone") ? <Smartphone className="mt-1 size-4 shrink-0 text-muted-foreground" aria-hidden /> : <Monitor className="mt-1 size-4 shrink-0 text-muted-foreground" aria-hidden />}
+                  <PairedIcon serves={computer.serves} />
                   <div className="min-w-0 flex-1">
                     <p className="flex flex-wrap items-center gap-2">
                       <span data-provider className="font-mono text-prose font-semibold">{computer.name}</span>

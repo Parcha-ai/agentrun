@@ -165,16 +165,25 @@ test("the contract's operations are as vendored; this server's own are added and
         if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
       }
     }
-    // shed/1: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
-    // server is behind; without it, the operation is what its other marks say.
+    // shed/2: every read but those answered before the credential check (NEVER_SHED) may be 503 unavailable while the
+    // server is behind or full, and 429 rate_limited while its caller has as many reads in flight as its lane takes;
+    // without them, the operation is what its other marks say.
     if (method === "get" && !NEVER_SHED.has(op.operationId)) {
       assert.ok(op.responses?.["503"], `GET ${path}: 503 where a read may be shed`);
+      assert.ok(op.responses?.["429"], `GET ${path}: 429 where a caller's read may be shed`);
       if (!original?.responses?.["503"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["503"].$ref, "#/components/responses/Unavailable");
+      if (!original?.responses?.["429"] && op["x-agentrun-serve"] === undefined) assert.equal(op.responses["429"].$ref, "#/components/responses/RateLimited");
       // A file's read had its 503 before (filecut/1, its cut's deadline), checked with it below.
+      if (original && !original.responses?.["429"]) {
+        op = structuredClone(op);
+        delete op.responses["429"];
+      }
       if (original && !original.responses?.["503"] && op.operationId !== "readRunFile") {
         op = structuredClone(op);
         delete op.responses["503"];
-        if (op["x-agentrun-serve-changed"]?.responses === "shed/1") {
+      }
+      if (original && (!original.responses?.["429"] || (!original.responses?.["503"] && op.operationId !== "readRunFile"))) {
+        if (op["x-agentrun-serve-changed"]?.responses === "shed/2") {
           assert.ok(doc.info["x-agentrun-serve"].changed.includes(`GET ${path}`), `${op.operationId} is listed as changed`);
           delete op["x-agentrun-serve-changed"].responses;
           if (!Object.keys(op["x-agentrun-serve-changed"]).length) delete op["x-agentrun-serve-changed"];
@@ -253,14 +262,18 @@ test("the contract's operations are as vendored; this server's own are added and
     }
     if (op.operationId === "listRuns") {
       // factory/1 and runlabels/1: an agent's runs take GET /runs' `scope` and `label` filters too: the contract's
-      // parameters, then this server's two, and the rest as vendored.
-      assert.deepEqual(changes, { scope: "factory/1", label: "runlabels/1" });
+      // parameters, then this server's two. runorder/1: GET /runs' word on a page's order against `created_at`, which the
+      // contract's operation has no description for. The rest as vendored.
+      assert.deepEqual(changes, { scope: "factory/1", label: "runlabels/1", description: "runorder/1" });
+      assert.equal(original.description, undefined);
+      assert.equal(op.description, doc.paths["/runs"].get.description);
+      assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
       assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
       assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
-      const { parameters: _a, ...same } = rest;
+      const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope and label");
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");
       continue;
     }
     if (op.operationId === "listRunFiles" || op.operationId === "readRunFile") {
@@ -347,24 +360,30 @@ test("the contract's operations are as vendored; this server's own are added and
     if (op.operationId === "sendMessage") {
       // messagequestion/1: a message naming its question (MessageCreate.question_asked_at) is 412 once that question is
       // not the one the run waits on, a response the contract does not have; every other as vendored.
-      assert.deepEqual(changes, { responses: "messagequestion/1" });
+      assert.deepEqual(changes, { description: "durablemessage/1", responses: "messagequestion/1" });
+      // durablemessage/1: how long a message's receipt answers, said in its description.
       const { "412": stale, ...vendoredAnswers } = op.responses;
       assert.deepEqual([original.responses["412"], stale.$ref], [undefined, "#/components/responses/PreconditionFailed"]);
       assert.deepEqual(vendoredAnswers, original.responses);
       assert.equal(doc.components.schemas.MessageCreate.properties.question_asked_at["x-agentrun-serve"], "messagequestion/1");
-      const { responses: _a, ...same } = rest;
-      const { responses: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its 412");
+      const { description: _a, responses: _r, ...same } = rest;
+      const { description: _b, responses: _s, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {
       // What a cancel's 202 reads here and what a stopped run's pending reads: the contract's description, then this
       // server's own reading of it.
-      assert.deepEqual(Object.keys(changes), ["description"]);
+      assert.deepEqual(Object.keys(changes), ["description", "parameters", "responses"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
-      const { description: _a, ...same } = rest;
-      const { description: _b, ...vendoredSame } = original;
-      assert.ok(isDeepStrictEqual(same, vendoredSame), `${op.operationId} is the contract's but for its description`);
+      // endonce/1: sent once under a key, and refused once a message newer than the one it names has arrived.
+      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id"]);
+      assert.ok(op.parameters.every((p) => !p.required), "a call that sends neither is as it was");
+      const { 409: _409, 412: _412, 422: _422, ...answers } = op.responses;
+      assert.deepEqual(answers, original.responses, "the contract's answers, and the key's and the message's refusals");
+      const { description: _a, parameters: _p, responses: _r, "x-agentrun-options-second": _o, ...same } = rest;
+      const { description: _b, responses: _s, ...vendoredSame } = original;
+      assert.ok(isDeepStrictEqual(same, vendoredSame), `${op.operationId} is the contract's but for these`);
       continue;
     }
     assert.deepEqual(Object.keys(changes).sort(), ["If-Match", "requestBody"]);
@@ -489,6 +508,20 @@ test("the contract's operations are as vendored; this server's own are added and
     for (const field of fields) assert.ok(!components.schemas[name].required.includes(field), `${name}.${field} is optional here`);
     components.schemas[name].required = VENDORED.components.schemas[name].required;
   }
+  // Only an answer to a specific open question can take the place of the required content.
+  const { if: condition, then: structured, else: plain, ...message } = components.schemas.MessageCreate;
+  assert.equal(message.required, undefined);
+  assert.equal(doc.components.schemas.MessageCreate.properties.answers["x-agentrun-serve"], "choices/1");
+  const pending = doc.components.schemas.Run.properties.pending;
+  const question = pending.oneOf.find(branch => branch.properties?.kind?.const === "question");
+  assert.match(question.properties.questions.description, /When pending.questions is present, the server accepts answers with question_asked_at\./);
+  assert.deepEqual(condition, { required: ["answers"] });
+  assert.deepEqual(structured, {
+    required: ["question_asked_at"], not: { anyOf: [{ required: ["content"] }, { required: ["said"] }] },
+    properties: { expect_mode: { const: "answer" } },
+  });
+  assert.deepEqual(plain, { required: ["content"] });
+  components.schemas.MessageCreate = { ...message, ...plain };
   // A contract property this server always sends (CAPABILITIES_SENT's `models`) is required here though the contract's is
   // not: taken out of the required list, and listed with the rest.
   const capabilities = components.schemas.Capabilities;
@@ -628,6 +661,13 @@ test("capabilities(), the exported helper, gives a document that passes the publ
   const caps = await capabilities({});
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ default_model, ...offer }) => offer) }), []);
   assert.notDeepEqual(schemaProblems(doc, shape, { ...caps, harnesses: caps.harnesses.map(({ models, ...offer }) => offer) }), [], "a harness without its models is refused too");
+});
+
+test("only Codex panes can start, but a saved run can name a retired pane", async (t) => {
+  const { doc } = await served(t);
+  const { RunCreate, RunCreateInline, Run } = doc.components.schemas;
+  for (const start of [RunCreate, RunCreateInline]) assert.deepEqual(start.properties.pane.enum, ["codex"]);
+  for (const pane of ["codex", "pi", "claude", "agy"]) assert.deepEqual(schemaProblems(doc, Run.properties.pane, pane), [], pane);
 });
 
 test("the decision providers' widening is its own addition, decisions/5 (parallel, then its route, then its models, then closed), and info lists it", async (t) => {
@@ -1052,7 +1092,7 @@ test("every operation says who it is for, from one table that names no other; on
   const ids = ops.map(({ op }) => op.operationId);
   assert.deepEqual(ops.filter(({ op }) => !AUDIENCES.includes(op["x-agentrun-audience"])).map(({ op }) => op.operationId), [], "each has an audience of the four");
   assert.deepEqual(Object.keys(AUDIENCE).filter((id) => !ids.includes(id)), [], "the table names only operations the document has");
-  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["quoteFalJob", "startScript", "answerScript", "stopScript"], "the operator's alone: a fal job's price, and a script whose calls its backend answers");
+  assert.deepEqual(ops.filter(({ op }) => op["x-agentrun-audience"] === "operator").map(({ op }) => op.operationId), ["createMediaRun", "getLiveRunUsage", "getEmbeddedDevice", "listEmbeddedReservations", "createEmbeddedPairing", "deleteEmbeddedDevice", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "importWorkspaceDiskFolder", "quoteFalJob", "startScript", "answerScript", "stopScript"], "only the operator can start a media run, read live usage, manage devices, keep a sealed model login, import onto a workspace's disk, quote fal prices or answer the script protocol");
   for (const [id, reason] of Object.entries(BROWSER_ONLY)) {
     const { op } = ops.find(({ op }) => op.operationId === id) ?? {};
     assert.equal(op?.["x-agentrun-audience"], "owner", `${id} is the owner's`);
@@ -1068,7 +1108,7 @@ test("every operation says who it is for, from one table that names no other; on
     [...Object.keys(BROWSER_ONLY), "connectGitHub", "gitHubCallback", "gitHubInstalled", "startMcpOAuth"].sort());
   // The protocols of other programs: the source connector, the SDK's and CLI learning's run reports, computers' drivers,
   // signed webhooks, the OAuth and GitHub returns and the health and liveness probes.
-  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
+  for (const id of ["registerRemoteConnector", "pollRemoteConnector", "sdkRunEvents", "completeSdkRun", "startCliLearningRun", "pairComputer", "receiveEmbeddedEvent", "receiveBoardEvent", "attachComputer", "getComputerDaemon", "receiveHook", "receiveHook_github", "receiveHook_composio", "mcpOAuthCallback", "gitHubCallback", "getHealth", "getLive"]) {
     assert.equal(ops.find(({ op }) => op.operationId === id)?.op["x-agentrun-audience"], "machine", `${id} is a machine's`);
   }
 });

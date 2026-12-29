@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, chownSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, copyFileSync, cpSync, existsSync, lchownSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -88,7 +88,21 @@ test("the build makes each named program root's 0711 and seals its sha256, mode 
   assert.deepEqual({ uid: st.uid, mode: (st.mode & 0o7777).toString(8) }, { uid: 0, mode: "711" });
   const seal = JSON.parse(readFileSync(install.bakedSealOf(at), "utf8"));
   assert.deepEqual(seal.execOnly, { [PROGRAM]: { sha256: createHash("sha256").update(ELF(root)).digest("hex"), mode: 0o711, size: ELF(root).length } });
-  assert.deepEqual(look(entry), { at, lacking: "the link to the image's install at the pin (a folder is in its place)" });
+  assert.deepEqual(look(entry), { at, lacking: null });
+});
+
+test("a changed owner on the install or an internal link is refused, even without writable files", { skip }, async (t) => {
+  const { root, entry } = fixture(t);
+  const at = lay(root, entry);
+  const bin = join(at, "bin");
+  symlinkSync(PROGRAM, bin);
+  await install.sealBake(entry, at, PINS);
+  assert.equal(look(entry).at, at);
+  for (const path of [bin, at]) {
+    lchownSync(path, RUNNER + 1, RUNNER + 1);
+    assert.match(look(entry).lacking, /its owner changed after the image's build sealed it/);
+    lchownSync(path, 0, 0);
+  }
 });
 
 test("the build fails on a program its exec-only set does not name, and leaves shared libraries and scripts readable", { skip }, async (t) => {

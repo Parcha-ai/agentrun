@@ -2,7 +2,7 @@
 // with nothing of this machine's address, keys or model; the CLI in a child process; a server started as the npx
 // command starts it; and an address where no server answers.
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, watch, writeFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -82,10 +82,15 @@ export function removeAtEnd(dir) {
 /** The environment the tests run in, with nothing of DROPPED in it. */
 export const keptEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !DROPPED.includes(key)));
 
+/** A cache folder in `dir` whose path has 90 characters, or more where `dir` is that long itself: a Unix socket in a
+ *  command's own folder there has a path longer than a system takes, wherever this machine's temp folder is. */
+export const longCache = (dir) => join(dir, "c".repeat(Math.max(89 - dir.length, 20)));
+
 /** A scratch directory (agentrun-NAME-*, removed at the file's end) as HOME and its .config, in keptEnv with no boxes:
- *  `{dir, env}`. */
+ *  `{dir, env}`. Its path is the resolved one, as a command and the program it starts report it, also where the temp
+ *  folder is a symbolic link. */
 export function scratch(name) {
-  const dir = mkdtempSync(join(tmpdir(), `agentrun-${name}-`));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `agentrun-${name}-`)));
   removeAtEnd(dir);
   return { dir, env: { ...keptEnv(), AGENTRUN_BOXES: "none", HOME: dir, XDG_CONFIG_HOME: join(dir, ".config"), XDG_CACHE_HOME: join(dir, ".cache") } };
 }

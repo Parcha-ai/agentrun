@@ -18,6 +18,11 @@ import { facts as openCodeFacts } from "./harness-opencode/facts.js";
 const ANTIGRAVITY_ID = "antigravity";
 /** The id of the built-in agy (harness-agy.ts AGY_ID): a literal here, so this module imports no model code. */
 const AGY_ID = "agy";
+/** The id of the built-in Muse (harness-muse.ts MUSE_ID), a literal for the same reason. */
+const MUSE_ID = "muse";
+/** The id of the built-in Grok Build (harness-grok.ts GROK_ID), a literal for the same reason. It runs the hooks and MCP
+ *  servers a trusted folder's `.grok` names; AgentRun withholds that trust, and this keeps it off all the same. */
+const GROK_ID = "grok";
 
 /** The setting: the harness ids this server offers, comma separated. */
 export const SERVE_HARNESSES_ENV = "AGENTRUN_SERVE_HARNESSES";
@@ -28,7 +33,7 @@ export const HARNESS_NOT_ALLOWED = "harness_not_allowed";
 /** The harnesses off on a server that serves others when AGENTRUN_SERVE_HARNESSES is unset: each runs plugins, hooks or
  *  MCP servers it finds in its folder, or installs a package at its start, on the runner's host. The ids their entries and
  *  recipes register. */
-export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze([openCodeFacts.id, GOOSE_ID, CURSOR_ID, ANTIGRAVITY_ID, AGY_ID]);
+export const OFF_WHEN_SERVING_OTHERS: readonly string[] = Object.freeze([openCodeFacts.id, GOOSE_ID, CURSOR_ID, ANTIGRAVITY_ID, AGY_ID, MUSE_ID, GROK_ID]);
 
 /** Which harnesses are offered: those `listed` (AGENTRUN_SERVE_HARNESSES), else every one but those `dropped`. */
 export type HarnessAllow = { readonly listed: ReadonlySet<string> } | { readonly dropped: ReadonlySet<string> };
@@ -48,6 +53,15 @@ export function listedHarnesses(env: NodeJS.ProcessEnv): ReadonlySet<string> | u
   const ids = given.split(",").map(fold).filter((id) => id !== "");
   if (ids.length === 0) throw new HarnessListInvalid(`${SERVE_HARNESSES_ENV} is set but names no harness: give a comma list of harness ids, or unset it to offer every harness.`);
   return new Set(ids);
+}
+
+/** Whether `env`'s AGENTRUN_SERVE_HARNESSES names `harness`: false when it is unset, or set to nothing. */
+export function namesHarness(env: NodeJS.ProcessEnv, harness: string): boolean {
+  try {
+    return listedHarnesses(env)?.has(fold(harness)) === true;
+  } catch {
+    return false;
+  }
 }
 
 /** Which harnesses a server with `env` offers, where `servesOthers` says whether it serves others: the list, when set;

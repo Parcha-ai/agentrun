@@ -61,9 +61,9 @@ test("shellPlaceOf and runShellOf: with no computer, Mode 2 has Archil's exec wh
 
 test("the no-computer choice says why it has no shell, in its owner's words (no region, no infrastructure) and the fix; with exec it reads as before", () => {
   const aws = resolve.shellChoiceOf({ kind: "none" }, 2, KINDS, undefined);
-  assert.deepEqual(aws, { shell: "local", host_tools: ["read", "write", "edit", "bash"], shell_note: resolve.SHELL_NOTES.local });
+  assert.deepEqual(aws, { shell: "local", host_tools: ["read", "write", "edit", "grep", "bash"], shell_note: resolve.SHELL_NOTES.local });
   const gcp = resolve.shellChoiceOf({ kind: "none" }, 2, KINDS, GCP);
-  assert.deepEqual([gcp.shell, gcp.host_tools], ["none", ["read", "write", "edit"]]);
+  assert.deepEqual([gcp.shell, gcp.host_tools], ["none", ["read", "write", "edit"]], "no serverless calls in the region: no grep either");
   assert.match(gcp.shell_note, /no shell/);
   assert.match(gcp.shell_note, /sandbox computer/);
   assert.doesNotMatch(gcp.shell_note, /Archil|serverless|gcp-us-central1|docker box/);

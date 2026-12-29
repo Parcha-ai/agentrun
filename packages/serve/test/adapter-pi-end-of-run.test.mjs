@@ -74,7 +74,7 @@ async function setup(t, timing = STEADY) {
   /** The job's ends kept for the run's look-back (KINDS.jobEnd), oldest first. */
   const jobEndsOf = () => read("SELECT json_extract(record, '$.data') AS data FROM pi_entries WHERE run_id = ? AND json_extract(record, '$.kind') = 'agentrun.end-of-run.job'", "run-1").map((row) => JSON.parse(row.data));
   /** The run's command rows: kind, taken or not, and why refused. */
-  const commandsOf = () => read("SELECT kind, taken_at IS NOT NULL AS taken, refused FROM commands WHERE run_id = ? ORDER BY id", "run-1");
+  const commandsOf = () => read("SELECT kind, taken_at IS NOT NULL AS taken, refused FROM commands WHERE run_id = ? AND kind <> 'closing' ORDER BY id", "run-1");
   const openRootInput = () => read(`SELECT request_id, status FROM pi_submissions
     WHERE run_id = ? AND conversation_id = ? AND status IN ('queued', 'placed') AND json_extract(record, '$.type') = 'input'
     ORDER BY id DESC LIMIT 1`, "run-1", Number(ROOT_CONVERSATION_ID))[0];
@@ -216,13 +216,15 @@ test("pi through the adapter: a fenced end writes neither the end nor its patch"
   const { start, until, endsOf } = await setup(t);
   const endPatch = async () => ({ outcome: "escalated", costUsd: 1.25, metrics: { requests: 3 } });
   const refused = { ends: 0 };
-  await start(loopWith(piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet }), { endPatch }, {}, (deps) => (claim) => refusingTheEnd(deps.journal(claim), refused)), "runner-a");
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: {}, hooks: quiet }, { price: () => 0.125 });
+  await start(loopWith(spec, { endPatch }, {}, (deps) => (claim) => refusingTheEnd(deps.journal(claim), refused)), "runner-a");
   const row = await until((r) => r.state === "failed" && r.runner === null, "the runner did not end the run failed");
   assert.ok(refused.ends >= 1, `the loop's end was tried and refused: ${refused.ends}`);
   const ends = endsOf();
   assert.deepEqual(ends.map((end) => end.state), ["failed"], `one end: the runner's failed one, never the loop's ended one: ${JSON.stringify(ends)}`);
   assert.match(ends[0].summary ?? "", /refused the end's commit/, "saying why");
-  assert.deepEqual([row.outcome, row.costUsd, row.metrics], [null, null, null], "and none of the loop's patch");
+  assert.deepEqual([row.outcome, row.metrics], [null, null], "none of the loop's patch");
+  assert.equal(row.costUsd, 0.125, "the runner's failed end takes the booking from the journal");
 });
 
 test("pi through the adapter: an end patch whose reader stalls cannot hold a person's stop: the run still ends stopped, its cost and metrics unknown", async (t) => {

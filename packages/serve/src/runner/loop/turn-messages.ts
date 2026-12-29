@@ -1,0 +1,441 @@
+import type { Context } from "@earendil-works/chord/context";
+import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
+import type { AdapterSession } from "@parcha/agentrun-kernel";
+import type { MessageOrigin } from "../../timeline/index.js";
+import { durableWait } from "../../workflow/pi-versions.js";
+import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
+import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
+import type { Command, CommandOutcome } from "../loop-contract.js";
+
+/** The request ids of the person's messages placed as turns (loop.ts commandRequest). */
+const COMMAND_REQUEST_PREFIX = commandRequest(0).replace(/0$/, "");
+/** How a session's turn ended (AdapterSession.turnEnd). */
+export type TurnEnd = Awaited<ReturnType<AdapterSession["turnEnd"]>>;
+
+/** Whether a call of the run still waits for its approval: asked about, with no answer on the record and no end (`ended`).
+ *  A run that failed while it waited leaves no answer, and its call ends with it: a later turn waits on none. */
+export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (callId: string) => boolean): boolean =>
+  entries.some((entry) => {
+    if (entry.kind !== KINDS.ask) return false;
+    const { callId } = entry.data as unknown as AskData;
+    return !ended(callId) && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === callId) === undefined;
+  });
+
+/** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
+const DELIVER_NOW_MS = 5_000;
+
+export function deliveryRace(delivery: Promise<void>) {
+  let bound: NodeJS.Timeout | undefined;
+  const race = Promise.race([delivery.catch(() => undefined), new Promise<void>((resolve) => (bound = setTimeout(resolve, DELIVER_NOW_MS)))]);
+  return { race, clear() { clearTimeout(bound); } };
+}
+
+export function deferUntilRunEnd(): CommandOutcome {
+  return { later: "the run has answered and is ending: the message waits for the run's end" };
+}
+
+export function steerFailure(theGate: Gate, error: unknown): CommandOutcome {
+  if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
+  return { refused: `the steer was not placed: ${(error as Error)?.message ?? String(error)}` };
+}
+
+const STEER_WAITS_MS = [100, 200];
+type Attempt = () => Promise<CommandOutcome>;
+/** `last`: the row to refuse when a round fails, for a message no later claim could place any better. */
+type Place = (attempt: Attempt, last?: number) => Promise<CommandOutcome>;
+
+/** Only a prepared steer can be repeated. It keeps the same session, id and gate expectation across rounds.
+ *  Later rows wait unprepared, so each still decides how to enter the turn when it reaches the front. */
+export function orderedSteers(live: {
+  placeNext(command: Command): Promise<CommandOutcome>;
+  canPlace(): boolean;
+  track(work: Promise<void>): void;
+  refuse(commandId: number, reason: string): Promise<void>;
+  said(error: unknown): string;
+}) {
+  const behind: Command[] = [];
+  let retry: Attempt | undefined;
+  let refuseAfter: number | undefined;
+  let running = false;
+  let leftForClaim = false;
+
+  async function drain(tried: number): Promise<void> {
+    try {
+      while (live.canPlace()) {
+        if (retry) {
+          if (tried > 0) await new Promise<void>((resolve) => setTimeout(resolve, STEER_WAITS_MS[tried - 1]));
+          if (!live.canPlace()) return;
+          const outcome = await retry();
+          if ("later" in outcome) return;
+          if ("refused" in outcome) {
+            if (++tried <= STEER_WAITS_MS.length) continue;
+            if (refuseAfter !== undefined) {
+              const id = refuseAfter;
+              retry = refuseAfter = undefined;
+              await live.refuse(id, outcome.refused);
+              tried = 1;
+              continue;
+            }
+            console.warn(`[runner] a message was not placed after ${tried} tries (${live.said(outcome.refused)}). It and the messages behind it wait for another message or claim`);
+            return;
+          }
+          retry = undefined;
+          if (!live.canPlace()) return;
+        }
+        const next = behind.shift();
+        if (!next) return;
+        // The runner already moved past this row. Only a steer failure sets retry. Never repeat a send.
+        const outcome = await live.placeNext(next);
+        if ("refused" in outcome) await live.refuse(next.id, outcome.refused);
+        tried = 1;
+      }
+    } catch (error) {
+      // An unexpected error outside steer (for example a send whose result is unknown) cannot safely be
+      // retried. Leave its row and everything behind it for the next claim.
+      leftForClaim = true;
+      console.warn(`[runner] a held message could not be placed: ${live.said(error)}`);
+    } finally {
+      running = false;
+    }
+  }
+
+  function start(tried: number) {
+    running = true;
+    live.track(drain(tried));
+  }
+
+  // Answer as soon as the loop holds a failed placement. A stop or approval behind it must reach the loop.
+  const place: Place = async (attempt, last) => {
+    const outcome = await attempt();
+    if (!("refused" in outcome)) return outcome;
+    retry = attempt;
+    refuseAfter = last;
+    if (!running) start(1);
+    return { taken: true };
+  };
+
+  async function inOrder(command: Command): Promise<CommandOutcome> {
+    if (leftForClaim) return { later: "a message ahead of this one waits for the next claim" };
+    if (!running && !retry && behind.length === 0) return live.placeNext(command);
+    if (!live.canPlace()) return deferUntilRunEnd();
+    behind.push(command);
+    if (!running) start(0);
+    return { taken: true };
+  }
+
+  return { inOrder, place, hasWaiting: () => retry !== undefined || behind.length > 0 || leftForClaim };
+}
+
+export function writesCliMessage(origin: MessageOrigin | undefined, requestId: string) {
+  return writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId);
+}
+
+/** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
+ *  stop took it out of pi's queue unread, and what comes after it waits behind it. `answersNothing`: a trigger's, never a
+ *  person's answer. No `commandId`: the runner's own text, with no row. */
+type QueuedMessage = { commandId?: number; text: string; requestId: string; sendId?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true };
+
+type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
+
+export function createTurnMessages(live: {
+  readonly gate: Gate | undefined;
+  readonly context: Context;
+  readonly turnsOver: boolean;
+  /** The run was stopped, or its claim is over: no turn starts from here. */
+  readonly stopped: boolean;
+  readonly cliRecord: {
+    sending(commandId: number): Promise<boolean>;
+    message(text: string, origin?: MessageOrigin, commandId?: number, requestId?: string): Promise<void>;
+    followUp(text: string, requestId: string, origin?: MessageOrigin): Promise<void>;
+  } | undefined;
+  readonly session: AdapterSession | undefined;
+  readonly specNow: { readonly attached?: { held?(now?: number): boolean; readonly woken?: boolean }; readonly hooks?: { afterMessageSent?(): Promise<void>; afterSteerPlaced?(): Promise<void> } } | undefined;
+  flush(): Promise<void>;
+}) {
+  /** The messages a harness with no mid-turn steer (a CLI's: claude-agent, codex, opencode) took while its turn ran, in the
+   *  order they came: each is sent as a turn of its own once the turn in flight ends, its row taken once the session holds
+   *  it (sendAfterTurn) (#2174: refused here, a message the API had accepted was lost). Kept across a pass's restart; a row still here
+   *  when the claim ends is untaken, so the run's next claim takes it again, or the run's end refuses it in the end's words.
+   *  The runner's own text (no `commandId`: no row to take) is written on the record under its request id. */
+  const afterTurn: QueuedMessage[] = [];
+
+  /** pi's steers no turn is known to have read yet, by request id, in order (steeredPi): its row is taken as pi places
+   *  it, so one a person's stop takes out of that queue unread is refused or runs next as any untaken row does, and one a
+   *  client's stop takes out is the loop's to send (takeWithdrawn). */
+  const piSteers = new Map<string, QueuedMessage>();
+
+  /** The ids of the messages placed as steers into a turn in flight, in order: pi's request ids, a CLI's steer ids
+   *  (steerCli). pi answers one in the turn it steered, or, placed as that turn answered, in a run of its own right after
+   *  it: the turn's end waits on each one's submission (turnOfRequest) before the run may end, so the run never reads
+   *  completed with a message it took still unanswered, and its session is never closed under that answer. */
+  const steeredIn: string[] = [];
+  /** A CLI's steers (a harness whose record the loop keeps, and whose session steers: claude-agent), by steer id: the
+   *  model took it (its adapter's message_taken, `takenIds`), then its record entry, the commit its row is taken in
+   *  (`recorded`). The record says where the model read it, after the tool calls in flight, never where it was queued. */
+  const cliSteers = new Map<string, { commandId?: number; text: string; origin?: MessageOrigin; recorded: Promise<void> }>();
+  /** The submissions a CLI's adapter said its model took (message_taken), and who waits on one of them. */
+  const takenIds = new Set<string>();
+  const takenWaiters = new Map<string, (() => void)[]>();
+  const modelTook = (id: string): Promise<void> =>
+    takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
+  const tookNow = (ids: readonly string[]): void => {
+    for (const id of ids) {
+      takenIds.add(id);
+      for (const resolve of takenWaiters.get(id) ?? []) resolve();
+      takenWaiters.delete(id);
+    }
+  };
+
+  /** A person's message steered into a CLI's turn in flight (claude-agent): its session places it (its harness sends it to the
+   *  CLI at once, which hands it to the model at its next step); once the model took it, the record's steer entry is written
+   *  and the row is taken in that commit (cliSteers). The session holds it under its steer id: a client's message under the
+   *  client's own id (clientId, adapter-loop.ts clientIdOf), so its clients are sent the prompt under the id the client
+   *  gave it, live and in the history; any other under its request id. Its record entry and its row's take keep the
+   *  request id. A runner lost before the record leaves the row untaken, and both ids come from the row: the next claim's
+   *  steer() of the same row places nothing again, its resumed turn carries the steer if the CLI never had it, and the
+   *  record is written once. Neither lost nor sent twice. */
+  const steerCli = async (theSession: AdapterSession, theRecord: SteerRecord, theGate: Gate, commandId: number | undefined, text: string, requestId: string, origin?: MessageOrigin, clientId?: string, askOpen = false, place?: Place): Promise<CommandOutcome> => {
+    if (live.turnsOver) return deferUntilRunEnd();
+    const steerId = clientId ?? requestId;
+    // The runner's own text has no row to take: its record entry is all it writes.
+    if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
+    // Waited on before it is placed: the model may take it before steer() resolves.
+    const took = modelTook(steerId);
+    const attempt: Attempt = async () => {
+      if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
+      if (live.stopped || live.turnsOver) return deferUntilRunEnd();
+      const placing = (async () => theSession.steer!(text, steerId, "steer", origin ? { origin } : undefined))();
+      try {
+        // A resumed CLI can wait for approval before acknowledging any steer. Hand it all waiting
+        // messages before the approval arrives. cliSteerAnswered places any unread ones again at turn end.
+        if (askOpen) placing.catch(() => undefined);
+        else await placing;
+      } catch (error) {
+        // One the session holds all the same is placed: sent again by a later claim, the model would read it twice.
+        if (theGate.sealed || !theSession.holds?.(steerId)) return steerFailure(theGate, error);
+      }
+      await live.specNow?.hooks?.afterSteerPlaced?.();
+      const recorded = took.then(() => theRecord.steered(text, requestId, origin));
+      recorded.catch(() => undefined);
+      cliSteers.set(steerId, { ...(commandId === undefined ? {} : { commandId }), text, ...(origin ? { origin } : {}), recorded });
+      // Placed in the turn in flight: the turn's end waits for it to be answered (steeredIn), never ending the run first.
+      steeredIn.push(steerId);
+      return { taken: true };
+    };
+    return place ? place(attempt) : attempt();
+  };
+
+  /** The end of the turn that answers a CLI's steer (steerCli): the turn in flight, or the next one its session started for
+   *  it. One the turn that ended never took (it ended as the steer was placed) is placed again, which writes nothing twice
+   *  and starts the session's next turn. A person's that a stop left unread in an open turn is carried by that turn's
+   *  recovery; another stop before the model read it stops that turn, not the message, which is the next turn again. A
+   *  turn that ends without the model taking it is that end: its row stays untaken. */
+  const cliSteerAnswered = async (theSession: AdapterSession, steerId: string): Promise<TurnEnd> => {
+    const steer = cliSteers.get(steerId);
+    if (!steer) return theSession.turnEnd();
+    if (!takenIds.has(steerId)) await theSession.steer!(steer.text, steerId, "steer", steer.origin ? { origin: steer.origin } : undefined);
+    // Placed again, its session says so if the model has it after all: the stopped turn stays stopped then. So does one
+    // whose run was stopped while it was placed.
+    const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
+    if (leftUnread()) await theSession.recover();
+    const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);
+    if (end !== undefined && !takenIds.has(steerId)) {
+      if (end.status === "interrupted" && leftUnread()) steeredIn.unshift(steerId);
+      return end;
+    }
+    await steer.recorded;
+    cliSteers.delete(steerId);
+    return theSession.turnEnd();
+  };
+
+  /** A message queued in pi as a steer of the turn in flight: the turn's end waits on it (steeredIn). */
+  const steeredPi = (message: QueuedMessage): void => {
+    piSteers.set(message.requestId, message);
+    steeredIn.push(message.requestId);
+  };
+
+  /** The id pi places the message of `requestId` under: pi places nothing twice under one, so a message a stop took back
+   *  unread goes under a new one. */
+  const placeableId = async (on: Harness, conversation: Conversation, requestId: string): Promise<string> => {
+    for (let id = requestId; ; id = `${id}:again`) {
+      const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, id), live.context);
+      if (record?.status !== "unanswered" || record.entry !== undefined) return id;
+    }
+  };
+
+  /** At a claim's start, before its session opens. With no turn in flight nothing reads what pi still has queued: each
+   *  is taken back here, so its row alone says what becomes of it. With a turn in flight, or one this claim sends first
+   *  (`sends`: a raise's follow-up), what is queued is that turn's to read, and stays. Answers how the conversation's
+   *  last turn ended. */
+  const takeBackQueued = async (on: Harness, conversation: Conversation, sends: boolean): Promise<"answered" | "failed" | "aborted" | undefined> => {
+    const open = (await on.inspect(live.context)).submissions.filter((one) => one.conversationId === conversation.id);
+    if (sends || open.some((one) => one.status === "placed")) return undefined;
+    for (const one of open) if (one.type === "input") await (await on.submission(one.id, live.context))?.abort(live.context);
+    const last = await lastTurnInput(conversation);
+    return last === undefined ? undefined : last.status !== "unanswered" ? "answered" : last.reason === "aborted" ? "aborted" : "failed";
+  };
+
+  /** The newest input among the conversation's newest 10 submissions, over as many pages as they come in: a page holds
+   *  fewer than asked when its submissions are big. One taken back unread (settled with no entry) had no turn, and is
+   *  none of the 10, however many there are. */
+  async function lastTurnInput(conversation: Conversation): Promise<SubmissionRecord | undefined> {
+    for (let seen = 0, cursor: unknown = undefined; seen < 10; ) {
+      const page = await live.gate!.journal.scanSubmissions({ conversationId: conversation.id, order: "descending" }, 10 - seen, cursor as never, live.context);
+      const had = page.items.filter((one) => !(one.type === "input" && one.status === "unanswered" && one.entry === undefined));
+      const last = had.find((one) => one.type === "input");
+      if (last !== undefined || page.next === undefined || page.items.length === 0) return last;
+      seen += had.length;
+      cursor = page.next;
+    }
+    return undefined;
+  }
+
+  /** Whether pi has placed the message of `requestId` in the conversation. */
+  const isPlaced = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> =>
+    (await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context) as { entry?: unknown } | undefined)?.entry !== undefined;
+
+  /** Whether a turn of the conversation has had the message of `requestId` and is over, however it ended. */
+  const turnHad = async (on: Harness, conversation: Conversation, requestId: string): Promise<boolean> => {
+    const record = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+    return record?.status === "done" || (record?.status === "unanswered" && record.entry !== undefined);
+  };
+
+  /** After a client's stop of a pi turn: pi withdraws what was queued behind the turn, settled with no entry, so no turn
+   *  ever reads it. Each such message becomes a turn of its own (afterTurn), ahead of what came after it, under a new
+   *  request id: pi places nothing twice under one. One that joined pi's queue just after the stop emptied it is still
+   *  queued with no turn to read it, and is taken back the same way: pi gives back only what no turn has. One the
+   *  stopped turn did read is done with. One in flight, or answered already, has a turn of its own after the stop: it stays
+   *  in steeredIn, to be waited on, so the run ends as that turn did. */
+  const takeWithdrawn = async (on: Harness, conversation: Conversation): Promise<void> => {
+    const withdrawn: QueuedMessage[] = [];
+    for (const [requestId, message] of [...piSteers]) {
+      const read = () => on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+      let record = await read();
+      if (record?.status === "queued") {
+        await (await on.submission(record.id, live.context))?.abort(live.context);
+        record = await read();
+      }
+      if (record?.status === "queued" || record?.status === "placed" || record?.status === "done") continue;
+      piSteers.delete(requestId);
+      const at = steeredIn.indexOf(requestId);
+      if (at >= 0) steeredIn.splice(at, 1);
+      if (record?.status === "unanswered" && record.reason === "aborted" && record.entry === undefined) withdrawn.push({ ...message, requestId: `${requestId}:again`, heldBack: true });
+    }
+    afterTurn.push(...withdrawn);
+    // The runner's own text (no row) came after what the stop took back.
+    afterTurn.sort((one, other) => (one.commandId ?? Infinity) - (other.commandId ?? Infinity) || 0);
+  };
+
+  /** A client stopped the turn (its Esc): what the model took of what was steered into it went with the turn, and holds the
+   *  run back no longer. One it never took is given back, to be placed again (cliSteerAnswered): a person's message is
+   *  the next turn, on the run as it stands; the runner's own text never brings the stopped turn back. */
+  const steerAfterStop = (): string | undefined => {
+    steeredIn.splice(0, steeredIn.length, ...steeredIn.filter((id) => !takenIds.has(id)));
+    return steeredIn.shift();
+  };
+
+  /** A turn that ended on its question to the person: their oldest message that no turn has answered, as the run's next
+   *  turn, or undefined. It answers the question, so the run neither waits for one nor parks. A trigger's message and the
+   *  runner's own text answer nothing, and stay where they are. Awaits nothing: what comes after this look finds the wait,
+   *  or the park. The look takes nothing either: calling what it gives does, and sends it, so until then a stop or a
+   *  cancel finds the message where it was. */
+  const answerHeld = (on: Harness, conversation: Conversation): (() => Promise<TurnEnd>) | undefined => {
+    if (live.stopped) return undefined;
+    const steered = steeredIn.find((id) => (live.cliRecord ? !takenIds.has(id) && cliSteers.get(id)?.commandId !== undefined : piSteers.get(id)?.commandId !== undefined));
+    if (steered !== undefined) return () => {
+      steeredIn.splice(steeredIn.indexOf(steered), 1);
+      return live.cliRecord ? cliSteerAnswered(live.session!, steered) : turnOfRequest(on, conversation, steered);
+    };
+    const queued = afterTurn.find((one) => one.commandId !== undefined && !one.answersNothing);
+    return queued && (() => {
+      afterTurn.splice(afterTurn.indexOf(queued), 1);
+      return sendAfterTurn(live.gate!, queued);
+    });
+  };
+
+  /** The person's messages steered into a CLI's turn that its model is not known to have. */
+  const unreadSteers = (): string[] => steeredIn.filter((id) => !takenIds.has(id) && cliSteers.get(id)?.commandId !== undefined);
+
+  /** Waits, at most `ms`, for a CLI to say it took each of them. Those it took are on the record then. */
+  const steersTaken = async (ms: number): Promise<void> => {
+    const { race, timer } = settleRace(Promise.all(unreadSteers().map(modelTook)), ms);
+    await race;
+    clearTimeout(timer);
+    await Promise.all(steeredIn.filter((id) => takenIds.has(id)).map((id) => cliSteers.get(id)?.recorded));
+  };
+
+  const abortedCommand = (): TurnEnd["status"] => (live.specNow?.attached ? "interrupted" : "failed");
+
+  const abortedOther = (): TurnEnd["status"] => {
+    const attached = live.specNow?.attached;
+    if (!attached || attached.woken) return "completed";
+    return typeof attached.held === "function" ? (attached.held() ? "interrupted" : "completed") : "interrupted";
+  };
+
+  /** How the claim's turn ended when its session opened idle: the newest input's own submission, whatever its request id,
+   *  so a resumed turn ends as that submission ended rather than reading as completed when it failed; with no input found,
+   *  completed. */
+  async function idleTurnOf(on: Harness, conversation: Conversation): Promise<TurnEnd> {
+    const last = await lastTurnInput(conversation);
+    if (!last) return { status: "completed" };
+    return turnOfSubmission(on, last, last.requestId?.startsWith(COMMAND_REQUEST_PREFIX) ? abortedCommand : abortedOther);
+  }
+
+  /** How the turn of the root's submission `requestId` ended (a steer of the idle session, which no session tracks). */
+  async function turnOfRequest(on: Harness, conversation: Conversation, requestId: string): Promise<TurnEnd> {
+    const found = await on.commit((tx) => tx.submissionByRequest(conversation.id, requestId), live.context);
+    if (!found) {
+      await on.waitForIdle(live.context);
+      return { status: "completed" };
+    }
+    return turnOfSubmission(on, found, abortedCommand, requestId);
+  }
+
+  /** How a submission's turn ended, waiting for it to settle if it has not yet. */
+  async function turnOfSubmission(
+    on: Harness,
+    found: SubmissionRecord,
+    onAborted: () => TurnEnd["status"],
+    requestId = found.requestId,
+  ): Promise<TurnEnd> {
+    const submission = await on.submission(found.id, live.context);
+    // Never on the claim's signal (durableWait): an abort while it registers is this wait's rejection, never one unhandled.
+    const record = submission ? await durableWait((at) => submission.wait(at), live.context) : undefined;
+    if (!record || record.status === "done") {
+      if (requestId !== undefined) piSteers.delete(requestId);
+      return { status: "completed" };
+    }
+    if (record.status === "unanswered" && record.reason === "aborted") {
+      // Cut with clients attached: a client's stop, as the session's own turns end on one (PiSessionIO.attached). A person's
+      // stop ends the run before this is read.
+      return { status: onAborted() };
+    }
+    return { status: "failed" };
+  }
+
+  /** A message the turn in flight could not take (afterTurn), sent as a turn of its own. Its row is taken only once the
+   *  session holds the prompt (send resolves once it is placed): in the commit that writes it on the run's record, right
+   *  after the send (a CLI's session writes no submission to the run's journal), or, for an adapter keeping its own record,
+   *  in its submission's commit. A runner lost before that leaves the row untaken, so the next claim sends it again: a
+   *  message may be sent twice after a crash, never lost. Its turn's end is what this gives. */
+  const sendAfterTurn = async (theGate: Gate, next: (typeof afterTurn)[number]): Promise<TurnEnd> => {
+    // Its intent mark, durable before the send (the flush): a runner lost between the send and the take leaves the mark,
+    // and the next claim's send of the same row says it is sent again (CliRecord.sending), never silently paid twice.
+    if (live.cliRecord && next.commandId !== undefined) {
+      await live.cliRecord.sending(next.commandId);
+      await live.flush();
+    }
+    // An adapter keeping its own record: the submission under the id it is sent with, a client's own (sendId) where it has
+    // one, so a client's turn on pi takes its row too, never left for the run's end to open the run again with.
+    const match = live.cliRecord ? writesCliMessage(next.origin, next.requestId) : writesSubmission(next.sendId ?? next.requestId);
+    if (next.commandId === undefined) await live.cliRecord?.followUp(next.text, next.requestId, next.origin);
+    else theGate.expect(match, { take: [next.commandId] }).catch(() => undefined);
+    // A client's message (sendId, adapter-loop.ts clientIdOf) goes under the client's id, which its turn/start waits on.
+    await live.session!.send(next.text, { id: next.sendId ?? next.requestId, ...(next.origin ? { origin: next.origin } : {}) });
+    await live.specNow?.hooks?.afterMessageSent?.();
+    if (next.commandId !== undefined) await live.cliRecord?.message(next.text, next.origin, next.commandId, next.requestId);
+    return live.session!.turnEnd();
+  };
+
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+}

@@ -70,25 +70,29 @@ function standInScript(script) {
   const cutTurn = script.some((step) => step.cut) && script.every((step) => "say" in step)
     ? `cut ${JSON.stringify(script.map((step) => ({ text: step.say, ...(step.cut ? { cut: true } : {}) })))}`
     : undefined;
+  // The CLI consumes four cut steps on its own. The runner's follow-up sees the rest.
+  const follow = cutTurn && script.length > 4 ? `cut ${JSON.stringify(script.slice(4).map((step) => ({ text: step.say, cut: step.cut })))}` : undefined;
   const isInput = (text) => text === INPUT || text.endsWith(`\n\n${INPUT}`);
   return {
     // The input, alone or after a note the harness put before it (as the CLI is handed it).
-    script: (text) => (!isInput(text) ? undefined : cutTurn ?? (first && "call" in first ? `call ${first.call} ${JSON.stringify(first.args ?? {})}` : undefined)),
+    script: (text) => (!isInput(text) ? follow : cutTurn ?? (first && "call" in first ? `call ${first.call} ${JSON.stringify(first.args ?? {})}` : undefined)),
     reply: ({ result, steers }) =>
       next && "sayLastSteer" in next ? (steers.at(-1) ?? "") : next && "sayLastResult" in next ? result : next && "say" in next ? next.say : "",
   };
 }
 
-/** The adapter loop for the suite's setup: claude-agent as the runner's harnesses give it, on the stand-in CLI. */
-export function claudeAgentSpec(setup) {
+/** The adapter loop for the suite's setup: claude-agent as the runner's harnesses give it, on the stand-in CLI. With
+ *  `fetch`, what the CLI says is a model request of its own, answered by it and booked at `price`. */
+export function claudeAgentSpec(setup, options = {}) {
+  strictOptions("claudeAgentSpec", options, ["fetch", "price"]);
   strictOptions("claudeAgentSpec's setup", setup, ["script", "tools", "hooks", "agentId", "endOfRun", "received"]);
   const { script, tools, hooks, agentId, endOfRun, received } = setup;
   return async () => {
     const harness = await productionCliHarness("claude-agent", {
       model: MODEL,
       sessionsDir: SESSIONS,
-      env: { ANTHROPIC_API_KEY: `not-a-secret-${"x"}`, ANTHROPIC_BASE_URL: "https://faux.invalid" },
-      sdk: fakeSdk({ mirrorLagMs: 10, ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }),
+      ...(options.fetch ? { fetch: options.fetch, price: options.price } : { env: { ANTHROPIC_API_KEY: `not-a-secret-${"x"}`, ANTHROPIC_BASE_URL: "https://faux.invalid" } }),
+      sdk: fakeSdk({ mirrorLagMs: 10, ...(options.fetch ? { remoteModel: true } : {}), ...standInScript(script), ...(received ? { onMessage: ({ text, priority }) => received({ text, ...(priority ? { priority } : {}) }) } : {}) }),
     });
     harnesses.add(harness);
     return {
@@ -112,8 +116,10 @@ export const claudeAgentSubject = {
   process: { module: import.meta.url, export: "claudeAgentSubject" },
   createLoop: (setup) => createAdapterLoop(claudeAgentSpec(setup), { restartLimit: MAX_RESTARTS }),
   // What its adapter declares (steer, ownToolSearch, recoversCutAnswers 3): the suite derives the cases those
-  // rule out.
+  // rule out. Its run keeps a CLI's record (cliRecord), so a steer's row is taken once the model took it, and
+  // steer-placed-crash runs.
   facts,
+  cliRecord: true,
   unsupported: {
     // The suite's crash child runs outside the test runner (it drops NODE_TEST_CONTEXT), where the package's stand-in CLI
     // is refused by its own guard; the in-process crash cases cover the same points.

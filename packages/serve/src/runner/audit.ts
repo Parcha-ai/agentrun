@@ -22,7 +22,7 @@
 //     rows: a hold is a function of the ledger alone.
 //   applyHold: at least hold_disagree disagreements in the newest hold_window rows of the digest's current promotion
 //     hold the workflow (a promotion hold carrying `audit`, with those rows, each text cut of the host's secrets before
-//     it is shortened, learn/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
+//     it is shortened, redact/secrets.ts excerptShown): the agent's next run asks one recompile with them as data
 //     (runner/learning-end.ts compileAskOf), which S3a's check decides on its inputs plus the disagreeing ones. A second
 //     hold within stop_window served runs of the first stops it: no compile, the stop said on the record. A step-down
 //     (learn/step-down.ts) has each of its first STEP_DOWN_AUDITED served runs drawn, and one disagreement among them
@@ -51,10 +51,9 @@ import { addAuditLines, type AuditRow, type AuditStarted, auditableLaunch, audit
 import { STEP_DOWN_AUDITED, STEP_DOWN_BACK } from "../learn/step-down.js";
 import { lastRunsOf, sinceReset } from "../learn/compile.js";
 import { type AuditDisagreement, CHECK_TEXT_MAX, compareAnswers, comparedGrade, comparedOf, gradesOf, type PromotionRecord, promotionOf, promotionsOf, promotionStartOf, recordPromotion, servingOf } from "../learn/promote.js";
-import { excerptShown } from "../learn/secrets.js";
+import { excerptShown } from "../redact/secrets.js";
 import type { Shown } from "../learning.js";
-import { auditRoomOf } from "./learning-end.js";
-import { rateOfLimits } from "../run-limits.js";
+import { guardBound, learningRoomOf, type RoomReads } from "./learning-end.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { answerJudged, answerOf, answerRowOf } from "./promotion.js";
 import { servedOf, type WorkflowFirst } from "./workflow-first.js";
@@ -84,6 +83,9 @@ export type AuditDeps = {
   /** What the claim queued to start at its run's end (learning-work.ts atRunEnd): run after the end-of-run step, before
    *  the audit's start (withAudit). */
   readonly atEnd?: AtRunEnd;
+  /** The claim's own reads for its learning work's room under its turn's guard (learning-end.ts RoomReads, guardRoomOf):
+   *  its fenced turn budget, and what its paid steps and computers hold open now. Absent: no room under the guard. */
+  readonly roomReads?: RoomReads;
 };
 
 /** The words a second hold within stop_window leaves on its record: what the owner reads. */
@@ -115,11 +117,9 @@ export async function auditLoopOfAgent(store: Pick<Store, "agents" | "runs" | "s
   }
 }
 
-/** The answer paths an audit of run `run` compares on, as its check does (learning-setting.ts agreeOnOf: its agree_on,
- *  read from the settings its start asked to learn with, else its revision's definition: runLearningOf); undefined, the
- *  whole answer. A read that fails throws: settleAudits leaves the row to a later claim, never comparing on the whole
- *  answer an agent that named its fields (#3182 review). A run with no launch (one made before launches, or purged) reads
- *  its revision's. */
+/** An audit uses the same answer paths as the run's check. Read `agree_on` from the launch's learning settings,
+ *  or from the revision's definition when the launch specifies no settings. An unset value means the whole answer.
+ *  A read failure leaves the audit to a later claim, so a temporary failure cannot broaden the comparison. */
 export async function agreeOnOfRun(store: Pick<Store, "agents" | "runs">, run: Pick<RunRow, "id" | "revisionId">): Promise<readonly string[] | undefined> {
   const launch = await store.runs.launch(run.id).then((one) => readLaunchBody(one.body), (error: unknown) => {
     if (error instanceof StoreLaunchMissing) return undefined;
@@ -188,9 +188,11 @@ async function auditAtEnd(deps: AuditDeps & { readonly launch: RunLaunch; readon
     const served = servedOf(entries);
     if (!served?.digest) return;
     if ((await runPathOverStore(deps.store, runId, deps.launch.learning, deps.redact)).path !== "workflow") return;
-    const capUsd = deps.launch.maxCostUsd;
-    // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf).
-    await startAudit({ ...deps, runId, ...(capUsd !== undefined ? { room: () => auditRoomOf(deps.store, runId, capUsd, entries, rateOfLimits(deps.launch.limits)) } : {}) }, { name: served.workflow, digest: served.digest });
+    // On a run with rates, what its cap leaves, given in the shadow's dollars (auditRoomOf). With no cap, under its
+    // turn's guard, what the guard leaves its turn (learning-end.ts learningRoomOf).
+    const bound = deps.launch.maxCostUsd !== undefined || guardBound(deps.launch);
+    const room = bound ? async () => (await learningRoomOf(deps.store, runId, deps.launch, entries, deps.roomReads)) ?? 0 : undefined;
+    await startAudit({ ...deps, runId, ...(room ? { room } : {}) }, { name: served.workflow, digest: served.digest });
   } catch (error) {
     deps.log(`workflow-first: the audit of this run did not start (${(error as Error)?.message ?? error})`);
   }
@@ -261,6 +263,7 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
     const at = (deps.now ?? Date.now)();
     const shadow: RunLaunch = {
       input: launch.input,
+      ...(launch.operatorSystem ? { operatorSystem: launch.operatorSystem } : {}),
       title: `Audit of ${launch.title}`.slice(0, 200),
       place: launch.place,
       ...(launch.repo !== undefined ? { repo: launch.repo } : {}),
@@ -273,6 +276,11 @@ export async function startAudit(deps: AuditDeps & { readonly runId: string; rea
       ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
       ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
       ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
+      // The served run's egress, which only a server token's start set (run-egress.ts): its shadow reaches what it reached.
+      ...(launch.egress ? { egress: launch.egress } : {}),
+      // One this server does not read, as it was kept (run-launch.ts unreadEgress): the shadow's claim refuses it as the
+      // served run's does, never the list in its place.
+      ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
       ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
       // The served run's caller (run-caller.ts): its input is that caller's, so a check that reads the shadow as an
       // input (runner/promotion.ts checkInputs) reads it as that caller's run.
@@ -491,7 +499,7 @@ async function applyHold(deps: AuditDeps, rows: readonly AuditRow[], loop: Audit
   const since = first ? Date.parse(first.at) : undefined;
   const servedSince = since === undefined ? 0 : (await servedRuns(store, agentId, loop.stop_window, workflow, undefined, (row) => row.startedAt >= since)).length;
   const stopped = first !== undefined && servedSince < loop.stop_window;
-  // Each text cut of the host's secrets whole, then shortened (learn/secrets.ts excerptShown), as a check's are.
+  // Each text cut of the host's secrets whole, then shortened (redact/secrets.ts excerptShown), as a check's are.
   const shown = await deps.shown();
   const cut = (text: string) => excerptShown(text, shown, CHECK_TEXT_MAX);
   const disagreements: AuditDisagreement[] = [];

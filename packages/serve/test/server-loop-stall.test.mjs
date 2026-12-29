@@ -7,6 +7,9 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { serve } from "./support.mjs";
 
 const { LoopWatch } = await import("../dist/liveness.js");
@@ -79,6 +82,34 @@ test("streams held open long before a hold never crowd out the work that held it
   assert.equal(named.length, DOING_NAMED);
   assert.deepEqual(named.slice(0, 2), ["listing run-big", "GET /v2/runs/run-big"], JSON.stringify(named));
   assert.ok(!named.includes("GET /v2/runs/run-0/timeline"), "the oldest stream is the one left out");
+});
+
+test("the work under way now: each by its pattern, read when asked, builds first and then requests, newest first; none that ended", () => {
+  let now = 0;
+  const doing = new LoopDoing(() => now);
+  let route = "GET other";
+  doing.begin("GET /v2/runs/run_1", () => route);
+  now = 10;
+  doing.begin("listing run_2");
+  doing.begin("GET /v2/health")();
+  now = 30;
+  route = "GET /v2/runs/{run_id}";
+  assert.deepEqual(doing.underWay(), [{ label: "listing run_2", ms: 20 }, { label: "GET /v2/runs/{run_id}", ms: 30 }]);
+});
+
+test("work that ended is kept by its label alone: what its pattern held, a request, is let go", async () => {
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc");
+  const doing = new LoopDoing();
+  const held = (() => {
+    const req = { url: "/v2/runs/run_1" };
+    doing.begin("GET /v2/runs/run_1", () => `GET ${req.url}`)();
+    return new WeakRef(req);
+  })();
+  await sleep(10);
+  gc();
+  assert.equal(held.deref(), undefined);
+  assert.equal(doing.during(60_000)[0].label, "GET /v2/runs/run_1", "still named for a stall that saw it");
 });
 
 test("the work during a hold names at most DOING_NAMED, and keeps only the last DOING_KEPT that ended", () => {

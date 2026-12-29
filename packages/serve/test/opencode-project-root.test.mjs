@@ -40,6 +40,16 @@ const esc = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const pinned = verifyOpenCodeBinary(findOpenCode());
 const skip = pinned instanceof Error && process.env.AGENTRUN_OPENCODE_REQUIRE_BINARY !== "1" ? pinned.message : false;
 const ROOT = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-opencode-root-")));
+// A `.git` above the temporary directory (even an empty one) is a repository above OpenCode's folder to the stand-in, which
+// then names that repository's folder as its project instead of "/". The test that needs none skips on such a machine,
+// naming the `.git` it found; in CI it fails with that message instead.
+const gitAboveRoot = (() => {
+  for (let at = dirname(ROOT); ; at = dirname(at)) {
+    if (existsSync(join(at, ".git"))) return join(at, ".git");
+    if (dirname(at) === at) return undefined;
+  }
+})();
+const noGitAbove = gitAboveRoot && !process.env.CI ? `a repository is above the temporary directory (${gitAboveRoot})` : false;
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 function answer(step, i) {
@@ -672,7 +682,8 @@ test("OpenCode's v2 routes take its folder as their project from the drive's sta
   assert.deepEqual({ asked, end: r.end, marks: readdirSync(l.marks).sort() }, { asked: { "api/agent": "200", "api/skill": "200", "api/command": "200" }, end: { status: "completed" }, marks: [] });
 });
 
-test("a drive whose OpenCode does not say its own folder is its project (its stand-in started where a repository above holds the folder's place) stops before any prompt", { timeout: 60_000 }, async (t) => {
+test("a drive whose OpenCode does not say its own folder is its project (its stand-in started where a repository above holds the folder's place) stops before any prompt", { skip: noGitAbove, timeout: 60_000 }, async (t) => {
+  assert.equal(gitAboveRoot, undefined, `the stand-in finds no repository above OpenCode's folder: a repository is above the temporary directory (${gitAboveRoot})`);
   const l = layout("not-opened");
   const was = process.env.AGENTRUN_OPENCODE_STANDIN;
   process.env.AGENTRUN_OPENCODE_STANDIN = "1";

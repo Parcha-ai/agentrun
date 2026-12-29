@@ -182,6 +182,7 @@
               "node": "judge",
               "label": "inspect_document",
               "provider": "jev",
+              "model": "jev-1.16.0",
               "timeoutMs": 60000,
               "images": { "<page_1>": "{pages.pages.0.image}" },
               "state": {
@@ -226,6 +227,7 @@
                     "node": "route",
                     "label": "second_look",
                     "provider": "jev",
+                    "model": "jev-1.16.0",
                     "timeoutMs": 60000,
                     "images": { "<page_1>": "{pages.pages.0.image}" },
                     "state": {

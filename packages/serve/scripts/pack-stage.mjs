@@ -28,14 +28,18 @@ export const ENTRIES = {
   cli: "launcher/agentrun-serve runs it",
   "runner/bin": "the runner on its own: `agentrun-serve -- node dist/runner/bin.js --data D`",
   // What the server starts by path (serveFile in src/), each a worker or a process of its own.
+  "census-cut-worker": "serveFile",
   "cut-worker": "serveFile",
   "export-worker": "serveFile",
   "feed/parse-worker": "serveFile",
+  "first-read-worker": "serveFile",
   "import-worker": "serveFile",
   "learn/dry-run-worker": "serveFile",
+  "mcp-listing-worker": "serveFile",
   "pattern-worker": "serveFile",
-  "runner/code-wasm-worker": "serveFile",
+  "row-cut-worker": "serveFile",
   "runner/conformance/child": "serveFile",
+  "runner/renew-keeper-worker": "serveFile",
   "runner/run-child": "serveFile",
   "runner/run-child-oom": "serveFile: a run's process takes it by --import before run-child's chunks (run-child-host.ts childArgv)",
   "runner/run-cut-worker": "serveFile",
@@ -43,8 +47,8 @@ export const ENTRIES = {
   "stall-profile-worker": "serveFile",
   "store/sqlite/worker": "serveFile",
   "workspace/grep-worker": "serveFile",
+  "workspace/held-cut-worker": "serveFile",
   "cli-learning/entry": "serveFile: the Claude Code and Codex hooks `learning connect` writes run it",
-  "runner/pi-pane-extension": "serveFile: a pane's pi loads it as its one extension (runner/pi-attach.ts)",
   "runner/pane-sh": "serveFile: a Claude pane's Bash runs it as its shell prefix (runner/claude-attach.ts); it imports nothing",
   "native/remote-worker-bridge": "a worker command a remote host starts by path",
   // What an image built on this package imports by path: the server's own (docker/ffmpeg-check.mjs,
@@ -52,11 +56,15 @@ export const ENTRIES = {
   // (its templates step reads readPackages; its bake check reads the harness installs).
   adapters: "scripts/bake-harnesses.mjs",
   "harness-agy": "scripts/bake-harnesses.mjs",
+  "harness-muse": "scripts/bake-harnesses.mjs",
+  "harness-grok": "scripts/bake-harnesses.mjs",
   "harness-install": "scripts/bake-harnesses.mjs and a derived image's bake check",
   "computer-record": "docker/ffmpeg-check.mjs",
   "computer-attach": "scripts/dial-conformance.mjs",
   "runner/claim-secrets": "docker/image-custody-check.mjs",
   "runner/meta-tools": "docker/script-jail-check.mjs",
+  "runner/pane-loop": "docker/pane-account-check.mjs",
+  "runner/run-child-host": "docker/pane-account-check.mjs",
   "runner/script-jail": "docker/script-jail-check.mjs",
   "runner/subreaper": "docker/exec-window-check.mjs --run",
   templates: "a derived image's templates step (readPackages)",
@@ -65,6 +73,7 @@ export const ENTRIES = {
 /** Each path under dist/ (no extension) bundled alone: one file holding all of its own code, sharing no chunk, so a process
  *  that runs it reads no other file of the package. */
 export const ALONE = {
+  "runner/code-wasm-worker": "serveFile and the workflow jail both start this worker by path",
   "runner/script-host": "the script jail execs it by path, in a child that may read the host and the manifest of the package alone",
 };
 

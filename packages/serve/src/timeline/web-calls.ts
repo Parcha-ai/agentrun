@@ -80,7 +80,7 @@ export type WebHolds = (joined: string, parts: readonly string[]) => boolean;
  *  ends (-1 when it is the whole text). Undefined for a tool other than web_search and web_fetch, or an output whose
  *  first line is not a JSON object. */
 function webRead(tool: string, text: string): { read: Obj; end: number } | undefined {
-  if (tool !== WEB_SEARCH && tool !== WEB_FETCH) return undefined;
+  if (!isWebCall(tool)) return undefined;
   const end = text.indexOf("\n");
   let read: unknown;
   try {
@@ -90,6 +90,9 @@ function webRead(tool: string, text: string): { read: Obj; end: number } | undef
   }
   return isObj(read) ? { read, end } : undefined;
 }
+
+/** Whether `tool` is one whose output webHeld reads. */
+export const isWebCall = (tool: string): boolean => tool === WEB_SEARCH || tool === WEB_FETCH;
 
 /** Whether `text`, a web call's output, is withheld whole: `holds` (key-refusal.ts withheldWhole) reads the output as it
  *  came, through the matcher's join view (redact/match.ts joinOf: a JSON text's strings joined), then its JSON's strings

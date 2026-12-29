@@ -60,6 +60,10 @@ export const VALUE = `${PY_HEAD}${PY_REST}`;
 const DENSE = ["q8Vx", "R2mT"].join("");
 const ALL_FAMILIES_STRING = String.raw`"%41+&#65;\"\\x41\\'",`;
 const K100 = `${ALL_FAMILIES_STRING}${`x's "{${"'q8VxR2mT'+".repeat(100)}}"+\\\n`.repeat(4)}`;
+// Python's escapes, each followed by a held value's characters up to its last ones, in the strings of a JSON text that
+// builds every view: with one held value, and with 200 that begin alike.
+const TAIL_BODY = "q8VxR2mT7kPz";
+const escapes = (after, size) => fill(`${ALL_FAMILIES_STRING}${`"${String.raw`\\x41`}${after}",`.repeat(200)}`, size);
 export const COSTLY = [
   ["runs of zero-width spaces", (size) => runs(size)],
   ["runs of zero-width spaces in a JSON string", (size) => wrapped("json", runs(size))],
@@ -73,6 +77,8 @@ export const COSTLY = [
   ["DENSE in a JSON string past a call's stop", (size) => `{"a": "${"word ".repeat(40)}${fill(`${ALL_FAMILIES_STRING}${`\\"${DENSE}\\",`.repeat(370)}`, size - 210)}"}`, false, [DENSE]],
   ["runs of apostrophes between Hangul fillers", (size) => runs(size, "\u3164'\u3164")],
   ["runs of empty literals joined by +", (size) => runs(size, "''+")],
+  ["Python's escapes, one held value", (size) => escapes(TAIL_BODY, size), false, [`1${TAIL_BODY}W`]],
+  ["Python's escapes, 200 held values", (size) => escapes(`${TAIL_BODY}0`, size), false, Array.from({ length: 200 }, (_, i) => `1${TAIL_BODY}${String(i).padStart(3, "0")}W`)],
 ];
 const READS = {
   "an answer": (text, values) => redactedAnswer(text, values),
@@ -84,8 +90,8 @@ const READS = {
  *  about a quarter of the count's work, as measured (the Hangul fillers' runs read the most, the zero-width spaces' runs
  *  and the OSC title next). */
 export const COSTLY_PARTS = [
-  ["DENSE", "runs of apostrophes between Hangul fillers"],
-  ["runs of zero-width spaces", "runs of JSON's \\u200b written twice", "DENSE in a JSON string past a call's stop"],
+  ["DENSE", "runs of apostrophes between Hangul fillers", "Python's escapes, one held value"],
+  ["runs of zero-width spaces", "runs of JSON's \\u200b written twice", "DENSE in a JSON string past a call's stop", "Python's escapes, 200 held values"],
   ["runs of zero-width spaces in a JSON string", "k100", "DENSE past a call's stop"],
   ["runs of HTML's &#8203;", "runs of percent-encoded zero-width spaces", "a call's stop inside an OSC title never ended", "runs of empty literals joined by +"],
 ];

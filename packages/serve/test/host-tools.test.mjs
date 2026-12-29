@@ -167,9 +167,12 @@ test("each pinned monid endpoint goes under its wire name, never replayed, with 
   assert.equal(monidForClaim({}, {}, () => localWorkspace("/nonexistent/work")), undefined, "a pin of none gives no tool");
 });
 
-test("both CLI adapters take the host tools and monid's endpoints as they are: names in their alphabet, schemas their own checks pass", (t) => {
+test("both CLI adapters take the host tools and monid's endpoints as they are, one with a shapeless field among them: names in their alphabet, schemas their own checks pass", (t) => {
   withEnv(t, { AGENTRUN_CLAUDE_AGENT_STANDIN: "1" });
-  const spec = { key: "run:x", label: "x", system: ["x"], context: "fresh", tools: [...hostToolsOf(RUN, ["read"], ctx, new Map(), registrations()), ...monid()] };
+  // An endpoint with a list of no items (an Apify actor's), offered as the list or its JSON text (runner/unshaped-input.ts).
+  const shapeless = monidForClaim({ "monid:apify/scraper/run": { description: "Scrape.", input: { type: "object", properties: { body: { type: "object", properties: { searchTerms: { type: "array" } } } } }, usd: 0.01 } }, {}, () => localWorkspace("/nonexistent/work")).tools;
+  assert.deepEqual(shapeless[0].inputSchema.properties.body.properties.searchTerms.anyOf, [{ type: "array" }, { type: "string" }]);
+  const spec = { key: "run:x", label: "x", system: ["x"], context: "fresh", tools: [...hostToolsOf(RUN, ["read"], ctx, new Map(), registrations()), ...monid(), ...shapeless] };
   const provider = { origin: "https://api.example", credential: () => "" };
   assert.deepEqual(codexAdapter({ model: "gpt-6-luna", provider, standIn: { command: "true" } }).check(spec), []);
   assert.deepEqual(claudeAgentAdapter({ model: "claude-haiku-5-5", provider, standIn: { command: "true" }, sdk: {} }).check(spec), []);

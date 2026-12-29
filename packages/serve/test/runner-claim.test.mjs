@@ -5,8 +5,9 @@
 // refused (Fenced).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { startRunner } from "../dist/runner/runner.js";
-import { fauxLoops, observed, queue, recorder, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { fauxLoops, observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 
 const LEASE_MS = 400;
 const TIMING = { leaseMs: LEASE_MS, renewEveryMs: 100, stopMarginMs: 150, pollMs: 20, commandPollMs: 20 };
@@ -218,5 +219,40 @@ test("a run that ends is flushed and released, and never claimed again", { timeo
     assert.deepEqual(await server.runs.claimable({ limit: 10 }), []);
   } finally {
     await Promise.all(runners.map((runner) => runner.close()));
+  }
+});
+
+test("a full runner ends a paused run a person stopped at once, though its claim of the next stopped one fails", { timeout: 60_000 }, async () => {
+  const faux = fauxLoops({ turns: 100_000, turnMs: 20 });
+  const { server, runners: [one] } = await stores();
+  const failed = [];
+  // The claim after the first stopped run's throws once, as a store that went away mid-poll does.
+  let landed = false;
+  const claimed = one.claim.bind(one);
+  one.claim = async (runId, ...rest) => {
+    if (landed && failed.length === 0) {
+      failed.push(runId);
+      throw new Error("the store went away");
+    }
+    const claim = await claimed(runId, ...rest);
+    if (claim) landed = true;
+    return claim;
+  };
+  await queue(server, "run-busy");
+  const runner = startRunner({ store: one, createLoop: faux.createLoop, name: "runner-a", loops: 1, pollMs: 50, ...STEADY_LEASE });
+  try {
+    await until(() => runner.held().length === 1, "its only slot taken");
+    for (const id of ["run-stopped-1", "run-stopped-2"]) {
+      await queue(server, id);
+      const claim = await server.claim(id, "runner-z", { leaseMs: 30_000 });
+      await server.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
+      await server.release(claim);
+    }
+    await Promise.all(["run-stopped-1", "run-stopped-2"].map((id) => server.command(id, { kind: "stop", body: {} })));
+    for (const id of ["run-stopped-1", "run-stopped-2"]) await until(async () => ["stopped", "ended"].includes((await server.runs.get(id)).state), `${id} ended, not left claimed until its lease ran out`, 5_000);
+    assert.equal(failed.length, 1, "one claim failed");
+    assert.equal((await server.runs.get("run-busy")).state, "running", "the slot stayed taken");
+  } finally {
+    await runner.close();
   }
 });

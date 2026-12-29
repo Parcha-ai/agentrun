@@ -43,3 +43,25 @@ export function answerRecord(text: string): { words: string; record: Record<stri
 
 /** A key as a label: its underscores and hyphens as spaces. */
 export const keyLabel = (key: string): string => key.replace(/[_-]+/g, " ").trim() || key;
+
+/** Whether `value` is a text that says the same as `words`, line endings and the space around them aside. */
+export const sameWords = (value: unknown, words: string): boolean => {
+  const plain = (text: string) => text.replace(/\r\n?/g, "\n").trim();
+  return typeof value === "string" && plain(value) === plain(words);
+};
+
+/** Whether a field's text is the report `words` over again. A short one ("Approved") is not: its label is what it says. */
+export const repeatsReport = (value: unknown, words: string): boolean =>
+  typeof value === "string" && (value.trim().includes("\n") || value.length > 80) && sameWords(value, words);
+
+/** Whether a workflow output's field is a written report: a text of several lines, read as Markdown. */
+export const isWritten = (value: unknown): value is string => typeof value === "string" && value.includes("\n") && value.length > 80;
+
+/** Whether two JSON values are the same one, an object's keys in any order. */
+export function sameJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  const [x, y] = [a as Record<string, unknown>, b as Record<string, unknown>];
+  const keys = Object.keys(x);
+  return keys.length === Object.keys(y).length && keys.every((k) => Object.hasOwn(y, k) && sameJson(x[k], y[k]));
+}

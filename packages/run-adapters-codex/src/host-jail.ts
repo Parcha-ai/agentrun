@@ -40,15 +40,18 @@ export function codeModeHostJailOf(env: NodeJS.ProcessEnv = process.env): CodeMo
  *    jail then runs it only with no controlling terminal, its filter refusing TIOCSTI and TIOCLINUX;
  *  - --unix-pairs: the host opens one AF_UNIX socketpair as it starts (its runtime's signal driver); every socket
  *    stays refused;
- *  - --memory 2 TiB, --data 4 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
- *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB);
+ *  - --memory 2 TiB, --data 1.5 GiB: V8's sandbox reserves about 1.35 TiB it never touches (VmPeak 1452344928 kB, measured
+ *    on 0.174.0), which RLIMIT_DATA does not count; its writable memory is about 0.51 GiB (VmData 539448 kB) with
+ *    no script, so its scripts have about 1 GiB of it (scripts.ts LOST_SCRIPT says so to the model);
  *  - --cpu 86400: the host lives as long as Codex's app-server, every script of the session in it;
  *  - --threads 8192, --threads-hard-ok: RLIMIT_NPROC counts every task of the uid, and the host, which lives as long as
  *    Codex does, starts threads as it needs them (21 at rest): 256, a script's headroom, failed its next thread once the
  *    uid's other tasks grew past it (a yielded cell ended "code-mode host transport failed"). Its filter refuses a clone
  *    that is no thread, so this bounds only its threads; each is a task whose kernel stack RLIMIT_DATA does not count,
- *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit. */
-export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "4294967296", "--cpu", "86400", "--threads", "8192"]);
+ *    about 160 MiB at 8192. Where the hard RLIMIT_NPROC in force is lower, the host gets that hard limit;
+ *  - --hold-stops: a platform that stops a machine may signal every process in it. Codex blocks those signals for itself
+ *    (host/machine.ts HOLD_STOPS) and clears that for its host, which one ended with its script, failing the run. */
+export const HOST_JAIL_FLAGS: readonly string[] = Object.freeze(["--group-leader-ok", "--unix-pairs", "--threads-hard-ok", "--memory", "2199023255552", "--data", "1610612736", "--cpu", "86400", "--threads", "8192", "--hold-stops"]);
 
 const HOST = "codex-code-mode-host";
 
@@ -176,11 +179,51 @@ function entryOf(at: string): import("node:fs").Stats | string {
   }
 }
 
+/** Whether the file system with device number `dev` is beyond the reach of a process that owns some of its entries, from
+ *  that process's own facts: `mountinfo` (its /proc/self/mountinfo) mounts it at least once and only read-only, so
+ *  neither an entry nor its folder can be changed, renamed or added to through any path it sees; and `status` (its
+ *  /proc/self/status) says it holds no capability (permitted, effective, ambient) and has no_new_privs, so it can't
+ *  remount one read-write, nor exec its way to a capability that could. A run walled in a namespace of its own (a tmpfs
+ *  root of its uid's, remounted read-only, every capability dropped) owns its / and the folders made on the way to
+ *  what is bound into it, and can change none of them. */
+export function heldReadOnly(dev: bigint, mountinfo: string, status: string): boolean {
+  const field = (name: string) => new RegExp(`^${name}:\\s*(\\S+)\\s*$`, "m").exec(status)?.[1];
+  const none = (name: string) => {
+    const hex = field(name);
+    return hex !== undefined && /^[0-9a-f]+$/i.test(hex) && BigInt(`0x${hex}`) === 0n;
+  };
+  if (!none("CapPrm") || !none("CapEff") || !none("CapAmb") || field("NoNewPrivs") !== "1") return false;
+  let mounts = 0;
+  for (const line of mountinfo.split("\n")) {
+    // mount ID, parent ID, major:minor, root, mount point, the mount's own options (ro or rw first), ...
+    const fields = line.split(" ");
+    const numbers = /^(\d+):(\d+)$/.exec(fields[2] ?? "");
+    if (!numbers || fields.length < 6) continue;
+    const major = BigInt(numbers[1]!);
+    const minor = BigInt(numbers[2]!);
+    // glibc's makedev, as stat(2) gives st_dev.
+    const id = ((major & 0xfffff000n) << 32n) | ((major & 0xfffn) << 8n) | ((minor & 0xffffff00n) << 12n) | (minor & 0xffn);
+    if (id !== dev) continue;
+    mounts += 1;
+    if (!fields[5]!.split(",").includes("ro")) return false;
+  }
+  return mounts > 0;
+}
+
+/** heldReadOnly for the entry at `at`, from this process's /proc: false when any of it can't be read. */
+function heldHere(at: string): boolean {
+  try {
+    return heldReadOnly(lstatSync(at, { bigint: true }).dev, readFileSync("/proc/self/mountinfo", "utf8"), readFileSync("/proc/self/status", "utf8"));
+  } catch {
+    return false;
+  }
+}
+
 /** The walk of `path` (walkWith) for the run user (`uid`). Each entry must be beyond its reach: not its own (an owner
- *  can make it writable or retarget a link), and in a folder it can't write (a folder it writes lets it rename the entry
- *  away and put another, or another link, there), unless the folder is sticky and the entry is not its own. The file at
- *  the end must not be writable by it either. Writable is access(2)'s answer, so `uid` is this process's. Root can
- *  change any file. */
+ *  can make it writable or retarget a link) unless on a file system it can't change at all (heldReadOnly), and in a
+ *  folder it can't write (a folder it writes lets it rename the entry away and put another, or another link, there),
+ *  unless the folder is sticky and the entry is not its own. The file at the end must not be writable by it either.
+ *  Writable is access(2)'s answer, so `uid` is this process's. Root can change any file. */
 export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1): { real: string; entries: string[] } | { why: string } {
   if (uid === 0) return { why: "the run user is root, which can change any file" };
   return walkWith(
@@ -189,7 +232,7 @@ export function walkBeyond(path: string, uid: number = process.getuid?.() ?? -1)
       const entry = entryOf(at);
       if (typeof entry === "string") return entry;
       const what = link ? `, a link on the way to ${path}` : "";
-      if (entry.uid === uid) return `${at} is the run user's (uid ${uid})${what}`;
+      if (entry.uid === uid && !heldHere(at)) return `${at} is the run user's (uid ${uid})${what}`;
       if (at === sep) return undefined;
       const folder = dirname(at);
       if (writable(folder) && (statSync(folder).mode & 0o1000) === 0) return `${folder} is writable by the run user (uid ${uid})${link ? `, and holds ${at}${what}` : ""}`;

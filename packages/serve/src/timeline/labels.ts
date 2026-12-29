@@ -15,16 +15,20 @@ export type FoldSpec = {
 const labels = new Map<string, LabelFn>();
 const folds = new Map<string, FoldSpec>();
 const names = new Map<string, string>();
+const atWork = new Map<string, LabelFn>();
 const saying = new Map<string, (result: ToolResultView) => boolean>();
 
 /** Registers the label of one tool, in the past tense, and with `name` what the tool is called where calls are counted
  *  (a run's analytics). `saysFailure`: the label of a call that errored says so itself ("Could not take a screenshot"),
  *  so its row adds only why; `true` for every error, or a test of the errored result for the errors whose label says so.
- *  A host adds its own tools here. */
-export function registerLabel(tool: string, label: LabelFn, fold?: FoldSpec, { name, saysFailure }: { name?: string; saysFailure?: true | ((result: ToolResultView) => boolean) } = {}): void {
+ *  `running`: what the call's row says until its result is in, for a tool that can take minutes. A host adds its own
+ *  tools here. */
+export function registerLabel(tool: string, label: LabelFn, fold?: FoldSpec, { name, saysFailure, running }: { name?: string; saysFailure?: true | ((result: ToolResultView) => boolean); running?: LabelFn } = {}): void {
   labels.set(tool, label);
   if (fold) folds.set(tool, fold);
   if (name) names.set(tool, name);
+  if (running) atWork.set(tool, running);
+  else atWork.delete(tool);
   if (saysFailure) saying.set(tool, saysFailure === true ? () => true : saysFailure);
 }
 
@@ -84,6 +88,12 @@ export function labelOf(tool: string, args: Obj, result?: ToolResultView, extra?
   return (own ?? labels.get(tool))?.(args, result) ?? mcpLabel(tool) ?? `Using tool: ${tool}`;
 }
 
+/** The label of a call at work, its result not in yet (registerLabel's `running`); else its label (labelOf). */
+export function runningLabelOf(tool: string, args: Obj, extra?: Record<string, LabelFn>): string {
+  const own = extra !== undefined && Object.hasOwn(extra, tool);
+  return (own ? undefined : atWork.get(tool)?.(args)) ?? labelOf(tool, args, undefined, extra);
+}
+
 /** One line for several calls of one tool: `Read 4 pages: a.example, b.example, +2 more`. */
 export function foldLabel(tool: string, calls: readonly { input: string | null; output: string | null }[], options: { path?: (path: string) => string } = {}): string {
   const spec = folds.get(tool);
@@ -103,6 +113,11 @@ export function inputPreview(args: Obj, max: number): string | null {
   }
   return null;
 }
+
+/** Whether `tool` is a third-party catalog's tool, an MCP server's or monid's: by its catalog name (`mcp:<server>/<tool>`,
+ *  `monid:<provider>/<endpoint>`) or by the wire name a harness calls it (serve's catalog.ts wireName: `mcp__<server>__…`,
+ *  `monid__…`, a long one's hashed name keeping that head). A harness's own tools (`mcp__hands__…`) are not. */
+export const isCatalogTool = (tool: string): boolean => /^(?:mcp|monid)(?::|__)/.test(tool) && !tool.startsWith("mcp__hands__");
 
 /** Files a finished call put in the workspace. */
 export function savedPaths(tool: string, args: Obj, result: ToolResultView): string[] {
@@ -146,7 +161,8 @@ export function refusedLabel(tool: string, args: Obj): string {
 registerLabel("read", (a) => `Read ${path(a) ?? "a file"}`, { many: (n) => `Read ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Read files" });
 registerLabel("write", (a) => `Wrote ${path(a) ?? "a file"}`, { many: (n) => `Wrote ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Write files" });
 registerLabel("edit", (a) => `Edited ${path(a) ?? "a file"}`, { many: (n) => `Edited ${n} files`, subject: (input) => input ?? undefined, path: true }, { name: "Edit files" });
-registerLabel("bash", (a) => `Ran \`${cut(scrubUrls(firstLine(str(a.command) ?? "")), 60)}\``, { many: (n) => `Ran ${n} commands` }, { name: "Run commands" });
+const command = (a: Obj) => `\`${cut(scrubUrls(firstLine(str(a.command) ?? "")), 60)}\``;
+registerLabel("bash", (a) => `Ran ${command(a)}`, { many: (n) => `Ran ${n} commands` }, { name: "Run commands", running: (a) => `Running ${command(a)}` });
 /** A fetch that answered its page as a result with `ok: false`: refused (the public-host guard said no, `refused`) or
  *  failed (`error`, or a message). Undefined for a page it fetched. The page is the result's JSON, or its first line's
  *  when a line for the model follows it (serve's web_fetch, saying why a picked Parallel gave no page). */
@@ -164,6 +180,8 @@ const fetchOutcome: OutcomeFn = (result) => {
 };
 // web_fetch answers a page, `{ok, url, status, title, text, links, refused?, error?}`.
 registerLabel("web_fetch", fetchLabel, fetchFold, { name: "Fetch web pages" });
+// A media program's paid job, as its run's rows show it (serve store-reads/media-jobs.ts): its model alone, never its input.
+registerLabel("media.run", (a) => `Media job on ${cut(str(a.model) ?? "a model", 120)}`, { many: (n) => `Ran ${n} media jobs` }, { name: "Run media jobs" });
 registerOutcome("web_fetch", fetchOutcome);
 // web_save answers `{ok: true, path, bytes, content_type, duration_s?, url}` or `{ok: false, url, path?, refused | error}` (web-save.ts):
 // the path it answered, else the one asked (a bare name under media/, as it saves one), and the host it was asked for.
@@ -270,7 +288,7 @@ registerLabel(
 registerLabel("browser_release", () => "Released the browser session", undefined, { name: "Release the browser session" });
 registerLabel("browser_relaunch", () => "Started a fresh browser session", undefined, { name: "Start a fresh browser session" });
 registerLabel("submit", () => "Submitted the answer", undefined, { name: "Submit the answer" });
-registerLabel("codemode", () => "Ran a script", { many: (n) => `Ran ${n} scripts` }, { name: "Run scripts" });
+registerLabel("codemode", () => "Ran a script", { many: (n) => `Ran ${n} scripts` }, { name: "Run scripts", running: () => "Running a script" });
 registerLabel("request_sign_in", () => "Asked you to sign in", undefined, { name: "Ask you to sign in" });
 
 // A desktop's or a phone's tools (the computer surface's), as what the agent did there, in the words of the call's own
@@ -359,6 +377,28 @@ registerLabel(
   { name: "Look at the computer", saysFailure: true },
 );
 registerLabel("computer_screenshot", (_a, result) => callWords({ method: "screen.shot", started_at: "", ms: 0, ok: result?.isError !== true }), { many: (n) => `Took ${n} screenshots` }, { name: "Take screenshots of the computer", saysFailure: true });
+registerLabel("computer_wasm_run", ({ tool }) => typeof tool === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$/.test(tool) ? `Run ${tool} on the device` : "Run WebAssembly on the device",
+  { many: (n) => `Sent ${n} WebAssembly programs to the device` }, { name: "Run WebAssembly on the device" });
+registerOutcome("computer_wasm_run", (result) => {
+  const receipt = json(result.text);
+  const us = receipt?.runtimeUs;
+  const simulated = receipt?.simulated === true;
+  const timed = typeof us === "number" && Number.isSafeInteger(us) && us >= 0;
+  const timing = timed ? ` · ${us < 1000 ? `${us} us` : `${(us / 1000).toFixed(3)} ms`} ${simulated ? "in simulator" : "on device"}` : "";
+  const location = simulated && !timed ? " · in simulator" : timing;
+  if (receipt?.outcome === "rejected") {
+    const reason = str(receipt.reason);
+    const label = reason && reason.length <= 256 && !/[<>\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(reason) && reason.trim();
+    return { failed: true, text: `${label || "module stopped"}${location}` };
+  }
+  if (receipt?.outcome === "completed" && typeof receipt.result === "number") {
+    const effects = !Array.isArray(receipt.effects) || !receipt.effects.length ? location
+      : timing + (simulated ? " · simulated effects" : receipt.effectsApplied === true ? " · device confirmed effects" : " · effects unconfirmed");
+    return { failed: false, text: `returned ${receipt.result}${effects}` };
+  }
+  return undefined;
+});
+
 /** A computer_op's op as the computer's record names the call it makes (the surface's SURFACE_OPS). */
 const OP_METHODS: Readonly<Record<string, string>> = { "input.act": "input.actions", "apps.list": "apps.list", "apps.open": "apps.launch", "shell.run": "exec.run", "processes.start": "process.start", "files.read": "files.read", "files.write": "files.write", "files.list": "files.list", "files.stat": "files.stat" };
 // A script's computer op (computer.apps, .shell, .files, .input, .processes), said as the call it makes on the computer.

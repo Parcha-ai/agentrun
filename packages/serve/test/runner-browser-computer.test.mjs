@@ -4,10 +4,11 @@
 // with the raw-CDP driver over the CDP URL the provider's connect hands over. Browserbase, Kernel and the local Chrome
 // take this one path. The provider here is a stand-in in the computer module's shape whose connect hands over a
 // signed-looking URL of pi-browser's fake page (fixtures/fake-ax-page); the model is a scripted origin. Each CLI harness
-// (claude-agent, codex, opencode, goose, cursor and agy, on run-adapters' faux harness) is handed the same browser's tools as
-// host tools, on the same claim: a run's snapshot and click, its resume with a browser call in flight, the agent's
-// hand-over to the person and the person's own take-over in the live view, each on every one of them. Goose and Cursor
-// also run the snapshot and click on their own ACP adapter, with the ACP package's fake agent as their binary.
+// (claude-agent, codex, opencode, goose, cursor, agy, muse and grok, on run-adapters' faux harness) is handed the same
+// browser's tools as host tools, on the same claim: a run's snapshot and click, its resume with a browser call in
+// flight, the agent's hand-over to the person and the person's own take-over in the live view, each on every one of
+// them. Goose and Cursor also run the snapshot and click on their own ACP adapter, with the ACP package's fake agent as
+// their binary.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +20,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeAxPage } from "../../pi-browser/test/fixtures/fake-ax-page.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { endsWith } from "./fixtures/endings.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { acpFakeTable, fauxTable } from "./fixtures/faux-table.mjs";
 import { connect as wsConnect } from "./fixtures/ws-client.mjs";
@@ -30,7 +32,6 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
@@ -77,7 +78,12 @@ function browserProvider(url, record) {
     version: "0",
     capabilities: () => ({ lifetime: "vendor", maxLifetimeMs: 3_600_000, network: ["open"], groups: ["cdp"] }),
     check: () => [],
-    list: async () => ({ ok: true, value: [] }),
+    // A replacement runner must recover the provider's assignment, as a real provider can.
+    async list(filter) {
+      const labels = record.created.at(-1);
+      const active = labels && !record.released.length && Object.entries(filter).every(([key, value]) => labels[key] === value);
+      return { ok: true, value: active ? [{ ref: { id: "bb-1", name: "bb-1" }, labels, state: "running", network: "open" }] : [] };
+    },
     async create(spec) {
       record.created.push(spec.labels);
       return { ok: true, value: { id: "bb-1", name: "bb-1" } };
@@ -114,7 +120,7 @@ async function storeWith(t, body, launch, keys = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-computer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-  t.after(async () => {
+  endsWith(t, async () => {
     await store.close().catch(() => {});
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -136,10 +142,10 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests) };
   const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
   const runner = startRunner({
-    store: opened.store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store: opened.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
-  t.after(() => runner.close().catch(() => {}));
+  endsWith(t, () => runner.close().catch(() => {}));
   let last;
   const row = await until(async () => {
     const now = (last = await opened.server.runs.get(RUN));
@@ -169,7 +175,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
 
 /** Each adapter harness (a CLI harness: every harness the table has facts for, the test below holds the list to it): its
  *  launch's model and its gateway environment (the faux harness's session proxy), as runner-ask-person-harnesses.test.mjs
- *  runs them. Goose, Cursor and agy are the owner's to install, so they are in the table only where the ACP harnesses'
+ *  runs them. Goose, Cursor, agy, Muse and Grok are the owner's to install, so they are in the table only where the ACP harnesses'
  *  package is beside serve, as it is here. Cursor's model is its owner's plan: its session has no proxy of ours, and the
  *  faux harness runs it on none. */
 const fake = (name) => `not-a-secret-${name}`;
@@ -183,6 +189,10 @@ const CLI_HARNESSES = {
   cursor: { model: { provider: "cursor", modelId: "default" }, env: () => ({ CURSOR_API_KEY: fake("cursor") }) },
   // agy runs a Gemini model of serve's gateway here (harness-agy.ts agyModel).
   agy: { model: { provider: "agent-model", modelId: "gemini-4-neon" }, env: GATEWAY.env },
+  // Muse runs a Meta model serve's gateway lists (harness-muse.ts museServed): this gateway lists it.
+  muse: { model: { provider: "agent-model", modelId: "muse-spark-1.3" }, env: GATEWAY.env, models: ["muse-spark-1.3"] },
+  // Grok runs a model serve's gateway lists (harness-grok.ts grokModel): this gateway lists it.
+  grok: { model: { provider: "agent-model", modelId: "grok-4.7" }, env: GATEWAY.env, models: ["grok-4.7"] },
 };
 const CLI = Object.keys(CLI_HARNESSES);
 
@@ -193,9 +203,9 @@ const CLI = Object.keys(CLI_HARNESSES);
  *  computer; `plane`, the launch's tool plane; `env`, more of the runner's env; `keys`, more keys saved sealed; `body`,
  *  more of the agent's body. */
 async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snapshot the browser and click its Add button.", table = fauxTable(FAUX_HARNESS), options = {}) {
-  const gw = await startFauxGateway();
+  const { model, env: gatewayEnv, models } = CLI_HARNESSES[harness];
+  const gw = await startFauxGateway(models ? { models } : {});
   t.after(() => gw.close());
-  const { model, env: gatewayEnv } = CLI_HARNESSES[harness];
   const computer = options.computer === null ? {} : { computer: options.computer ?? BROWSER_COMPUTER };
   const opened = await storeWith(t, { harness, instructions, tools, ...computer, ...options.body }, { ...PI_LAUNCH, harness, model, ...(options.plane ? { plane: options.plane } : {}) }, options.keys);
   const handed = join(opened.dir, "handed.jsonl");
@@ -206,10 +216,10 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const deps = { env, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: computerDepsOver(cdpUrl, record) };
   const start = (name, timing = {}) => {
     const runner = startRunner({
-      store: opened.store, name, ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
+      store: opened.store, name, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
       createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (id, given) => (id === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
     });
-    t.after(() => runner.close().catch(() => {}));
+    endsWith(t, () => runner.close().catch(() => {}));
     return runner;
   };
   const rested = async (page, ms) => {
@@ -469,10 +479,9 @@ const CRASH_LEASE = { leaseMs: 2_000, renewEveryMs: 400, stopMarginMs: 500 };
 // and could run the call again on resume, but a CLI harness's call runs in no task, and its memo is the call's own. So a
 // run on a CLI harness whose runner dies with a browser call in flight, resumed on another runner, has that call ended
 // interrupted ("may or may not have taken effect") when the record opens again, never sends it to the browser again, and
-// the model goes on from that answer. The session the cut call drove is not lost: the next claim's reconcile takes it back (connected
-// again, never created again), and it is released once, when the run ends.
+// the model goes on from that answer. The replacement runner sweeps the previous claim's browser once and never reconnects to it.
 for (const harness of CLI) {
-  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the session is taken back, not made again, and released once at the run's end`, { timeout: 120_000 }, async (t) => {
+  test(`${harness}: a run whose runner dies while a browser call is in flight resumes on the next runner: the cut call is answered interrupted and never sent to the browser again, the previous claim is swept once and its session is not reopened`, { timeout: 120_000 }, async (t) => {
     const page = await fakeAxPage();
     t.after(() => page.close());
     const relay = await holdingRelay(page.url);
@@ -493,7 +502,7 @@ for (const harness of CLI) {
     await until(whileRunning(claim.opened.server, () => cut), "the click is in flight on the first runner");
     first.kill();
     const connected = record.connects;
-    assert.deepEqual(record.released, [], "the first runner's crash releases no session: the run resumes on it");
+    assert.deepEqual(record.released, [], "the first runner leaves the session for the next claim to sweep");
     claim.start("runner-b", CRASH_LEASE);
     const { row, timeline, lists } = await claim.rested(page);
 
@@ -509,10 +518,10 @@ for (const harness of CLI) {
     assert.deepEqual(mouseOf(page), ["mouseMoved", "mousePressed"], "the cut click is never sent to the browser again");
     const starts = (await runEntries(claim.opened.server, RUN, ctx)).filter((entry) => entry.kind === JOURNAL.callStart).map((entry) => [entry.data.tool, entry.data.replaySafe]);
     assert.deepEqual(starts, [["snapshot", false], ["run", false]], "each browser call starts on the record as never replay-safe: its intent is written before it acts, and a resume never runs it again");
-    assert.equal(record.created.length, 1, "the next claim takes the session back: none is made again");
-    assert.ok(record.connects > connected, `the next claim connects to it again: ${record.connects}`);
+    assert.equal(record.created.length, 1, "no new session is made for the interrupted call");
+    assert.equal(record.connects, connected, "the replacement claim never connects to the session it swept");
     await until(() => record.released.length > 0, "the session is released");
-    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once, at the run's end");
+    assert.deepEqual(record.released, [["bb-1", "delete"]], "released once");
   });
 }
 

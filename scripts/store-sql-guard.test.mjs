@@ -37,6 +37,30 @@ const COPIES = [
 const IMAGES = [
   "packages/serve/src/store-reads/agy-conversation.ts",
 ];
+/** The files outside the store that write another program's SQLite database afresh: Grok Build's own store in its private
+ *  HOME, made anew before each start, a row for each session it goes on with (grok-folder.ts). That is no state of
+ *  agentrun's either, and none of it is read back or kept. It touches its database on the lines of PLACED_LINES
+ *  alone: Grok's two tables, their version and that row, in Grok's one file. */
+const PLACED = [
+  "packages/run-adapters-acp/src/host/grok-folder.ts",
+];
+/** Every line of a file of PLACED that touches its database, in order, comments left out: the driver's import, the one
+ *  file it opens, its tables by name, and each statement it runs. A changed or added one is a change to what is written:
+ *  read it, then list it here. */
+const PLACED_LINES = [
+  'const NODE_SQLITE = "node:sqlite";',
+  'const { DatabaseSync } = (await import(NODE_SQLITE)) as typeof import("node:sqlite");',
+  'const file = join(host, "data.sqlite");',
+  'for (const end of ["", "-wal", "-shm"]) rmSync(file + end, { force: true });',
+  'const db = new DatabaseSync(file);',
+  'for (const table of ["ItemTable", "cursorDiskKV"]) db.exec(`CREATE TABLE ${table} (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)`);',
+  'db.exec("PRAGMA user_version = 1");',
+  'const put = db.prepare("INSERT INTO ItemTable (key, value) VALUES (?, ?)");',
+  'for (const id of ids) put.run(`agentHostDaemon:execConfig:${id}`, JSON.stringify({ workspacePaths: [work], projectDir, owningClientInstanceId: "grok-tui", mainAgent: agent }));',
+  'db.close();',
+];
+/** The lines of `source` that name a database, its driver, its file or a statement's parts, trimmed. */
+const databaseLines = (source) => source.split("\n").map((line) => line.trim()).filter((line) => !/^(?:\/\/|\/?\*)/.test(line) && /\b(?:db|file|table|put)\b|sqlite|DatabaseSync|\.(?:exec|prepare|run)\(|\b(?:ATTACH|VACUUM|PRAGMA)\b/i.test(line));
 /** Why `source` (a file of IMAGES) is no reader of an image in memory alone; undefined when it is one. */
 function imageReaderProblem(source, file) {
   const drivers = driversIn(source, file);
@@ -170,7 +194,7 @@ test("the store holds the SQL: its SQLite adapter and its schema", () => {
 
 test("no SQL or PRAGMA outside the store, but for today's files on the list", () => {
   const outside = withSql.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file) && !PLACED.includes(file)), [], "SQL outside packages/serve/src/store/: move it behind the Store interface");
 });
 
 test("a copier outside the store opens its databases read-only, takes node:sqlite alone, and runs only the check, the count and the copy", () => {
@@ -185,6 +209,24 @@ test("a copier outside the store opens its databases read-only, takes node:sqlit
   }
   // Anything else it might run is a change to a database: refused.
   for (const text of ["PRAGMA journal_mode = WAL", "VACUUM", "VACUUM INTO ?; DELETE FROM threads", "PRAGMA integrity_check; DROP TABLE threads", 'SELECT count(*) AS n FROM "${…}"; DELETE FROM threads', "SELECT seq FROM sqlite_sequence; UPDATE sqlite_sequence SET seq = 0", 'SELECT count(*) AS n FROM ${…}']) assert.equal(COPY_SQL.test(text), false, text);
+});
+
+test("a file that writes another program's database afresh takes node:sqlite alone, and touches its database on its listed lines alone", () => {
+  for (const file of PLACED) {
+    const source = readFileSync(join(ROOT, file), "utf8");
+    assert.deepEqual(driversIn(source, file), ["node:sqlite"], file);
+    assert.deepEqual(databaseLines(source), PLACED_LINES, file);
+    // Another statement, another table, another file: each is a line that is not listed.
+    for (const [from, to] of [
+      ['db.exec("PRAGMA user_version = 1");', `db.exec("PRAGMA user_version = 1");\n    db.exec("ATTACH DATABASE 'store.db' AS s");`],
+      ['"cursorDiskKV"]', '"cursorDiskKV", "runs"]'],
+      ["new DatabaseSync(file)", 'new DatabaseSync(join(host, "store.db"))'],
+    ]) {
+      const changed = source.replace(from, () => to);
+      assert.notEqual(changed, source, from);
+      assert.notDeepEqual(databaseLines(changed), PLACED_LINES, to);
+    }
+  }
 });
 
 test("a reader of an image in memory opens no file, read-only, takes node:sqlite alone, and only SELECTs", () => {
@@ -245,7 +287,7 @@ const TODAY_DRIVER = [
 
 test("no SQLite driver taken outside the store, but for today's files on the list and the read-only readers", () => {
   const outside = withDriver.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
+  assert.deepEqual(outside.filter((file) => !TODAY_DRIVER.includes(file) && !READ_ONLY.includes(file) && !COPIES.includes(file) && !IMAGES.includes(file) && !PLACED.includes(file)), [], "a SQLite driver taken outside packages/serve/src/store/: go through the Store interface");
 });
 
 test("a read-only reader takes the drivers it opens read-only, each seen however it names the module", () => {
@@ -267,7 +309,7 @@ test("the store names its own file: its SQLite adapter picks it in the data dire
 
 test("no .sqlite file named outside the store, but for today's files on the list", () => {
   const outside = withFile.filter((file) => !file.startsWith(STORE));
-  assert.deepEqual(outside.filter((file) => !TODAY_FILE.includes(file) && !COPIES.includes(file)), [], "a .sqlite file named outside packages/serve/src/store/: pass the data directory to openSqliteStore instead");
+  assert.deepEqual(outside.filter((file) => !TODAY_FILE.includes(file) && !COPIES.includes(file) && !PLACED.includes(file)), [], "a .sqlite file named outside packages/serve/src/store/: pass the data directory to openSqliteStore instead");
 });
 
 test("the file list only shrinks: a listed file that names no .sqlite file is taken off it", () => {

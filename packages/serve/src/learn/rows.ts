@@ -15,7 +15,7 @@ export const PATCH_CAP = 64 * 1024;
 const WRITE_TRIES = 3;
 
 /** The store's learning rows, as this module reads and writes them. */
-export type LearningRows = Pick<Store["learning"], "seed" | "newest" | "itemsAt" | "saves" | "saveOf" | "versions" | "diff" | "save">;
+export type LearningRows = Pick<Store["learning"], "seed" | "newest" | "purgedSince" | "itemsAt" | "saves" | "saveOf" | "versions" | "diff" | "save">;
 /** One agent's learning: the rows and the agent. */
 export type AgentLearning = { readonly rows: LearningRows; readonly agentId: string };
 export const learningOf = (store: { readonly learning: LearningRows }, agentId: string): AgentLearning => ({ rows: store.learning, agentId });

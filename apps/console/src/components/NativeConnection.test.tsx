@@ -28,6 +28,7 @@ it("discovers on the server host without running, connects the selected native t
   const field = host.querySelector<HTMLInputElement>('input[aria-label="Project on server host"]')!;
   act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, "/workspace/project"); field.dispatchEvent(new Event("input", { bubbles: true })); });
   await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Discover")!.click());
+  expect(host.textContent).toContain("Self-improving: corrections · Learned workflows: not served · Usage: supported");
   expect(calls).toEqual([{ path: "/v2/native/discover", body: { project: "/workspace/project" } }]);
   expect(host.textContent).toContain("Needs verification");
   expect(host.textContent).not.toContain("Ready to run");
@@ -107,4 +108,21 @@ it("heads the page with the shared top bar, a back arrow and its name, and scrol
   // Back is the arrow every page's bar has: opened from elsewhere, it goes to Agents.
   await act(async () => bar.querySelector<HTMLButtonElement>('button[aria-label="Back"]')!.click());
   expect(location.hash).toBe("#/agents");
+});
+
+it("labels the coding-agent setup hand-off 'Connect a coding agent' on every connection tab", async () => {
+  const v2 = createClient({ fetch: (async (url) => {
+    if (new URL(String(url), "https://console.example.test").pathname === "/v2/connectors") return json({ connectors: [] });
+    throw new Error(String(url));
+  }) as typeof fetch });
+  const host = document.body.appendChild(document.createElement("div")); root = createRoot(host);
+  await act(async () => root.render(createElement(NativeConnections, { v2 })));
+  for (const source of ["server", "remote", "observe"] as const) {
+    await act(async () => host.querySelector<HTMLInputElement>(`input[type="radio"][value="${source}"]`)!.click());
+    const group = host.querySelector('[role="group"][aria-label="Connect a coding agent options"]');
+    expect(group, `${source}: group aria-label`).not.toBeNull();
+    expect(group!.querySelector('[aria-label="Choose coding agent for Connect a coding agent"]'), `${source}: menu trigger aria-label`).not.toBeNull();
+    expect(group!.textContent, `${source}: visible label`).toContain("Connect a coding agent");
+    expect(host.textContent, `${source}: old label`).not.toContain("Connect your agents");
+  }
 });

@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import { test } from "node:test";
 
-const { redactSecrets, valueMatcher } = await import("../dist/learn/secrets.js");
+const { redactSecrets, valueMatcher } = await import("../dist/redact/secrets.js");
 const { correctionLine, correctionsProblems } = await import("../dist/learn/corrections.js");
 /** What corrections.md would hold with the owner's correction `text`: what the checks read before it is kept. */
 const correction = (text) => correctionLine(text);

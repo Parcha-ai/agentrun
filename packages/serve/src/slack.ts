@@ -24,7 +24,7 @@ import { SERVER_SCOPE } from "./sealed-settings-store.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretMeta, secretName, type SecretMeta } from "./secret-writes.js";
 import type { TriggerFailed } from "./triggers.js";
 import { isObject, unknownFields } from "./validate.js";
-import { type Emitted, type Gone, type Outbound, type OutboundConfig, RUN_EVENTS, type RunNotice, shownUrl, WEBHOOK_EVENTS, Webhooks, type WebhooksOptions, type WebhooksStore } from "./webhooks.js";
+import { type Emitted, type Gone, type Outbound, type OutboundConfig, RUN_EVENTS, type RunNotice, shownUrl, Webhooks, type WebhooksOptions, type WebhooksStore } from "./webhooks.js";
 
 // Saving a URL, and removing Slack (its URL goes with it), are secret writes: the owner's signed-in session alone, never
 // the API token. A save of the events alone writes no secret, and neither does a test or a redelivery.
@@ -42,8 +42,8 @@ export { SLACK_CHANNEL, slackUrlForms };
 export const SLACK_SETTING = "slack-out";
 /** The one host an incoming-webhook URL may name. */
 export const SLACK_HOST = "hooks.slack.com";
-/** The events Slack can be sent: the webhook's. */
-export const SLACK_EVENTS = WEBHOOK_EVENTS;
+/** Slack posts run and trigger notices. */
+export const SLACK_EVENTS = [...RUN_EVENTS, "trigger.failed"] as const;
 export type SlackEvent = (typeof SLACK_EVENTS)[number];
 /** Every message type Slack is sent: its events, and the test send's. */
 export const SLACK_MESSAGE_TYPES = [...SLACK_EVENTS, "slack.test"] as const;
@@ -290,7 +290,8 @@ export function slackMessage(type: string, data: Record<string, unknown>, { agen
     const said = STATUS_WORDS[status] ?? (status || "changed");
     const title = cut(str(data.title).trim(), TITLE_MAX);
     const kind = isObject(data.pending) ? str(data.pending.kind) : "";
-    const wait = type === "run.needs_input" ? (WAIT_WORDS[kind] ?? "It waits for a message from you.") : undefined;
+    const login = kind === "stopped" && isObject(data.pending) ? str(data.pending.reason) : "";
+    const wait = type === "run.needs_input" ? (login ? `Its model login stopped its turn (\`${esc(login)}\`): it waits for a message.` : WAIT_WORDS[kind] ?? "It waits for a message from you.") : undefined;
     const runId = str(data.run_id);
     const lines = [`${who} · run ${said}`, link(str(data.url), title || "Open the run"), ...(wait ? [wait] : [])];
     return {

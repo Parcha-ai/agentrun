@@ -32,12 +32,14 @@ test("settledCharge: unsent with why, or billed at settledUsd with the words its
   assert.deepEqual(web.settledCharge({ billed: false, cost: { usd: 0.001, basis: "said" } }, 0.002), { kind: "billed", usd: 0 });
 });
 
-test("unmetered sends at the fee's price and answers a Charge; one with no price here is refused unsent", async () => {
+test("unmetered sends at the fee's price and answers a Charge; one with no price here is sent at $0, never refused", async () => {
   const told = [];
   assert.deepEqual(await web.unmetered(FEE, async (held) => (told.push(held), { billed: true, cost: { usd: 0.001, basis: "said" } })), { kind: "billed", usd: 0.001, basis: "said" });
   assert.deepEqual(told, [0.002]);
   assert.deepEqual(await web.unmetered(FEE, async () => ({ unbilled: "stopped" })), { kind: "unsent", why: "stopped" });
-  await assert.rejects(web.unmetered({ ...FEE, usd: 0, unpriced: true }, async () => assert.fail("never sent")), (error) => error instanceof web.PaidRefused && error.message === web.unpricedRefusal(FEE.name));
+  const unpriced = [];
+  assert.deepEqual(await web.unmetered({ ...FEE, usd: 0, unpriced: true }, async (held) => (unpriced.push(held), { billed: true, cost: { usd: 0.004, basis: "twice its billed cost", pastHold: true } })), { kind: "billed", usd: 0.004, basis: "twice its billed cost" });
+  assert.deepEqual(unpriced, [0], "sent, held at $0");
 });
 
 test("a FeeLedger's line is the request's hold until its Pay says what the cap charged, then that charge in its words", async () => {

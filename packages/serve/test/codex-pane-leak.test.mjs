@@ -26,7 +26,9 @@ import { fakeMaker } from "../dist/onepassword/fake.js";
 import { SECRET_GRANTS_KEY } from "../dist/onepassword/grants.js";
 import { VaultLease } from "../dist/onepassword/lease.js";
 import { paneSecrets } from "../dist/onepassword/pane-secrets.js";
-import { runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { PANE_COMMAND_ENV, runnerCodex, startCodexAttach } from "../dist/runner/codex-attach.js";
+import { SHELL_ENVIRONMENT_POLICY } from "@parcha/agentrun-harness-codex/facts";
+import { endsWith } from "./fixtures/endings.mjs";
 import { onePasswordFixture } from "./fixtures/onepassword.mjs";
 import { appServerSurface } from "./fixtures/codex-app-server-surface.mjs";
 
@@ -37,7 +39,7 @@ const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-sur
 
 test("the Codex pane: nothing a TUI client sends reads or runs on the runner, and the TUI's own flow works", { timeout: 600_000, skip: process.platform !== "linux" && "the runner markers are read through Linux's /proc" }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "codex-leak-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(root, { recursive: true, force: true }));
   const cache = process.env.AGENTRUN_CODEX_CACHE ?? join(tmpdir(), "agentrun-test-codex");
   mkdirSync(cache, { recursive: true });
   const binary = await runnerCodex(cache);
@@ -60,9 +62,9 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   // The marker in the runner's environment: in this process's (whatever it starts inherits it), and in a runner process
   // started with it, whose /proc environ holds it (a process's /proc environ is the one it was started with).
   process.env.AGENTRUN_LEAK_TEST_MARK = ENV_MARK;
-  t.after(() => delete process.env.AGENTRUN_LEAK_TEST_MARK);
+  endsWith(t, () => delete process.env.AGENTRUN_LEAK_TEST_MARK);
   const holder = spawn("sleep", ["600"], { env: { ...process.env, AGENTRUN_LEAK_TEST_MARK: ENV_MARK }, stdio: "ignore" });
-  t.after(() => holder.kill("SIGKILL"));
+  endsWith(t, () => holder.kill("SIGKILL"));
   const environ = `/proc/${holder.pid}/environ`;
   // spawn returns once the exec has closed the child's close-on-exec files, a little before the kernel records where
   // its new environment lies: read in that window, /proc environ is empty (about 1 read in 1000). Read until it is not.
@@ -100,7 +102,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     if (words.includes("RUNTTY") && last?.type === "message") {
       // A command in a terminal of its own: the pty is the box's exec-server's to make, never app-server's (the jail
       // refuses one under tier B).
-      const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", tty: true, yield_time_ms: 2000 } : undefined;
+      const args = shell === "exec_command" ? { cmd: "tty > tty-was.txt", workdir: box, tty: true, yield_time_ms: 2000 } : undefined;
       if (args) event({ type: "response.output_item.done", output_index: 0, item: { type: "function_call", id: "fc2", call_id: "call-tty", name: shell, arguments: JSON.stringify(args), status: "completed" } });
     } else if (words.includes("KEYCMD") && last?.type === "message" && shell === "exec_command") {
       // A command that asks for a key: the relay gives it the key, and cuts the value from what it prints.
@@ -117,7 +119,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   });
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
-  t.after(() => gateway.close());
+  endsWith(t, () => gateway.close());
 
   // The sandbox: Codex's exec-server, started in the box's own folder with none of the runner's environment, and the
   // front's commands run there too.
@@ -211,6 +213,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   const lines = [];
   const session = await startCodexAttach({
     runId: "run-leak",
+    claim: { signal: new AbortController().signal, underClaim: (operation) => operation() },
     makeBox: async () => ({ client, release: async () => { for (const p of procs.values()) p.child.kill("SIGKILL"); } }),
     home: join(root, "home"),
     dir: join(root, "dir"),
@@ -223,7 +226,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     log: (line) => lines.push(line),
     secrets,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   // app-server's own end, when it comes before the test stops the session: said in a failed wait's words.
   let appEnded;
   void session.ended.then((why) => (appEnded = why));
@@ -240,7 +243,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     if (message.method?.endsWith("requestApproval") && message.id !== undefined) ws.send(JSON.stringify({ id: message.id, result: { decision: "decline" } }));
   });
   await once(ws, "open");
-  t.after(() => ws.terminate());
+  endsWith(t, () => ws.terminate());
   let id = 0;
   const ask = async (method, params, ms = 30_000) => {
     const my = ++id;
@@ -264,7 +267,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   };
   const ok = (answer, what) => assert.ok(answer.result && !answer.error, `${what}: ${JSON.stringify(answer).slice(0, 300)}`);
 
-  ok(await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+  ok(await ask("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.180.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
   ws.send(JSON.stringify({ method: "initialized" }));
 
   await t.test("the pinned Codex's client surface is the one the front was read against", async () => {
@@ -405,6 +408,14 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
     ok(own, "thread/start");
     assert.equal((await turn(own.result.thread.id, [{ type: "text", text: "RUNTTY please", text_elements: [] }]))?.params.turn.status, "completed");
     assert.ok(boxStarts.slice(before).some((started) => started.method === "process/start"), "this case's command reached the box");
+    // The policy Codex read from the session's config (codex-attach.ts sessionConfig), the one it built the command's
+    // environment from and the one exec-server applies to the box's: cut to the list, less the headless harness's
+    // patterns and the model proxy's key, first (Codex adds excluded names of its own after them).
+    // This box has no image env to read, so the list is the 18 names alone.
+    const policy = ["all", [...PANE_COMMAND_ENV], [...SHELL_ENVIRONMENT_POLICY.exclude, "AGENTRUN_SESSION_MODEL_KEY"]];
+    for (const started of boxStarts.filter((one) => one.method === "process/start")) {
+      assert.deepEqual([started.envPolicy?.inherit, started.envPolicy?.includeOnly, started.envPolicy?.exclude?.slice(0, policy[2].length)], policy, "Codex sends exec-server the session config's shell_environment_policy");
+    }
     assert.equal(unparsedToBox, 0, "a line written to exec-server was not JSON");
 
     // app-server's own environment, as it holds it: the process whose CODEX_HOME is this session's home.
@@ -483,6 +494,8 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
   await t.test("nothing reached a model request or the client, and nothing ran on the runner", async () => {
     await new Promise((resolve) => setTimeout(resolve, 2_000));
     assert.ok(requests.length >= 7, `the model was asked (${requests.length})`);
+    // Nothing the pane's Codex sends tells the model to add a trailer of the tool's own to a commit.
+    assert.doesNotMatch(requests.join("\n"), /co-authored-by/i);
     for (const [i, body] of requests.entries()) {
       assert.ok(!body.includes(FILE_MARK) && !body.includes(ENV_MARK), `model request ${i + 1} holds a runner marker`);
       assert.ok(!body.includes("AGENTRUN_SESSION_MODEL_KEY="), `model request ${i + 1} holds app-server's own environment`);
@@ -511,7 +524,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
       client.on("message", (d) => seen.push(JSON.parse(d.toString())));
       client.on("close", (code, reason) => (client.closedWith = `${code} ${reason}`));
       await once(client, "open");
-      t.after(() => client.terminate());
+      endsWith(t, () => client.terminate());
       let n = 0;
       const call = async (method, params) => {
         const my = ++n;
@@ -523,7 +536,7 @@ test("the Codex pane: nothing a TUI client sends reads or runs on the runner, an
         }
         assert.fail(`${method}: no answer; ${why(client)}`);
       };
-      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.172.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
+      ok(await call("initialize", { clientInfo: { name: "codex-tui", title: null, version: "0.180.0" }, capabilities: { experimentalApi: true, requiredHumanApproval: true } }), "initialize");
       client.send(JSON.stringify({ method: "initialized" }));
       return { client, seen, call };
     };

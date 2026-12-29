@@ -279,7 +279,7 @@ describe("existing agent observation", () => {
   });
   it("heads This server's section with its hand-off, under the tabs, as Another machine's is headed", async () => {
     const host = await render(createElement(NativeConnections, { v2: { discoverNative: vi.fn() } as never }));
-    const handoff = host.querySelector('[role="group"][aria-label="Connect your agents options"]')!;
+    const handoff = host.querySelector('[role="group"][aria-label="Connect a coding agent options"]')!;
     const section = host.querySelector('section[aria-label="Discover native setups"]')!;
     expect(section.contains(handoff)).toBe(true);
     expect(handoff.parentElement!.querySelector("h2")!.textContent).toBe("Discover on this server");
@@ -291,7 +291,7 @@ describe("existing agent observation", () => {
     const host = await render(createElement(NativeConnections, { v2: { discoverNative } as never, initialSource: "observe" }));
     expect(host.querySelector('section[aria-label="Observe an existing application"]')).toBeTruthy();
     expect(host.textContent).toContain("Connect Claude Code or Codex running locally, in Docker, or on another server");
-    expect(host.textContent).toContain("Connect your agents");
+    expect(host.textContent).toContain("Connect a coding agent");
     expect(host.querySelector('input[aria-label="Project on server host"]')).toBeNull();
     expect(discoverNative).not.toHaveBeenCalled();
   });

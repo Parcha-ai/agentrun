@@ -54,8 +54,7 @@ export interface ModalProviderOptions extends Omit<HostedOptions, "desktop" | "m
 /** A GPU as the SDK takes it: the type, then :count past one ("T4", "H100:8"). */
 const modalGpu = ({ type, count }: GpuSpec) => (count === 1 ? type : `${type}:${count}`);
 
-/** The SDK's default server (modal-client@64880502:js/src/config.ts:143, which writes https's own port, :443), as
- *  httpsBase hands it to the client. */
+/** The Modal SDK's default API endpoint at revision 64880502. HTTPS uses port 443 when the endpoint omits the port. */
 export const MODAL_DEFAULT_SERVER_URL = "https://api.modal.com";
 
 /** What modalClient gives the SDK's ModalClient: the token, explicitly, so the SDK fills none of it in. */
@@ -175,7 +174,7 @@ const MODAL_TIMEOUTS: Partial<HostedTimeouts> = { requestMs: 60_000, createMs: 6
 
 const isNumber = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
 
-/** The SDK names its errors (js/src/errors.ts); a call that failed on the wire carries a gRPC status code. */
+/** Classify Modal SDK errors by name or, for transport errors, by gRPC status code. */
 function codeOf(error: unknown): ComputerErrorCode {
 	const { name, code } = (error ?? {}) as { name?: unknown; code?: unknown };
 	if (name === "NotFoundError" || code === 5) return "not_found";
@@ -194,6 +193,7 @@ class ModalHost implements MachineHost {
 	readonly facts: HostFacts;
 	/** connect exec alone: a dial host has none (HostFacts.connect). */
 	readonly exec?: MachineHost["exec"];
+	readonly dialExit?: MachineHost["dialExit"];
 	readonly #sdk: SdkClient;
 	readonly #appName: string;
 	/** Each sandbox create or a read gave, by id: let go of at its delete. */
@@ -229,6 +229,7 @@ class ModalHost implements MachineHost {
 			labels: { count: MAX_TAGS, bytes: MAX_TAG_BYTES, packed: { unpacked: true } },
 		};
 		if (connect === "exec") this.exec = (id, argv, ctx) => this.#exec(id, argv, ctx);
+		else this.dialExit = (id) => this.#dialExit(id);
 		// The account is the client's token id (public, never the secret) with its server and the app: no token id in the
 		// client's profile, no account to scope an image to, and no bake.
 		const { serverUrl, tokenId } = (sdk as { profile?: { serverUrl?: unknown; tokenId?: unknown } }).profile ?? {};
@@ -385,6 +386,15 @@ class ModalHost implements MachineHost {
 	async get(id: string, ctx: HostCall): Promise<Machine | undefined> {
 		void ctx;
 		return this.#machine(await this.#sandbox(id));
+	}
+
+	/**
+	 * agentrun-dial's exit code (MachineHost.dialExit): on dial it is the sandbox's command, so the sandbox finishes with it
+	 * and poll answers its code. undefined while the sandbox runs. The machine is gone by then, so there is no redial, and
+	 * no dialLog: the code alone says why.
+	 */
+	async #dialExit(id: string): Promise<number | undefined> {
+		return (await (await this.#sandbox(id)).poll()) ?? undefined;
 	}
 
 	/** One sandbox read: none once it has finished or Modal no longer knows it. */

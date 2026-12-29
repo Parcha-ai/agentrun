@@ -4,18 +4,33 @@
 // process tree is read from /proc, so the behaviour tests run on Linux.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV, watchedProcessOf } from '@parcha/agentrun-kernel/host';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchFor, parentWatchHere, SETPRIV, SHIM_KEPT_PREFIX, SHIM_NODE_ENV, shellIsInert, shimChildEnv, watchedEnv, watchedProcessOf } from '@parcha/agentrun-kernel/host';
 
 const HOST = fileURLToPath(new URL('./fixtures/parent-host.mjs', import.meta.url));
 const SPAWN_HELD = fileURLToPath(new URL('./fixtures/spawn-held.mjs', import.meta.url));
 const linux = process.platform === 'linux' && existsSync('/proc/self/stat');
 const pdeathsig = linux && parentWatchHere() === 'pdeathsig';
+/** The watch a machine whose check shell is `shell` must pick, read apart from parentWatchFor and shellIsInert, by the
+ *  outcome that matters: the kernel's signal where setpriv has --pdeathsig and `shell` does not run a PS4 command
+ *  substitution under SHELLOPTS=xtrace (dash does not; a bash as sh does), the shim on every other machine. */
+function expectedWatch(shell) {
+  if (!(linux && existsSync(SETPRIV) && existsSync(shell))) return 'shim';
+  if (!execFileSync(SETPRIV, ['--help'], { encoding: 'utf8' }).includes('--pdeathsig')) return 'shim';
+  const dir = mkdtempSync(join(tmpdir(), 'parent-check-ps4-'));
+  try {
+    const pwned = join(dir, 'pwned');
+    spawnSync(shell, ['-c', ':'], { env: { PATH: '/usr/bin:/bin', SHELLOPTS: 'xtrace', PS4: `$(touch ${pwned})+ ` }, stdio: 'ignore', timeout: 5_000 });
+    return existsSync(pwned) ? 'shim' : 'pdeathsig';
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 /** A child that outlives the end of its stdin, as the pinned CLI does. */
 const STUBBORN = ['-e', 'process.stdin.resume(); process.stdin.on("end", () => {}); setInterval(() => {}, 1000);'];
 
@@ -24,6 +39,15 @@ function alive(pid) {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `pid` runs the child's own command (STUBBORN), read from /proc. */
+function runsChild(pid) {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').slice(1, 3).join('\0') === STUBBORN.join('\0');
   } catch {
     return false;
   }
@@ -47,9 +71,11 @@ function descendants(root) {
   return out;
 }
 
-/** Start the host with `how`; resolves with the host, its first report, and a reader for the next ones. */
-async function host(t, how, { workers = 0, endWorker = false } = {}) {
-  const proc = spawn(process.execPath, [HOST, how, String(workers), endWorker ? 'yes' : 'no', JSON.stringify(STUBBORN)], { stdio: ['ignore', 'pipe', 'inherit'] });
+/** Start the host with `how`; resolves with the host, its first report, and a reader for the next ones. `childEnv`: variables
+ *  the host adds to its child's environment alone. */
+async function host(t, how, { workers = 0, endWorker = false, childEnv } = {}) {
+  const env = childEnv ? { ...process.env, PARENT_HOST_CHILD_ENV: JSON.stringify(childEnv) } : process.env;
+  const proc = spawn(process.execPath, [HOST, how, String(workers), endWorker ? 'yes' : 'no', JSON.stringify(STUBBORN)], { stdio: ['ignore', 'pipe', 'inherit'], env });
   const lines = createInterface({ input: proc.stdout })[Symbol.asyncIterator]();
   const next = async () => JSON.parse((await lines.next()).value);
   const first = await next();
@@ -60,6 +86,12 @@ async function host(t, how, { workers = 0, endWorker = false } = {}) {
     // The shim's own child appears a moment after the shim.
     for (let i = 0; i < 100 && descendants(proc.pid).length < (how === 'shim' ? 2 : 1); i++) await new Promise((r) => setTimeout(r, 20));
     tree = descendants(proc.pid);
+    // setpriv sets the parent-death signal and then execs the command. A host that dies before that leaves a child with
+    // no signal set, here as anywhere. The child is watched once it runs the command, so the host dies after that.
+    if (how === 'pdeathsig') {
+      for (const end = Date.now() + 10_000; !tree.every(runsChild) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(tree.every(runsChild), `setpriv ran the child's command within 10 s: ${tree}`);
+    }
     return tree;
   };
   return { proc, first, next, settle };
@@ -71,17 +103,17 @@ async function gone(pids, ms) {
   return pids.filter(alive);
 }
 
-test('the watch goes in front of the child: setpriv sets the parent-death signal, or the shim watches this process', () => {
+test('the watch goes in front of the child: setpriv sets the parent-death signal and a shell re-checks the parent, or the shim watches this process', () => {
   const child = { command: '/pinned/cli', args: ['--x', 'y'] };
-  assert.deepEqual(parentWatched(child, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', '/pinned/cli', '--x', 'y'] });
+  assert.deepEqual(parentWatched(child, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', PARENT_CHECK_SHELL, '-c', PARENT_CHECK, 'sh', String(process.pid), '/pinned/cli', '--x', 'y'] });
   assert.deepEqual(parentWatched(child, 'shim'), { command: process.execPath, args: [PARENT_WATCH_SHIM, String(process.pid), '--', '/pinned/cli', '--x', 'y'] });
   // A grace asked for reaches the shim before `--`; setpriv execs the child in place, so it has no use for one.
   assert.deepEqual(parentWatched(child, 'shim', { termGraceMs: 2_000 }), { command: process.execPath, args: [PARENT_WATCH_SHIM, String(process.pid), '--term-grace', '2000', '--', '/pinned/cli', '--x', 'y'] });
   assert.deepEqual(parentWatched(child, 'pdeathsig', { termGraceMs: 2_000 }), parentWatched(child, 'pdeathsig'));
   assert.ok(existsSync(PARENT_WATCH_SHIM), 'the shim ships beside it');
-  // What this machine's setpriv can do, read here apart from parentWatchHere: an older one lacks --pdeathsig.
-  const canPdeathsig = linux && existsSync(SETPRIV) && execFileSync(SETPRIV, ['--help'], { encoding: 'utf8' }).includes('--pdeathsig');
-  assert.equal(parentWatchHere(), canPdeathsig ? 'pdeathsig' : 'shim', 'a setpriv with --pdeathsig uses the kernel; any other machine, the shim');
+  // What this machine must pick, read apart from parentWatchHere (expectedWatch): an older setpriv lacks --pdeathsig, and
+  // a check shell that runs PS4 under SHELLOPTS (a bash as /bin/sh) takes the shim, which is correct there, not a failure.
+  assert.equal(parentWatchHere(), expectedWatch(PARENT_CHECK_SHELL), 'a setpriv with --pdeathsig and an inert shell use the kernel; any other machine, the shim');
 });
 
 for (const how of ['pdeathsig', 'shim']) {
@@ -93,6 +125,138 @@ for (const how of ['pdeathsig', 'shim']) {
     assert.deepEqual(await gone(tree, 2_000), [], `still running 2 s after the host died: ${tree.filter(alive)}`);
   });
 }
+
+// setpriv sets the parent-death signal only once it has started, and a host SIGKILLed before then sends none: so the
+// shell setpriv execs re-checks its parent before it runs the child (PARENT_CHECK). setpriv is held here in its start-up,
+// before it sets the signal, while its host is killed: glibc's setlocale, the first thing setpriv does, opens the locale
+// files LOCPATH names, here FIFOs, and an open of a FIFO waits until a writer opens it. No writer opens one until the host
+// is dead, so setpriv sets no signal before then.
+const LOCALE_FILES = ['LC_CTYPE', 'LC_NUMERIC', 'LC_TIME', 'LC_COLLATE', 'LC_MONETARY', 'LC_MESSAGES', 'LC_PAPER', 'LC_NAME', 'LC_ADDRESS', 'LC_TELEPHONE', 'LC_MEASUREMENT', 'LC_IDENTIFICATION'];
+test('a host SIGKILLed while setpriv starts, before it sets the parent-death signal, leaves no child running its command', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agentrun-setpriv-held-'));
+  const held = join(dir, 'held');
+  mkdirSync(held);
+  for (const name of LOCALE_FILES) execFileSync('mkfifo', [join(held, name)]);
+  let writer;
+  let child;
+  t.after(() => {
+    if (writer !== undefined) closeSync(writer);
+    if (child && alive(child)) try { process.kill(child, 'SIGKILL'); } catch {}
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const h = await host(t, 'pdeathsig', { childEnv: { LOCPATH: dir, LC_ALL: 'held' } });
+  child = h.first.child;
+  assert.equal(readFileSync(`/proc/${child}/cmdline`, 'utf8').split('\0')[0], SETPRIV, 'the child is setpriv, in its start-up');
+  const died = new Promise((resolve) => h.proc.once('exit', resolve));
+  h.proc.kill('SIGKILL');
+  await died;
+  // A FIFO's write end opens without waiting (O_NONBLOCK) only while its read end is being opened, and that open lets
+  // setpriv's go on: it is found held in its setlocale, and let go, its host already dead.
+  const opened = () => {
+    for (const name of LOCALE_FILES) try { return openSync(join(held, name), constants.O_WRONLY | constants.O_NONBLOCK); } catch {}
+    return undefined;
+  };
+  for (const end = Date.now() + 10_000; (writer = opened()) === undefined && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(writer !== undefined, 'setpriv was held opening a locale file, within 10 s');
+  // The locale files go, so nothing opens another; the end of the one let go is read.
+  rmSync(held, { recursive: true, force: true });
+  closeSync(writer);
+  writer = undefined;
+  assert.deepEqual(await gone([child], 5_000), [], `the child ran its command with its host dead and no signal set: ${child}`);
+});
+
+test('under the parent-death signal, a child whose host lives runs its command in place: the same pid, the host its parent, its arguments, environment, stdin and exit status as given', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async () => {
+  const report = 'process.stdout.write(JSON.stringify({ pid: process.pid, ppid: process.ppid, argv: process.argv.slice(1), env: process.env, input: require("node:fs").readFileSync(0, "utf8") })); process.exit(7);';
+  const watched = parentWatched({ command: process.execPath, args: ['-e', report, 'a b', '--x', '$1'] }, 'pdeathsig');
+  // The environment it is spawned with, and nothing the watch's shell sets (it exports PWD).
+  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', AGENTRUN_GIVEN: 'kept' };
+  const child = spawn(watched.command, watched.args, { stdio: ['pipe', 'pipe', 'inherit'], env });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stdin.end('through');
+  assert.deepEqual(await new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal }))), { code: 7, signal: null });
+  assert.deepEqual(JSON.parse(out), { pid: child.pid, ppid: process.pid, argv: ['a b', '--x', '$1'], env, input: 'through' });
+});
+
+// A confinement goes in front of the watched command (the machines' confined()) and must exec in place, as setpriv does.
+// One that forks and stays is the watch's parent in place of the host: both watches then exit 1 having run nothing.
+for (const how of ['pdeathsig', 'shim']) {
+  test(`under a confinement that execs in place the child runs; under one that forks, the watch (${how}) exits 1 having run nothing`, { skip: !linux ? 'needs /proc' : how === 'pdeathsig' && !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'parent-check-confine-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const ran = join(dir, 'ran');
+    const watched = parentWatched({ command: process.execPath, args: ['-e', 'require("node:fs").writeFileSync(process.argv.at(-1), "")', ran] }, how);
+    const under = (script) => spawnSync('/bin/sh', ['-c', script, 'sh', watched.command, ...watched.args], { stdio: 'ignore', timeout: 10_000 });
+    assert.equal(under('exec "$@"').status, 0, 'in place: the child ran and exited 0');
+    assert.ok(existsSync(ran), 'in place: the child ran its command');
+    rmSync(ran);
+    assert.equal(under('"$@"; exit $?').status, 1, 'forked: the watch exits 1');
+    assert.equal(existsSync(ran), false, 'forked: the child ran nothing');
+  });
+}
+
+// The shim is a node: Node's start-up variables given for the child are put under a prefix of the shim's own while it
+// starts, and taken out again. A name the child is given under that prefix (a recipe's key, say) gets one prefix more, so
+// it comes back as itself: never as NODE_OPTIONS, and never lost. A name such as __proto__ stays a name.
+test('under the shim, the child gets every name and value as given, NODE_OPTIONS, NODE_PATH, names under the kept prefix and __proto__ included; under setpriv the environment is as given', { skip: !linux && 'needs /proc', timeout: 30_000 }, () => {
+  assert.deepEqual(SHIM_NODE_ENV, ['NODE_OPTIONS', 'NODE_PATH']);
+  const given = JSON.parse(JSON.stringify({ PATH: '/usr/bin:/bin', NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/np', KEEP: 'kept', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/its-own.js', [`${SHIM_KEPT_PREFIX}API_KEY`]: 'k-1' }).replace('"KEEP"', '"__proto__":"p","KEEP"'));
+  assert.equal(Object.hasOwn(given, '__proto__'), true);
+  assert.deepEqual({ ...watchedEnv(given, 'pdeathsig') }, given, 'setpriv: nothing between the spawn and the child reads it');
+  const forShim = watchedEnv(given, 'shim');
+  assert.deepEqual({ ...forShim }, JSON.parse(JSON.stringify({ PATH: '/usr/bin:/bin', [`${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: given.NODE_OPTIONS, [`${SHIM_KEPT_PREFIX}NODE_PATH`]: given.NODE_PATH, KEEP: 'kept', [`${SHIM_KEPT_PREFIX}${SHIM_KEPT_PREFIX}NODE_OPTIONS`]: '--require=/nonexistent/its-own.js', [`${SHIM_KEPT_PREFIX}${SHIM_KEPT_PREFIX}API_KEY`]: 'k-1' }).replace('"KEEP"', '"__proto__":"p","KEEP"')));
+  assert.deepEqual({ ...shimChildEnv(forShim) }, given);
+  const watched = parentWatched({ command: '/usr/bin/env', args: [] }, 'shim');
+  const out = spawnSync(watched.command, watched.args, { env: watchedEnv(given, 'shim'), encoding: 'utf8', timeout: 10_000 });
+  assert.equal(out.status, 0, `the shim did not start its child: ${out.stderr}`);
+  assert.deepEqual(Object.fromEntries(out.stdout.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)])), given);
+});
+
+// The shell between setpriv and the child is dash's /bin/sh, given the child's environment: a hostile one runs nothing
+// before the exec (dash reads no ENV when not interactive, and imports no functions). dash passes on every variable whose
+// name is a shell identifier as given, but not one whose name is not (it never imports it), and it sets IFS, OPTIND and
+// PPID itself when they are given: the watch's documented limits, none of them in a machine's allowlist.
+test('under the parent-death signal, a hostile environment runs nothing before the child, which runs once with its arguments as given; identifier-named variables reach it as given, others are the documented limits', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'agentrun-hostile-env-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ran = join(dir, 'ran');
+  const sourced = join(dir, 'sourced');
+  const startup = join(dir, 'startup.sh');
+  const pwned = join(dir, 'pwned');
+  writeFileSync(startup, `echo sourced >> ${JSON.stringify(sourced)}\n`);
+  const report = `require("node:fs").appendFileSync(${JSON.stringify(ran)}, "x"); process.stdout.write(JSON.stringify({ argv: process.argv.slice(1), env: process.env }));`;
+  const watched = parentWatched({ command: process.execPath, args: ['-e', report, 'a b', '$IFS', '--x'] }, 'pdeathsig');
+  const kept = { PATH: process.env.PATH ?? '/usr/bin:/bin', ENV: startup, BASH_ENV: startup, PS1: `$(touch ${pwned}) `, PS4: `$(touch ${pwned})+ `, MAIL: '/m', SHELLOPTS: 'xtrace', given_lower: 'kept' };
+  const dropped = { 'A-B': 'dash', 'a.b': 'dot', '1X': 'digit', 'BASH_FUNC_exec%%': '() { echo pwned; }' };
+  const child = spawn(watched.command, watched.args, { stdio: ['ignore', 'pipe', 'inherit'], env: { ...kept, ...dropped, IFS: ':', OPTIND: '9', PPID: '4242' } });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  assert.deepEqual(await new Promise((resolve) => child.on('close', (code, signal) => resolve({ code, signal }))), { code: 0, signal: null });
+  const seen = JSON.parse(out);
+  assert.equal(readFileSync(ran, 'utf8'), 'x', 'the child ran once');
+  assert.equal(existsSync(sourced), false, 'no startup file ran');
+  assert.equal(existsSync(pwned), false, 'no prompt was expanded');
+  assert.deepEqual(seen.argv, ['a b', '$IFS', '--x'], 'its arguments as given');
+  assert.deepEqual(seen.env, { ...kept, IFS: ' \t\n', OPTIND: '1', PPID: String(process.pid) }, 'identifier-named variables as given; non-identifier names dropped; IFS, OPTIND and PPID set by the shell; nothing added');
+});
+
+test('the parent-death signal is picked only where the check shell proves inert: dash does, a bash as sh does not', { skip: process.platform !== 'linux' && 'Linux only' }, (t) => {
+  if (parentWatchHere() === 'pdeathsig') assert.equal(shellIsInert(PARENT_CHECK_SHELL), true, 'the shell the watch runs proved inert');
+  if (existsSync('/usr/bin/dash')) assert.equal(shellIsInert('/usr/bin/dash'), true, 'dash ignores SHELLOPTS, ENV and BASH_ENV');
+  if (!existsSync('/usr/bin/bash')) return t.skip('no bash here');
+  const dir = mkdtempSync(join(tmpdir(), 'parent-check-bash-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sh = join(dir, 'sh');
+  symlinkSync('/usr/bin/bash', sh);
+  // The hazard the probe guards: a bash as sh imports SHELLOPTS and expands PS4 before the check runs.
+  const pwned = join(dir, 'pwned');
+  spawnSync(sh, ['-c', ':'], { env: { PATH: '/usr/bin:/bin', SHELLOPTS: 'xtrace', PS4: `$(touch ${pwned})+ ` }, stdio: 'ignore' });
+  assert.equal(existsSync(pwned), true, 'a bash as sh ran the PS4 substitution');
+  assert.equal(shellIsInert(sh), false, 'so the probe refuses it');
+  assert.equal(parentWatchFor(sh), 'shim', 'and a machine whose check shell it is takes the shim');
+  assert.equal(expectedWatch(sh), 'shim', "the machine-level row expects the shim there too, so a bash as /bin/sh passes it");
+  if (pdeathsig) assert.equal(parentWatchFor(PARENT_CHECK_SHELL), 'pdeathsig', 'the inert shell keeps the parent-death signal');
+});
 
 test('the parent-death signal follows the thread that spawned the child, the event loop\'s: a worker thread ending does not end it, the host dying does', { skip: !pdeathsig && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
   const h = await host(t, 'pdeathsig', { workers: 2, endWorker: true });

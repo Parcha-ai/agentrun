@@ -236,12 +236,12 @@ test("a key not granted, one 1Password refuses, a malformed use, or a pane with 
   assert.equal(bareMade(), 0);
 });
 
-test("a pane that reads other agents' workspaces (a workspace disk's /ws) cuts every agent's granted value from its views, and still gives its commands this agent's alone", async (t) => {
+test("a pane that reads what other agents wrote (a workspace disk's desk/ at /ws) cuts every agent's granted value from its views, and still gives its commands this agent's alone", async (t) => {
   const grants = [...GRANTS, { agent: "someone-else", name: "GH_TOKEN", reference: "op://Shared/Sentry/credential" }];
   const events = [];
   const { fx, secrets, carried, audit } = await paneKeys(t, grants, events, { seesOtherAgents: true });
   const { sh, root } = await bridged(t, secrets);
-  // What another agent's command saved in its own workspace, which this pane reads at /ws.
+  // What another agent's pane wrote in desk/, which this pane reads at /ws.
   writeFileSync(join(root, "other.env"), `SHARED=${fx.values.shared}\n`);
   const primed = await secrets.prime();
   // Another agent's grant of a name this agent has too is read under its own name; one the service account can't read is

@@ -8,11 +8,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { compiled, PackageError, readPackage, TEMPLATES_DIR, workflowPackageProblems } from "../dist/templates.js";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { CANARY } from "./fixtures/faux-jev.mjs";
-import { asOwner, scratch, serve, withEnv } from "./support.mjs";
+import { asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
 import { firings } from "./trigger-support.mjs";
 
 const FAUX_JEV = new URL("./fixtures/faux-jev.mjs", import.meta.url).pathname;
+const FAUX_APP = new URL("./fixtures/faux-workflow-app.mjs", import.meta.url).pathname;
 const CLI = new URL("../dist/cli.js", import.meta.url).pathname;
 
 /** A workflow that answers a note in one extract step, its instructions and label naming the assistant's parameter. */
@@ -81,22 +83,101 @@ test("a package that names a workflow makes a workflow revision: its parameters 
   assert.deepEqual(await workflowPackageProblems(p), [], "the workflow checks as a save checks it, and takes the trigger's input");
 });
 
-test("a workflow package refuses what only an agentic package has: instructions, a model, tools, MCP needs, skills and evals", async (t) => {
+test("a workflow package refuses what only an agentic package has: instructions, a model, tools, skills and evals", async (t) => {
   const extra = [
     "harness: [pi]", "model: { tier: fast }", "effort: low", "tools: [web_search]", "computer: [none]", "checkout: repository",
     "learning: true", "inputs: { topic: { type: string } }", "output: { schema: answer.json }",
-    "mcp: [{ source: composio, toolkit: slack, tools: [SLACK_SEND_MESSAGE] }]",
   ].join("\n") + "\n";
   const problems = refusals(await pkg(t, {
     manifest: MANIFEST({ extra, body: "You are a helpful assistant.\n" }),
     files: { "answer.json": "{}", "skills/notes/SKILL.md": "---\nname: notes\ndescription: Notes.\n---\nTake notes.\n", "evals/one/prompt.md": "A note.\n", "evals/one/graders/ok.md": "---\ntype: regex\n---\n" },
   }));
-  for (const field of ["harness", "model", "effort", "tools", "computer", "checkout", "learning", "inputs", "output", "mcp"]) {
+  for (const field of ["harness", "model", "effort", "tools", "computer", "checkout", "learning", "inputs", "output"]) {
     assert.ok(problems.some((one) => one.startsWith(`agent.md: ${field} is an agentic package's: a workflow package's agent is its workflow`)), `${field}: ${problems.join("\n")}`);
   }
   assert.ok(problems.includes("agent.md: its body is the agent's instructions, and a workflow package's agent has none: its workflow's nodes carry their own. Leave the body empty"), problems.join("\n"));
   assert.ok(problems.includes("skills/: a workflow package has no skills: its workflow's nodes carry their own instructions"), problems.join("\n"));
   assert.ok(problems.includes("evals/: a workflow package has no eval cases: they run an agentic package's agent"), problems.join("\n"));
+});
+
+/** A workflow that saves a note with an app's tool, its agent step offered the app's other one. */
+const APP_FLOW = {
+  v: 2, name: "triage",
+  schemas: {
+    ...FLOW.schemas,
+    Saved: { type: "object", required: ["successful"], properties: { successful: { type: "boolean" } } },
+  },
+  input: { schemaId: "Note" },
+  output: { schemaId: "Saved", path: "saved" },
+  root: { node: "chain", steps: [
+    { node: "agent", label: "look", instructions: "Use mcp__book__add with {\"a\":2,\"b\":3}. mcp:notes/add adds.", tools: ["mcp:notes/add"], out: "Answer", as: "looked" },
+    { node: "call", label: "save", via: "tool", tool: "mcp:notes/save_note", args: { line: "{content}" }, deadline_s: 30, out: "Saved", as: "saved" },
+  ] },
+};
+const appManifest = (need = "tools: [add, save_note]") => MANIFEST({ extra: `mcp: [{ source: url, toolkit: notes, ${need} }]\n` }).replace("approvals: never\n", "").replace(/triggers:[^]*?---/, "---");
+
+test("a workflow package lists the MCP tools its steps name, no more and no fewer, each toolkit required and no answer filed", async (t) => {
+  const p = readPackage(await pkg(t, { manifest: appManifest(), flow: APP_FLOW }));
+  assert.deepEqual(p.mcp.map(({ toolkit, tools, required }) => [toolkit, tools, required]), [["notes", ["add", "save_note"], true]]);
+  assert.deepEqual(await workflowPackageProblems(p), []);
+  const check = async (need) => workflowPackageProblems(readPackage(await pkg(t, { manifest: appManifest(need), flow: APP_FLOW })));
+  assert.deepEqual(await check("tools: [add]"), ["triage.workflow.json: a step names mcp:notes/save_note, which agent.md's mcp does not list: add it to its toolkit's tools"]);
+  assert.deepEqual(await check("tools: [add, save_note, drop]"), ["agent.md: mcp lists mcp:notes/drop, which no step of triage.workflow.json names: take it out"]);
+  // A toolkit only a trigger listens to is listed for its server: no step names its tool.
+  const heard = appManifest().replace("mcp: [", "mcp: [{ source: composio, toolkit: linear, tools: [LINEAR_GET_ISSUE] }, ").replace(/\n---\n$/, `
+triggers:
+  - name: new-issue
+    source: { kind: composio, server: linear, event: LINEAR_ISSUE_CREATED_TRIGGER }
+    target: { kind: start_run, input: { content: "An issue arrived." } }
+---
+`);
+  assert.match(heard, /new-issue/);
+  assert.deepEqual(await workflowPackageProblems(readPackage(await pkg(t, { manifest: heard, flow: APP_FLOW }))), []);
+  for (const [need, words] of [["tools: [add, save_note], required: false", /needs every toolkit it lists/], ["tools: [add, save_note], file: { add: { folder: notes, show: [text] } }", /files no answer/]]) {
+    const problems = refusals(await pkg(t, { manifest: appManifest(need), flow: APP_FLOW }));
+    assert.ok(problems.length === 1 && words.test(problems[0]), problems.join("\n"));
+  }
+});
+
+test("applying a workflow package with an app writes its steps on the saved server: a ticked tool runs, one left unticked is denied and its run refused naming it", { timeout: 120_000 }, async (t) => {
+  const dir = await pkg(t, { manifest: appManifest(), flow: APP_FLOW });
+  const fake = await startFakeMcp();
+  t.after(() => fake.close());
+  fake.tools.save_note = { description: "Save a note.", input: { type: "object", properties: { line: { type: "string" } }, required: ["line"] }, run: ({ line }) => ({ content: [{ type: "text", text: JSON.stringify({ successful: true, line }) }] }) };
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
+  const { api, ...server } = await serve(t, { faux: FAUX_APP, templates: join(dir, "..") });
+  const owner = asOwner({ api, ...server });
+  const grants = ["mcp:notes/add", "mcp:notes/save_note"];
+  const early = await owner("POST", "/templates/triage/apply", { grants });
+  assert.equal(early.status, 409, JSON.stringify(early.body));
+  assert.deepEqual(early.body.error.fields.map((one) => one.field), ["mcp.notes"], "no server serves the toolkit: nothing is made");
+  assert.equal((await api("PUT", "/settings/mcp-servers/book", { url: fake.url, auth: { type: "none" }, toolkit: "notes" })).status, 200);
+
+  const applied = await owner("POST", "/templates/triage/apply", { grants });
+  assert.equal(applied.status, 201, JSON.stringify(applied.body));
+  const { definition } = (await api("GET", `/agents/${applied.body.agent_id}`)).body;
+  const [look, save] = definition.workflow.root.steps;
+  assert.deepEqual([look.tools, save.tool], [["mcp:book/add"], "mcp:book/save_note"], "the steps name the saved server");
+  assert.match(look.instructions, /mcp:book\/add adds/, "and so do their instructions");
+  assert.deepEqual(definition.tool_settings, { "mcp:book/add": { permission: "allow" }, "mcp:book/save_note": { permission: "allow" } });
+  const run = await api("POST", `/agents/${applied.body.agent_id}/runs`, { input: { content: "buy milk" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await follow(api, run.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.deepEqual([view.status, view.result?.output], ["completed", { successful: true, line: "buy milk" }], JSON.stringify(view.error));
+  const saves = () => fake.log.filter((one) => one.method === "tools/call" && one.tool === "save_note").length;
+  assert.equal(saves(), 1);
+
+  // Under approvals never too, where a tool that asks would run.
+  for (const overrides of [{}, { overrides: { approvals: "never" } }]) {
+    const part = await owner("POST", "/templates/triage/apply", { grants: ["mcp:notes/add"], ...overrides });
+    assert.equal(part.status, 201, JSON.stringify(part.body));
+    assert.ok(part.body.warnings.some((one) => one.field === "grants" && one.message.includes("mcp:notes/save_note")), JSON.stringify(part.body.warnings));
+    const refused = await api("POST", `/agents/${part.body.agent_id}/runs`, { input: { content: "buy milk" } });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.match(JSON.stringify(refused.body.error), /mcp:book\/save_note, which is set to deny/);
+  }
+  assert.equal(saves(), 1, "never sent");
 });
 
 test("a workflow package's workflow is a JSON object in the package, and its placeholders name parameters", async (t) => {

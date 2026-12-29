@@ -19,7 +19,8 @@ import { mkdirSync, statSync, utimesSync, writeFileSync, writeSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { type HostedDial, PROVIDERS } from "@parcha/agentrun-computer";
+import { PROVIDERS } from "@parcha/agentrun-computer";
+import type { RunnerDial } from "../dial-handover.js";
 import { type RunnerRelay, startRunnerRelay } from "../dial-relay.js";
 import type { PairedRelay } from "../workspace/attached-computers.js";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
@@ -30,15 +31,18 @@ import { hostAddressesOnce } from "../docker-host-addresses.js";
 import { closeStoreAfter, renewalDrainFor, stopRenewals } from "../chatgpt-plan.js";
 import { claimInstallsStopped } from "../harness-install.js";
 import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, harnessModulesEnv, harnessModulesOf, harnessRecipesEnv, harnessRecipesOf, harnessTable } from "../harness-table.js";
-import { DEFAULT_PORT, maxRunsOf } from "../host.js";
+import { DEFAULT_PORT, MAX_RUNS_LIMIT, maxRunsOf } from "../host.js";
 import { FAUX_ENV, FAUX_PREFIX, withoutFaux } from "../model.js";
-import { errLine, flushLines, LINES_FLUSH_MS, outLine } from "../line-out.js";
+import { errLine, flushLines, LINES_FLUSH_MS, outLine, runnerLine, shipLine } from "../line-out.js";
+import { outputsWritten } from "./output-lines.js";
+import { RENEW_KEEPER_ENV, type RenewKeeper, startRenewKeeper } from "./renew-keeper.js";
 import { captureCrash } from "../sentry.js";
 import { durationMs, logLine, runLine } from "../print.js";
 import { bootSealKey } from "../seal-key.js";
-import { handedSecret, secret, withSecrets } from "../secrets.js";
-import { migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
+import { copyEnv, handedSecret, secret, withSecrets } from "../secrets.js";
+import { AppliedMigrationChanged, migrationsIn, openStore, RunnerBelowFloor, SchemaVersionUnknown, type Store, StoreAwaitsServer, storePlace, storeTarget } from "../store/index.js";
 import { SCHEMA_VERSION } from "../store/schema.js";
+import { warnSchemaUnread } from "../store-schema-warning.js";
 import { SEAL_KEY_ENV, sealKeyIn } from "../tool-keys.js";
 import { FAUX_BROWSER_ENV } from "../tools.js";
 import { claimViewOpener } from "../computer-live.js";
@@ -49,6 +53,7 @@ import { MCP_ALLOW_LOOPBACK_ENV } from "../mcp-servers-store.js";
 import { PRIVATE_HOSTS_ENV, privateHostsSwitchValue } from "../mcp-private-hosts.js";
 import { envValue, type KeyEnv } from "../key-meta.js";
 import { fauxComputers } from "../faux-computers.js";
+import { embeddedGrantsFrom } from "../workspace/embedded-grant.js";
 import { type ComputerDeps, computerDepsFrom, type ComputerDepsOptions } from "../workspace/computer-deps.js";
 import { startJanitor } from "../workspace/computer-janitor.js";
 import { projectRunEnded } from "../source-sync/checkpoints.js";
@@ -71,12 +76,13 @@ import { RUNNER_LOOPS, RUNNER_RENEW_EVERY_MS, runnerName, startRunner, type Runn
 import { eventRun } from "./beside.js";
 import { keepPresence, type Presence } from "./presence.js";
 import { diskFreeGate } from "./disk-free.js";
-import { checkLines, checkRunnerEnv, type CheckRow, STORE_URL_ENV } from "./runner-check.js";
-import { metricLine, startRunnerGauge } from "./runner-metrics.js";
+import { checkLines, checkRunnerEnv, type CheckRow, priceMapStartWarning, STORE_URL_ENV } from "./runner-check.js";
+import { gaugeWriter, keeperLine, metricLine, startRunnerGauge } from "./runner-metrics.js";
 import { heldSnapshot } from "../open-steps.js";
 import { STALL_PROFILE_ENV, startStallProfile } from "../stall-profile.js";
 import { cgroupFields, cgroupReport } from "./cgroup-report.js";
 import { takeHostPeers } from "./host-peers.js";
+import { endCheckApart } from "../workspace/checks-apart.js";
 import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, memoryGate, oomGroup, oomKills, oomKillTeller, startMemoryEnder } from "./memory-pressure.js";
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
@@ -103,7 +109,7 @@ export interface RunnerProcessOptions {
   /** How its runs run (run-child-host.ts RunIsolation's kind): with `uid`, each run a user of its own, it makes the seed
    *  of Codex's state databases on disk beside its claims; with `process`, each run a process of its own user, it holds
    *  the seed in memory, made before its first claim (adapters.ts startCodexStateSeed). None said: its runs in this
-   *  process, no seed. */
+   *  process, no seed. Its presence says it to the server (presence.ts runnersIsolation). */
   runsAs?: "uid" | "process";
   /** How long close() lets each busy run finish its turn (--drain-timeout; RunnerOptions.drainMs). Default 0. */
   drainMs?: number;
@@ -160,7 +166,7 @@ export class RunnerRefused extends Error {
 /** The store, opened as a runner, its kind and its schema version: refused when its schema is one this build does not
  *  know, not set up yet, or not yet upgraded by its server. The one place the runner opens its store (store/open.ts:
  *  Postgres when AGENTRUN_STORE_URL names one, else SQLite in the data directory). */
-export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number }> {
+export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, warn: (message: string) => void, url: string | undefined): Promise<{ store: Store; kind: string; schema: number; schemaName: string; postgres?: { readonly url: string; readonly schema: string } }> {
   // The store module owns where the store is (design: only the store adapter knows a file or a schema). The URL is this
   // process's secret (as the launcher handed it over), unless a test hands one.
   const target = url === undefined ? storeTarget(dataDir, env) : storeTarget(dataDir, env, url);
@@ -169,9 +175,15 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
   const on = target.kind === "sqlite" ? "this data directory" : storePlace(target);
   try {
     const store = await openStore({ dataDir, role: "runner", env, warn, ...(url === undefined ? {} : { url }) });
-    return { store, kind: target.kind, schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version };
+    return {
+      store, kind: target.kind,
+      ...(target.kind === "postgres" ? { postgres: { url: target.url, schema: target.schema } } : {}),
+      schema: target.kind === "sqlite" ? SCHEMA_VERSION : migrationsIn().at(-1)!.version,
+      schemaName: target.kind === "sqlite" ? "main" : target.schema,
+    };
   } catch (error) {
     if (error instanceof StoreAwaitsServer) throw new RunnerRefused(`The store in ${where} is behind this runner: start the server first, which upgrades the store in place, then the runner.`, { cause: error });
+    if (error instanceof AppliedMigrationChanged) throw new RunnerRefused(error.message, { cause: error });
     if (error instanceof RunnerBelowFloor) throw new RunnerRefused(`The store in ${where} is at schema version ${error.found}, and a runner on it must know version ${error.floor} or later; this runner (agentrun ${serveVersion()}) knows ${error.known}: run a runner of the server's release.`, { cause: error });
     if (!(error instanceof SchemaVersionUnknown)) throw error;
     const { found, known } = error;
@@ -186,7 +198,9 @@ export async function openRunnerStore(dataDir: string, env: NodeJS.ProcessEnv, w
 
 // The run environment (runEnv, RUNNER_ONLY) lives in run-env.ts, so a run's own process reads it without loading this
 // module: re-exported here for the runner and its callers.
+import { jevOperatorLimit } from "./jev-allowance.js";
 import { runEnv } from "./run-env.js";
+import { MESSAGE_CHECK_ENV, messageCheckSwitch } from "../message-check.js";
 export { runEnv };
 
 /** The run's computer at its claim, composed once for a runner (workspace/computer-deps.ts computerDepsFrom), the live view
@@ -195,26 +209,25 @@ export { runEnv };
  *  provider loader in place of the computer package's. Under --faux (the runs' environment names the faux model, as a
  *  --faux server's and a `runner --faux` give it), --faux's computers are beside them, as the server's start check
  *  reads them (server.ts computerReady): a run on the faux desktop is claimed, and its live view opened, the real way. */
-export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts"> = {}) =>
+export const runnerComputers = (store: Store, env: KeyEnv, sealKey: Buffer, own: Pick<ComputerDepsOptions, "kinds" | "load" | "dockerPaths" | "hostAddresses" | "hostWhy" | "hub" | "dial" | "pairedRelay" | "serverFacts" | "runner"> = {}, operatorEnv: NodeJS.ProcessEnv = process.env) =>
   // A runner on another host than its server (AGENTRUN_RUNNER_LIVE_HOST): its viewers answer there (live-reach.ts).
-  computerDepsFrom({ env, store, sealKey, openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
+  computerDepsFrom({ env, store, sealKey, embeddedGrant: embeddedGrantsFrom(operatorEnv), openComputerView: claimViewOpener(runnerLiveOf(env, sealKey)), ...(envValue(env, FAUX_ENV) ? { faux: fauxComputers() } : {}), ...own });
 
 /** The beside-runner's environment (the CLI start's server-and-runner): runEnv of `env` with every test switch this
  *  process inherited taken out (AGENTRUN_SERVE_FAUX*, the harness table: a leftover in a shell would otherwise reach a
  *  run without --faux, as the server's own withoutFaux keeps it from the server), then `switches`, the ones this start
- *  enabled (server.ts fauxEnvOf). Deleted from runEnv's result, never spread: its secrets are non-enumerable and a spread
- *  drops them. */
+ *  enabled (server.ts fauxEnvOf). Apply them before runEnv captures the operator transport. */
 export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const out = runEnv(env);
+  const out = copyEnv(env);
   for (const name of Object.keys(out)) if (name.startsWith(FAUX_PREFIX) || name === HARNESS_TABLE_ENV || name === HARNESS_MODULES_ENV || name === HARNESS_RECIPES_ENV) delete out[name];
-  return Object.assign(out, switches);
+  return runEnv(Object.assign(out, switches));
 }
 
 /** The runner's loop for every run: the dispatch over the store (createDispatchLoop), each run's harness loop picked by
  *  its launch (harness-loops.ts resolveRunnerLoop), with the data directory, the run environment (runEnv), the store's
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
-export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: HostedDial, paired?: PairedRelay): RunnerParts {
+export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay, name?: string): RunnerParts {
   const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
@@ -223,7 +236,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   // view opened with it. A machine that dials goes to this runner's own hub, through the server's relay (`dial`, its
   // relay's: dial-relay.ts); with none, its provider refuses. A paired computer is brought onto that same hub for the run
   // (`paired`, the relay's); with none, it is refused in words.
-  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), serverFacts: () => runnerFacts(env) });
+  const computers = runnerComputers(store, runs, sealKey, { dockerPaths: () => dockerPathsForRuns(runs, dataDir), hostAddresses: () => hostAddressesOnce(runs), hostWhy: hostCommandRefusals(PROVIDERS, process.env.PATH), ...(dial ? { dial } : {}), ...(paired ? { pairedRelay: paired } : {}), ...(name ? { runner: name } : {}), serverFacts: () => runnerFacts(env) }, env);
   const loopback = runnerLoopback(env);
   // The operator's bound on owner-allowed private hosts (mcp-private-hosts.ts), read by every dial this runner and its
   // runs' processes make (they inherit it, runEnv): said at the start when it narrows the owner's list.
@@ -235,7 +248,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     computerForClaim: computers.computerForClaim, computerDeps: computers.computerDeps,
     // A run's log lines (a sweep that failed) on the runner's stderr, as its
     // warnings are.
-    log: (line: string) => errLine(`agentrun-serve runner: ${line}`),
+    log: (line: string, run?: string) => runnerLine(line, run),
     // What a run's provider said of the server's own model key, kept for Settings (key-refusals.ts).
     keyHeardFor: (runId: string) => keyRefusalsWriter(store, runs, runId, (line) => errLine(`agentrun-serve runner: ${line}`)),
     // An MCP server on loopback: reached only when this process's own operator set AGENTRUN_MCP_ALLOW_LOOPBACK=1
@@ -253,7 +266,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
   listedHarnesses(env);
   // `isolation`: each run a process of its own (run-child-host.ts), as the runner subcommand runs them; none, in this one
   // (a test's runner).
-  const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });
+  const createLoop = isolation ? childLoops({ deps, isolation, log: deps.log }) : createDispatchLoop({ recoveryStore: store, launchOf: reseededLaunchOf({ store, data: deps.data, shown: runnerShown(deps), log: deps.log, waitMs: roundWaitMsOf(deps.env) }), resolve: resolveRunnerLoop(deps) });
   return { createLoop, computers: computers.computerDeps, env: runs };
 }
 
@@ -329,18 +342,27 @@ export const runnerGates = (store: Parameters<typeof diskFreeGate>[0], dataDir: 
   claimGate: diskFreeGate(store, dataDir, env, kind),
 });
 
+const runnerWarn = (message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`);
+
 /** Opens the store as a runner and starts claiming runs. */
 export async function startRunnerProcess(options: RunnerProcessOptions): Promise<RunnerProcess> {
-  const warn = options.warn ?? ((message: string) => void process.stderr.write(`agentrun-serve runner: ${message}\n`));
+  const warn = options.warn ?? runnerWarn;
   const env = options.env ?? process.env;
-  const { store, kind, schema } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
-  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs.
-  const opened = await store.schemaState?.().catch(() => undefined);
-  if (opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
+  jevOperatorLimit(env);
+  const { store, kind, schema, schemaName, postgres } = await openRunnerStore(options.dataDir, env, warn, options.storeUrl);
+  // A store a later server migrated, additively: said once, so a runner behind its server is seen where it runs. The
+  // Postgres store's open says it, naming the migrations this runner does not know (store/postgres/store.ts).
+  const opened = await store.schemaState?.().catch((error) => warnSchemaUnread("startup", schemaName, error, warn));
+  if (kind !== "postgres" && opened?.version != null && opened.version > schema) warn(`the store is at schema version ${opened.version}, ahead of this runner's ${schema}; its runner floor is ${opened.runnerFloor}, so this runner runs on it until a later migration raises the floor`);
+  // Its price map against the one its server held at its start (runner-check.ts priceMapRow): said in this log, never a
+  // refusal, as the check says it.
+  const priceWords = await priceMapStartWarning(store, env).catch(() => undefined);
+  if (priceWords) warn(priceWords);
   // The default budget, with the claim reserve against what the container holds (memory-pressure.ts claimReserve): each
   // run claimed reserves what it has still to grow of its weight while it starts.
   const memory = options.memory ?? { ...runnerMemory(store, undefined, env, options.processMib ?? 0), ...claimReserve() };
   let runner: Runner;
+  let keeper: RenewKeeper | undefined;
   let seal: Awaited<ReturnType<typeof bootSealKey>> | undefined;
   let janitor: ReturnType<typeof startJanitor> | undefined;
   let relay: RunnerRelay | undefined;
@@ -353,18 +375,28 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // or records a key.
     seal = await bootSealKey(store, options.dataDir, { given: handedSecret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], role: "runner" });
     const name = options.name ?? runnerName();
+    // Its claims renewed while its event loop is held (renew-keeper.ts), on Postgres, where another runner takes a run
+    // whose lease ran out within a poll. Off with AGENTRUN_RENEW_KEEPER=off.
+    // A keeper that cannot start leaves the runner as it was without one, said once.
+    if (postgres && env[RENEW_KEEPER_ENV]?.trim() !== "off") {
+      try {
+        keeper = startRenewKeeper({ ...postgres, onLine: keeperLine(name) });
+      } catch (error) {
+        keeperLine(name)({ kind: "error", message: `the renew keeper could not start: ${error instanceof Error ? error.message : String(error)}` });
+      }
+    }
     // One incarnation for this process: its word in the store that it is there (presence.ts) and its relay's minted
     // tokens and proofs name the same one, so the server's "restarted since" and the runner's row speak of one process.
     // The presence first, then the relay says where it answers on the presence's row.
     // Its row says this build's version and the most runs it holds (its loops), for the server's capacity read.
     const incarnation = randomUUID();
-    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS });
+    presence = keepPresence(store.runners, name, null, { warn, incarnation, slots: options.loops ?? RUNNER_LOOPS, settings: store.settings, isolation: options.runsAs, env });
     // Its relay (dial-relay.ts), where its environment names the server's public address: a machine that dials the
     // server lands in this runner's hub, through the server. Its log lines are the runner's warnings.
     relay = await startRunnerRelay({ store, sealKey: seal.key, runner: name, presence, env, log: warn });
-    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, undefined, sealKey, undefined, dial, paired));
+    const made = options.createLoop ?? ofStore((opened, sealKey, dial, paired) => runnerLoop(opened, options.dataDir, env, sealKey, undefined, dial, paired, name));
     // A factory of the store (marked by ofStore) is given the store; a loop factory is used as is.
-    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired) : made;
+    const parts = isStoreFactory(made) ? made(store, seal.key, relay?.dial, relay?.paired, name) : made;
     const createLoop = typeof parts === "function" ? parts : parts.createLoop;
     // The janitor sweeps with the computers the loop composed, never a second composition. Its lines are the runner's
     // warnings, said where the runner says its others (warn: stderr unless a test gives its own).
@@ -392,6 +424,8 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     const gates = runnerGates(store, options.dataDir, env, kind);
     runner = startRunner({
       store,
+      sealKey: seal.key,
+      usageEnv: env,
       createLoop,
       name,
       presence,
@@ -409,8 +443,10 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       claimPause: gates.claimPause,
       claimGate: gates.claimGate,
       onBeat: heartbeat(options.dataDir, name, options.now ?? Date.now),
+      ...(keeper ? { keeper } : {}),
     });
   } catch (error) {
+    await keeper?.close();
     await seeding?.stop();
     await janitor?.close();
     await relay?.close();
@@ -424,7 +460,7 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
   const relayed = relay;
   const kept = presence;
   const seeded = seeding;
-  const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS);
+  const floor = watchFloor(store, schema, options.floorEveryMs ?? RUNNER_RENEW_EVERY_MS, { warn, schemaName });
   const close = () =>
     (closing ??= (async () => {
       floor.stop();
@@ -435,17 +471,23 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
       let renewalsStopped: Promise<void> | undefined;
       const stopRenewing = (by?: number) => (renewalsStopped ??= stopRenewals(store, renewalDrainFor(by)));
       // The renewals' drain and the store's close run whatever the steps before them throw (closeStoreAfter).
-      await closeStoreAfter(async () => {
-        // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
-        // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
-        await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
-        // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
-        // there: it claims no more.
-        await relayed?.close();
-        await kept.close();
-        // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
-        await claimInstallsStopped();
-      }, () => stopRenewing(), store);
+      try {
+        await closeStoreAfter(async () => {
+          // The janitor's sweep is cut and waited for on its own bound, beside the runner's close, never before it.
+          // A seed's make under way is killed and waited for beside them: nothing of it outlives the runner.
+          await Promise.all([janitor?.close(), runner.close(stopRenewing), seeded?.stop()]);
+          // Its relay after its runs: a run's release revokes its machine's token through it. Then its word that it is
+          // there: it claims no more.
+          await relayed?.close();
+          await kept.close();
+          // A first-use install its claims started, stopped as they let go: its npm ends before this process can.
+          await claimInstallsStopped();
+        }, () => stopRenewing(), store);
+      } finally {
+        // After the runner's close, whatever it threw: a drain's held loop is covered too, and every claim it let go
+        // moved its epoch.
+        await keeper?.close();
+      }
       held.release();
     })());
   // A floor above this runner closes it at once: it claims nothing from the read that saw the floor on, drains and hands
@@ -466,41 +508,49 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
 export const FLOOR_HINT_GAP_MS = 1_000;
 
 /** Reads `store`'s runner floor every `everyMs` (Store.schemaState), and again soon after each hint that the store
- *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS): `outdated`
- *  settles, once, with the words of why, when it is above `known`, the version this runner's build knows, and the reads
- *  stop. A read that fails (a busy store, a connection down) is tried at the next one: a renew's own failure says so, and
- *  only a floor read says to stop. */
-export function watchFloor(store: Store, known: number, everyMs: number): { readonly outdated: Promise<string>; stop(): void } {
+ *  changed under another process (Store.watchSchema: SQLite's file; at most once per FLOOR_HINT_GAP_MS), then once more
+ *  a gap later: a commit is in SQLite's log, which hints, a moment before other connections can see it, which does not,
+ *  so the first read may come too early. `outdated` settles, once, with the words of why, when it is above `known`, the
+ *  version this runner's build knows, and the reads stop. A read that fails (a busy store, a connection down) is tried
+ *  at the next one: a renew's own failure says so, and only a floor read says to stop. */
+export function watchFloor(
+  store: Store, known: number, everyMs: number,
+  { warn = runnerWarn, schemaName = "main" }: { warn?: (line: string) => void; schemaName?: string } = {},
+): { readonly outdated: Promise<string>; stop(): void } {
   let settle!: (why: string) => void;
   const outdated = new Promise<string>((resolve) => (settle = resolve));
   if (!store.schemaState) return { outdated, stop: () => {} };
   let reading = false;
   let done = false;
-  // When the last read began, and whether a hint came while one was going: that read may have begun before the change.
+  // When the last read began, and how many reads the last hint still asks for (hinted).
   let readAt = 0;
-  let hintedSince = false;
+  let owed = 0;
   let hintTimer: NodeJS.Timeout | undefined;
   const read = async () => {
     if (reading || done) return;
     reading = true;
     readAt = Date.now();
-    hintedSince = false;
+    owed = Math.max(0, owed - 1);
     try {
       const state = await store.schemaState!();
       if (done || state.runnerFloor === null || state.runnerFloor <= known) return;
       stop();
       settle(`the store is at schema version ${state.version}, and its runner floor rose to ${state.runnerFloor}, above the version this runner (agentrun ${serveVersion()}) knows (${known}): a later server changed the schema in a way this runner cannot run beside`);
-    } catch {
+    } catch (error) {
+      warnSchemaUnread("floor_watch", schemaName, error, warn);
       // Tried again at the next read.
     } finally {
       reading = false;
-      if (hintedSince) hinted();
+      readOwed();
     }
   };
   const hinted = () => {
-    if (done) return;
-    if (reading) return void (hintedSince = true);
-    if (hintTimer) return;
+    owed = 2;
+    readOwed();
+  };
+  /** The next read a hint asks for, FLOOR_HINT_GAP_MS after the last one began; one that is going asks again at its end. */
+  const readOwed = () => {
+    if (done || reading || hintTimer || owed === 0) return;
     hintTimer = setTimeout(() => {
       hintTimer = undefined;
       void read();
@@ -522,9 +572,9 @@ export function watchFloor(store: Store, known: number, everyMs: number): { read
 const storeFactories = new WeakSet<object>();
 /** A function of the store: startRunnerProcess gives it the store it opens, and its relay's dial and paired computers'
  *  relay where it has a relay. */
-type StoreFactory = (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => LoopFactory | RunnerParts;
+type StoreFactory = (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => LoopFactory | RunnerParts;
 /** Marks `make` as a function of the store (StoreFactory). */
-export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made): (store: Store, sealKey: Buffer, dial?: HostedDial, paired?: PairedRelay) => Made {
+export function ofStore<Made extends LoopFactory | RunnerParts>(make: (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made): (store: Store, sealKey: Buffer, dial?: RunnerDial, paired?: PairedRelay, name?: string) => Made {
   storeFactories.add(make);
   return make;
 }
@@ -601,6 +651,7 @@ export function runnerArgs(argv: readonly string[]): { dataDir: string; loops?: 
       const text = value();
       loops = Number(text);
       if (!Number.isSafeInteger(loops) || loops < 1) throw new RunnerRefused(`--loops is a whole number of runs above zero, not ${JSON.stringify(text)}`);
+      if (loops > MAX_RUNS_LIMIT) throw new RunnerRefused(`--loops is at most ${MAX_RUNS_LIMIT} runs, not ${JSON.stringify(text)}`);
     } else if (arg === "--drain-timeout") {
       const text = value();
       drainMs = durationMs(text);
@@ -724,6 +775,14 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     console.error(`agentrun-serve runner: ${error.message}`);
     return 2;
   }
+  // The message check's switch, read as the server reads it (message-check.ts messageCheckSwitch): a value the server
+  // would refuse to start on stops this start too, never leaving the runner's check off.
+  try {
+    messageCheckSwitch(given[MESSAGE_CHECK_ENV]);
+  } catch (error) {
+    console.error(`agentrun-serve runner: ${(error as Error).message}`);
+    return 2;
+  }
   // A test switch is this start's option alone, as on the server (server.ts withoutFaux, fauxEnvOf): one the process
   // inherited (AGENTRUN_SERVE_FAUX*, the harness table, left in an operator's shell or a platform's settings) never loads
   // a module or decides what a run answers. --faux sets the faux model's, --faux-browser the fake browser's.
@@ -808,7 +867,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
       runsAs: isolation.kind,
       // Each run a process of its own (`isolation`); its computer, with this runner's relay's dial, held here in the
       // runner, which the run's process asks for it over its channel (run-child-host.ts, held.ts computer).
-      createLoop: ofStore((store, sealKey, dial, paired) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired)),
+      createLoop: ofStore((store, sealKey, dial, paired, name) => runnerLoop(store, args.dataDir, env, sealKey, isolation, dial, paired, name)),
       // Each run's own process weighed beside its harness's run, by its young generation (memory-claim.ts runProcessMib).
       processMib: runProcessMib(),
       // The runner subcommand ends what a crashed runner of this server left (never under --faux).
@@ -829,7 +888,7 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   } catch (error) {
     unlisten();
     console.error(`agentrun-serve runner: ${(error as Error)?.message ?? String(error)}`);
-    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer) ? 3 : 1;
+    return error instanceof RunnerRefused && (error.cause instanceof SchemaVersionUnknown || error.cause instanceof StoreAwaitsServer || error.cause instanceof AppliedMigrationChanged) ? 3 : 1;
   }
   await hooks.started?.(started);
   // From here the handlers below take the stop, with nothing awaited between: no signal falls in a gap.
@@ -844,8 +903,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   }
   // Its gauge (runner-metrics.ts): the runs it holds of its loops, and its process's memory, every minute until its stop.
   // At 92% of its container's memory limit it ends the run whose processes hold the most, one at a time (memory-pressure.ts
-  // memoryEnder): one run ended in words, before the OOM kill ends every run on it. Read every 5 s, every 250 ms from 75%,
-  // and at once when the kernel tells a charge that reached a limit or an OOM kill (memory.events).
+  // memoryEnder): one run ended in words, before the OOM kill ends every run on it. Read every 250 ms, and
+  // at once when the kernel tells a charge that reached a limit or an OOM kill (memory.events).
   // Where the OOM kill comes anyway, it takes a run's process, never the runner's (oom-score.ts): each run's processes
   // score higher. Said once, with whether the kernel kills the container's every process at once (memory.oom.group),
   // where no score keeps the runner; and each OOM kill the kernel tells after, as runner_oom_kill.
@@ -856,17 +915,21 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
   console.log(logLine("runner_oom", { runner: started.runner.name, oom_score_adj: runnerScore ?? "unknown", run_oom_score_adj: runnerScore === undefined ? "unknown" : runOomScore(runnerScore), oom_group: group === undefined ? "unknown" : group ? 1 : 0, oom_kills: kills ?? "unknown", watched: events.length }));
   const ender = startMemoryEnder({
     read: () => containerMemory(),
+    // A big file's check is no run's: it is ended before any run is.
+    before: endCheckApart,
     runs: () => started.runner.endable(),
     write: (line) => outLine(line, null),
     runner: started.runner.name,
     events,
     onRead: oomKillTeller({ runner: started.runner.name, write: (line) => outLine(line, "warn") }),
   });
-  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: (line) => outLine(line, null), memory: () => containerMemory(), memoryEnds: ender.ends });
+  const gauge = startRunnerGauge({ runner: started.runner.name, held: () => started.runner.held().length, slots: holds.loops, write: gaugeWriter(), memory: () => containerMemory(), memoryEnds: ender.ends });
   // Its stall profile (stall-profile.ts), as the server's: a `runner_stall_profile` line naming the code that held its loop
   // (a held loop delays every run's step and the claim renewals of all of them), with the steps its runs had open and its
-  // memory before and after the hold. AGENTRUN_STALL_PROFILE=0 turns it off.
-  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: heldSnapshot }) : undefined;
+  // memory before and after the hold, and how many values its redactor holds then (held_values, a count). A hold still under way when its profile ends is said by the watch's worker itself,
+  // straight to stdout (heldFd), before a supervisor that reads the stale heartbeat kills the process. AGENTRUN_STALL_PROFILE=0
+  // turns it off.
+  const stallProfile = process.env[STALL_PROFILE_ENV]?.trim() !== "0" ? startStallProfile({ write: (line) => outLine(line, "warn"), event: "runner_stall_profile", fields: { runner: started.runner.name }, snapshot: () => heldSnapshot(started.runner.heldValueCount), heldFd: 1, shipped: (line) => shipLine(line, "warn") }) : undefined;
   // Whether each run could have a cgroup of its own where it runs (cgroup-report.ts), said once, read only: on the
   // stream the ready line is written to, so it is before it wherever stdout is (a file's lines from outLine are queued).
   console.log(logLine("runner_cgroup", { runner: started.runner.name, ...cgroupFields(cgroupReport()) }));
@@ -885,6 +948,8 @@ export async function runnerMain(argv: readonly string[], given: NodeJS.ProcessE
     ender.stop();
     gauge.stop();
     await stallProfile?.stop();
+    // A run's output still being read is written first, within LINES_FLUSH_MS (output-lines.ts outputsWritten).
+    await outputsWritten(LINES_FLUSH_MS);
     // Its last lines out before the process exits, within LINES_FLUSH_MS; the rest are written as it exits (line-out.ts).
     await flushLines(LINES_FLUSH_MS);
   }

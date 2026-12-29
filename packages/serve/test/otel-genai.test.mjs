@@ -94,8 +94,10 @@ const TWO_REQUESTS = [
 ];
 
 /** The run's route as its spec's trace names it: its own model, and the route the second request's model is its own on;
- *  and its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"). */
-const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" } };
+ *  its agent, as the spec reads it from the store (stores() makes agent-1, "Agent one"); and its caller, as its launch
+ *  holds it: server token `host`, sent for the person a backend names `person-1` (run-caller.ts tokenCaller). */
+const CALLER = "token:host/person-1";
+const TRACE = { provider: "openrouter", serverAddress: "openrouter.ai", model: "anthropic/claude-sonnet-4.5", routes: new Map([["second", { model: "openai/gpt-5" }]]), agent: { id: "agent-1", name: "Agent one" }, caller: CALLER };
 
 /** One run of the stand-in, traced into memory: its spans, the run's row, and the trace's log lines after the one its
  *  start says (`[otel] tracing is on`, asserted in otel-agent-name.test.mjs). `redact`: the runner's redactor; `extra`:
@@ -174,6 +176,31 @@ test("golden: a run's trace is invoke_agent over its two chat spans and its tool
   const version = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
   assert.equal(spans[0].resource.attributes["service.name"], "agentrun");
   assert.equal(spans[0].resource.attributes["service.version"], version);
+});
+
+test("a run's caller is on every span of its trace (agentrun.caller: the run's own invoke_agent, each chat, each execute_tool), as its launch holds it; a run with no caller has the attribute on none, and nothing else of its trace changes", async (t) => {
+  const { spans } = await tracedRun(t);
+  assert.deepEqual([...new Set(spans.map((span) => span.attributes["gen_ai.operation.name"]))].sort(), ["chat", "execute_tool", "invoke_agent"]);
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], CALLER, `${span.name} names the run's caller`);
+  const { caller: _caller, ...uncalled } = TRACE;
+  const { spans: none, row } = await tracedRun(t, { trace: uncalled });
+  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+  assert.equal(none.length, spans.length, "the same spans");
+  for (const span of none) assert.equal(Object.hasOwn(span.attributes, "agentrun.caller"), false, `${span.name} names no caller: ${JSON.stringify(span.attributes)}`);
+  const without = (tree) => tree.map(({ attributes, children, ...rest }) => ({ ...rest, attributes: Object.fromEntries(Object.entries(attributes).filter(([key]) => key !== "agentrun.caller")), children: without(children) }));
+  assert.deepEqual(treeOf(none), without(JSON.parse(readFileSync(GOLDEN, "utf8"))), "past the caller, the golden trace");
+});
+
+test("a run's caller goes through the runner's redactor and the secret shapes, as an agent's name does, and is never cut short: a backend's longest name (128 characters) is whole on the span", async (t) => {
+  const held = `held-${"secret"}-value-0452`;
+  const longest = `token:host/${"p".repeat(128)}`;
+  const { spans } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: longest } });
+  for (const span of spans) assert.equal(span.attributes["agentrun.caller"], longest, `${span.name}: the whole caller`);
+  const { spans: cut } = await tracedRun(t, { redact: secretRedactor([held]), trace: { ...TRACE, caller: `token:host/${held}` } });
+  for (const span of cut) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a held value is cut`);
+  const shaped = `ghp_${"a1B2".repeat(9)}`;
+  const { spans: shapes } = await tracedRun(t, { trace: { ...TRACE, caller: `token:host/${shaped}` } });
+  for (const span of shapes) assert.equal(span.attributes["agentrun.caller"], "token:host/[redacted]", `${span.name}: a key's shape is cut whatever the runner holds`);
 });
 
 test("golden: gen_ai.usage.input_tokens is the inclusive input (input + cache read + cache write) on each chat span, never the raw one", async (t) => {
@@ -1282,8 +1309,9 @@ test("after a header value's first URL query, a later URL's query is read while 
   assert.equal(over.includes(key(4089).replace("+", " ")), false, "a later query over 4,096 characters is not read as a query");
 });
 
-test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values with bounded growth", () => {
-  // The parser's work is counted in otel-header-work.test.mjs. The cut's 16 KB and 1 KB medians use the same child.
+test("large OTLP headers start the tracer, keep the whole URL user and cut quoted values", () => {
+  // The parser's and the cut's work are counted, at 1 KB and 16 KB, in otel-header-work.test.mjs; this child only checks what
+  // 16 KB values do to a started tracer and its cuts.
   const script = [
     "const dist = process.env.TRACER_DIST;",
     "const { genAiTracing } = await import(`${dist}otel/tracer.js`);",
@@ -1292,50 +1320,26 @@ test("large OTLP headers start the tracer, keep the whole URL user and cut quote
     "const exporter = { export: (spans, done) => done({ code: 0 }), shutdown: async () => {}, forceFlush: async () => {} };",
     "const on = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://otlp.invalid:4318' };",
     "await genAiTracing(on, { exporter, log: () => {} });",
-    // `part` is 1 for 16 KB values and 16 for 1 KB ones.
-    "const shapes = (part) => {",
-    "  const user = `${'a@'.repeat(8000 / part - 1)}a`;",
-    "  return {",
-    "    user,",
-    "    at: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` },",
-    "    nested: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000 / part)}` },",
-    "    queried: { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000 / part)}` },",
-    "  };",
-    "};",
+    "const user = `${'a@'.repeat(7999)}a`;",
+    "const at = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=https://${user}@relay.invalid` };",
+    "const nested = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://'.repeat(4000)}` };",
+    "const queried = { ...on, OTEL_EXPORTER_OTLP_TRACES_HEADERS: `X-Upstream=${'a://h?token=a;b&'.repeat(1000)}` };",
     "const value = (of) => of.OTEL_EXPORTER_OTLP_TRACES_HEADERS.slice('X-Upstream='.length);",
-    "const timed = async (shape) => {",
-    "  const line = `401 from relay: user ${shape.user}; 2 spans passed`;",
-    "  await genAiTracing(shape.at, { exporter, log: () => {} });",
-    "  const otel = otlpHeaderCut(shape.at)(line);",
-    "  const runner = secretRedactor(runnerSecrets(shape.at))(line);",
-    "  await genAiTracing(shape.nested, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.nested)(line);",
-    "  await genAiTracing(shape.queried, { exporter, log: () => {} });",
-    "  otlpHeaderCut(shape.queried)(line);",
-    // The [otel] cut, which finds every place each value starts, over lines quoting each value twice.
-    "  const started = performance.now();",
-    "  const cuts = [shape.at, shape.queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
-    "  return { cutMs: performance.now() - started, otel, runner, cuts };",
-    "};",
-    "const small = shapes(16);",
-    "const large = shapes(1);",
-    "await timed(small);",
-    "const rounds = [];",
-    "for (let round = 0; round < 3; round += 1) rounds.push({ small: await timed(small), large: await timed(large) });",
-    "const median = (values) => values.slice().sort((a, b) => a - b)[values.length >> 1];",
-    "const cutMedian = (size) => median(rounds.map((round) => round[size].cutMs));",
-    "const cut = { small: cutMedian('small'), large: cutMedian('large') };",
-    "const { otel, runner, cuts } = rounds[0].large;",
-    "const held = runnerSecrets(large.at).includes(large.user);",
-    "console.log(JSON.stringify({ cut, held, otel, runner, cuts }));",
+    "const line = `401 from relay: user ${user}; 2 spans passed`;",
+    "for (const of of [at, nested, queried]) await genAiTracing(of, { exporter, log: () => {} });",
+    "const otel = otlpHeaderCut(at)(line);",
+    "const runner = secretRedactor(runnerSecrets(at))(line);",
+    // The [otel] cut over lines quoting each value twice.
+    "const cuts = [at, queried].map((of) => otlpHeaderCut(of)(`401 from relay: ${value(of)} ${value(of)}; 2 spans passed`));",
+    "const held = runnerSecrets(at).includes(user);",
+    "console.log(JSON.stringify({ held, otel, runner, cuts }));",
     "process.exit(0);",
   ].join("\n");
   const env = { ...process.env, AGENTRUN_TELEMETRY: "0", TRACER_DIST: new URL("../dist/", import.meta.url).href };
   delete env.NODE_TEST_CONTEXT;
   const child = spawnSync(process.execPath, ["--max-old-space-size=1024", "--input-type=module", "-e", script], { encoding: "utf8", env, timeout: 20_000, maxBuffer: 16 * 1024 * 1024 });
   assert.equal(child.error?.code ?? child.signal ?? child.status, 0, `the tracer started within 20 s and the child ended on its own (stderr: ${(child.stderr ?? "").slice(-300)})`);
-  const { cut, held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
-  assert.ok(cut.large <= 48 * Math.max(cut.small, 1), `the [otel] cut took ${Math.round(cut.large)} ms at 16 KB and ${Math.round(cut.small)} ms at 1 KB`);
+  const { held, otel, runner, cuts } = JSON.parse(child.stdout.trim().split("\n").at(-1));
   // The nested queries' value holds `token=a`, so the cut, which has no floor, takes every `a` of the line too.
   assert.deepEqual(cuts.map((cut) => !cut.includes("a@a") && !cut.includes("://") && cut.includes("[redacted] [redacted]") || cut.slice(0, 200)), [true, true], "each quoted value is cut, none of it left");
   assert.equal(held, true, "the URL's user before the last @ is held");
@@ -1954,4 +1958,161 @@ test("a request still open when the claim ends has its chat span ended interrupt
   assert.equal(chat.status.code, 2);
   assert.equal(chat.attributes["error.type"], "interrupted");
   assert.deepEqual(Object.keys(chat.attributes).filter((key) => key.startsWith("gen_ai.usage.")), [], "no usage on a request that never answered");
+});
+
+
+test("text a tool call types into a page is on no span: a fill or type action's value (into a password field or a plain one, in any key order), a typing tool's fields and every code-mode string that types (page.fill, locator.fill, page.type, locator.type, pressSequentially, keyboard.type, keyboard.insertText) are markers on gen_ai.tool.call.arguments; the action, its selector and every other argument are as given", async () => {
+  const canary = (n) => `synthetic-${"canary"}-${n}`;
+  const marker = (text) => `[typed text, ${text.length} chars]`;
+  const scriptMarker = (text) => `[script with typed text, ${text.length} chars]`;
+  const scripts = [
+    `await page.fill('#password', '${canary(1)}')`,
+    `await page.locator('input[name="email"]').fill(\`${canary(2)}\`)`,
+    `await page.type('#q', "${canary(3)}")`,
+    `await page.getByRole('textbox').type('${canary(4)}')`,
+    `await page.locator('#code').pressSequentially('${canary(5)}')`,
+    `await page.keyboard.type('${canary(6)}')`,
+    `await page.keyboard.insertText('${canary(7)}')`,
+    `run({ actions: [{ value: '${canary(8)}', op: 'fill', id: 'e2' }] })`,
+    `run({ actions: [{ selector: 'input[type="password"]', action: 'type', text: '${canary(9)}' }] })`,
+  ];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  const calls = [
+    ["run", { actions: [{ op: "click", id: "e1" }, { op: "fill", id: "e2", value: canary(10) }, { value: canary(11), id: "e3", op: "fill" }, { op: "select", id: "e5", values: [canary(12)] }, { op: "press_key", key: "Enter" }, { op: "wait", seconds: 2 }] }],
+    ["browser_type", { element: "Search box", ref: "e7", text: canary(13), submit: true }],
+    ["mcp__browser__fill_form", { fields: [{ name: "Password", type: "password", ref: "e9", value: canary(14) }] }],
+    ...scripts.map((code) => ["run", { code }]),
+    ["write", { line: "keep this line", op: "append" }],
+    ["run", { code: "await page.click('#submit'); await page.goto('https://example.test/')" }],
+  ];
+  calls.forEach(([name, args], n) => {
+    trace.event({ type: "tool_start", callId: `call-${n}`, name, args: JSON.stringify(args) });
+    trace.event({ type: "tool_end", callId: `call-${n}`, isError: false, result: "done" });
+  });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String)).join("\n");
+  for (let n = 1; n <= 14; n++) assert.ok(!values.includes(canary(n)), `canary ${n} is on no span`);
+  const argsOf = (n) => JSON.parse(spans.find((span) => span.attributes["gen_ai.tool.call.id"] === `call-${n}`).attributes["gen_ai.tool.call.arguments"]);
+  assert.deepEqual(argsOf(0), { actions: [{ op: "click", id: "e1" }, { op: "fill", id: "e2", value: marker(canary(10)) }, { value: marker(canary(11)), id: "e3", op: "fill" }, { op: "select", id: "e5", values: marker(canary(12)) }, { op: "press_key", key: marker("Enter") }, { op: "wait", seconds: 2 }] });
+  assert.deepEqual(argsOf(1), { element: "Search box", ref: "e7", text: marker(canary(13)), submit: true });
+  assert.deepEqual(argsOf(2), { fields: [{ name: "Password", type: "password", ref: "e9", value: marker(canary(14)) }] });
+  scripts.forEach((code, i) => assert.deepEqual(argsOf(3 + i), { code: scriptMarker(code) }, `script ${i + 1} replaced whole`));
+  assert.deepEqual(argsOf(3 + scripts.length), { line: "keep this line", op: "append" }, "a call that types nothing is as given");
+  assert.deepEqual(argsOf(4 + scripts.length), { code: "await page.click('#submit'); await page.goto('https://example.test/')" }, "a script that types nothing is as given");
+});
+
+test("arguments a stream cut off are their marker, never the fragment: a partial browser_type and a fill with no closing quote leave no canary on any span", async () => {
+  const canary = `synthetic-${"partial"}-canary`;
+  const partials = [["browser_type", `{"text":"${canary}`], ["run", `{"actions":[{"op":"fill","id":"e2","value":"${canary}`], ["run", `{"code":"await page.fill('#p', '${canary}`]];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  partials.forEach(([name, args], n) => {
+    trace.event({ type: "tool_start", callId: `cut-${n}`, name, args });
+    trace.event({ type: "tool_end", callId: `cut-${n}`, isError: false, result: "done" });
+  });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  assert.ok(!spans.flatMap((span) => Object.values(span.attributes).map(String)).some((value) => value.includes(canary)), "no span holds the canary");
+  partials.forEach(([, args], n) => assert.equal(spans.find((span) => span.attributes["gen_ai.tool.call.id"] === `cut-${n}`).attributes["gen_ai.tool.call.arguments"], `[unparsed arguments, ${args.length} chars]`));
+});
+
+test("the typing test is linear: a 100k-character run of backslashes, an unterminated quote and an unterminated escape each finish fast, masked or kept as the rule says", async () => {
+  const { capturedArguments, typesIntoAPage } = await import("../dist/otel/content.js");
+  const backslashes = "\\".repeat(100_000);
+  const inputs = [backslashes, `op: 'fill', value: '${backslashes}`, `page.fill('#p', '${backslashes}`, `action: "${backslashes}`, `"${"a".repeat(100_000)}`];
+  const started = performance.now();
+  for (const text of inputs) {
+    typesIntoAPage(text);
+    capturedArguments(JSON.stringify({ code: text }), "run");
+  }
+  const took = performance.now() - started;
+  assert.ok(took < 500, `took ${took} ms`);
+  assert.equal(typesIntoAPage(inputs[1]), true);
+  assert.equal(typesIntoAPage(inputs[2]), true);
+  assert.equal(typesIntoAPage(backslashes), false);
+});
+
+test("with content capture off, no tool call's arguments are read: the masker's redaction never sees them and no span carries them", async () => {
+  const canary = `synthetic-${"off"}-canary`;
+  const seen = [];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing(ON, { exporter });
+  assert.equal(tracing.content, false);
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => (seen.push(text), text) });
+  trace.known({ runId: "run-1", harness: "pi" });
+  trace.event({ type: "tool_start", callId: "c1", name: "run", args: JSON.stringify({ code: `await page.fill('#p', '${canary}')` }) });
+  trace.event({ type: "tool_end", callId: "c1", isError: false, result: "done" });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  assert.ok(!seen.some((text) => text.includes(canary) || text.includes("[script with typed text")), "nothing read the arguments");
+  assert.ok(!exporter.getFinishedSpans().some((span) => span.attributes["gen_ai.tool.call.arguments"] !== undefined));
+});
+
+test("maskTypedText: an action named by op, action, kind, command or type in any case, key order or depth, a tool named for typing past its server prefix, and a string that types into a page; nothing else changes", async () => {
+  const { maskTypedText, typedTextMarker, typingScriptMarker } = await import("../dist/otel/content.js");
+  const secret = `synthetic-${"secret"}-42`;
+  const m = typedTextMarker(secret);
+  assert.deepEqual(maskTypedText("anything", { steps: [{ nested: { input: secret, kind: "FILL" } }] }), { steps: [{ nested: { input: m, kind: "FILL" } }] });
+  assert.deepEqual(maskTypedText("x", { command: "send_keys", keys: ["s", "e", "c"] }), { command: "send_keys", keys: typedTextMarker("sec") });
+  assert.deepEqual(maskTypedText("x", { op: "select_option", options: [secret], option: secret }), { op: "select_option", options: m, option: m });
+  assert.deepEqual(maskTypedText("mcp__playwright__browser_fill_form", { fields: [{ name: "a", value: secret }] }), { fields: [{ name: "a", value: m }] });
+  assert.deepEqual(maskTypedText("mcp__browser__select_option", { ref: "e1", values: [secret] }), { ref: "e1", values: m });
+  assert.deepEqual(maskTypedText("click", { op: "click", value: "kept", text: "kept" }), { op: "click", value: "kept", text: "kept" });
+  assert.deepEqual(maskTypedText("search", { query: secret }), { query: secret }, "a tool that types nothing keeps its arguments");
+  const literal = `{ "op": "type_text", "x": "${secret}" }`;
+  assert.deepEqual(maskTypedText("run", { code: literal }), { code: typingScriptMarker(literal) }, "a quoted typing action anywhere in a string");
+  assert.equal(maskTypedText("run", "shop: 'fill', value: 'kept'"), typingScriptMarker("shop: 'fill', value: 'kept'"), "a quoted typing op is enough, whatever key it follows");
+});
+
+test("code that sets a value or types without a plain typing call is replaced whole, on any tool: evaluate (both forms), $eval, a .value or ['value'] assignment, spaced and bound calls, keyboard.down; a comparison or a non-typing call is kept", async () => {
+  const canary = (n) => `synthetic-${"round"}-${n}`;
+  const scriptMarker = (text) => `[script with typed text, ${text.length} chars]`;
+  const scripts = [
+    `await page.evaluate(() => { document.querySelector('#p').value = '${canary(1)}' })`,
+    `await page.locator('#p').evaluate((e, v) => e.value = v, '${canary(2)}')`,
+    `await page.$eval('#p', (e) => { e.value = '${canary(3)}' })`,
+    `const el = document.getElementById('p'); el.value='${canary(4)}'`,
+    `el['value'] = "${canary(5)}"`,
+    `await page.fill ('#p', '${canary(6)}')`,
+    `const f = page.fill.bind(page); await f('#p', '${canary(7)}')`,
+    `for (const c of '${canary(8)}') await page.keyboard.down(c)`,
+  ];
+  const kept = ["if (el.value === 'x') done()", "await page.click('#go')"];
+  const exporter = new InMemorySpanExporter();
+  const tracing = await genAiTracing({ ...ON, ...CAPTURE }, { exporter });
+  const trace = tracing.open({ startedAt: Date.now(), redact: (text) => text });
+  trace.known({ runId: "run-1", harness: "pi" });
+  const calls = [...scripts.map((code) => ["run", { code }]), ["write", { path: "login.js", content: scripts[0] }], ...kept.map((code) => ["run", { code }]), ["run", { actions: [{ Op: "FILL", id: "e1", VALUE: canary(9) }, { ACTION: "type", Text: canary(10) }] }]];
+  calls.forEach(([name, args], n) => {
+    trace.event({ type: "tool_start", callId: `call-${n}`, name, args: JSON.stringify(args) });
+    trace.event({ type: "tool_end", callId: `call-${n}`, isError: false, result: "done" });
+  });
+  trace.event({ type: "turn_end", status: "completed" });
+  await trace.end();
+  const spans = exporter.getFinishedSpans();
+  const values = spans.flatMap((span) => Object.values(span.attributes).map(String)).join("\n");
+  for (let n = 1; n <= 10; n++) assert.ok(!values.includes(canary(n)), `canary ${n} is on no span`);
+  const argsOf = (n) => JSON.parse(spans.find((span) => span.attributes["gen_ai.tool.call.id"] === `call-${n}`).attributes["gen_ai.tool.call.arguments"]);
+  scripts.forEach((code, i) => assert.deepEqual(argsOf(i), { code: scriptMarker(code) }, `script ${i + 1} replaced whole`));
+  assert.deepEqual(argsOf(scripts.length), { path: "login.js", content: scriptMarker(scripts[0]) }, "a file a non-browser tool writes is masked too");
+  kept.forEach((code, i) => assert.deepEqual(argsOf(scripts.length + 1 + i), { code }, `kept: ${code}`));
+  assert.deepEqual(argsOf(scripts.length + 1 + kept.length), { actions: [{ Op: "FILL", id: "e1", VALUE: `[typed text, ${canary(9).length} chars]` }, { ACTION: "type", Text: `[typed text, ${canary(10).length} chars]` }] }, "keys in any case");
+});
+
+test("the typing test is linear by construction: every quantifier in SCRIPT_TYPING is bounded ({0,N}, ?), none is nested, and hostile inputs return the rule's answer", async () => {
+  const { SCRIPT_TYPING, typesIntoAPage } = await import("../dist/otel/content.js");
+  const source = SCRIPT_TYPING.source.replaceAll(/\\./g, "x");
+  assert.ok(!/[*+]/.test(source), `no unbounded * or +: ${SCRIPT_TYPING.source}`);
+  assert.ok(!/\{\d+,\}/.test(source), "no open-ended {n,}");
+  assert.ok(!/\)[?{]/.test(source.replaceAll("(?:", "(").replaceAll(/\(\?[!=]/g, "(")), "no quantified group, so nothing nests");
+  const hostile = [["\\".repeat(100_000), false], [".".repeat(100_000), false], [`.${" ".repeat(100_000)}fill(`, false], [`${". ".repeat(50_000)}value =`, true], [`page.fill('${"\\".repeat(100_000)}`, true], [`[${" ".repeat(100_000)}'value'] =`, false]];
+  for (const [text, typing] of hostile) assert.equal(typesIntoAPage(text), typing, text.slice(0, 40));
 });

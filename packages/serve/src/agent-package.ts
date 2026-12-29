@@ -12,6 +12,7 @@ import { INPUT_KEYS, ITEM_KEYS, MANIFEST, memoryFiles, onServerNames, type Packa
 import { isMcpName, isMonidName, mcpToolName, parseToolName } from "./tool-names.js";
 import { isPinKeys, permissionKeys, SHELL_FAMILY } from "./tool-gate.js";
 import { toolOf } from "./tools.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { configSecrets, SEALED_FIELD, SEALED_MASK } from "./trigger-composio.js";
 import { CATCHUP_WINDOW_S } from "./triggers.js";
 import { isObject, type Json, MODEL_TIER_NAMES, stable } from "./validate.js";
@@ -46,6 +47,8 @@ export type ExportInput = {
   signIns: readonly { provider: string; name: string }[];
   /** The time by the triggers' clock, in epoch milliseconds. */
   now: number;
+  /** The harness ids a package on this server may name (harness-table.ts tableIds); built-in ones when absent. */
+  harnesses?: readonly string[];
 };
 
 /** The package's digest: sha256, in hex, over its files sorted by path, each written as `path NUL bytes NUL`. */
@@ -228,6 +231,10 @@ export function agentPackage(input: ExportInput): AgentPackage {
     const triggerName = String(view.name);
     let source = isObject(view.source) ? { ...view.source } : {};
     const kind = String(source.kind);
+    if (kind === "device") {
+      remade.push({ kind: "trigger", name: triggerName, reason: "Pair a device on the target and recreate this trigger there." });
+      continue;
+    }
     // A one-shot schedule whose time has passed fired here (or was missed): an apply refuses a time in the past.
     if (kind === "schedule" && typeof source.at === "string" && Date.parse(source.at) <= input.now) {
       remade.push({ kind: "trigger", name: triggerName, reason: `It fired once, at ${source.at}, which has passed: give it a new time on the target.` });
@@ -311,7 +318,9 @@ export function agentPackage(input: ExportInput): AgentPackage {
   // only_listed beside them where the agent holds its fal tool to them: apply writes both back (templates.ts compiled).
   const fal = settings[FAL_TOOL] as { models?: unknown; only_listed?: unknown } | undefined;
   const falModels = plain?.includes(FAL_TOOL) ? falModelsOf(fal?.models) : undefined;
-  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels], ...(fal?.only_listed === true ? { only_listed: true } : {}) } } : {}) };
+  // A tool every agent gets by default and this one denies: without its deny, the agent made from the package would have it.
+  const without = BY_DEFAULT.filter((name) => settings[name]?.permission === "deny" && !plain?.includes(name));
+  const policy = { ...(typeof bash === "string" && plain?.includes("bash") ? { bash } : {}), ...(falModels ? { [FAL_TOOL]: { models: [...falModels], ...(fal?.only_listed === true ? { only_listed: true } : {}) } } : {}), ...Object.fromEntries(without.map((name) => [name, "deny"])) };
   // Bash's policy holds every shell tool, and a package writes it only beside bash: a shell tool kept without bash would
   // run there what the policy refuses here.
   const shellKept = (plain ?? []).filter((tool) => Object.hasOwn(SHELL_FAMILY, tool));
@@ -346,7 +355,7 @@ export function agentPackage(input: ExportInput): AgentPackage {
   const answer = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([path, content]): PackageFile => ({ path, encoding: "utf8", content }));
   // Read back as any package is: each problem is a reason the export would not apply anywhere.
   try {
-    const pkg = readPackage(memoryFiles(pkgName, `the export of ${agent.id}`, new Map(answer.map((file) => [file.path, Buffer.from(file.content, "utf8")]))));
+    const pkg = readPackage(memoryFiles(pkgName, `the export of ${agent.id}`, new Map(answer.map((file) => [file.path, Buffer.from(file.content, "utf8")]))), input.harnesses ? { harnesses: input.harnesses } : undefined);
     if (inputs && stable(pkg.inputSchema) !== stable(compiledForm(inputSchema!))) blocked.push({ kind: "input_schema", name: "inputs", reason: "Its input schema uses JSON Schema a package's inputs can't say, so the target's agent would take other input." });
   } catch (error) {
     if (!(error instanceof PackageError)) throw error;

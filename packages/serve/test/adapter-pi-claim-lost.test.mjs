@@ -160,3 +160,66 @@ test("pi through the adapter: a claim fenced mid-turn (another runner took it) e
   await stoppedForTheLoss(world, "the runner stops the loop for the fenced claim");
   endedThroughTheAdapter(world);
 });
+
+// Once a run has paused, a claim settles the turn its record leaves open, as the one an Esc stopped. A turn that failed on
+// its own, its claim lost before its end was written, leaves the same record but for its reason: its failure is told.
+for (const [cut, ends] of [["its model's failure", "failed"], ["a client's stop", "ended"]]) {
+  test(`a paused pi run's first turn ended by ${cut}, the claim lost before its end was written: the next claim leaves the run ${ends}`, async (t) => {
+    const opened = await stores({ runners: 1 });
+    const record = recorder();
+    // No renew until another runner has the run: one sent before the lease's end and read after it would keep the claim.
+    record.blockRenew.add("runner-a");
+    await queue(opened.server, "run-1");
+    const requests = [];
+    const asked = Promise.withResolvers();
+    const over = Promise.withResolvers();
+    const refused = () => new Response(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "invalid x-api-key" } }), { status: 401, headers: { "content-type": "application/json" } });
+    const stalled = (signal) => new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true }));
+    const fetch = async (_url, init = {}) => {
+      requests.push(init.body);
+      asked.resolve();
+      return ends === "failed" ? refused() : stalled(init.signal);
+    };
+    const base = piAdapterSpec({ script: [], tools: suiteTools().tools, hooks: quiet }, { fetch });
+    const spec = async (claim, run) => {
+      const given = await base(claim, run);
+      const attached = { held: () => claim.epoch === 1, used: () => {}, pausedOnce: claim.epoch > 1 };
+      if (claim.epoch > 1) return { ...given, attached };
+      const open = given.adapter.open;
+      return {
+        ...given,
+        attached,
+        adapter: {
+          ...given.adapter,
+          open: async (sessionSpec, io) => {
+            const session = await open(sessionSpec, io);
+            const turnEnd = session.turnEnd.bind(session);
+            // The turn is over on pi's record, and the loop never hears it: its claim is lost first.
+            session.turnEnd = async () => {
+              over.resolve(await turnEnd());
+              return new Promise(() => {});
+            };
+            if (ends === "ended") void asked.promise.then(() => session.interrupt());
+            return session;
+          },
+        },
+      };
+    };
+    const runner = startRunner({ store: observed(opened.runners[0], record), createLoop: createAdapterLoop(spec), name: "runner-a", ...TIMING });
+    t.after(() => runner.close());
+    assert.equal((await over.promise).status, ends === "failed" ? "failed" : "interrupted");
+    // Another runner takes the run, then is lost too: the first runner, fenced, claims it again. None is given when the
+    // first runner's own write met the lapsed lease before that, and it has claimed the run again already.
+    opened.clock.skewMs = TIMING.leaseMs * 2;
+    const taken = await opened.server.claim("run-1", "runner-z", { leaseMs: TIMING.leaseMs });
+    record.blockRenew.delete("runner-a");
+    if (taken) opened.clock.skewMs = TIMING.leaseMs * 4;
+    const row = await until(async () => {
+      const now = await opened.server.runs.get("run-1");
+      return now.runner === null && (now.state === "ended" || now.state === "failed") && now;
+    }, "the run claimed again and ended", 15_000);
+    assert.ok(row.epoch >= 2, `claimed again at a new epoch (${row.epoch})`);
+    assert.equal(row.state, ends, JSON.stringify(row));
+    assert.equal(requests.length, 1, "nothing sent to the model again");
+  });
+}

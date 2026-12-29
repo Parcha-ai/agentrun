@@ -131,7 +131,7 @@ runs:
         go-version-file: packages/computer/daemon/go.mod
         cache: false
     # No VCS stamp: the queue builds its own cut of the tag's tree, a commit the tag may not be, and the daemon it packs must be
-    # the one a build of the tag packs. The daemon's version is its -X main.version, not the commit.
+    # the one a build of the tag packs. The daemon's version is its own (packages/computer/src/daemon-version.ts), not the commit.
     - shell: bash
       if: steps.trust.outputs.trusted != 'true' && inputs.stage != 'smoke'
       env:

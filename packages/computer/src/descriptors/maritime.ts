@@ -10,6 +10,7 @@ import { SANDBOX } from "./shared.js";
 
 export const MARITIME = defineProvider({
 	id: "maritime",
+	availability: "quota",
 	label: "Maritime",
 	keys: [{ name: "MARITIME_API_KEY", option: "apiKey", required: true }],
 	metered: true,

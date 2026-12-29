@@ -12,7 +12,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { CutPool, CutUnserved, cutInWorker } from "../dist/cut-pool.js";
-import { heldSpans, redactSecrets } from "../dist/learn/secrets.js";
+import { heldSpans, redactSecrets } from "../dist/redact/secrets.js";
 import { readRunFile } from "../dist/run-reads-over-store.js";
 import { plantedValue } from "./fixtures/planted-secrets.mjs";
 import { follow, runDir, serve, startRun } from "./support.mjs";

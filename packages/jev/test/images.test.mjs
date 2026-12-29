@@ -44,13 +44,13 @@ function transport(...replies) {
 }
 const ok = (answers, usage = { input_tokens: 900, output_tokens: 12 }) => response({ answers, model: 'jev-1.14', usage });
 
-test('a request with no image and no Box sends no image header, as JSON, and hashes as it always did', async () => {
+test('a request with no image and no Box sends no image header, as JSON, and hashes the exact model sent', async () => {
   const t = transport(ok({ urgent: { type: 'noul', noul: 0.9 } }));
   const result = await createJevRunner({ ...quick, fetch: t.fetch })({ label: 't', kind: 'judge', state: { ticket: 'Invoice issue' }, questions: noulQuestions });
   assert.equal(HEADER.toLowerCase() in t.seen[0].headers, false);
   assert.match(t.seen[0].type, /^application\/json/);
   assert.equal(t.seen[0].encoding, undefined, 'bodies are sent uncompressed, as before');
-  assert.equal(result.request_sha256, createHash('sha256').update(JSON.stringify({ state: { ticket: 'Invoice issue' }, model: 'jev-latest', questions: noulQuestions })).digest('hex'));
+  assert.equal(result.request_sha256, createHash('sha256').update(JSON.stringify({ state: { ticket: 'Invoice issue' }, model: 'jev-1.16.0', questions: noulQuestions })).digest('hex'));
 });
 
 test('an image goes as a multipart file part with the header, PNG or JPEG, and the state names it', async () => {
@@ -130,7 +130,7 @@ test('the request hash names the image bytes: same bytes hash the same, other by
   const hashOf = async bytes => (await createJevRunner({ ...boxModel, fetch: transport(ok(boxAnswers)).fetch })({ label: 't', kind: 'judge', state: 'x <photo>', questions: boxQuestions, assets: { '<photo>': asPng(bytes) } })).request_sha256;
   const [a, b, c] = [await hashOf(png(1)), await hashOf(png(1)), await hashOf(png(2))];
   assert.equal(a, b); assert.notEqual(a, c);
-  assert.notEqual(a, createHash('sha256').update(JSON.stringify({ state: 'x <photo>', model: 'jev-latest', questions: boxQuestions })).digest('hex'), 'an image request never hashes as the same request without it');
+  assert.notEqual(a, createHash('sha256').update(JSON.stringify({ state: 'x <photo>', model: boxModel.model, questions: boxQuestions })).digest('hex'), 'an image request never hashes as the same request without it');
 });
 
 test('priced and receipted as before: provider cost wins, a configured price estimates from the counted tokens, unknown stays null', async () => {
@@ -164,15 +164,21 @@ test('OpenRouter is not asked for images: that path is unverified, so the reques
 
 test('a Box question is refused before any request unless the named model answers Box (jev-1.14.0, jev-preview), by name: jev-latest is refused whatever version it points at', async () => {
   const params = { label: 't', kind: 'judge', state: 'x <photo>', questions: boxQuestions, assets: { '<photo>': asPng(png()) } };
-  for (const model of [undefined, 'jev-latest', 'jev-1.13', 'jev-1.13.2', 'typesafe/jev-1.13', 'something-else']) {
+  for (const model of ['jev-latest', 'jev-1.13', 'jev-1.13.2', 'typesafe/jev-1.13', 'something-else']) {
     const t = transport(ok(boxAnswers));
-    await assert.rejects(createJevRunner({ ...quick, ...(model ? { model } : {}), fetch: t.fetch })(params), error => {
+    await assert.rejects(createJevRunner({ ...quick, model, fetch: t.fetch })(params), error => {
       code('invalid_request')(error); assert.equal(error.attempts, 0); assert.equal(error.requestDiagnostic.reason, 'unsupported_model');
-      assert.match(error.message, /jev-1\.14\.0/, 'the message names the model Box needs');
+      assert.match(error.message, /default jev-1\.16\.0/, 'the message names the Box default');
+      assert.match(error.message, /jev-1\.14\.0/, 'the message keeps the minimum supported version');
       assert.doesNotMatch(error.message, /jev-latest is \d/, 'the message gives the alias no version: it moves'); return true;
     }, String(model));
     assert.equal(t.seen.length, 0, `${model}: nothing was sent`);
   }
+  const byDefault = transport(response({ model: 'jev-1.16.0', answers: boxAnswers }));
+  const receipt = await createJevRunner({ ...quick, fetch: byDefault.fetch })(params);
+  assert.equal(byDefault.seen[0].request.model, 'jev-1.16.0');
+  assert.equal(receipt.model, 'jev-1.16.0');
+  assert.deepEqual(receipt.answers.mug, boxAnswers.mug);
   for (const model of ['jev-1.14.0', 'jev-1.14', 'jev-1.15.2', 'jev-2.0.0', 'jev-preview']) {
     const t = transport(ok(boxAnswers));
     await createJevRunner({ ...quick, model, fetch: t.fetch })(params);
@@ -184,7 +190,7 @@ test('the caller names the model per call, and an image question (no Box) is all
   const t = transport(ok(boxAnswers), ok({ urgent: { type: 'noul', noul: 0.5 } }));
   const run = createJevRunner({ ...quick, fetch: t.fetch });
   await run({ label: 't', kind: 'judge', state: 'x <photo>', questions: boxQuestions, model: 'jev-1.14.0', assets: { '<photo>': asPng(png()) } });
-  await run({ label: 't', kind: 'judge', state: 'x <photo>', questions: { urgent: { type: 'noul', instructions: 'Is <photo> urgent?' } }, assets: { '<photo>': asPng(png()) } });
+  await run({ label: 't', kind: 'judge', state: 'x <photo>', questions: { urgent: { type: 'noul', instructions: 'Is <photo> urgent?' } }, model: 'jev-latest', assets: { '<photo>': asPng(png()) } });
   assert.deepEqual(t.seen.map(sent => sent.request.model), ['jev-1.14.0', 'jev-latest']);
   assert.ok(t.seen.every(sent => sent.headers[HEADER.toLowerCase()] === 'true'));
 });

@@ -69,7 +69,7 @@ test("a search ranked by Jev writes one web_receipt line: op, provider, its trie
   assert.equal(fields.classifier, "ran");
   assert.equal(fields.classifier_in, "4");
   assert.equal(fields.classifier_kept, "4");
-  assert.equal(fields.classifier_model, "jev-1.14.0");
+  assert.equal(fields.classifier_model, "jev-1.16.0");
   assert.ok(Number(fields.cost_usd) > 0, `a paid search and Jev's requests cost something: ${lines[0]}`);
   clean(lines[0], objective, "Widgets");
 });
@@ -87,7 +87,7 @@ test("a fetch writes one web_receipt line, the classifier off with no TypeSafe k
   const judged = await receipts(t, async () => (await webFetchTool(claimEnv({ TYPESAFE_API_KEY: JEV_KEY })).execute({ url: "http://public.example/notes.txt", objective }, {}, {})).details[TOOL_VALUE]);
   assert.equal(judged.lines.length, 1, judged.lines.join("\n"));
   const found = fieldsOf(judged.lines[0]);
-  assert.deepEqual([found.op, found.classifier, found.classifier_model], ["fetch", "ran", "jev-1.14.0"], judged.lines[0]);
+  assert.deepEqual([found.op, found.classifier, found.classifier_model], ["fetch", "ran", "jev-1.16.0"], judged.lines[0]);
   assert.match(found.classifier_kept ?? "", /^\d+$/, judged.lines[0]);
   clean(judged.lines[0], objective);
 
@@ -107,7 +107,7 @@ test("a receipt line carries a failure's code only as a short identifier: a URL-
     { provider: "firecrawl", outcome: "error", error: said, failure: { class: "infra", code: "connect failed: sk-private-words", message: said }, ms: 1 },
     { provider: "direct", outcome: "error", error: said, failure: { class: "infra", code: "X".repeat(41), message: said }, ms: 1 },
   ];
-  const classifier = { provider: "jev", op: "search", ran: false, items: { in: 4, kept: 4 }, model: "jev-1.14.0", error: { code: "http://private.example/", message: said }, latency_ms: 0 };
+  const classifier = { provider: "jev", op: "search", ran: false, items: { in: 4, kept: 4 }, model: "jev-1.16.0", error: { code: "http://private.example/", message: said }, latency_ms: 0 };
   const line = receiptLine({ op: "search", asked: "private words", provider: null, tries, classifier, out: { chars: 0 }, cost: { usd: 0.0015, lines: [] } });
   const fields = fieldsOf(line);
   assert.equal(fields.tries, "parallel:error/HTTP_429,exa:error,firecrawl:error,direct:error", line);

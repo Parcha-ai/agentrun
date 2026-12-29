@@ -12,19 +12,25 @@
 // New race form starts one) are race.mjs's, and slack bridge (the Slack bridge, agentrun-slack, run against this
 // AgentRun) is slack.mjs's. Any other word runs agentrun-WORD from PATH, as git runs git-WORD (externalOf, below).
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, statSync } from "node:fs";
 import { homedir, constants as osConstants } from "node:os";
-import { delimiter, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, delimiter, isAbsolute, join, resolve, win32 } from "node:path";
 import { parseArgs } from "node:util";
 import { COMMANDS, SECRET_ROUTES } from "./commands.generated.mjs";
-import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { ALL, FLAGS, MAX_PAGES, REQUEST_MS, START_ANSWER_MS, START_MS, WAIT, backoff, followTimeline, fundsLine, pause, timelineMark, timerMs, waitRun } from "./follow.mjs";
+import { proxied, throughProxy } from "./https-proxy.mjs";
 import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
-import { apiBase, checkedBase, entitlementLine } from "./target.mjs";
+import { noAgentThere, refusalOf } from "./pane.mjs";
+import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
-export const NOUNS = new Set(["api", "help", ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
+/** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
+ *  so PATH is never searched for these (`agentrun PI` never finds an old agentrun-pi on a disk that ignores case). They
+ *  stay CLI words, so a launcher flag before one (--base-url URL agy) still gets the CLI's unknown-command refusal. */
+const RETIRED = new Set(["pi", "agy"]);
+export const NOUNS = new Set(["api", "help", ...RETIRED, ...[...COMMANDS, ...LOCAL].map((entry) => entry.command[0])]);
 const DEFAULT_BASE_URL = "http://127.0.0.1:7340/v2"; // key-gate: loopback-rule the default address of the server started on this machine
 const START = "start it with `npx @parcha/agentrun`, or pass --base-url (or set AGENTRUN_BASE_URL) to the address the server printed";
 const GLOBAL = { "base-url": { type: "string" }, data: { type: "string" }, help: { type: "boolean", short: "h" } };
@@ -33,6 +39,8 @@ const ACCEPT = "application/json, */*";
 const JSON_TYPE = /^application\/(?:[\w.+-]+\+)?json\b/;
 // A header value fetch takes: no line break or other control character, nothing outside Latin-1.
 const BAD_HEADER = /[\0-\x08\x0a-\x1f\x7f]|[^\0-\xff]/;
+// OpenSSL's codes for a certificate whose signer Node.js doesn't know.
+const UNTRUSTED = /SELF_SIGNED_CERT|^UNABLE_TO_(GET_ISSUER_CERT|VERIFY_LEAF_SIGNATURE)/;
 
 class Exit extends Error {
   constructor(code, message) {
@@ -57,9 +65,14 @@ export function words(argv) {
   return found;
 }
 
-const HELP = () => {
+/** Every command: `keep` (served's) narrows the list to the ones the named server serves, and `note` says what it left
+ *  out or why it could not tell. */
+const HELP = ({ keep = () => true, note } = {}) => {
   const groups = new Map();
-  for (const { command, summary } of [...COMMANDS, WAIT, ...LOCAL]) groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  for (const entry of [...COMMANDS, WAIT, ...LOCAL].filter(keep)) {
+    const { command, summary } = entry;
+    groups.set(command[0], command.length === 1 ? [summary] : [...(groups.get(command[0]) ?? []), command[1]].sort());
+  }
   const width = Math.max(...[...groups.keys()].map((noun) => noun.length));
   return [
     "Usage: npx @parcha/agentrun <command> [args] [--base-url URL] [--data DIR]",
@@ -67,10 +80,18 @@ const HELP = () => {
     "Commands (agentrun <command> --help for a command's arguments):",
     ...[...groups].map(([noun, verbs]) => `  ${noun.padEnd(width)}  ${verbs.join(", ")}`),
     `  ${"api".padEnd(width)}  METHOD PATH [${BODY}] [--header 'NAME: VALUE'], any route, PATH under the base URL (/agents)`,
+    ...(note ? ["", note] : []),
+    "",
+    "agentrun connect [--origin URL] pairs selected coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, Copilot) with a workspace.",
+    "agentrun connect status shows delivery, and agentrun connect disconnect ends observation.",
     "",
     "Any other NAME, when it comes first: agentrun NAME [args] runs the program agentrun-NAME from an absolute folder of",
     "PATH with the rest of the arguments and passes on its exit code, as git runs git-NAME; a tool adds a command by",
     "installing agentrun-NAME.",
+    "",
+    "With a server named by --base-url, AGENTRUN_BASE_URL or a sign-in, help lists only the commands that server serves,",
+    "read from its GET /openapi.json (AgentRun cloud serves fewer than a server of your own); agentrun help --all lists",
+    "every command.",
     "",
     "The server: --base-url, else AGENTRUN_BASE_URL, else base_url in $XDG_CONFIG_HOME/agentrun/config.json, else the",
     "server started on this machine with the data directory (--data, default ~/.agentrun); /v2 is added to an address",
@@ -86,19 +107,64 @@ const HELP = () => {
     "Output: the response's JSON on stdout, a file's bytes as they are; an error's on stderr. Exit codes: 0 ok, 1 the",
     "server refused, 2 bad usage (a bad base URL among it), 3 the server cannot be reached, 4 no token, the token was",
     "refused, or the config file, the server's record or its token file was refused, 5 the server does not offer the",
-    "command here (501, unsupported_here; the error says why). runs wait, runs start --wait and runs message --wait",
+    "command here (501, unsupported_here; the error says why). For panes ls and panes rm, a proxy 404 is an unexpected",
+    "response (1); a 405 or the server's own no route 404 means unsupported (5).",
+    "runs wait, runs start --wait and runs message --wait",
     "print the run once it ends or waits on a person (runs message --wait and runs wait --message MESSAGE_ID once the",
-    "message's own turn does): 0 completed, 1 failed, cancelled or --timeout passed (it goes on),",
+    "message's own turn does), or once a turn ends on a run a terminal attached to it keeps open: 0 completed or that",
+    "turn ended, 1 failed, cancelled or --timeout passed (it goes on), 6 the run refused the message waited for (nothing is",
+    "printed; the reason is on stderr), or runs wait alone printed an answer older than a message the run refused,",
     "8 it waits on a person (a question, its spend cap, a stopped turn, a paused workflow). runs timeline --follow prints",
     "the timeline's pages as they come, one JSON object per line, until the run ends: 0 completed, 1 failed or cancelled.",
   ].join("\n");
 };
+
+/** How long help waits for the named server's document before it lists every command. */
+const SERVED_MS = 5_000;
+
+/** The commands the server a command would talk to serves, for help: `{ keep, note }`, keep true for a command whose
+ *  operation the server's own document (GET /openapi.json, which answers anyone) holds and does not mark
+ *  x-agentrun-serve-unsupported, and for a command with no operation of its own. Only a server named by --base-url,
+ *  AGENTRUN_BASE_URL or a sign-in is read, and no token is sent; for the server on this machine, `--all`, or a setting
+ *  that cannot be read, every command is kept. A document not read keeps every command too, its note saying why. */
+async function served(argv, env) {
+  const { values } = parse(argv, { ...GLOBAL, all: { type: "boolean" } }, [words(argv)[0] ?? "help"]);
+  if (values.all === true) return {};
+  let base;
+  try {
+    const named = namedOf(values, env, configOf(env));
+    base = named && checkedBase(named.given);
+  } catch {
+    return {};
+  }
+  if (!base) return {};
+  const all = "agentrun help --all lists every command.";
+  let doc;
+  try {
+    const response = await fetch(`${base}/openapi.json`, { headers: { accept: "application/json", "user-agent": CLI_USER_AGENT }, signal: AbortSignal.timeout(SERVED_MS) });
+    if (!response.ok) return { note: `Every command is listed: the server at ${base} did not give its commands (GET /openapi.json answered ${response.status}).` };
+    doc = await response.json();
+  } catch (error) {
+    return { note: `Every command is listed: the server at ${base} did not give its commands (${error?.cause?.code ?? error?.name}).` };
+  }
+  const ops = new Set();
+  for (const item of Object.values(doc?.paths ?? {})) {
+    for (const op of Object.values(item ?? {})) if (typeof op?.operationId === "string" && !op["x-agentrun-serve-unsupported"]) ops.add(op.operationId);
+  }
+  if (!ops.size) return { note: `Every command is listed: the server at ${base} answered GET /openapi.json with no operations.` };
+  const keep = (entry) => typeof entry.operationId !== "string" || ops.has(entry.operationId);
+  const hidden = [...COMMANDS, ...LOCAL].filter((entry) => !keep(entry)).length;
+  return { keep, note: hidden ? `${hidden} command${hidden === 1 ? " is" : "s are"} not listed: the server at ${base} does not serve ${hidden === 1 ? "it" : "them"} (its /openapi.json). ${all}` : undefined };
+}
 
 const usageOf = (entry) => `agentrun ${entry.command.join(" ")}${entry.pathParams.map((name) => ` ${name.toUpperCase()}`).join("")}`;
 const helpOf = (entry, flags) => {
   const width = Math.max(0, ...flags.map(([name]) => name.length));
   return [`Usage: ${usageOf(entry)}${flags.length ? " [flags]" : ""}`, "", `${entry.summary}${entry.method ? ` (${entry.method} ${entry.path})` : ""}`, ...(flags.length ? ["", ...flags.map(([name, text]) => `  ${name.padEnd(width)}  ${text}`.trimEnd())] : [])].join("\n");
 };
+/** A route that takes bytes (application/octet-stream, or any type): its body goes with any --body-type but JSON's as given. */
+/** What --body-type's help adds for a route of bytes: a `*` route sends any type as given, an octet-stream one any but JSON. */
+const asGiven = (types) => (types.includes("*/*") ? "; any type is sent as given" : types.includes("application/octet-stream") ? "; any other than JSON is sent as given" : "");
 const defaultType = (types) => (types.includes("application/json") ? "application/json" : types.includes("*/*") ? "application/octet-stream" : types[0]);
 /** The body's type when --body-type is not given. A rawBody operation (a file's write, which also takes JSON for a
  *  browser) sends --body as its bytes, and JSON only when a field flag builds the body; any other, defaultType. */
@@ -115,18 +181,19 @@ function commandHelp(entry) {
   if (ALL.listing(entry)) flags.push(ALL.help);
   if (entry.hasBody) {
     flags.push([BODY, entry.secretBody ? "the body, from stdin or a file only: it holds a secret" : "the body, inline, from a file or from stdin; flags win over a JSON body's fields"]);
-    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)}); any other than JSON is sent as given`]);
+    flags.push(["--body-type TYPE", `the body's type: ${entry.bodyTypes.join(", ")} (default ${entry.rawBody ? "application/octet-stream, its bytes as they are; JSON when a field flag is given" : defaultType(entry.bodyTypes)})${asGiven(entry.bodyTypes)}`]);
   }
   const filled = entry.bodyFill ? `\n\n${fillLine(entry.bodyFill)}` : "";
-  const help = `${helpOf(entry, [...flags, ...(FLAGS[entry.operationId]?.help ?? [])])}${filled}`;
+  const own = FLAGS[entry.operationId];
+  const help = `${helpOf(entry, [...flags, ...(own?.help ?? [])])}${filled}${own?.fieldsNote ? `\n\n${own.fieldsNote}` : ""}`;
   // The document's working body, ready to paste: single-quoted for a POSIX shell.
   return entry.example === undefined ? help : `${help}\n\nExample:\n  ${usageOf(entry)} --body '${JSON.stringify(entry.example).replace(/'/g, "'\\''")}'`;
 }
 
-const nounHelp = (noun, entries) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`)].join("\n");
+const nounHelp = (noun, entries, { keep = () => true, note } = {}) => [`Usage: agentrun ${noun} <verb> [args]`, "", ...entries.filter(keep).map((entry) => `  ${usageOf(entry).padEnd(40)}  ${entry.summary}`), ...(note ? ["", note] : [])].join("\n");
 
 /** `file`'s JSON, or undefined when there is none. Never its text in a message: it may hold a key. */
-function readJson(file, text) {
+export function readJson(file, text) {
   if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
@@ -137,7 +204,7 @@ function readJson(file, text) {
 
 /** `file`'s text when it is a regular file of this user's that no one else may read or write, through no link; undefined
  *  when there is none. A file that fails that is refused: another user could have written it. */
-function privateFile(file) {
+export function privateFile(file) {
   let fd;
   try {
     // O_NONBLOCK: a FIFO planted there opens at once, and fstat refuses it, rather than the open waiting for a writer.
@@ -191,13 +258,29 @@ function localToken({ data, record, env }) {
 
 /** Where the request goes and the token it carries. A token goes only with the address it came with: the local
  *  server's own token is never sent to another server. The local token is localToken's. */
-function targetOf(values, env) {
-  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+/** The CLI config file and what it holds: `{}` when there is none, refused (exit 4) when it is not a CLI config. */
+function configOf(env) {
   const configFile = join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "agentrun", "config.json");
   const config = readJson(configFile, privateFile(configFile)) ?? {};
   if (["base_url", "api_key"].some((field) => config[field] !== undefined && typeof config[field] !== "string")) {
     throw new Exit(4, `${configFile} is not a CLI config (base_url and api_key, when there, are strings); refusing it.`);
   }
+  return { configFile, config };
+}
+
+/** The setting that names the server's address (--base-url, else AGENTRUN_BASE_URL, else the config's base_url), its
+ *  value, and how to name another with it: what a refusal points at. Undefined when none does: the server on this
+ *  machine. */
+function namedOf(values, env, { configFile, config }) {
+  if (values["base-url"] !== undefined) return { setting: "--base-url", given: values["base-url"], fix: "pass --base-url the server's address" };
+  if (env.AGENTRUN_BASE_URL !== undefined) return { setting: "AGENTRUN_BASE_URL", given: env.AGENTRUN_BASE_URL, fix: "set AGENTRUN_BASE_URL to the server's address" };
+  if (config.base_url !== undefined) return { setting: `base_url in ${configFile}`, given: config.base_url, fix: "sign in to the right server with `agentrun login --to URL`" };
+  return undefined;
+}
+
+function targetOf(values, env) {
+  const data = resolve(values.data ?? join(homedir(), ".agentrun"));
+  const { configFile, config } = configOf(env);
   const recordFile = join(data, ".server.json");
   const record = readJson(recordFile, privateFile(recordFile));
   // A record whose base_url baseOf refuses is refused as a malformed one is, exit 4: the file is wrong, not the usage.
@@ -206,12 +289,8 @@ function targetOf(values, env) {
   }
   const stale = record && `The server recorded in ${recordFile} (pid ${record.pid}) is not running; start it with \`npx @parcha/agentrun\` or set AGENTRUN_BASE_URL.`;
   const local = baseOf(record?.base_url ?? DEFAULT_BASE_URL, `base_url in ${recordFile}`);
-  // The setting that names the address, and how to name another with it: what a refusal points at.
-  const named = values["base-url"] !== undefined ? { setting: "--base-url", fix: "pass --base-url the server's address" }
-    : env.AGENTRUN_BASE_URL !== undefined ? { setting: "AGENTRUN_BASE_URL", fix: "set AGENTRUN_BASE_URL to the server's address" }
-    : config.base_url !== undefined ? { setting: `base_url in ${configFile}`, fix: "sign in to the right server with `agentrun login --to URL`" }
-    : undefined;
-  const base = named ? baseOf(values["base-url"] ?? env.AGENTRUN_BASE_URL ?? config.base_url, named.setting) : local;
+  const named = namedOf(values, env, { configFile, config });
+  const base = named ? baseOf(named.given, named.setting) : local;
   // The config's token goes only to the API base its address names, by the same rule: kept with or without /v2, the
   // same server. apiBase changes no origin, so a token never reaches another one.
   let token = env.AGENTRUN_API_KEY || (config.base_url && base === apiBase(config.base_url) ? config.api_key : undefined);
@@ -231,7 +310,10 @@ function targetOf(values, env) {
   if (BAD_HEADER.test(token)) throw new Exit(4, "The API key is not a valid header value (it holds a line break, a control character or a character outside Latin-1).");
   // A server that isn't this machine's, not reached: its address and the setting that named it, never advice to start
   // one here.
-  const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. Check this machine's network, or ${named.fix}.` : undefined;
+  const check = (code) => UNTRUSTED.test(code) ? "Node.js does not trust the certificate it answered with: where a company's proxy signs its own, set NODE_USE_SYSTEM_CA=1 to trust what this machine trusts"
+    : proxied(base) ? "It is reached through the proxy HTTPS_PROXY names: check that proxy, name the server in NO_PROXY"
+    : "Check this machine's network";
+  const far = !isLocal && named ? (code) => `Cannot reach the server at ${base} (${code}), the address ${named.setting} names. ${check(code)}, or ${named.fix}.` : undefined;
   // The key's source by name, and the file that holds it when one does (`agentrun whoami`): never the key.
   const source = keyFrom === "env" ? { key: "AGENTRUN_API_KEY", file: null }
     : keyFrom === "config" ? { key: "agentrun login", file: configFile }
@@ -338,8 +420,12 @@ function clientOf(target, io) {
       if (!bytes.length || bytes.at(-1) !== 10) io.stderr.write("\n");
       // The server's answer stays first and whole; the CLI's own line follows it.
       if (response.status === 401 && target.keyFrom) io.stderr.write(`${keyRefused(target)}\n`);
-      const unentitled = entitlementLine(target.base, response.status, jsonOf(bytes)?.value?.error);
+      const error = jsonOf(bytes)?.value?.error;
+      const unentitled = entitlementLine(target.base, response.status, error);
       if (unentitled) io.stderr.write(`${unentitled}\n`);
+      // A start or a message refused for funds (402 insufficient_credits): where to add them.
+      const funds = response.status === 402 ? fundsLine(error, consoleOf(target.base)) : undefined;
+      if (funds) io.stderr.write(`${funds}\n`);
       return refusalExit(response.status);
     },
     print: (value) => io.stdout.write(`${io.stdout.isTTY ? JSON.stringify(value, null, 2) : JSON.stringify(value)}\n`),
@@ -366,15 +452,20 @@ function unsupported(bytes) {
 /** A server restarting (or a gateway in front of it) answers 503 with `details.reason` `server_unavailable` until it is
  *  back, which can take a minute or more: a GET, or a request with an Idempotency-Key, is sent again for up to
  *  RESTART_BUDGET_MS from the first such answer, each wait the backoff capped at RESTART_STEP_MS and never under the
- *  server's own (its Retry-After, or its error's retry_after_ms). A write with no key is sent once. */
+ *  server's own (its Retry-After, or its error's retry_after_ms). A read the server was too busy for (RESTART_REASONS)
+ *  is waited out the same way. A write with no key is sent once. */
 const RESTART_BUDGET_MS = 120_000;
 const RESTART_STEP_MS = 5_000;
+/** The `details.reason`s waited out, each with the one status the server gives it: a restart, and the three a read is
+ *  turned away with, nothing read, while too many are under way or the server is behind. */
+const RESTART_REASONS = new Map([["server_unavailable", 503], ["loop_behind", 503], ["server_busy", 503], ["caller_busy", 429]]);
 
-/** One request: `{ response, bytes }`, `{ code }` once it was refused (its error on stderr), or `{ late: true }` once
- *  `signal`, when given, ended it first. A server restarting is waited out as RESTART_BUDGET_MS says, nothing printed
- *  until its last answer. With `retryable`, a refusal to send again (retryAfterOf) is
- *  `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses it (its own rule,
- *  the restart's too); and a request that got no answer (a connection refused or closed before it) is
+/** One request: `{ response, bytes }`, `{ code, status, resent }` once it was refused (its error on stderr; `resent` when
+ *  it had been sent again after a restart's or a gateway's 5xx, so an earlier try may have been taken), or `{ late: true }` once
+ *  `signal`, when given, ended it first. A server restarting, or too busy for a read, is waited out as
+ *  RESTART_BUDGET_MS says, nothing printed until its last answer. With `retryable`, a refusal to send again
+ *  (retryAfterOf) is `{ retryAfterMs, response, bytes }` instead, nothing printed: the caller sends it again or refuses
+ *  it (its own rule, the restart's too); and a request that got no answer (a connection refused or closed before it) is
  *  `{ dropped: error }`, not exit 3. */
 async function request(client, { method, path, headers, body, type, signal, retryable }) {
   const sent = new Headers(headers);
@@ -383,25 +474,42 @@ async function request(client, { method, path, headers, body, type, signal, retr
   for (let since, restarts = 0; ; ) {
     try {
       const response = await client.fetch(path, { method, signal, headers: sent, body });
-      const bytes = Buffer.from(await response.arrayBuffer());
-      if (response.ok) return { response, bytes };
-      if (restartable && response.status === 503 && jsonOf(bytes)?.value?.error?.details?.reason === "server_unavailable") {
+      const answered = Buffer.from(await response.arrayBuffer());
+      if (response.ok) return { response, bytes: answered };
+      // A gateway's 5xx in front of the server (a CDN's 520 page) is this CLI's `unavailable`, never its page.
+      const edge = edgeError(response, answered);
+      const bytes = edge ?? answered;
+      // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
+      if (restartable && (RESTART_REASONS.get(jsonOf(bytes)?.value?.error?.details?.reason) === response.status || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
         const wait = Math.max(retryAfterHeader(response), namedWaitOf(bytes), Math.min(RESTART_STEP_MS, backoff(++restarts)));
         if (Date.now() + wait - since <= RESTART_BUDGET_MS) {
           await pauseOrAbort(wait, signal);
-          // A wait in a suspended process ends late: past the budget, this 503 is the answer.
+          // A wait in a suspended process ends late: past the budget, this refusal is the answer.
           if (Date.now() - since <= RESTART_BUDGET_MS) continue;
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;
-      return again === undefined ? { code: client.refused(response, bytes) } : { retryAfterMs: again, response, bytes };
+      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined } : { retryAfterMs: again, response, bytes };
     } catch (error) {
       if (signal?.aborted) return { late: true };
       if (retryable) return { dropped: error };
       throw client.unreachable(error);
     }
   }
+}
+
+/** The error this CLI gives for a 5xx that carries no AgentRun error (a 501 always does): what a gateway or CDN in front
+ *  of the server answers when it cannot get the server's answer (Cloudflare's 520 to 526, a proxy's 502), as its own
+ *  page. It is `unavailable` and retryable, as the server's own is, with the edge's request id (x-request-id, else
+ *  cf-ray) to quote; the page itself is never printed. Undefined for any other answer. */
+function edgeError(response, bytes) {
+  if (response.status < 500 || response.status === 501) return undefined;
+  const error = jsonOf(bytes)?.value?.error;
+  if (error !== null && typeof error === "object" && typeof error.code === "string") return undefined;
+  const id = [response.headers.get("x-request-id"), response.headers.get("cf-ray")].find((value) => typeof value === "string" && /^[\w.:-]{1,128}$/.test(value));
+  const message = `The server's gateway answered ${response.status} with no AgentRun error: the server may not have answered, or may not have been reached. Send it again; a start with the same Idempotency-Key starts no second run.`;
+  return Buffer.from(JSON.stringify({ error: { code: "unavailable", message, retryable: true, details: { reason: "gateway_error", status: response.status }, ...(id ? { request_id: id } : {}) } }));
 }
 
 /** A refusal's own `retry_after_ms`, 0 when it names none. */
@@ -519,14 +627,14 @@ const messageIdOk = (id) => typeof id === "string" && /^[\x21-\x7e]{1,256}$/.tes
 
 /** `runs wait RUN_ID [--timeout SECONDS] [--message MESSAGE_ID]`. */
 async function wait(argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" }, message: { type: "string" } });
+  const { values, positionals } = parse(argv, { ...GLOBAL, timeout: { type: "string" }, message: { type: "string" } }, WAIT.command);
   if (values.help) return io.stdout.write(`${helpOf(WAIT, WAIT.help)}\n`), 0;
   const args = positionals.slice(WAIT.command.length);
-  if (args.length !== 1) throw usageError(`${helpOf(WAIT, WAIT.help)}\n\n${usageOf(WAIT)} takes 1 argument, given ${args.length}.`);
+  if (args.length !== 1) throw argumentError(WAIT, args, helpOf(WAIT, WAIT.help));
   if (!runIdOk(args[0])) throw usageError(`${usageOf(WAIT)}: RUN_ID may not be empty, . or ..`);
   if (values.message !== undefined && !messageIdOk(values.message)) throw usageError(`${usageOf(WAIT)}: --message takes a message id, the message_id runs message answers.`);
   const timeout = timeoutOf(values.timeout);
-  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message });
+  return waitRun(clientOf(targetOf(values, env), io), args[0], timeout, values.message === undefined ? undefined : { message: values.message }, undefined, { refusals: values.message === undefined });
 }
 
 /** `runs message RUN_ID ... --wait`: the timeline read to its end first (timelineMark), then the message sent, then its
@@ -537,39 +645,142 @@ async function messageAndWait(client, req, runId, timeout) {
   const mark = await timelineMark(client, runId, deadline);
   if (mark.code !== undefined) return mark.code;
   if (mark.late) return client.io.stderr.write(`The run's timeline was not read within ${timeout / 1000} s; the message was not sent.\n`), 1;
-  const bound = timeout === undefined ? REQUEST_MS : Math.max(1, deadline - Date.now());
-  const sent = await request(client, { ...req, signal: AbortSignal.timeout(timerMs(bound)) });
+  const sent = await sendMessage(client, req, runId, { deadline, answerMs: timeout === undefined ? REQUEST_MS : Infinity });
   if (sent.late) {
-    const said = `The server did not answer the message within ${bound / 1000} s; it may have taken it: look for it with \`agentrun runs timeline ${runId}\`.`;
+    const said = `The server did not answer the message within ${sent.bound / 1000} s; it may have taken it: ${sent.again}`;
     if (timeout === undefined) throw new Exit(3, said);
     return client.io.stderr.write(`${said}\n`), 1;
   }
   if (sent.code !== undefined) return sent.code;
   const message = jsonOf(sent.bytes)?.value?.message_id;
   // A retry under the same Idempotency-Key that the server answered with the first send's 202: that message went before
-  // this command read the timeline, so its row may be in the mark already. It is waited for as runs wait --message waits.
-  const replayed = sent.response.headers.get("idempotent-replayed") === "true";
+  // this command read the timeline, so its row may be in the mark already. It is waited for as runs wait --message waits,
+  // but for a run that already ended: its read may say that the message's turn is over (waitRun `replayed`). Under a key
+  // made for this command, a replayed answer is this command's own message, sent after the mark: the mark holds.
+  const replayed = !sent.ownKey && sent.response.headers.get("idempotent-replayed") === "true";
   if (replayed) client.io.stderr.write(`The server answered this --idempotency-key with the message sent before (Idempotent-Replayed): waiting for its turn as \`agentrun runs wait ${runId} --message\` does.\n`);
-  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value });
+  return waitRun(client, runId, timeout === undefined ? undefined : Math.max(1, deadline - Date.now()), { message: messageIdOk(message) ? message : undefined, mark: replayed ? undefined : mark.value, replayed, at: Date.parse(sent.response.headers.get("date")) });
 }
 
-const parse = (argv, options) => {
+/** How long `runs message` goes on sending a refused message again, from its first try: as long as a request with a key
+ *  waits for a server that restarts. */
+const MESSAGE_MS = RESTART_BUDGET_MS;
+
+/** The message of `runs message`, sent until the server takes it: `{ response, bytes, ownKey }` (`ownKey`: its key was
+ *  made here), `{ code }` once it was refused
+ *  (its error on stderr), or `{ late: true, bound, again }` once a try had no answer within `bound` ms (`answerMs`, or what
+ *  is left to `deadline`; neither given, a try is not cut), `again` how to look for it or send it again. It goes by the start's rules (startAndWait): a refusal to send
+ *  again (retryAfterOf) or a connection closed before the answer (CLOSED_MID_ANSWER) is sent again after the backoff,
+ *  never under the wait the refusal names, with the same body and Idempotency-Key (the one given, else one made here),
+ *  so the run gets the message once. No key is made for a message for a trigger's firing, which the firing keys, nor for
+ *  one that only asks what an earlier message under the caller's key became (`resolve_only`). No try is sent past
+ *  MESSAGE_MS or `deadline`: a wait that would end there is not begun, one that did (the process was suspended) is not
+ *  followed by a try, and the last refusal is the answer. */
+async function sendMessage(client, req, runId, { deadline = Infinity, answerMs = Infinity } = {}) {
+  const { io } = client;
+  const began = Date.now();
+  const until = Math.min(began + MESSAGE_MS, deadline);
+  const asked = req.body === undefined ? undefined : jsonOf(req.body)?.value;
+  const ownKey = req.headers[IDEMPOTENCY_KEY] === undefined && asked?.trigger_firing === undefined && asked?.resolve_only === undefined;
+  const key = ownKey ? randomUUID() : req.headers[IDEMPOTENCY_KEY];
+  const headers = key === undefined ? req.headers : { ...req.headers, [IDEMPOTENCY_KEY]: key };
+  const again = `look for it with \`agentrun runs timeline ${runId}\`, or send it again ${key === undefined ? "with the same body" : `with --idempotency-key ${key}`} so that the run gets it once.`;
+  let reached = false;
+  // A connection closed before its answer, or a gateway's 5xx: the run may hold the message, so a refusal after it is not
+  // the whole answer.
+  let unanswered = false;
+  const refusedNow = (code) => {
+    if (unanswered) io.stderr.write(`A try had no answer from the server, so the run may have the message already: ${again}\n`);
+    return { code };
+  };
+  for (let tries = 1; ; tries++) {
+    const bound = Math.min(answerMs, Math.max(1, deadline - Date.now()));
+    const sent = await request(client, { ...req, headers, retryable: true, signal: bound === Infinity ? undefined : AbortSignal.timeout(timerMs(bound)) });
+    if (sent.late) return { late: true, bound, again };
+    const spent = () => `${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may have the message already: ${again}`;
+    // Only the cause's code: a fetch error's message can quote a header, the token's among them.
+    const cause = sent.dropped && (sent.dropped.cause?.code ?? sent.dropped.name);
+    if (sent.dropped && !CLOSED_MID_ANSWER.has(cause)) {
+      if (!reached) throw client.unreachable(sent.dropped);
+      throw new Exit(3, `The message could not be sent again (${cause}), ${spent()}`);
+    }
+    if (!sent.dropped && sent.retryAfterMs === undefined) return sent.code === undefined ? { ...sent, ownKey } : refusedNow(sent.code);
+    reached = true;
+    unanswered ||= sent.dropped !== undefined || reasonOf(sent.bytes) === "gateway_error";
+    const wait = backoff(tries, sent.retryAfterMs);
+    const over = () => {
+      if (sent.dropped) throw new Exit(3, `The connection closed before the server answered the message (${cause}), ${spent()}`);
+      return refusedNow(client.refused(sent.response, sent.bytes));
+    };
+    if (Date.now() + wait >= until) return over();
+    const why = sent.dropped ? `The connection closed before the server answered the message (${cause})` : `The server has not taken the message yet (${sent.response.status} ${reasonOf(sent.bytes)})`;
+    io.stderr.write(`${why}; sending it again in ${wait / 1000} s with the same ${key === undefined ? "body" : "Idempotency-Key"}.\n`);
+    await pause(wait);
+    if (Date.now() >= until) return over();
+  }
+}
+
+// Levenshtein distance, keeping just the preceding row. A unique prefix can also match a longer flag.
+function closeFlag(typed, name) {
+  if (name.startsWith(typed)) return true;
+  if (Math.abs(typed.length - name.length) > 2) return false;
+  let row = Array.from({ length: name.length + 1 }, (_, i) => i);
+  for (const letter of typed) {
+    const next = [row[0] + 1];
+    for (let i = 0; i < name.length; i++) {
+      next.push(Math.min(next[i] + 1, row[i + 1] + 1, row[i] + Number(letter !== name[i])));
+    }
+    row = next;
+  }
+  return row.at(-1) <= 2;
+}
+
+const parse = (argv, options, command) => {
+  // Positionals are allowed, so extra words are checked against the command's arity below
+  // instead of raising ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL for the command itself.
+  const config = { args: argv, options, allowPositionals: true, allowNegative: true };
   try {
-    return parseArgs({ args: argv, options, allowPositionals: true, allowNegative: true, strict: true });
+    return parseArgs(config);
   } catch (error) {
+    // Node supplies a code but no option name. Read tokens only on failure, preserving the no- prefix.
+    const unknown = error.code === "ERR_PARSE_ARGS_UNKNOWN_OPTION";
+    if (!unknown && error.code !== "ERR_PARSE_ARGS_INVALID_OPTION_VALUE") throw usageError(error.message);
+    const label = `agentrun ${command.join(" ")}`;
+    const { tokens } = parseArgs({ ...config, strict: false, allowNegative: false, tokens: true });
+    for (const { kind, name, rawName, value, inlineValue } of tokens) {
+      if (kind !== "option") continue;
+      const negated = name.startsWith("no-") && options[name.slice(3)]?.type === "boolean";
+      if (unknown && !Object.hasOwn(options, name) && !negated) {
+        const near = rawName.startsWith("--") ? Object.keys(options).filter((key) => closeFlag(name, key)) : [];
+        const hint = near.length === 1 ? ` Did you mean --${near[0]}?` : "";
+        throw usageError(`${label} has no flag ${rawName}.${hint} ${label} --help lists its flags.`);
+      }
+      if (!unknown && value !== undefined && (negated || options[name]?.type === "boolean")) break;
+      if (!unknown && options[name]?.type === "string" && (value === undefined || (!inlineValue && /^-./.test(value)))) {
+        const dash = value === undefined ? "" : ` One that begins with a dash is written ${rawName}="-...".`;
+        throw usageError(`${label}: ${rawName} needs a value.${dash}`);
+      }
+    }
     throw usageError(error.message);
   }
 };
+
+/** Too many or too few words after a command. It says how many, never which: a word too many can be a token (an unquoted
+ *  header's, or one meant for stdin), and stderr is kept in logs. */
+function argumentError(entry, args, help) {
+  const count = entry.pathParams.length;
+  return usageError(`${help}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
+}
 
 const checkHeader = (name, value) => {
   if (BAD_HEADER.test(value)) throw usageError(`The value of ${name} is not a valid header value.`);
 };
 
 async function api(argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, body: { type: "string" }, header: { type: "string", multiple: true } });
+  const { values, positionals } = parse(argv, { ...GLOBAL, body: { type: "string" }, header: { type: "string", multiple: true } }, ["api"]);
   const [, method, path] = positionals;
   if (values.help || method === undefined) return io.stdout.write(`Usage: agentrun api METHOD PATH [${BODY}] [--header 'NAME: VALUE']...\n\nAny route of the server; PATH is under the base URL (/agents, /runs/RUN_ID).\n`), values.help ? 0 : 2;
-  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError("Usage: agentrun api METHOD PATH [--body JSON|@FILE|-]; PATH starts with /");
+  if (path === undefined || !path.startsWith("/") || positionals.length > 3) throw usageError(`Usage: agentrun api METHOD PATH [--body JSON|@FILE|-] [--header 'NAME: VALUE']...; PATH starts with /, and a header is one quoted word`);
   // fetch resolves `.` and `..` (and their encoded forms) against the base URL's own path, which may be longer than /v2.
   const segments = path.split(/[?#]/)[0].split("/").slice(1).map((segment) => segment.replace(/%2e/gi, "."));
   if (segments.some((segment, i) => segment === "." || segment === ".." || (segment === "" && i < segments.length - 1))) throw usageError("agentrun api: PATH may not hold a . or .. segment or an empty one (//).");
@@ -606,10 +817,16 @@ async function command(entry, argv, env, io) {
   if (entry.hasBody) Object.assign(options, { body: { type: "string" }, "body-type": { type: "string" } });
   Object.assign(options, FLAGS[entry.operationId]?.options);
   if (ALL.listing(entry)) options.all = { type: "boolean" };
-  const { values, positionals } = parse(argv, options);
+  const { values, positionals } = parse(argv, options, entry.command);
   if (values.help) return io.stdout.write(`${commandHelp(entry)}\n`), 0;
   const args = positionals.slice(entry.command.length);
-  if (args.length !== entry.pathParams.length) throw usageError(`${commandHelp(entry)}\n\n${usageOf(entry)} takes ${entry.pathParams.length || "no"} argument${entry.pathParams.length === 1 ? "" : "s"}, given ${args.length}.`);
+  if (args.length !== entry.pathParams.length) throw argumentError(entry, args, commandHelp(entry));
+  // An agent names a file it wrote by its full path; the route takes the path from the run's work folder, /workspace.
+  if (entry.operationId === "readRunFile") {
+    const at = entry.pathParams.indexOf("path");
+    if (args[at].startsWith("/workspace/")) args[at] = args[at].slice("/workspace/".length);
+    else if (args[at].startsWith("/")) throw usageError(`${usageOf(entry)}: PATH is taken from the run's work folder, as \`agentrun runs files RUN_ID\` lists it: for example, notes/a.md.`);
+  }
   // A `.` or `..` segment would take the request to another route once fetch normalizes the path.
   if (args.some((arg) => arg.split("/").some((segment) => segment === "." || segment === ".."))) throw usageError(`${usageOf(entry)}: an argument may not hold a . or .. path segment.`);
   const path = entry.path.replace(/\{([^}]+)\}/g, (_, name) => {
@@ -637,7 +854,9 @@ async function command(entry, argv, env, io) {
   if (entry.secretBody) refuseInline(entry.command.join(" "), values.body);
   const fieldsGiven = entry.bodyFlags.some((f) => values[flag(f.name)] !== undefined);
   const type = values["body-type"] ?? (entry.hasBody ? defaultTypeOf(entry, fieldsGiven) : undefined);
-  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !entry.bodyTypes.includes("*/*")) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
+  // A route that takes any type (*/*) takes JSON too; one that takes octet-stream takes any type but JSON as its bytes.
+  const sentAsGiven = entry.bodyTypes.includes("*/*") || (entry.bodyTypes.includes("application/octet-stream") && !JSON_TYPE.test(type));
+  if (values["body-type"] !== undefined && !entry.bodyTypes.includes(type) && !sentAsGiven) throw usageError(`${usageOf(entry)} takes a body of type ${entry.bodyTypes.join(", ")}.`);
   let body = values.body === undefined ? undefined : await readBody(values.body, io.stdin);
   const fields = entry.bodyFlags.filter((f) => values[flag(f.name)] !== undefined).map((f) => [f.name, coerce(f, values[flag(f.name)])]);
   if (fields.length && !JSON_TYPE.test(type)) throw usageError(`--${flag(fields[0][0])} is a field of the JSON body, and this body is ${type}.`);
@@ -674,11 +893,28 @@ async function command(entry, argv, env, io) {
     if (!listed.length) io.stderr.write("--grant-all: the package lists no MCP tools, so none is granted.\n");
     body = withGrants(body, listed);
   }
+  // runs start: a key made for this command when none is given, so a start sent again (by --wait, or by the person with
+  // the key a failure prints) starts one run. A trigger firing's start takes none, the firing being its key.
+  const starting = entry.operationId === "createRun";
+  if (starting && headers[IDEMPOTENCY_KEY] === undefined && (body === undefined || jsonOf(body)?.value?.trigger_firing === undefined)) headers[IDEMPOTENCY_KEY] = randomUUID();
+  if (values.attach !== undefined) {
+    const firingId = body === undefined ? undefined : jsonOf(body)?.value?.trigger_firing?.firing_id;
+    const seed = headers[IDEMPOTENCY_KEY] ?? (typeof firingId === "string" && firingId ? `firing ${firingId}` : undefined);
+    const files = await attached(client, body, type, values.attach, seed);
+    if (files.code !== undefined) return files.code;
+    body = files.body;
+  }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
   if (values.all) return listAll(client, req, entry);
   if (entry.operationId === "stopRun") return stopAndSettle(client, req, args[0]);
   if (entry.operationId === "listWorkspaceDiskFiles") return diskListed(client, req);
+  if (!waits && starting) return keyedStart(client, req, { say: "agentrun runs start", flags: targetFlags(values) });
+  if (!waits && entry.operationId === "applyTemplate") return appliedTemplate(client, req, values, args[0]);
+  if (!waits && entry.operationId === "sendMessage") {
+    const sent = await sendMessage(client, req, args[0]);
+    return sent.code ?? printed(client, req, sent.response, sent.bytes);
+  }
   if (!waits) {
     const code = await send(client, req);
     // Whoever reads the answer (a person, or a coding agent running this) is told whose text it holds, on a pipe too.
@@ -687,10 +923,156 @@ async function command(entry, argv, env, io) {
     return code;
   }
   if (entry.operationId === "sendMessage") return messageAndWait(client, req, args[0], timeout);
-  return startAndWait(client, req, args[0], timeout);
+  return startAndWait(client, req, args[0], timeout, undefined, { say: "agentrun runs start", flags: targetFlags(values) });
 }
 
 const IDEMPOTENCY_KEY = "Idempotency-Key";
+
+/** `template apply TEMPLATE`: the answer as `send` prints it, then on stderr: when it would make, or made, another agent
+ *  from a template that already made one here, what to do instead (twinLine); and when the apply left the package's MCP
+ *  tools ungranted (its not_granted warning), the line that grants them to the agent it made or updated (grantLine). */
+async function appliedTemplate(client, req, values, template) {
+  const { response, bytes, code } = await request(client, req);
+  if (code !== undefined) return code;
+  const printedCode = printed(client, req, response, bytes);
+  const answer = jsonOf(bytes)?.value;
+  const sent = req.body === undefined ? undefined : jsonOf(req.body)?.value;
+  for (const line of [twinLine(answer, sent, values, template), grantLine(answer, sent, values)]) if (line) client.io.stderr.write(`${line}\n`);
+  return printedCode;
+}
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** What an apply's body (`sent`) chose beyond the apply itself, by name, as the server's appliedChoices names them: each
+ *  parameter named, never its value (one may be a token), its server picks, its overrides. */
+const choicesOf = (sent) => (sent && typeof sent === "object" && !Array.isArray(sent) ? Object.entries(sent) : []).flatMap(([key, value]) => {
+  if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+  if (key !== "parameters" || typeof value !== "object" || Array.isArray(value)) return [key];
+  return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+});
+
+/** The --base-url and --data the command was given (`values`), as flags for a line to run against the same server. */
+const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(values[name])}`] : [])).join("");
+
+/** The line for an apply of `template` that makes another agent from a package that already made one here with the
+ *  same parameters: a dry run's plan with `twins` names them and the apply onto the first, with what the request chose
+ *  (choicesOf) to send again; an apply that made one anyway (its `duplicate` warning) names the agent it made and how to
+ *  archive it. None otherwise. */
+function twinLine(answer, sent, values, template) {
+  if (!answer || typeof answer !== "object" || typeof template !== "string") return undefined;
+  const target = targetFlags(values);
+  const plan = answer.plan;
+  const twins = plan && plan.action === "create" && Array.isArray(plan.twins) ? plan.twins.filter((one) => typeof one === "string") : [];
+  if (twins.length) {
+    const choices = choicesOf(sent);
+    const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body.` : "";
+    return `This apply would make another agent from the ${template} template: ${twins.join(", ")} ${twins.length === 1 ? "was" : "were"} already made from it here with these parameters. To run one, run it; to update ${twins.length === 1 ? "it" : "the first"} to the template instead: agentrun template apply ${shellWord(template)} --agent-id ${shellWord(twins[0])} --grant-all${target}${again}`;
+  }
+  const duplicate = (Array.isArray(answer.warnings) ? answer.warnings : []).some((one) => one?.reason === "duplicate");
+  if (!duplicate || typeof answer.agent_id !== "string") return undefined;
+  return `Agent ${answer.agent_id} is another agent from the ${template} template: its duplicate warning names the one already here, which an apply with --agent-id updates instead. If you meant to use that one, archive this one: agentrun agents archive ${shellWord(answer.agent_id)}${target}`;
+}
+
+/** The line an apply's answer (`applied`) that warns not_granted ends with: the same template applied onto the agent it
+ *  made (so no second agent is made) with every MCP tool the package lists granted, on the server this one went to (its
+ *  --base-url and --data, from `values`). What the request chose (choicesOf) is named, to send again: an update without
+ *  it does not keep it. None for a plan, or an apply that granted what it should. */
+function grantLine(applied, sent, values) {
+  if (!applied || typeof applied.agent_id !== "string" || typeof applied.template !== "string") return undefined;
+  if (!(Array.isArray(applied.warnings) ? applied.warnings : []).some((one) => one?.reason === "not_granted")) return undefined;
+  const target = targetFlags(values);
+  const choices = choicesOf(sent);
+  const again = choices.length ? ` Send this apply's ${choices.join(", ")} again with it, in --body: an apply without them does not keep them.` : "";
+  return `Agent ${applied.agent_id} can't call the template's MCP tools it was not granted. To grant them all to it: agentrun template apply ${shellWord(applied.template)} --agent-id ${shellWord(applied.agent_id)} --grant-all${target}${again}`;
+}
+
+/** The line a failed start ends with: its key, to send it again with and get the run it may have made, never a second. */
+const keyLine = (key) => `This start's Idempotency-Key is ${key}: send it again with --idempotency-key ${key} to get the run it may have started rather than a second one.`;
+
+/** How long a start already refused waits to learn whether its agent is there (sayNoAgent). */
+const AGENT_READ_MS = 10_000;
+
+/** After a start (`req`, POST /agents/{agent_id}/runs) the server answered 404, its error already on stderr: whether its
+ *  agent is there, asked once (GET /agents/{agent_id}, never sent again, AGENT_READ_MS at most, or `within` ms), and one line
+ *  when it is not (noAgentThere). `from` is the command it is said for: `{ say, flags }`, flags targetFlags'. True when it
+ *  said so: no run was started, so the caller leaves its keyLine out. Nothing is said when the agent is there, or when the read gives no answer to that: refused for another reason (a key that may
+ *  not read agents), late or cut off. Only for a start sent once: after a second try the first may have been taken. */
+async function sayNoAgent(client, req, { say, flags }, within = AGENT_READ_MS) {
+  const path = /^\/agents\/([^/?]+)(?=\/runs(?:\?|$))/.exec(req.path);
+  if (!path) return false;
+  let refused;
+  const quiet = { ...client, refused: (response, bytes) => ((refused = refusalOf(response, bytes)), 1) };
+  await request(quiet, { method: "GET", path: path[0], headers: {}, retryable: true, signal: AbortSignal.timeout(timerMs(Math.max(1, Math.min(AGENT_READ_MS, within)))) });
+  const none = refused && noAgentThere(decodeURIComponent(path[1]), refused);
+  if (none) client.io.stderr.write(`${say}: ${none} \`agentrun agents list${flags}\` shows the ids: give one of them instead.\n`);
+  return Boolean(none);
+}
+
+/** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
+ *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. A
+ *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). */
+async function keyedStart(client, req, from) {
+  const key = req.headers[IDEMPOTENCY_KEY];
+  try {
+    const { response, bytes, code, status, resent } = await request(client, req);
+    if (code === undefined) return printed(client, req, response, bytes);
+    const none = status === 404 && !resent && (await sayNoAgent(client, req, from));
+    if (key !== undefined && !none) client.io.stderr.write(`${keyLine(key)}\n`);
+    return code;
+  } catch (error) {
+    if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
+    throw error;
+  }
+}
+
+/** `runs start --attach PATH`: each file uploaded in one request (POST /files?path=NAME&sha256=HASH, its bytes the
+ *  body), named by its last part (a run's files land at inputs/NAME), its file_id added to the JSON body's file_ids
+ *  after any the body names. Each upload's Idempotency-Key is a hash of `seed` (the start's key, or its trigger
+ *  firing's id, the firing's start taking no key of its own), the file's place and its bytes' sha256: the same command
+ *  sent again with the same key or firing uploads each file once, and the upload's key stays well under the server's
+ *  255 characters however long the start's. `{ body }`, or `{ code }` once an upload was refused (its error on
+ *  stderr), no run started. */
+async function attached(client, body, type, files, seed) {
+  if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
+  const object = body === undefined ? {} : jsonOf(body).value;
+  if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
+  if (object.file_ids !== undefined && !Array.isArray(object.file_ids)) throw usageError("--body's file_ids is not a list, so --attach cannot add to it.");
+  const names = new Set();
+  const read = files.map((file) => {
+    const name = basename(file);
+    if (names.has(name)) throw usageError(`--attach: two files are named ${name}, and a run's files land at inputs/NAME.`);
+    names.add(name);
+    try {
+      return { file, name, bytes: readFileSync(file) };
+    } catch (error) {
+      throw usageError(`--attach ${file} cannot be read (${error.code}).`);
+    }
+  });
+  const ids = [...(object.file_ids ?? [])];
+  for (const [i, { file, name, bytes }] of read.entries()) {
+    const up = await uploaded(client, name, bytes, seed, i);
+    if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
+    if (up.id === undefined) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
+    ids.push(up.id);
+  }
+  return { body: JSON.stringify({ ...object, file_ids: ids }) };
+}
+
+/** `bytes` uploaded in one request as the file `name` (POST /files?path=NAME&sha256=HASH). With `seed`, its
+ *  Idempotency-Key is a hash of the seed, its place `i` among the command's files and its bytes' sha256 (attached's
+ *  rule), so the same command sent again uploads it once. `{ id }`, its file_id; `{}` when the answer names none;
+ *  `{ code }` once it was refused, its error on stderr. team run uploads its results with it too (team.mjs). */
+async function uploaded(client, name, bytes, seed, i = 0) {
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const query = new URLSearchParams({ path: name, sha256 });
+  const headers = seed === undefined ? {} : { [IDEMPOTENCY_KEY]: `attach-${createHash("sha256").update(`${seed}\n${i}\n${sha256}`).digest("hex")}` };
+  const up = await request(client, { method: "POST", path: `/files?${query}`, headers, body: bytes, type: "application/octet-stream" });
+  if (up.code !== undefined) return { code: up.code };
+  // The answer is the file as reserved and where its bytes go ({file, upload}); one-step, its bytes already arrived.
+  const id = jsonOf(up.bytes)?.value?.file?.file_id;
+  return typeof id === "string" && id ? { id } : {};
+}
 
 /** `fs ls`: the answer as `send` prints it; and when the server's list stopped short (`truncated`: past 2,000 files, or
  *  16 folders deep), a line on stderr that says so and how to list one folder, since a cut list shows no sign of it. */
@@ -742,12 +1124,14 @@ async function stopAndSettle(client, req, runId) {
  *  (retryAfterOf: `retryable: true`, such as a run still starting, a busy store or an install restarting, or a 409
  *  `idempotency_in_progress`) is sent again with the same body and the same Idempotency-Key, after the wait it names
  *  (else 2 s), backing off, until that bound: the server answers a retry with the run it started, never a second one.
- *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
+ *  Past the bound it exits 1 naming the key, and the run when the refusal named one. A wait that ended past the bound (the
+ *  process was suspended) is not followed by a try. A start whose connection closed before its answer (CLOSED_MID_ANSWER:
  *  the server may have taken it) is sent again the same way, after the backoff. Any other failure is not: before any
  *  answer (no server reached, a failed TLS handshake) it is exit 3 at once; after one, it gives up naming the key. The key is
  *  --idempotency-key's, else one made once for this command; a trigger firing's start (`trigger_firing` in the body)
- *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given). */
-async function startAndWait(client, req, agentId, timeout) {
+ *  gets none made, the firing being its key (createRun refuses one with it, 422, and a key given is sent as given).
+ *  `waiting`: waitRun's options (`turnEnd`). A 404 to the first try says, in the key's place, when the agent is not there (sayNoAgent, `from`). */
+async function startAndWait(client, req, agentId, timeout, waiting, from) {
   const { io } = client;
   const began = Date.now();
   const bound = timeout ?? START_MS;
@@ -760,11 +1144,13 @@ async function startAndWait(client, req, agentId, timeout) {
   const same = key !== undefined ? "Idempotency-Key" : "trigger firing";
   const again = `look for it with \`agentrun runs list --agent ${agentId}\`, or start it again ${key !== undefined ? `with --idempotency-key ${key}` : `with the same trigger_firing${firingId ? ` (firing ${firingId})` : ""}`} to get that run rather than a second one.`;
   let reached = false;
+  // Waiting for a slot with no --timeout: each start's answer is waited for as the first one's was, not to a bound.
+  let slotted = false;
   for (let tries = 1; ; tries++) {
-    const left = Math.max(1, answered - Date.now());
+    const left = slotted ? START_ANSWER_MS : Math.max(1, answered - Date.now());
     const started = await request(client, { ...req, headers, retryable: true, signal: AbortSignal.timeout(timerMs(left)) });
     if (started.late) {
-      const said = `The server did not answer the start within ${(answered - began) / 1000} s; it may have started the run: ${again}`;
+      const said = `The server did not answer the start within ${(slotted ? left : answered - began) / 1000} s; it may have started the run: ${again}`;
       if (timeout === undefined) throw new Exit(3, said);
       return io.stderr.write(`${said}\n`), 1;
     }
@@ -778,33 +1164,57 @@ async function startAndWait(client, req, agentId, timeout) {
       // A connection closed mid-answer was made: the server may hold the start, so a later failure names the key.
       reached = true;
       const wait = backoff(tries);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
-        await pause(wait);
-        continue;
-      }
-      throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      const over = () => {
+        throw new Exit(3, `The connection closed before the server answered the start (${cause}), ${tries} tries in ${Math.round((Date.now() - began) / 1000)} s; the run may already be running: ${again}`);
+      };
+      if (Date.now() + wait >= deadline) return over();
+      io.stderr.write(`The connection closed before the server answered the start (${cause}); sending it again in ${wait / 1000} s with the same ${same}.\n`);
+      await pause(wait);
+      if (Date.now() >= deadline) return over();
+      continue;
     }
     reached = true;
     if (started.retryAfterMs !== undefined) {
       const wait = backoff(tries, started.retryAfterMs);
-      if (Date.now() + wait < deadline) {
-        io.stderr.write(`The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
-        await pause(wait);
-        continue;
-      }
-      const code = client.refused(started.response, started.bytes);
-      const runId = namedRunOf(started.bytes);
-      const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
-      io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
-      return code;
+      // At the concurrency limit the start waits for a free slot until --timeout, with none for as long as it takes, as
+      // the run's own wait does: each wait the one the 429 asks for (Retry-After), backing off to 30 s at most.
+      const slot = started.response.status === 429 && jsonOf(started.bytes)?.value?.error?.details?.reason === CONCURRENCY_LIMIT;
+      const until = slot && timeout === undefined ? Infinity : deadline;
+      const over = () => {
+        const code = client.refused(started.response, started.bytes);
+        const runId = namedRunOf(started.bytes);
+        const named = runId === undefined ? "" : ` The server named its run ${runId}: wait for it with \`agentrun runs wait ${runId}\`.`;
+        io.stderr.write(`The server still had not started the run after ${Math.round((Date.now() - began) / 1000)} s (${tries} tries); the run may already be running: ${again}${named}\n`);
+        return code;
+      };
+      if (Date.now() + wait >= until) return over();
+      io.stderr.write(slot
+        ? `At the concurrency limit (${limitOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}, until a run ends and frees a slot.\n`
+        : `The server has not started the run yet (${started.response.status} ${reasonOf(started.bytes)}); sending the start again in ${wait / 1000} s with the same ${same}.\n`);
+      slotted = slot && timeout === undefined;
+      await pause(wait);
+      if (Date.now() >= until) return over();
+      continue;
     }
-    if (started.code !== undefined) return started.code;
+    if (started.code !== undefined) {
+      const none = started.status === 404 && tries === 1 && (await sayNoAgent(client, req, from, timeout === undefined ? undefined : deadline - Date.now()));
+      if (key !== undefined && !none) io.stderr.write(`${keyLine(key)}\n`);
+      return started.code;
+    }
     const run = jsonOf(started.bytes)?.value;
     if (!runIdOk(run?.run_id)) return io.stderr.write("The server's answer to the start names no usable run_id.\n"), 1;
     const named = () => io.stderr.write(`Run ${run.run_id} was started and goes on: wait for it with \`agentrun runs wait ${run.run_id}\`.\n`);
-    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named);
+    return waitRun(client, run.run_id, timeout === undefined ? undefined : Math.max(1, timeout - (Date.now() - began)), undefined, named, waiting);
   }
+}
+
+/** The reason a 429 names when the start is over the account's concurrency limit (hosted's), which a run's end frees. */
+const CONCURRENCY_LIMIT = "concurrency_limit_exceeded";
+
+/** The runs in flight and the limit a concurrency 429 names (`details.in_flight`, `details.limit`), as words. */
+function limitOf(bytes) {
+  const { in_flight: count, limit } = jsonOf(bytes)?.value?.error?.details ?? {};
+  return Number.isInteger(count) && Number.isInteger(limit) ? `${count} of ${limit} runs in flight` : "every slot in use";
 }
 
 /** A refusal's reason for these words: its `details.reason`, else its code; a plain word or "retryable". */
@@ -824,14 +1234,22 @@ function namedRunOf(bytes) {
 /** A hand-written command of LOCAL: its flags and arguments checked, then its `run`, with this module's custody of the
  *  token (targetOf, BAD_HEADER) and its requests (clientOf, request). */
 async function local(entry, argv, env, io) {
-  const { values, positionals } = parse(argv, { ...GLOBAL, ...entry.options });
+  const { values, positionals } = parse(argv, { ...GLOBAL, ...entry.options }, entry.command);
   if (values.help) return io.stdout.write(`${helpOf(entry, entry.help)}\n`), 0;
   const args = positionals.slice(entry.command.length);
   const count = entry.pathParams.length;
   // An entry whose arguments a flag can stand in for (`harness install --recipe FILE`) takes none too; its run checks.
-  // An entry that passes its trailing arguments to a program of its own (`codex -- ARGS`) takes any number.
-  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) throw usageError(`${helpOf(entry, entry.help)}\n\n${usageOf(entry)} takes ${count || "no"} argument${count === 1 ? "" : "s"}, given ${args.length}.`);
-  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER };
+  // An entry that passes its arguments to a program of its own (`codex resume`, `codex -- ARGS`) takes any number.
+  if (!entry.restArgs && args.length !== count && !(entry.argsOptional && args.length === 0)) {
+    if (["claude", "pi", "grok", "muse"].includes(entry.command[0])) {
+      throw usageError(`${usageOf(entry)} takes no arguments. For a first message, use --task "...".`);
+    }
+    throw argumentError(entry, args, helpOf(entry, entry.help));
+  }
+  // startAndWait, keyedStart and uploaded are `runs start` (with --wait or not) and --attach's upload, for a command that
+  // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
+  const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
+  const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
   return entry.run({ values, args, env, io, cli });
 }
 
@@ -855,7 +1273,7 @@ const isFile = (file) => {
  *  (its file names match in any case there); PATHEXT is not read. `platform` is for the tests; the paths are this
  *  machine's. */
 export function externalOf(name, env, platform = process.platform) {
-  if (!EXTERNAL_NAME.test(name)) return undefined;
+  if (!EXTERNAL_NAME.test(name) || RETIRED.has(name.toLowerCase())) return undefined;
   const stem = `agentrun-${name}`;
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!isAbsolute(dir)) continue;
@@ -919,7 +1337,7 @@ export function external(file, args, env, io, platform = process.platform) {
 
 async function run(argv, env, io) {
   const [noun, verb] = words(argv);
-  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP()}\n`), 0;
+  if (noun === undefined || noun === "help") return io.stdout.write(`${HELP(await served(argv, env))}\n`), 0;
   if (noun === "api") return api(argv, env, io);
   if (noun === WAIT.command[0] && verb === WAIT.command[1]) return wait(argv, env, io);
   // A command's own verb first (deploy rollback), then the command of one word (deploy, its verb being its argument).
@@ -935,7 +1353,7 @@ async function run(argv, env, io) {
   }
   const entry = entries.find((e) => e.command.length === 1 || e.command[1] === verb);
   if (entry) return command(entry, argv, env, io);
-  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed)}\n`), 0;
+  if (verb === undefined) return io.stdout.write(`${nounHelp(noun, listed, await served(argv, env))}\n`), 0;
   throw usageError(`agentrun ${noun} has no verb ${verb}.\n\n${nounHelp(noun, listed)}`);
 }
 
@@ -958,11 +1376,14 @@ export async function main(argv, env = process.env, io = process) {
     if (error.code !== "EPIPE") throw error;
     process.exit(0);
   });
+  const direct = throughProxy(env);
   try {
     return await run(argv, env, io);
   } catch (error) {
     if (!(error instanceof Exit)) throw error;
     io.stderr.write(`${error.message}\n`);
     return error.code;
+  } finally {
+    direct();
   }
 }

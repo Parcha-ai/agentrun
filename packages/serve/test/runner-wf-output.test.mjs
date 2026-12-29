@@ -73,7 +73,7 @@ test("a workflow whose last node returns an object ends with result.output equal
   assert.deepEqual(view.result?.output, { answer: 42 }, `result.output is the node's object: ${JSON.stringify(view.result)}`);
   // Main's source exactly: the workflow's own output, as main's workflowEnd read it (readWorkflowRun(...).output).
   assert.deepEqual(view.result.output, workflowView?.output, "the same value main's readWorkflowRun gives");
-  assert.equal(view.result.final_answer, null, "a workflow run's answer is its output, never a final_answer");
+  assert.equal(view.result.final_answer, null, "a workflow with no report writer has only its selected output");
 });
 
 test("a workflow's output repeating a value the server holds is served cut of it, its shape kept (main's servedOutput)", async (t) => {
@@ -84,4 +84,16 @@ test("a workflow's output repeating a value the server holds is served cut of it
   assert.deepEqual(Object.keys(output).sort(), ["n", "note"], "its shape kept");
   assert.equal(output.n, 7);
   assert.ok(typeof output.note === "string" && !output.note.includes(HELD) && output.note.startsWith("the key is "), `the held value cut: ${output.note}`);
+});
+
+test('a terminal markdown artifact has a redacted answer even when output selects a different value', async t => {
+  const workflow = { ...flow({ type: 'string' }), output: { schemaId: 'Out', path: 'question' },
+    root: { node: 'chain', steps: [{ node: 'artifact', label: 'brief', type: 'markdown', path: 'result.md', instructions: 'Write a report.' }] } };
+  const { view } = await endedRun(t, workflow, { report_markdown: '# Notes\n\nThe answer to the question is forty-two. ' + HELD });
+  assert.equal(view.status, 'completed', JSON.stringify(view.error));
+  assert.equal(view.result.output, 'Six times seven?');
+  assert.match(view.result.final_answer, /^# Notes/);
+  assert.ok(!view.result.final_answer.includes(HELD));
+  assert.equal(view.result.artifact.main.kind, 'report');
+  assert.equal(view.result.artifact.main.field, 'final_answer');
 });

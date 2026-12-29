@@ -18,7 +18,7 @@
 // is dropped, so the model is offered exactly the host's tools. With `webSearch`, one hosted tool passes: Anthropic's web
 // search, exactly as the pinned CLI asks for it in the request its WebSearch tool makes. Usage is read from the stream's
 // `message_start` (input and cache tokens) and its last `message_delta` (output, and the searches the provider ran).
-import { messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, messagesBrokenRow, messagesCachedAfter, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, NATIVE_SEARCH_USD, ProxyRefusal, type BilledRequest, type InputCounter, type InputShape, type ProviderPolicy, type ProxyRequestContext, type StoppedInputCounter, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 /** The prefix of the session's own tools, as the CLI names them (its in-process MCP server, `hands`). */
 export const OWN_TOOL_PREFIX = "mcp__hands__";
@@ -30,25 +30,33 @@ export const CLAUDE_MESSAGES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "POST", path: "/v1/messages/count_tokens", query: ["beta=true"], headers: ANTHROPIC_HEADERS, free: true },
 ]);
 
-/** The `anthropic-beta` values the pinned CLI (2.1.286) sends, recorded per model behind this proxy (the real-CLI test
- *  and a probe of claude-sonnet-4-5, claude-sonnet-5-5, claude-opus-5-5 and claude-haiku-5-5): the set depends on the
- *  model. Any other is refused, so a CLI or a model that starts sending a new one is seen before it is trusted. */
+/** The `anthropic-beta` values the pinned CLI (2.1.355) sends, recorded per model behind this proxy (the real-CLI test
+ *  and a probe of each Claude model): the set depends on the model, and one request alone has a value more on some
+ *  (CLAUDE_REFUSAL_CREDIT_BETA). Any other is refused, so a CLI or a model that starts sending a new one is seen before
+ *  it is trusted. */
 export const CLAUDE_BETAS: ReadonlySet<string> = new Set([
   "claude-code-20250219",
   "context-management-2025-06-27",
   "effort-2025-11-24",
   "interleaved-thinking-2025-05-14",
-  "mid-conversation-system-2026-04-07",
   "mid-conversation-tool-changes-2026-07-01",
   "per-turn-control-2026-07-01",
-  "prompt-caching-scope-2026-01-05",
   "thinking-token-count-2026-05-13",
 ]);
 
-/** The beta the pinned CLI (2.1.286) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
+/** The beta the pinned CLI (2.1.355) adds on Opus 5, 5.5 and 5.6 to the request that summarises a long conversation, and
+ *  in its terminal UI when it asks again after a model's refusal (`stop_reason: "refusal"`). With it a refusal carries a
+ *  credit token, and a retry on another model that sends the token (`fallback_credit_token` in its body) has what the
+ *  refused request read from its cache billed at that model's cache read price. The header alone changes no price, tool,
+ *  cache time or window. That body key and another model than the run's both stay refused, so no such retry is sent.
+ *  Admitted through `betas` for the CLI's own sessions (machine.ts, and serve's terminal), never in CLAUDE_BETAS, which
+ *  the requests of other harnesses pass too. */
+export const CLAUDE_REFUSAL_CREDIT_BETA = "fallback-credit-2026-06-01";
+
+/** The beta the pinned CLI (2.1.355) adds with its own tool search on (ENABLE_TOOL_SEARCH, `toolSearch`): its tools sent
  *  with `defer_loading`, and its ToolSearch's answer as `tool_reference` blocks naming them. Admitted only then. */
 export const CLAUDE_TOOL_SEARCH_BETA = "advanced-tool-use-2025-11-20";
-/** The CLI's own tools its tool search adds (recorded behind a local server, CLI 2.1.286): ToolSearch, which runs in the
+/** The CLI's own tools its tool search adds (recorded behind a local server, CLI 2.1.355): ToolSearch, which runs in the
  *  CLI and answers with the deferred tools it found, and a deferred placeholder it never calls. */
 export const CLAUDE_TOOL_SEARCH_TOOLS: readonly string[] = Object.freeze(["ToolSearch", "DeferredToolPlaceholder"]);
 /** The keys of a `tool_reference` block, as the CLI's ToolSearch answers. */
@@ -58,16 +66,16 @@ const TOOL_REFERENCE_KEYS: ReadonlySet<string> = new Set(["type", "tool_name"]);
 const MESSAGES_KEYS = new Set(["model", "messages", "system", "max_tokens", "metadata", "stop_sequences", "stream", "temperature", "top_k", "top_p", "tools", "tool_choice", "thinking", "context_management", "output_config"]);
 const COUNT_TOKENS_KEYS = new Set(["model", "messages", "system", "tools", "tool_choice", "thinking", "context_management", "output_config"]);
 const OUTPUT_CONFIG_KEYS = new Set(["effort", "format", "task_budget"]);
-/** The content blocks the pinned CLI (2.1.286) sends in a session, recorded behind this proxy (the real-CLI test, with
+/** The content blocks the pinned CLI (2.1.355) sends in a session, recorded behind this proxy (the real-CLI test, with
  *  a model that thinks): any other type is refused, so a block the provider runs or resolves on its own (a server
  *  tool's call or result, an MCP block, a container upload, an image or document it would fetch) never passes, under
  *  whatever name the API gives it. A session's tools answer in text and its prompt is text, so it sends no image or
  *  document. */
 export const CLAUDE_BLOCKS: ReadonlySet<string> = new Set(["text", "thinking", "redacted_thinking", "tool_use", "tool_result"]);
 
-/** Anthropic's web search server tool as the pinned CLI (2.1.286) asks for it: when the model calls the CLI's WebSearch,
+/** Anthropic's web search server tool as the pinned CLI (2.1.355) asks for it: when the model calls the CLI's WebSearch,
  *  the CLI sends a request of its own on the session's model with this one tool (recorded behind a local server,
- *  test/fixtures/web-search-request-cli-2.1.286.json): its type and name, `max_uses: 8`, and the domains the model named.
+ *  test/fixtures/web-search-request-cli-2.1.355.json): its type and name, `max_uses: 8`, and the domains the model named.
  *  A later version (dynamic filtering runs code execution) or any other field is refused. */
 export const CLAUDE_WEB_SEARCH_TOOL = "web_search_20250305";
 const WEB_SEARCH_KEYS: ReadonlySet<string> = new Set(["type", "name", "max_uses", "allowed_domains", "blocked_domains"]);
@@ -86,6 +94,8 @@ export interface AnthropicPolicyOptions {
   tools: readonly string[];
   /** The CLI's own tools the session has, offered by their own names beside its tools (`Skill`, when it has skills). */
   builtins?: readonly string[];
+  /** The CLI runs its own sub-agents: a request of one's says whose it is. Default off. */
+  subagents?: boolean;
   /** The most output tokens one request may ask for. Default 128 000, what the pinned CLI asks for on current models. */
   maxOutputTokens?: number;
   /** Admit Anthropic's web search server tool (`CLAUDE_WEB_SEARCH_TOOL`), exactly as the pinned CLI asks for it; every
@@ -103,7 +113,8 @@ export interface AnthropicPolicyOptions {
   /** How the provider takes its credential. Default `x-api-key` (Anthropic's API). */
   auth?: "x-api-key" | "bearer";
   /** `anthropic-beta` values admitted beside CLAUDE_BETAS: what the same pinned CLI sends in a mode the headless session
-   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`). Default none. */
+   *  never runs (its interactive terminal UI adds `redact-thinking-2026-02-12`), or on one request alone
+   *  (CLAUDE_REFUSAL_CREDIT_BETA). Default none. */
   betas?: readonly string[];
   /** Told when a request on the session's main model carries no thinking and no effort: the model would answer without
    *  reasoning, which a session never asks for (the small model's background calls are not told). */
@@ -282,17 +293,23 @@ export function anthropicReasoningBytes(event: string): number {
   return parsed.type === "content_block_delta" && parsed.delta?.type === "thinking_delta" && typeof parsed.delta.thinking === "string" ? Buffer.byteLength(parsed.delta.thinking, "utf8") : 0;
 }
 
-/** The bytes of content one Messages stream event carries: a text, thinking or tool-input delta's text, UTF-8, never
- *  the framing around it; 0 for a signature and every other event. */
-export function anthropicContentBytes(event: string): number {
+/** The text of content one Messages stream event carries: a text, thinking or tool-input delta's, never the framing
+ *  around it; "" for a signature and every other event. */
+function anthropicContentText(event: string): string {
   const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
+  if (!data.startsWith("{")) return "";
   const parsed = JSON.parse(data) as { type?: unknown; delta?: { type?: unknown; text?: unknown; thinking?: unknown; partial_json?: unknown } };
-  if (parsed.type !== "content_block_delta" || !parsed.delta) return 0;
+  if (parsed.type !== "content_block_delta" || !parsed.delta) return "";
   const { type, text, thinking, partial_json: json } = parsed.delta;
   const piece = type === "text_delta" ? text : type === "thinking_delta" ? thinking : type === "input_json_delta" ? json : undefined;
-  return typeof piece === "string" ? Buffer.byteLength(piece, "utf8") : 0;
+  return typeof piece === "string" ? piece : "";
 }
+
+/** The bytes of content one Messages stream event carries, UTF-8. */
+export const anthropicContentBytes = (event: string): number => Buffer.byteLength(anthropicContentText(event), "utf8");
+
+/** The estimated tokens of that content (ProviderPolicy.contentTokensOf). */
+export const anthropicContentTokens = (event: string): number => estimatedTokens(anthropicContentText(event));
 
 /** A Messages body with its output limited to `max` tokens, thinking included: `max_tokens` at most `max`, never raised,
  *  and a thinking budget squeezed under it so that 1,024 tokens stay for the answer, never below the provider's least
@@ -312,6 +329,16 @@ export function limitAnthropicOutput(body: Record<string, unknown>, max: number)
   }
   return out;
 }
+
+/** A Claude model id as the refusal below may name it: a family and its version numbers (claude-opus-4-8, with a date or
+ *  [1m] after). A refusal carries none of the request's own words, so any other model is "another model". */
+const CLAUDE_ID = /^claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:-\d{1,2})?(?:-\d{8})?(?:\[1m\])?$/;
+
+/** Why a request for model `asked` is refused, the session's model being `pinned`. The pinned CLI asks for another model by
+ *  itself when a safeguard flags a response, and shows a 401 or 403 as "Please run /login": the refusal is a 400, which
+ *  it shows as it is, and says how to go back to the session's model. */
+const offPin = (pinned: string, asked: unknown): string =>
+  `This session's model is pinned to ${pinned}; the CLI asked for ${typeof asked === "string" && CLAUDE_ID.test(asked) ? asked : "another model"} instead, as it does by itself when a safeguard flags a response. Run /model ${pinned} to go on with this session's model.`;
 
 /** The client tools a body offers, by name: the host's own side request (ProxyRequestContext.host) offers its own (a
  *  learned workflow node's `submit`), never a provider-hosted one. */
@@ -340,7 +367,7 @@ export function applyAnthropic(body: unknown, route: ProxyRoute, options: Anthro
   const chosen = isPlain(choice) && typeof choice.name === "string" && (allowed.has(choice.name) || (options.webSearch === true && choice.name === "web_search"));
   if (isPlain(choice) && choice.type === "tool" && !chosen) refuse(403, "tool_choice names a tool this session does not have");
   const small = options.smallModel ?? options.model;
-  if (body.model !== options.model && body.model !== small) refuse(403, "the model is not this session's");
+  if (body.model !== options.model && body.model !== small) refuse(400, offPin(options.model, body.model));
   // On a set clock, the CLI's date lines say its day, in its own system messages only (messageOnDay). The host's own side
   // requests carry none of the CLI's lines, and are left as they are.
   const day = context.host === undefined ? options.day?.() : undefined;
@@ -548,6 +575,29 @@ export const CLAUDE_OUTPUT_TOKENS_PER_SECOND_MOST = 1_000;
 /** Whether a model id names a Claude model (`claude-…`, or a gateway's `anthropic/claude-…`). */
 const isClaudeModel = (model: string): boolean => /(^|\/)claude-/i.test(model);
 
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Messages count
+ * (`/v1/messages/count_tokens`, the request's own path with `/count_tokens`), for a request sent at a path ending in
+ * `/messages`. The count takes the request's model, messages, system and tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound. A policy uses it only for a model that is not Claude's: a gateway that
+ * translates another model onto Messages starts its stream with no input (`message_start` at 0), where Claude's
+ * states it (anthropicInputRead).
+ */
+export const messagesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/messages$/.exec(path);
+    return sent ? `${sent[1]}/messages/count_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    messages: Array.isArray(body.messages) ? body.messages : [],
+    ...(body.system === undefined ? {} : { system: body.system }),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
+
 export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy {
   // Each request's model's speed: a Claude model's, unless the caller states one for the session (null: none of the
   // policy's own, so the proxy's figure for any model). Read from the body's model, so a small model that is not Claude's
@@ -571,10 +621,12 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     header: (name, value) => {
       if (name !== "anthropic-beta") return value;
       const unknown = value.split(",").map((v) => v.trim()).filter((v) => v && !CLAUDE_BETAS.has(v) && !options.betas?.includes(v) && !(options.toolSearch === true && v === CLAUDE_TOOL_SEARCH_BETA));
-      if (unknown.length) refuse(403, "an anthropic-beta value is not one the pinned CLI sends");
+      if (unknown.length) throw new ProxyRefusal(403, "an anthropic-beta value is not one the pinned CLI sends", unknown);
       return value;
     },
     apply: (body, route, context) => applyAnthropic(body, route, options, context),
+    // The pinned CLI names the sub-agent a request is asked by in a header; the main conversation's has none.
+    ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => context.headers?.["x-claude-code-agent-id"] as string | undefined } : {}),
     // `apply` let through only the session's model or its small one.
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
     serverInputOverhead: options.webSearchAllowance === undefined ? anthropicServerInputOverhead : (body) => anthropicServerInputOverhead(body, options.webSearchAllowance),
@@ -597,10 +649,16 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     reasoningHidden: anthropicReasoningHidden,
     reasoningBytesOf: anthropicReasoningBytes,
     contentBytesOf: anthropicContentBytes,
+    contentTokensOf: anthropicContentTokens,
     limitOutput: limitAnthropicOutput,
     usageOf: anthropicUsage,
     inputReadOf: anthropicInputRead,
+    // A model that is not Claude's, translated onto Messages by a gateway, says its input only at its stream's end: a stop
+    // behind a LiteLLM gateway counts it there. Claude's says it at the start, and is asked no count.
+    ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
+    // The CLI sends a call whose input did not parse back under a field of its own, with the text it had.
+    brokenCalls: (body) => messagesBrokenRow(body, (call) => isPlain(call.input) && isPlain(call.input.__unparsedToolInput)),
   };
 }

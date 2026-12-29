@@ -22,7 +22,6 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
@@ -267,7 +266,7 @@ async function monidRun(t, { script, tools, pin, toolSettings, launch = {}, requ
   const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const deps = { env: env(), data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   const row = await until(async () => {
@@ -405,6 +404,41 @@ function charging(t, usd) {
 const twice = (t, requests) => monidRun(t, { tools: [MATCH], pin: { [MATCH]: PIN[MATCH] }, toolSettings: { [MATCH]: { permission: "allow" } }, launch: { max_cost_usd: 1 }, requests, script: [{ call: "monid__apollo__people__match", args: ARGS }, { call: "monid__apollo__people__match", args: ARGS }, { say: "done" }] });
 /** The error lines logged about a monid charge above its hold. */
 const overHoldLines = (errors) => errors.mock.calls.map((call) => call.arguments.join(" ")).filter((line) => line.includes("more than the"));
+
+test("a run whose provider answers a 429 naming a 22 h wait, as prod's X search did: the endpoint is off for the rest of the run, its next calls on other routes refused unsent and never held, and the run ends", async (t) => {
+  const sent = callLog(t);
+  const errors = t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison", "axolotl"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const run = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "allow" } }, requests, script });
+  assert.equal(run.row.state, "ended", JSON.stringify(run.row));
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"], "sent once, on its first route");
+  const told = JSON.stringify(requests.at(-1));
+  assert.equal(told.match(/monid:faux\/limited is unavailable for the rest of this run/g)?.length, 3, "each of its three answers says so");
+  assert.equal(told.match(/nothing was sent/g)?.length, 2, "the two after it were not sent");
+  assert.match(told, /resend the same request in 80881 seconds/, "the provider's words, on the call that met it");
+  const held = paidBookings(run.records.entries).filter((row) => row.tool === LIMITED && row.kind === "agentrun.tool_started");
+  assert.equal(held.length, 1, `held once, for the call that was sent: ${JSON.stringify(held)}`);
+  assert.ok(errors.mock.calls.some((call) => call.arguments.join(" ").includes(`run ${RUN}: ${LIMITED}: a 429 named a wait of 80881 s`)));
+});
+
+test("under ask, an endpoint a 22 h 429 turned off is refused by the gate before anyone is asked: the person approves the first call alone, and the run ends", async (t) => {
+  const sent = callLog(t);
+  t.mock.method(console, "error", () => {});
+  const LIMITED = "monid:faux/limited";
+  const requests = [];
+  const script = [...["giraffe", "bison"].map((route) => ({ call: "monid__faux__limited", args: { body: { query: "agents", route } } })), { say: "done" }];
+  const one = await monidRun(t, { tools: [LIMITED], pin: { [LIMITED]: { description: "faux /limited.", input: { type: "object" }, usd: null } }, toolSettings: { [LIMITED]: { permission: "ask" } }, requests, script });
+  assert.equal(one.row.state, "parked", JSON.stringify(one.row));
+  assert.equal(one.asks.length, 1);
+  const row = await answered(one, "approve");
+  assert.equal(row.state, "ended", `no second ask parks it: ${JSON.stringify(row)}`);
+  const records = await journalRecords(one.server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+  assert.equal(records.entries.filter((entry) => entry.kind === "agentrun.ask").length, 1, "asked once, for the call that was sent");
+  assert.deepEqual(sent().map((call) => call.endpoint), ["/limited"]);
+  assert.match(JSON.stringify(requests.at(-1)), /monid:faux\/limited is unavailable for the rest of this run: [^"]*; nothing was sent\./);
+});
 
 test("a monid charge above its call's hold, the run still within its cap, is booked at what monid charged and logged, and the run goes on", async (t) => {
   const sent = callLog(t);

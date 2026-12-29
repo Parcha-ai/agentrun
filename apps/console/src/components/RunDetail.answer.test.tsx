@@ -27,6 +27,13 @@ describe("RunDetail, a completed run with an empty answer", () => {
     expect(page(run, rows, "timeline")).toContain("The agent finished without writing an answer.");
   });
 
+  it("says it when only a helper answered: a sub-agent's answer is not the run's", () => {
+    const helped = [...rows, { ...rows.find((r) => r.kind === "final_answer")!, id: "helper-answer", text: "A helper's answer.", summary: "A helper's answer.", parent_tool_use_id: "call_1" }] as TimelineRow[];
+    const shown = page({ ...run, result: { ...run.result!, final_answer: null } } as Run, helped, "report");
+    expect(shown).toContain("The agent finished without writing an answer.");
+    expect(shown).not.toContain("A helper");
+  });
+
   it("says nothing of the kind when the answer is there", () => {
     expect(page(f.run, f.page.rows, "report")).not.toContain("without writing an answer");
   });

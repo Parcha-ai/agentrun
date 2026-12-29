@@ -7,12 +7,14 @@ import { createHash } from "node:crypto";
 import { copyFile, type FileHandle, link, lstat, mkdir, open, readdir, readFile, rename, rm, unlink } from "node:fs/promises";
 import { DISK_DIR } from "./server-fs.js";
 import { dirname, join } from "node:path";
+import type { Making } from "./idempotency.js";
 import { uuidv7 } from "./ids.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { typeOf } from "./file-types.js";
 import { readJson, serialBy, tempOf, writeDurable } from "./files.js";
 import { ID, type Json, unknownFields } from "./validate.js";
 import { type Entry, isWorkspaceError, type Workspace, workspaceAt } from "./workspace/index.js";
+import { type FirstWrite, firstWriteAgain } from "./workspace/archil-again.js";
 import { outOfScope, workspaceNow } from "./workspace-scope.js";
 import { INPUTS_DIR } from "./inputs-dir.js";
 import { Readable } from "node:stream";
@@ -68,7 +70,7 @@ export const uploadUrl = (id: string): string => `/v2/files/${id}`;
 
 /** Test seams, tests only: as a run's copy starts, with the run's Workspace, before any file is copied; and as a file
  *  sent in one call writes its record, with the file's folder, its bytes in place. */
-export const uploadTestHooks: { beforeCopy?: (workspace: Workspace) => Promise<void> | void; beforeRecord?: (dir: string) => Promise<void> | void } = {};
+export const uploadTestHooks: { beforeCopy?: (workspace: Workspace) => Promise<void> | void; beforeRecord?: (dir: string) => Promise<void> | void; messageFilesMs?: number } = {};
 
 /** The contract's FileUpload: the file, and where to send its bytes (for a file sent in one call, ready, a PUT of the
  *  same bytes, which changes nothing). */
@@ -76,7 +78,7 @@ export type FileUploadAnswer = { file: UploadedFile; upload: { method: "PUT"; ur
 
 /** A file sent in one call, its bytes in and checked, before it is made: `fingerprint` is what an Idempotency-Key is
  *  matched on (its path, type, length and hash), `commit` makes it, ready, and `discard` drops the bytes of one not made. */
-export type Received = { fingerprint: Json; commit(): Promise<FileUploadAnswer>; discard(): Promise<void> };
+export type Received = { fingerprint: Json; commit(making?: Making): Promise<FileUploadAnswer>; discard(): Promise<void> };
 
 /** The contract's File: `pending` until its bytes arrive, then `ready`, its `sha256` the bytes' own. */
 export type UploadedFile = {
@@ -196,6 +198,21 @@ export class Uploads {
     return handle.createReadStream({ start: 0, end: file.size_bytes - 1, highWaterMark: CONTENT_PIECE });
   }
 
+  /** At most `length` bytes of ready file `file` from `offset`. */
+  async piece(file: UploadedFile, offset: number, length: number): Promise<Uint8Array> {
+    const handle = await open(join(this.root, file.file_id, BYTES), "r").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") throw new ApiError("not_found", `no file ${file.file_id}: it was deleted`);
+      throw error;
+    });
+    try {
+      const bytes = Buffer.alloc(Math.min(length, Math.max(0, file.size_bytes - offset)));
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+      return bytes.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
   private async kept(id: string): Promise<FileRecord | null> {
     if (!ID.test(id)) return null;
     const record = await readJson(join(this.root, id, RECORD));
@@ -272,11 +289,13 @@ export class Uploads {
       let made = false;
       return {
         fingerprint,
-        commit: async () => {
+        commit: async (making) => {
+          const there = making?.again ? await this.get(making.id) : null;
+          if (there) return this.answer(there);
           const now = Date.now();
-          const file: UploadedFile = { file_id: uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
+          const file: UploadedFile = { file_id: making?.id ?? uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
           const dir = join(this.root, file.file_id);
-          await mkdir(dir, { mode: 0o700 });
+          await mkdir(dir, { recursive: true, mode: 0o700 });
           try {
             await rename(temp, join(dir, BYTES));
             made = true;
@@ -301,10 +320,11 @@ export class Uploads {
   }
 
   /** POST /v2/files: the body checked as the contract's FileCreate, then a pending file; with where to send its bytes. */
-  async reserve(body: Json): Promise<FileUploadAnswer> {
-    const file = reservation(body, (path) => this.problemOf(path));
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    await mkdir(join(this.root, file.file_id), { mode: 0o700 });
+  async reserve(body: Json, making?: Making): Promise<FileUploadAnswer> {
+    const file = reservation(body, (path) => this.problemOf(path), making?.id);
+    const there = making?.again ? await this.get(making.id) : null;
+    if (there) return this.answer(there);
+    await mkdir(join(this.root, file.file_id), { recursive: true, mode: 0o700 });
     await writeDurable(join(this.root, file.file_id, RECORD), recordText(file, workspaceNow()));
     return this.answer(file);
   }
@@ -463,9 +483,13 @@ export interface UploadStore {
   index?(): Promise<void>;
   remove(id: string): Promise<void>;
   take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received>;
-  reserve(body: Json): Promise<FileUploadAnswer>;
+  /** `making` (Received.commit's too): the id to give the file. One an earlier request already made under it is answered as
+   *  it is, so a retry whose first request's server went down makes no second file. */
+  reserve(body: Json, making?: Making): Promise<FileUploadAnswer>;
   receive(id: string, body: AsyncIterable<Buffer>): Promise<UploadedFile>;
   readyFiles(ids: readonly unknown[]): Promise<UploadedFile[]>;
+  /** Marks `ids` as run `runId`'s, so retention keeps them (Mode 2's; Mode 1 sweeps no ready file). */
+  mark?(ids: readonly string[], runId: string): Promise<void>;
   /** Ready file `file`'s bytes (file-content.ts): streamed, at most its `size_bytes`; null when they are gone. */
   content(file: UploadedFile): Promise<Readable | null>;
 }
@@ -511,7 +535,7 @@ export function sentInOneCall(query: URLSearchParams, requestType: string | unde
 
 /** POST /v2/files's JSON body checked as the contract's FileCreate (Uploads.reserve): the pending file it makes, not yet
  *  written. */
-export function reservation(body: Json, problemOf: (path: string) => string | undefined): UploadedFile {
+export function reservation(body: Json, problemOf: (path: string) => string | undefined, id?: string): UploadedFile {
   const issues = unknownFields(body, FIELDS);
   if (typeof body.path !== "string") issues.push({ field: "path", reason: body.path === undefined ? "missing" : "wrong_type", message: "path is the file's relative path, a string" });
   if (!(Number.isSafeInteger(body.size_bytes) && (body.size_bytes as number) >= 0)) issues.push({ field: "size_bytes", reason: body.size_bytes === undefined ? "missing" : "wrong_type", message: "size_bytes is the file's length in bytes, an integer 0 or more" });
@@ -523,7 +547,7 @@ export function reservation(body: Json, problemOf: (path: string) => string | un
   if ((body.size_bytes as number) > MAX_UPLOAD_BYTES) throw new ApiError("payload_too_large", `size_bytes is over ${MAX_UPLOAD_BYTES}, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
   const now = Date.now();
   return {
-    file_id: uuidv7(now),
+    file_id: id ?? uuidv7(now),
     path: body.path as string,
     size_bytes: body.size_bytes as number,
     // Named, or by the path's extension as a run's files are served (`plan.md` is text/markdown), else octet-stream.
@@ -586,17 +610,18 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
  *  replaces, so a later one lands the same bytes). `ready`: what the first write waits for (the workspace's `inputs/`
  *  being made, on a remote disk) while the names are chosen; it rejecting is the copy failing. With it, each folder a
- *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready }: { readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<void> {
+ *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. `dir`:
+ *  the folder they go in, `inputs/` by default. Answers where each file went, in `files`' order. */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<string[]> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
-  const top = await names(INPUTS_DIR);
-  if (!top.has(MESSAGE_FILE)) top.set(MESSAGE_FILE, "file");
+  const top = await names(root);
+  if (root === INPUTS_DIR && !top.has(MESSAGE_FILE)) top.set(MESSAGE_FILE, "file");
   const targets: { file: UploadedFile; to: string }[] = [];
   for (const file of files) {
     const segments = file.path.split("/");
-    let dir = INPUTS_DIR;
+    let dir = root;
     // On a remote disk (`ready`), a folder whose name was free where it goes is not there yet, so it is not listed.
     let isNew = false;
     for (const segment of segments.slice(0, -1)) {
@@ -663,6 +688,7 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
   const settled = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(concurrency, targets.length)) }, worker));
   const first = settled.find((one): one is PromiseRejectedResult => one.status === "rejected");
   if (first) throw first.reason;
+  return targets.map(({ to }) => to);
 }
 
 /** The folders under `inputs/` that `paths` go in, each made once, a level at a time from the top. Only a head start for
@@ -718,32 +744,39 @@ export const messageBytes = (message: string): Buffer => Buffer.from(message.rep
  *  (MESSAGE_FILE) when it has one and the file is not there yet, then its uploaded files (`ids`) copied in as
  *  copyRunFiles copies them. Neither, and nothing is written. `rootMade` (RunWorkspace.rootMade): the claim's open just
  *  made the workspace's folder, so no message is there to look for, and inputs/ is made before the file (unless the
- *  copy made it), each put landing at once on an Archil that makes no parent for a put. */
-export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false): Promise<void> {
-  if (ids.length) await copyRunFiles(data, runId, workspace, ids);
-  if (!message) return;
+ *  copy made it), each put landing at once on an Archil that makes no parent for a put. A disk that is out for a moment
+ *  is tried again (`firstWrite`, archil-again.ts firstWriteAgain) before the run fails on it. */
+export async function placeRunInputs(data: string, runId: string, workspace: Workspace, ids: readonly string[], message: string, rootMade = false, firstWrite: FirstWrite = {}): Promise<number> {
+  const copied = ids.length ? await copyRunFiles(data, runId, workspace, ids) : 0;
+  if (!message) return copied;
   if (!rootMade) {
     const there = await workspace.list(INPUTS_DIR).then((entries) => entries.some((entry) => entry.name === MESSAGE_FILE), () => false);
-    if (there) return;
+    if (there) return copied;
   }
   try {
-    if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
-    await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
+    await firstWriteAgain(async () => {
+      if (rootMade && !ids.length) await workspace.mkdir(INPUTS_DIR);
+      await workspace.write(`${INPUTS_DIR}/${MESSAGE_FILE}`, messageBytes(message));
+    }, firstWrite);
   } catch (error) {
     throw new Error(`The run's message could not be saved in its workspace as ${INPUTS_DIR}/${MESSAGE_FILE}: ${(error as Error).message}`, { cause: error });
   }
+  return copied;
 }
 
 /** At a run's claim: its uploaded files (`ids`, the launch's file_ids) copied into its work/inputs/ once, from its hold
  *  (Uploads.hold), and the hold let go. A resumed claim finds inputs/ there and copies nothing, so the copy's suffixes
- *  never duplicate a file across claims. A copy that fails throws in notCopied's words: the run ends failed, saying why. */
-export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[]): Promise<void> {
+ *  never duplicate a file across claims. A copy that fails throws in notCopied's words: the run ends failed, saying why.
+ *  How many files it copied: none on a claim that found inputs/ there. */
+export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[]): Promise<number> {
   const uploads = new Uploads(join(data, UPLOADS_DIR));
-  const copied = await workspace.list(INPUTS_DIR).then(() => true, () => false);
-  if (!copied) {
+  const there = await workspace.list(INPUTS_DIR).then(() => true, () => false);
+  let copied = 0;
+  if (!there) {
     try {
       const { files, bytesOf } = await uploads.heldFiles(runId, ids);
       await uploads.copyInto(workspace, files, bytesOf);
+      copied = files.length;
     } catch (error) {
       // The run ends failed on this: its hold goes with it.
       await uploads.release(runId).catch(() => undefined);
@@ -752,6 +785,7 @@ export async function copyRunFiles(data: string, runId: string, workspace: Works
     }
   }
   await uploads.release(runId);
+  return copied;
 }
 
 type Kind = Entry["kind"];

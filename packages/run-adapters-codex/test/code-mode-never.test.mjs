@@ -14,8 +14,12 @@ import { foldSession, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords, NativeJournal } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexAdapter } from '@parcha/agentrun-harness-codex';
+import '../dist/harness.js';
+import { codeMode } from '../dist/code-mode.js';
 import { findCodex } from '../dist/binary.js';
+import { rolloutStream, THREAD_STREAM } from '../dist/rollout.js';
 import { verifyCodexBinary } from '../dist/verify.js';
+import { CODE, lookupBy, outputs, words, world } from './children-world.mjs';
 
 const binary = verifyCodexBinary(findCodex());
 const problem = binary instanceof Error ? binary.message : undefined;
@@ -142,12 +146,12 @@ test("code mode: a never tool called after its exec yielded runs once, under the
   assert.ok(toldAbout(seen, 'call_wait').join('\n').includes('charged'), 'the wait reported its result to the model');
 });
 
-test("code mode: a model that writes a new exec while a cell still runs: a never tool its new script calls is declined, not run", { skip, timeout: 120_000 }, async () => {
+test("code mode: a model that writes a new exec while a cell still runs: the new script never starts, so a never tool it calls is not run", { skip, timeout: 120_000 }, async () => {
   let charged = 0;
   const charge = { name: 'charge', description: 'Charge the card once.', inputSchema: { type: 'object', properties: { amount: { type: 'number' } } }, replay: 'never', call: async () => { charged += 1; return { text: 'charged' }; } };
   const slow = { name: 'slow', description: 'Take a while.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => { await new Promise((resolve) => setTimeout(resolve, 6000)); return { text: 'slept' }; } };
   const wait = (callId, cell) => ({ type: 'function_call', name: 'wait', arguments: JSON.stringify({ cell_id: cell, yield_time_ms: 20000 }), call_id: callId });
-  // Script A yields and goes on; then the model writes exec B (it was not offered one) and B calls the never tool.
+  // Script A yields and goes on; then the model writes exec B, whose script calls the never tool.
   const { seen, fetch } = provider([
     [exec('call_a', `// @exec: {"yield_time_ms": 100}\nawait tools.slow({}); text('a done');`)],
     [exec('call_b', `text('charge: ' + JSON.stringify(await tools.charge({ amount: 5 })));`)],
@@ -159,13 +163,20 @@ test("code mode: a model that writes a new exec while a cell still runs: a never
   const output = await runNode({ kind: 'agent', label: 'pay', system: ['Pay.'], user: 'Charge 5.', schema: { type: 'object', properties: { answer: { type: 'string' } }, required: ['answer'] }, tools: ['slow', 'charge'] });
   assert.deepEqual(output, { answer: 'ok' });
   assert.ok(toldAbout(seen, 'call_a').join('\n').includes('Script running with cell ID 1'), 'script A yielded and was still running when exec B was written');
-  assert.equal(charged, 0, 'the never tool did not run: which script called it could not be told');
-  assert.ok(messages.some((m) => /declined a nested call while two scripts are live/.test(m)), 'the barrier declined it for that reason');
+  assert.equal(charged, 0, 'the never tool did not run');
+  assert.deepEqual(messages.filter((m) => /two scripts are live/.test(m)), [], 'two scripts were never live');
   assert.match(toldAbout(seen, 'call_b').join('\n'), /Not run/, 'the model was told it did not run');
 });
 
 /** The crash of the second test above, with a model that answers after the resume as `after(seen)` says. */
-async function crashed(after, { pad = false, script, then, again = false, lookupText = 'found', yielded = false, failFirst = false, chargeText = 'charged' } = {}) {
+/** Whether the session's log holds the model's wait on a script's cell: the rollout line of its `wait` call, mirrored. */
+async function waitLogged(store, key) {
+  const state = foldSession(key, await store.read(key));
+  const thread = journalRecords(state, THREAD_STREAM).at(-1)?.data;
+  return !!thread && journalRecords(state, rolloutStream(thread.threadId)).some((r) => JSON.stringify(r.data).includes('call_wait'));
+}
+
+async function crashed(after, { pad = false, script, then, again = false, lookupText = 'found', yielded = false, waitOut = false, failFirst = false, chargeText = 'charged' } = {}) {
   let charged = 0;
   let looked = 0;
   let holding;
@@ -179,9 +190,15 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   const seen = [];
   let resumed = false;
   let hung = false;
+  const answerOut = Promise.withResolvers();
   const fetch = async (_url, init) => {
     seen.push(JSON.parse(init.body));
     const n = seen.length;
+    // `waitOut`: the model's answer to the yield (its wait on the cell) is still out when the process dies.
+    if (waitOut && !resumed && n === 2) {
+      answerOut.resolve();
+      return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
+    }
     if (again && resumed && !hung) {
       hung = true;
       return new Promise((_, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true }));
@@ -195,10 +212,29 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   };
   const died = new AbortController();
   const a = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: died.signal, onEvent: () => {} });
-  await a.send('pay');
-  await held;
-  // Under an answer the proxy could not read to its end the never call is declined, never run.
-  assert.equal(charged, pad ? 0 : 1, pad ? 'the never call was declined' : 'the charge completed before the crash');
+  try {
+    await a.send('pay');
+    await held;
+    // A yielded script runs on while the model answers its yield: `hold` says the script got there, not that the model has
+    // waited on its cell yet. The crash comes once the wait is in the log, as the test that yields means it to.
+    for (let i = 0; yielded && !waitOut && !(await waitLogged(store, spec.key)); i++) {
+      assert.ok(i < 600, 'setup: the model waited on the cell before the crash');
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (waitOut) {
+      let timer;
+      const asked = await Promise.race([answerOut.promise.then(() => 'out'), new Promise((r) => { timer = setTimeout(r, 30_000, 'not asked'); })]);
+      clearTimeout(timer);
+      assert.equal(asked, 'out', "setup: the model's answer to the yield is out when the process dies");
+    }
+    // Under an answer the proxy could not read to its end the never call is declined, never run.
+    assert.equal(charged, pad ? 0 : 1, pad ? 'the never call was declined' : 'the charge completed before the crash');
+  } catch (err) {
+    // A check that fails before the crash still ends the first process: left running, it keeps the file from exiting.
+    died.abort(err);
+    await a.close().catch(() => {});
+    throw err;
+  }
   died.abort(new Error('the process died'));
   await a.turnEnd();
   await a.close();
@@ -206,21 +242,28 @@ async function crashed(after, { pad = false, script, then, again = false, lookup
   resumed = true;
   let live = new AbortController();
   let b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
-  if (again) {
-    // The recovery turn itself is cut off, after the note was injected: the same interrupted turn, resumed once more.
-    const recovering = b.recover();
-    for (let i = 0; i < 600 && !hung; i++) await new Promise((r) => setTimeout(r, 50));
-    assert.ok(hung, 'the recovery turn reached the model');
-    live.abort(new Error('the process died again'));
-    await recovering.catch(() => {});
-    await b.turnEnd();
-    await b.close();
-    live = new AbortController();
-    b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
+  try {
+    if (again) {
+      // The recovery turn itself is cut off, after the note was injected: the same interrupted turn, resumed once more.
+      const recovering = b.recover();
+      for (let i = 0; i < 600 && !hung; i++) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(hung, 'the recovery turn reached the model');
+      live.abort(new Error('the process died again'));
+      await recovering.catch(() => {});
+      await b.turnEnd();
+      await b.close();
+      live = new AbortController();
+      b = await adapter(fetch).open(spec, { writer: await store.open(spec.key), models: MODELS, signal: live.signal, onEvent: () => {} });
+    }
+    await b.recover();
+    assert.equal((await b.turnEnd()).status, 'completed');
+    if (then) await then(b);
+  } catch (err) {
+    // The same for the resumed process: a failed check closes it before the test reports.
+    live.abort(err);
+    await b.close().catch(() => {});
+    throw err;
   }
-  await b.recover();
-  assert.equal((await b.turnEnd()).status, 'completed');
-  if (then) await then(b);
   await b.close();
   return { charged: () => charged, looked: () => looked, seen, before, nestedRecords: async () => journalRecords(foldSession(spec.key, await store.read(spec.key)), 'codex.nested').map((r) => r.data) };
 }
@@ -559,6 +602,18 @@ test("code mode: a crash while the model waited on a yielded script's cell: the 
   assert.doesNotMatch(text, /Not executed/);
 });
 
+test("code mode: a crash while the model's answer to a yielded script was still out: the resumed turn has no wait to answer, and its note says what ran", { skip, timeout: 300_000 }, async () => {
+  const r = await crashed((_seen, n) => [say(n)], { yielded: true, waitOut: true });
+  const resumed = r.seen.slice(r.before);
+  assert.ok(toldAbout(r.seen, 'call_js').join('\n').includes('Script running with cell ID 1'), 'the script yielded before the crash');
+  assert.deepEqual(resumed.flatMap((body) => body.input ?? []).filter((item) => item.call_id === 'call_wait'), [], 'the model never asked to wait: nothing answers a wait');
+  const note = JSON.stringify(resumed[0]?.input ?? []);
+  assert.match(note, /\[Recovery\]/);
+  assert.match(note, /- charge, call exec-[^:]+: completed\./);
+  assert.match(note, /- hold, call exec-[^:]+: interrupted before it reported a result/);
+  assert.equal(r.charged(), 1, 'the never tool ran once');
+});
+
 test("code mode: an answer that could not be read to its end, a crash, the turn closed in the log, then a new send: the cut-off exec lists the call that ran, never that it ran none", { skip, timeout: 300_000 }, async () => {
   let looked = 0;
   let holding;
@@ -632,4 +687,54 @@ test("code mode: a crash after a nested MCP write completed, before the exec's r
 
   assert.equal(writes, 1, 'the rewritten script did not send the write again');
   assert.match(toldAbout(seen.slice(before), 'call_js2').join('\n'), /Recorded earlier in this turn, not run again: wrote/);
+});
+
+test('two scripts live at once: a never call of either is refused and runs nothing, and the same calls asked again run once each', async () => {
+  const state = foldSession('s1', []);
+  const ran = [];
+  const logged = new Set();
+  const mode = codeMode({
+    ctx: { state: () => state, isMemoized: () => false }, machine: {}, journal: { append() {}, flush: async () => {}, read: async () => [] }, logged, synced: async () => {},
+    bridge: { get: (name) => ({ name, replay: 'never' }) }, log() {}, lines: [], rpc: () => ({ request: async () => ({}) }), guard: (p) => p, threadId: () => 't', waitMs: () => 0, declined: 'refused',
+  });
+  const line = (payload) => mode.readLine(JSON.stringify({ type: 'response_item', payload }));
+  const begins = (id) => (logged.add(id), line({ type: 'custom_tool_call', name: 'exec', call_id: id, input: 'text("")' }));
+  const ends = (id) => line({ type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }] });
+  const ask = mode.request(async (req) => (ran.push(req.params.arguments.q), { contentItems: [{ type: 'inputText', text: 'found' }], success: true }));
+  const nested = (n) => `exec-00000000-0000-4000-8000-00000000000${n}`;
+  const call = async (callId, q) => (await ask({ method: 'item/tool/call', params: { callId, tool: 'lookup', arguments: { q } } })).contentItems[0].text;
+
+  begins('a');
+  begins('b');
+  assert.deepEqual([await call(nested(1), 'x'), await call(nested(2), 'y')], ['refused', 'refused']);
+  assert.deepEqual(ran, [], 'nothing ran');
+  ends('a');
+  ends('b');
+  begins('c');
+  assert.equal(await call(nested(3), 'x'), 'found');
+  ends('c');
+  begins('d');
+  assert.equal(await call(nested(4), 'y'), 'found');
+  assert.deepEqual(ran, ['x', 'y'], 'each ran once');
+});
+
+test('two scripts in one answer, each with a never call: what is refused did not run, and asked again until none is, each call runs once', { skip, timeout: 120_000 }, async (t) => {
+  let asked = ['x', 'y'];
+  let refusals = 0;
+  const w = world(t, CODE, async (_who, k, body) => {
+    if (k > 0) {
+      const said = outputs(body).slice(-asked.length);
+      const refused = asked.filter((_, i) => said[i].includes('Not run: '));
+      refusals += refused.length;
+      for (const q of refused) assert.ok(!w.ran.includes(q), `${q} was refused and did not run`);
+      asked = refused;
+    }
+    return asked.length && k < 10 ? asked.map((q) => lookupBy(CODE, q)) : [words('done')];
+  });
+  const session = await w.open_();
+  await session.send('go');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  await session.close();
+  t.diagnostic(`${refusals} refused`);
+  assert.deepEqual([w.ran.toSorted(), w.gated.length], [['x', 'y'], 2], 'each ran once and was asked about once');
 });

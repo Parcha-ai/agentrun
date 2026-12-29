@@ -8,6 +8,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createConnection, createServer } from 'node:net';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,13 +79,15 @@ const policy = {
 };
 
 /** A proxy for one session: `mode` enforce unless asked; every line it logs, as raw text; every request it sent on (when,
- *  and its headers); when each peer line was logged; when the provider's credential was read. `own`: the policy, when not
- *  the test's. `answerMs`: how long the provider takes to answer. */
+ *  and its headers); when each peer line was logged; when the provider's credential was read; the requests put to the
+ *  host's booking (`admitted`, `settled`). `own`: the policy, when not the test's. `answerMs`: how long the provider takes to answer. */
 async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a', peers, policy: own = policy, answerMs = 0, onRefused, onPeerLine } = {}) {
   const sent = [];
   const logs = [];
   const peerAt = [];
   const credentialAt = [];
+  const admitted = [];
+  const settled = [];
   const p = await startModelProxy({
     policy: own, model: 'session-model', origin: 'https://provider.invalid', price: () => 0,
     credential: () => (credentialAt.push(Date.now()), PROVIDER),
@@ -94,7 +98,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
         onPeerLine?.();
       }
     },
-    hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} },
+    hooks: { beforeRequest: async (request) => (admitted.push(request), {}), afterRequest: async (usage) => void settled.push(usage) },
     fetch: async (url, init) => {
       sent.push({ at: Date.now(), url: String(url), headers: { ...(init?.headers ?? {}) } });
       if (answerMs > 0) await new Promise((resolve) => setTimeout(resolve, answerMs));
@@ -105,7 +109,7 @@ async function proxyFor(t, { mode = 'enforce', key = KEY, session = 'session-a',
   }, key);
   t.after(() => p.close());
   const peerLines = () => logs.filter((line) => line.includes('model_proxy.peer')).map((line) => JSON.parse(line));
-  return { p, sent, logs, peerLines, peerAt, credentialAt, port: Number(new URL(p.url).port) };
+  return { p, sent, logs, peerLines, peerAt, credentialAt, admitted, settled, port: Number(new URL(p.url).port) };
 }
 
 /** A node caller: waits for a line on stdin, then asks the proxy with `key`, reads the whole answer, prints the status and
@@ -251,6 +255,30 @@ test("a process the host names by a promise (the harness a wrapper it started fo
   assert.equal(await status(outsider), '403');
   assert.equal(none.sent.length, 0);
 });
+
+for (const gone of ['the proxy closes', 'its client leaves']) {
+  test(`${gone} while the check runs: the provider's credential is never read, nothing is sent, and nothing is booked or held`, { skip }, async (t) => {
+    const read = Promise.withResolvers();
+    const judged = Promise.withResolvers();
+    const own = { ...policy, apply: (body) => (read.resolve(), policy.apply(body)) };
+    const { p, sent, peerLines, credentialAt, admitted, settled } = await proxyFor(t, { policy: own, onPeerLine: judged.resolve });
+    // The session's own process asks, as an agent that runs in the host's process does.
+    let tell;
+    p.admitProcess(new Promise((resolve) => (tell = resolve)));
+    const client = new AbortController();
+    const asked = fetch(`${p.url}/v1/test`, { method: 'POST', signal: client.signal, headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json' }, body: '{}' }).then((r) => r.status, () => 'none');
+    // The proxy has the whole request, and its check waits for the process it may come from.
+    await read.promise;
+    if (gone === 'the proxy closes') await p.close();
+    else client.abort();
+    assert.equal(await asked, 'none', 'no answer came');
+    tell(process.pid);
+    await judged.promise;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(peerLines().map(([, line]) => [line.verdict, line.reason]), [['refused', 'inode-not-found']], 'its connection is gone, so it has no caller');
+    assert.deepEqual([credentialAt.length, sent.length, admitted.length, settled.length], [0, 0, 0, 0]);
+  });
+}
 
 test("another process of the same user, with the session's key, is refused, nothing is sent, and one line says why without the key", { skip: skipPy }, async (t) => {
   const { p, port, sent, logs, peerLines } = await proxyFor(t);
@@ -538,6 +566,41 @@ test("a socket the pinned process's child keeps across exec is refused at the fi
   assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
 });
 
+/** Whether the first thread of `pid` has ended while another lives on, from /proc/<pid>/stat: its state and its threads. */
+const firstThreadEnded = (pid) => { try { const fields = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' '); return fields[0] === 'Z' && Number(fields[17]) > 1; } catch { return false; } };
+const untilFirstThreadEnded = async (pid) => {
+  for (let i = 0; i < 1000 && !firstThreadEnded(pid); i += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(firstThreadEnded(pid), `the first thread of ${pid} has ended and another lives on`);
+};
+
+test("a socket the pinned process's child keeps across exec is refused at the first look also once the child's first thread has ended and another lives on", { skip: skipPy }, async (t) => {
+  const { p, port, sent, peerLines } = await proxyFor(t);
+  const harness = proc(t);
+  p.admitProcess(harness.pid);
+  await harness.run(`connect ${port}`);
+  const child = Number((await harness.run('exec-keep-threaded')).split(' ')[1]);
+  t.after(() => { try { process.kill(child, 'SIGKILL'); } catch {} });
+  await untilFirstThreadEnded(child);
+  assert.equal(await status(harness), '403', 'the pinned process asks while a thread of its child holds the socket');
+  assert.equal(sent.length, 0);
+  assert.deepEqual(peerLines()[0][1].holders.map((h) => h.pid).sort(), [harness.pid, child].sort());
+  assert.equal(peerLines()[0][1].rescans, undefined, 'refused with no wait');
+});
+
+test('a pin whose first thread has ended is read by the threads that live on', { skip: skipPy }, async (t) => {
+  const server = await serverFor(t);
+  const child = spawn('python3', ['-c', `import ctypes, socket, threading, time
+sock = socket.create_connection(("127.0.0.1", ${server.port}))
+threading.Thread(target=time.sleep, args=(120,)).start()
+ctypes.CDLL(None).pthread_exit(None)`], { stdio: 'inherit' });
+  t.after(() => child.kill('SIGKILL'));
+  const { inode, ends } = await server.next(1);
+  await untilFirstThreadEnded(child.pid);
+  const pin = await pinned(child.pid);
+  const verdict = await peerOf({ socket: inode, ...ends }, [pin], uid);
+  assert.deepEqual([verdict.ok, verdict.step, verdict.holders], [true, 'pinned', [pin]]);
+});
+
 /** Whether `pid`'s descriptor `fd` is close-on-exec, from its flags in /proc. */
 const cloexecOf = (pid, fd) => { try { return (Number.parseInt(/^flags:\s+([0-7]+)$/m.exec(readFileSync(`/proc/${pid}/fdinfo/${fd}`, 'utf8'))[1], 8) & 0o2000000) !== 0; } catch { return false; } };
 
@@ -755,7 +818,7 @@ const procHidable = (() => {
   }
 })();
 
-test("on Linux, a host whose /proc can't be read: under enforce the proxy refuses to start; log-only (the default) starts, says once that the check is off, and admits on the key", { skip: skip || (procHidable ? false : 'needs unshare -Urm (a user and mount namespace)') }, async () => {
+test("on Linux, a host whose /proc can't be read: under enforce (the default) the proxy refuses to start, naming the switch; log-only starts, says once that the check is off, and admits on the key; off starts and says nothing", { skip: skip || (procHidable ? false : 'needs unshare -Urm (a user and mount namespace)') }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-peer-noproc-'));
   try {
     const script = join(dir, 'start.mjs');
@@ -764,7 +827,7 @@ const { startModelProxy, PROC_UNREADABLE } = await import(${JSON.stringify(impor
 const KEY = 'fake-test-key';
 const policy = { id: 'test', routes: [{ method: 'POST', path: '/v1/test' }], keyOf: (h) => String(h.authorization ?? '').replace(/^Bearer /, ''), authHeaders: () => ({}), apply: (b) => b, usageOf: () => undefined };
 const out = {};
-for (const [name, peers] of [['enforce', { mode: 'enforce' }], ['log', { mode: 'log' }], ['none', undefined]]) {
+for (const [name, peers] of [['enforce', { mode: 'enforce' }], ['log', { mode: 'log' }], ['off', { mode: 'off' }], ['none', undefined]]) {
   const logs = [];
   let sent = 0;
   const base = { policy, model: 'm', origin: 'https://provider.invalid', credential: () => 'fake', price: () => 0, log: (m) => logs.push(m), hooks: { beforeRequest: async () => ({}), afterRequest: async () => {} }, fetch: async () => { sent += 1; return Response.json({}); } };
@@ -783,19 +846,28 @@ process.stdout.write(JSON.stringify(out));
     const out = JSON.parse(execFileSync('unshare', ['-Urm', 'sh', '-c', 'mount -t tmpfs none /proc && exec "$0" "$1"', process.execPath, script], { encoding: 'utf8' }));
     assert.deepEqual(out.enforce, { started: false, refused: true }, 'enforce: refuses to start');
     assert.deepEqual(out.log, { started: true, statuses: [200, 200], sent: 2, off: 1 }, 'log-only: starts, says once the check is off, and admits on the key');
+    assert.deepEqual(out.off, { started: true, statuses: [200, 200], sent: 2, off: 0 }, 'off: as without peers');
     assert.deepEqual(out.none, { started: true, statuses: [200, 200], sent: 2, off: 0 }, 'without peers: as before');
+    assert.match(host.PROC_UNREADABLE, /AGENTRUN_MODEL_PROXY_PEER_CHECK=log or off/, 'the refusal names the switch that runs it anyway');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("log-only (the default) admits every connection enforce refuses, and logs exactly those as would_refuse, without a key", { skip: skipPy }, async (t) => {
+test("the check enforces by default; the host's switch asks for log only or off by the exact word, and nothing else", () => {
   assert.equal(PEER_CHECK_ENV, 'AGENTRUN_MODEL_PROXY_PEER_CHECK', 'the name a deployment sets');
-  assert.equal(peerModeOf({}), 'log', 'no switch: log only');
+  assert.equal(peerModeOf({}), 'enforce', 'no switch: enforced');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: '' }), 'enforce', 'an empty switch: enforced');
   assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'enforce' }), 'enforce');
-  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'ENFORCE' }), 'log', 'only the exact word enforces');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'log' }), 'log', 'log only, asked for');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'off' }), 'off', 'off, asked for');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'LOG' }), 'enforce', 'a misspelt opt-out still refuses');
+  assert.equal(peerModeOf({ [PEER_CHECK_ENV]: 'false' }), 'enforce', 'only the exact words opt out');
+});
+
+test("log-only admits every connection enforce refuses, and logs exactly those as would_refuse, without a key; off admits them all and logs nothing", { skip: skipPy }, async (t) => {
   const seen = {};
-  for (const mode of ['enforce', 'log']) {
+  for (const mode of ['enforce', 'log', 'off']) {
     const { p, port, sent, logs, peerLines } = await proxyFor(t, { mode });
     const harness = proc(t);
     p.admitProcess(harness.pid);
@@ -810,6 +882,26 @@ test("log-only (the default) admits every connection enforce refuses, and logs e
   assert.equal(seen.log.sent, 3);
   assert.deepEqual(seen.enforce.lines.map(([verdict]) => verdict), ['refused', 'refused']);
   assert.deepEqual(seen.log.lines, seen.enforce.lines.map(([, reason, n]) => ['would_refuse', reason, n]), 'it logs what enforce refused, and only that');
+  assert.deepEqual(seen.off.statuses, ['200', '200', '200'], 'off never refuses');
+  assert.equal(seen.off.sent, 3);
+  assert.deepEqual(seen.off.lines, [], 'off checks nothing, so it logs nothing');
+});
+
+test("off pins nothing: a process the host admits is not read from /proc, and a pid that never comes is dropped", { skip }, async (t) => {
+  const { p } = await proxyFor(t, { mode: 'off' });
+  const read = [];
+  const original = fsp.readFile;
+  t.mock.method(fsp, 'readFile', async (path, ...rest) => {
+    if (typeof path === 'string' && /^\/proc\/\d+\//.test(path)) read.push(path);
+    return original(path, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  p.admitProcess(process.pid);
+  p.admitProcess(Promise.reject(new Error('never started')));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(read, [], 'no process read');
+  assert.equal(await caller(p.url, KEY).go(), '200');
 });
 
 test("enforce refuses each verdict that read the socket's holders or found none, and admits an unattributed one; log refuses none", () => {

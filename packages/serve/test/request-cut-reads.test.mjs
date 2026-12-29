@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { heldRedactor, requestCut, secretRedactor } = await import("../dist/runner/redact.js");
-const { valueMatcher } = await import("../dist/learn/secrets.js");
+const { valueMatcher } = await import("../dist/redact/secrets.js");
 
 const C = "not-a-secret-canary-reads-1";
 const C2 = 'not-a-secret-canary-reads-2/"q+&=';

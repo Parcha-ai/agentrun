@@ -91,3 +91,20 @@ the report: a busy machine slows every arm, so repeat a run whose arms started u
 
 The data is made up, and the defaults are round numbers, not a measurement of a real server. The runs hold no secrets, so
 the cost of cutting held values out of what is served is not measured. No runner, computer or workspace file is in it.
+
+## Live read latency
+
+After building serve, run `node load-test/live-reads.mjs` from this package. It uses temporary SQLite by default.
+Set `AGENTRUN_TEST_PG_URL` to a disposable local Postgres test database for a fresh test schema.
+The cases keep a run claimed with five calls, one 20 MB tool result, or 20,000 entries.
+Each path gets its own run, first cold, then unchanged, then after an append. The burst sends ten simultaneous GETs for one run.
+Listing measures the listing builder directly. The HTTP client runs in another process.
+
+The controls measure an idle loop, a 75 ms asynchronous wait and a 75 ms blocking wait.
+Only the last should stall the loop. The probe fails if the monitor misses the block.
+For a distribution, run ten times on each store and keep each JSON line, including outliers.
+
+Compare the same build environment and store, with other heavy jobs stopped. Each JSON line gives maximum
+server loop delay in milliseconds (1 ms sampling), elapsed wall time, journal opens and timeline renders.
+The target is below 50 ms of delay and one journal open and one render for an overlapping cold burst.
+Delay includes GC and scheduling. Repeat noisy cases. This probe complements the sustained mixed load above.

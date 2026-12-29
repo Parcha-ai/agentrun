@@ -3,8 +3,8 @@
 //    Stay keeps the form; Create makes the agent and opens its editor at #/workflows/{id}/edit. An edit to the agent
 //    step's instructions turns Save on, and Save makes revision 2. Run starts that revision with the workflow's example
 //    input, and the run's page follows it to its end. The list then shows the workflow at its revision.
-//  - workflows-editor-layout: at 1280x900 the editor's JSON and its graph are both in view, side by side, with nothing to
-//    scroll sideways.
+//  - workflows-editor-layout: at 1280x900 the editor opens on its graph alone, the JSON hidden; Code shows the JSON, and
+//    then the JSON and the graph are both in view, side by side. Nothing scrolls sideways either way.
 import { check } from "../harness.mjs";
 
 const NAME = "Invoice check";
@@ -56,8 +56,12 @@ const workflowsSection = {
     const id = (await created.json()).agent_id;
     await page.waitForURL((url) => url.hash === `#/workflows/${encodeURIComponent(id)}/edit`);
 
-    // The editor: the saved workflow's JSON, Save off until it changes.
+    // The editor opens on the graph; Code shows the saved workflow's JSON. Save is off until it changes.
     const json = page.getByRole("textbox", { name: "Workflow JSON", exact: true });
+    const code = page.locator("button[aria-pressed][aria-controls]", { hasText: "Code" });
+    await code.waitFor();
+    check(!(await json.isVisible()), "the editor opened on its JSON, not on the graph");
+    await code.click();
     await json.waitFor();
     const save = page.getByRole("button", { name: "Save revision", exact: true });
     const run = page.getByRole("button", { name: "Run", exact: true });
@@ -147,10 +151,10 @@ const workflowsEditorLayout = {
     await page.waitForURL((url) => url.hash === `#/workflows/${encodeURIComponent(id)}/edit`);
     const json = page.getByRole("textbox", { name: "Workflow JSON", exact: true });
     const graph = page.getByRole("img", { name: "The workflow's graph" });
-    await json.waitFor();
+    const code = page.locator("button[aria-pressed][aria-controls]", { hasText: "Code" });
     await graph.waitFor();
     await page.evaluate(() => document.fonts.ready);
-    const m = await page.evaluate(() => {
+    const measure = () => page.evaluate(() => {
       const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
       const main = document.querySelector("main");
       const body = main.querySelector("[data-page-body]");
@@ -162,7 +166,16 @@ const workflowsEditorLayout = {
         sideways: { page: document.documentElement.scrollWidth - innerWidth, main: sideways(main), body: sideways(body) },
       };
     });
-    const inView = (b) => b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= m.window.width + 0.5 && b.top >= 0 && b.top < m.window.height;
+    // Graph first: the JSON hidden, the graph in view across the editor.
+    const first = await measure();
+    const inView = (b, at = m) => b.width > 0 && b.height > 0 && b.left >= 0 && b.right <= at.window.width + 0.5 && b.top >= 0 && b.top < at.window.height;
+    check(first.json.width === 0 && (await code.getAttribute("aria-pressed")) === "false", `the editor opened with its JSON shown: ${JSON.stringify(first.json)}`);
+    check(inView(first.graph, first), `the graph is not in view at 1280x900: ${JSON.stringify(first.graph)}`);
+    check(Object.values(first.sideways).every((px) => px <= 0), `something scrolls sideways at 1280x900 on open: ${JSON.stringify(first.sideways)}`);
+    // Code: the JSON beside the graph, both in view.
+    await code.click();
+    await json.waitFor();
+    const m = await measure();
     check(inView(m.json), `the JSON is not in view at 1280x900: ${JSON.stringify(m.json)}`);
     check(inView(m.graph), `the graph is not in view at 1280x900: ${JSON.stringify(m.graph)}`);
     check(m.graph.left >= m.json.right, `the graph is not beside the JSON: JSON ${JSON.stringify(m.json)}, graph ${JSON.stringify(m.graph)}`);

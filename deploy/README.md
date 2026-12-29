@@ -5,7 +5,8 @@ This guide covers the open-source deployment you operate: its server, runners, p
 
 AgentRun runs as two kinds of process on one store:
 
-- **The server** serves the API and the console, sets the store up (it is the only one that migrates it), and records
+- **The server** serves the API and the console, sets the store up (it and `agentrun-serve migrate` are the only ones
+  that migrate it; with `AGENTRUN_MIGRATE=off` only the command does), and records
   each run it starts. Started with `--no-runner`, it runs no run itself; without it, it runs one runner in its own
   process. The image's default command runs the server with `--no-runner` and one runner as two processes in a single
   container (as on Render).
@@ -19,6 +20,11 @@ AgentRun runs as two kinds of process on one store:
 
 Both come from one image, built from `packages/serve/docker/Dockerfile`, so a runner always knows the schema of the
 store its server set up. Run the server and the runners from the same image tag.
+
+The image tag `:beta` is the newest release, and each release also has its own tag, `v0.1.0-beta.N`
+([releases](https://github.com/Parcha-ai/agentrun/releases)). The files on `main` that deploy to Render, Fly.io,
+Coolify, Dokploy and Northflank pin an older release, `v0.1.0-beta.83` when this was written. For a newer one, take the
+file from that release's git tag, where it pins that release, or change the image's tag in your copy.
 
 None of the ways below needs a model key. Once the server is up, open its console, set your password, then Continue
 with ChatGPT (Settings → Model keys, or the first screen), then run your first agent. Or add a model key there instead:
@@ -36,14 +42,14 @@ The server and one runner in one container, two processes on one data volume, it
 
 ```sh
 (umask 077; [ -f agentrun.env ] || echo "AGENTRUN_SEAL_KEY=$(openssl rand -base64 32)" > agentrun.env)   # once; keep this file
-docker run -d --name agentrun --restart unless-stopped -p 127.0.0.1:7340:7340 -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ ghcr.io/parcha-ai/agentrun-server:beta
+docker run -d --name agentrun --restart unless-stopped --stop-timeout 45 -p 127.0.0.1:7340:7340 -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ ghcr.io/parcha-ai/agentrun-server:beta
 docker logs agentrun     # the console's link, the first visit's setup code and, the first time, the token
 ```
 
 `agentrun.env` keeps the seal key outside the container and the volume, so a container made again with the same file
 opens the same store. The container has no Docker socket, so its agents get file tools and `web_fetch` but no shell; for
-a Docker sandbox, use `compose.yaml` at the repository's root. Put a TLS proxy in front before you publish the port
-anywhere else.
+a Docker sandbox, use [`compose.yaml`](../compose.yaml) at the repository's root (its first lines give the commands).
+Put a TLS proxy in front before you publish the port anywhere else.
 
 ## One click: Render or Railway
 
@@ -114,8 +120,13 @@ With [flyctl](https://docs.fly.io/flyctl/install) installed and logged in (`fly 
 repository:
 
 ```sh
+git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+cd agentrun
 sh deploy/fly/launch.sh <app name>     # a region may follow the name: iad unless given
 ```
+
+That deploys the release `main`'s `fly.toml` pins. For a newer one, run
+`git fetch origin tag v0.1.0-beta.N && git checkout v0.1.0-beta.N` before the script, with the release's number.
 
 In order, it:
 
@@ -187,7 +198,7 @@ Where you open it:
 
 The server's container gets the server's Docker socket, so a run's computer can be a Docker sandbox: a container beside
 it with no socket, every capability dropped, no network but its egress proxy (`AGENTRUN_BOX_ALLOW`, by default the
-package registries and GitHub), and only its run's folder of the data volume. Whatever reaches that socket is root on
+package registries, GitHub and 1Password), and only its run's folder of the data volume. Whatever reaches that socket is root on
 the server, and the AgentRun server reaches it. Keep the server for AgentRun alone, with no other services, keys or
 data on it.
 
@@ -253,9 +264,12 @@ domain, redeploy so `AGENTRUN_PUBLIC_URL` follows it.
 From [`dokploy/agentrun/`](dokploy/agentrun), a `docker-compose.yml` and a `template.toml` in the shape of Dokploy's own
 templates:
 
-1. From `deploy/`, encode the two files:
+1. From `deploy/`, encode the two files. This needs `jq`, which your system's package manager installs; where you may
+   not install it, run this on a computer that has it.
 
    ```sh
+   git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+   cd agentrun/deploy
    jq -n --rawfile compose dokploy/agentrun/docker-compose.yml --rawfile config dokploy/agentrun/template.toml \
      '{compose: $compose, config: $config}' | base64 -w0
    ```
@@ -318,7 +332,7 @@ password. The console says where to look and never shows the code. It is in one 
 | Northflank | The project's **Secrets**, the `agentrun-keys` group: paste the value of `AGENTRUN_TOKEN` as the code. Or the service's logs: the line below. |
 | Fly.io | `launch.sh` prints it. Later: `fly logs -a <app name> --no-tail \| grep 'Set up this server' \| tail -n 1`. Fly never shows `AGENTRUN_TOKEN` again. |
 | A server you rent (`--vps`) | The installer prints it (on a Droplet with the user data, in `/var/log/cloud-init-output.log`). Later: `cd /opt/agentrun && docker compose logs agentrun \| grep 'Set up this server' \| tail -n 1`. Or `AGENTRUN_TOKEN` in `/opt/agentrun/.env`. |
-| Docker | `docker logs agentrun` (compose: `docker compose logs`, which needs no service name: it is `server` in `deploy/compose.yaml` and `agentrun` in the root `compose.yaml`): the newest line `Set up this server: <address>/setup#code=<code>`. Open its link, or paste the code. |
+| Docker | `docker logs agentrun` (the server of [the split pair](#the-images-two-commands): `docker logs agentrun-server`; compose: `docker compose logs`, which needs no service name: it is `server` in `deploy/compose.yaml` and `agentrun` in the root `compose.yaml`): the newest line `Set up this server: <address>/setup#code=<code>`. Open its link, or paste the code. |
 | Any | The API token stands in for the code: `AGENTRUN_TOKEN`, or `/data/.token` when the server made its own. |
 
 A code works once and lasts 30 minutes from the moment its line was printed. When it has run out, get a new one
@@ -341,11 +355,14 @@ Get a new code replaces an expired one. The token does not expire: say where it 
 
 ```sh
 # The server alone, with its runners in their own containers: the API on port 7340, everything under /data.
-docker run --hostname server -v agentrun-data:/data --env-file agentrun.env ghcr.io/parcha-ai/agentrun-server:beta \
-  --data /data --listen server --port 7340 --drain-timeout 6s --no-runner
+docker run -d --name agentrun-server --restart unless-stopped --stop-timeout 45 --hostname server -p 127.0.0.1:7340:7340 \
+  -v agentrun-data:/data --env-file agentrun.env -e AGENTRUN_PUBLIC_URL=http://127.0.0.1:7340/ \
+  ghcr.io/parcha-ai/agentrun-server:beta --data /data --listen server --port 7340 --drain-timeout 6s --no-runner
 
-# A runner: the same image, `runner` as its command, the same /data, a name of its own.
-docker run -v agentrun-data:/data --env-file agentrun.env ghcr.io/parcha-ai/agentrun-server:beta runner --data /data --name runner-1 [--loops N] [--drain-timeout D]
+# A runner: the same image, `runner` as its command, the same /data, a name of its own. It also takes --loops N and
+# --drain-timeout D. Until the server has set the store up it exits, and Docker starts it again.
+docker run -d --name agentrun-runner-1 --restart unless-stopped --stop-timeout 45 -v agentrun-data:/data --env-file agentrun.env \
+  ghcr.io/parcha-ai/agentrun-server:beta runner --data /data --name runner-1
 ```
 
 The image's default command, for one container on its own (above), is
@@ -368,13 +385,20 @@ What each takes, from its environment alone:
 | `AGENTRUN_SEAL_KEY` | required | required | The key saved model keys, tool keys and MCP credentials are sealed under. Set it explicitly, the same in every process (`openssl rand -base64 32`), and keep it. Without it the server keeps one in the data directory beside the store, made at the first start. A store whose secrets were sealed with another key refuses to start, in words: hand the server the original key. |
 | `AGENTRUN_STORE_URL` | optional | optional | A `postgres://` URL for a Postgres store. Unset, the store is SQLite in `/data`, and every process must share that one volume. It holds the database's password, so it is a secret: give it from an env file or a secret store, never written into a compose file or a command line. The launcher hands it to the process over a pipe and keeps it out of the process environment, so no run sees it. |
 | `AGENTRUN_STORE_SCHEMA` | optional | optional | The Postgres schema the store is in (default `agentrun`). One server holds a schema at a time (its owner lock). A server started while another holds it waits up to 2 minutes for it to let go, then serves; past that it exits 1. Deploy the server with recreate (stop the old one, start the new one): the new one takes the schema as soon as the old one lets it go. API calls fail for the few seconds the new server takes to start, so a launcher should retry them. A deploy that waits for the new server to be healthy before stopping the old one can't hand a schema over, since the new one isn't healthy until it holds the schema. A server whose owner-lock connection is lost (a failover, a restarted database) refuses calls while it takes the lock back, and exits 1 if another server has taken it, so its platform restarts it. |
-| `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
+| `AGENTRUN_STORE_POOL_SIZE` | optional | optional | The most connections this process's Postgres store holds at once (default `10`): a whole number from 1 to 1000; any other value stops the process at start, in words. Each process holds its own pool, plus one connection for renewing claims, and the server two more, for its owner lock and for its readiness check (`GET /v2/health`), so a server with a runner beside it holds up to twice the size plus four. A runner process of its own (`agentrun-serve runner`) holds up to three more for its renew keeper (`AGENTRUN_RENEW_KEEPER`): up to the size plus four in all. Keep the sum over every server and runner below the database's `max_connections`. With the SQLite store the size has no effect, but a value that is no size still stops the start. |
+| `AGENTRUN_MIGRATE` | `auto` | — | Whether the server applies the Postgres store's pending migrations at its start. `auto` (unset or empty too): it does, as before. `off`: it applies none and writes nothing to `schema_migrations`; on a store behind its build, or an empty database, it refuses to start, naming the pending files and `agentrun-serve migrate`, which applies them as a deploy step of its own (see "Upgrading on Postgres"). Any other value stops the start, in words. The SQLite store refuses `off` at the server's start: it has no migrate step, and its server upgrades the file at its start after a snapshot of it. |
+| `AGENTRUN_STORE_MIGRATION_LOCK_MS` | 5000 | — | Milliseconds to wait for each Postgres migration or validation lock except during a concurrent index build. |
+| `AGENTRUN_STORE_MIGRATION_STATEMENT_MS` | 30000 | — | Milliseconds per Postgres migration statement except for `CREATE INDEX CONCURRENTLY`. |
+| `AGENTRUN_STORE_MIGRATION_VALIDATION_MS` | 30000 | — | Milliseconds per statement when finding or validating Postgres checks after the migration commits. |
+| `AGENTRUN_STORE_MIGRATION_ATTEMPTS` | 2 | — | Total migration attempts. A transient lock, deadlock or serialization failure can retry after rollback is confirmed. |
+| `AGENTRUN_STORE_MIGRATION_BACKOFF_MS` | 250 | — | Milliseconds to wait between migration attempts, after releasing the transaction's locks. |
 | `AGENTRUN_LIVE_STALL_MS` | optional | | How long the server's event loop may be held, in ms, before `GET /v2/live` answers `503` (default `2000`); a value that is not a number of 1 or more reads as the default. |
 | `AGENTRUN_MAX_RUNS` | optional | optional | The most runs at once: the server's `--max-runs` and a runner's `--loops` when not given. Unset, as many pi runs as the host's memory holds. |
 | `AGENTRUN_RUN_USER` | optional | optional | Unset, each run runs as a user of its own (slot `s`: uid `1001 + s`) where the image's helper can switch, and the runner refuses to claim, in words, where the platform stripped its file capabilities or set `no-new-privileges`. `same`: every run as the runner's own user, each still a process of its own, said on the runner's log. The Render and Railway templates set `same`, since neither platform has been shown to keep the helper's file capabilities. |
 | `AGENTRUN_RUN_SLOT_FIRST` | | optional | The first slot (0 to 255, default 0) of this runner's runs. Runners in containers of their own on one `/data` volume each take a range of their own, as `deploy/compose.yaml`'s do (0 and 128): two runs on one slot would be one user on the volume. |
 | `AGENTRUN_DRAIN_TIMEOUT` | | optional | A runner's `--drain-timeout` when not given (`8s`, `500ms`, `1m`); unset, `6s`. Keep it plus 25 s below the grace a SIGKILL waits for. |
 | `AGENTRUN_MCP_ALLOW_LOOPBACK` | optional | optional | `1` says this machine is one you alone use: an MCP server on loopback (`127.0.0.1`, `localhost`) is taken at the save and the pin (server) and reached by the runs (runner). Each process reads its own: set it on the server and on every runner that should reach one, and give each runner a server or forwarder at that address on its own loopback, which is its own container's or machine's, not the server's unless they share one. A runner never reaches loopback at a server's own port: 7340, a loopback `AGENTRUN_PUBLIC_URL`'s, or where the server listens (it keeps that in the store at each start). |
+| `AGENTRUN_RENEW_KEEPER` | | optional | `off` turns off the runner's renew keeper. On a Postgres store a runner starts one by default: a thread with its own connection that renews the runner's claims while its event loop is held past one renew interval (up to 90 s), so a long synchronous step or garbage collection doesn't let every lease run out. It logs `runner_renew_keeper` lines. |
 | `AGENTRUN_RUNNER_NAME` | | optional | The runner's name when `--name` gives none: in the runs it claims, its log lines and its heartbeat. Give each runner its own. |
 | `AGENTRUN_TOKEN` | optional | | The API token. Unset, the server makes one in `/data/.token` and prints it once. |
 | `AGENTRUN_TOKENS` | optional | | More API tokens, as `id:secret` entries separated by commas ([Rotating the API token](#rotating-the-api-token)). Any of them opens what the token opens; the log names the id used. A secret, like the token. |
@@ -387,6 +411,12 @@ What each takes, from its environment alone:
 | `AGENTRUN_API_ONLY` | optional | | `1` serves the run routes, a deploy's routes (a template's apply, an agent's read, revisions, rollback, archive and delete), a trigger's reads and its turn on or off (`PATCH /triggers/{id}` with `enabled` alone), the MCP servers' names, a Composio server's save (its key named by `api_key_env`, never in the request; a new name, or over a server the token saved) and the delete of a server the token saved alone, for a server behind its caller's backend: the console, sign-in, setup, other settings, the MCP endpoint, the other trigger routes and hooks are `404`, and there are no accounts ([API only](../packages/serve/README.md#api-only)). Unset or `0`, the whole server. |
 | `AGENTRUN_API_ONLY_MCP_ORIGINS` | optional | | With `AGENTRUN_API_ONLY=1`: the MCP origins the token may save a per_run MCP server at. Unset, a per_run server the token saved with API-only off is refused until its origin is listed: list it before upgrading, or re-save it from the owner's session with API-only off. Plain `http://` is taken only for a loopback host (127.0.0.0/8, ::1, localhost); any other entry over http stops the start ([API only](../packages/serve/README.md#api-only)). |
 | `AGENTRUN_RUN_KEYS` | optional | | `1`: a template's apply makes its agent though a tool key it declares is not set here, with a warning, and each run of that agent must bring the key in `keys` (409 without it). Keys the server holds are still used by runs that bring none. No trigger is made whose firings would run that agent without its keys, unless the launch hook starts them ([Per-run tool keys](../packages/serve/README.md#per-run-tool-keys)). Unset or `0`, off. |
+
+Set the migration options on the Postgres server process, and on `agentrun-serve migrate` when it applies the migrations. Each accepts a positive whole number up to 2147483647. A
+migration that exceeds a limit can refuse startup. The refusal names the setting and value so you can raise the limit for
+the upgrade and restart. A lower session `statement_timeout` also applies except during a concurrent index build.
+A timed-out validation after the last batch warns and is retried by `migrate` or the next automatic start.
+Before a concurrent index, any outstanding validation stops migration with exit 1.
 
 The server listens where `--listen` says: above, its container's own address (its hostname), where Docker publishes the
 port. A runner listens on nothing.
@@ -476,7 +506,55 @@ A runner exits with:
 | 1 | Anything else. |
 
 **Upgrading on Postgres.** Deploy the server first: it migrates the store under the running runners, then roll the
-runners. A runner opens a store a later server migrated as long as the store's runner floor is at most this runner's
+runners, directly after it. In between, a run on a computer that dials the server waits for the first new runner, 12
+minutes at most, if it is started or sent a message then. One an earlier runner took just before, whose computer is not
+up yet, still fails. To review and apply migrations as a step of their own, before the new server starts, run the server with
+`AGENTRUN_MIGRATE=off` and, with the new release's image and the server's `AGENTRUN_STORE_URL` and
+`AGENTRUN_STORE_SCHEMA`:
+
+```sh
+agentrun-serve migrate --plan   # read only, with pending SQL in order if the plan passes
+agentrun-serve migrate          # applies them under the migration lock, then validates new checks
+```
+
+For automation, add `--json` to either command. Read one JSON object from stdout, require `formatVersion: 1` and
+check the exit code. JSON omits connection details, row values, refusal text and database errors. Use the text
+plan privately to investigate refusals.
+
+| `migrate --plan --json` field | Meaning in one read-only snapshot |
+| --- | --- |
+| `version`, `runnerFloor`, `build` | Highest applied version and minimum runner version (both null before setup), then the highest migration in this build. A ledger predating runner marks has its version as its floor. |
+| `supportsNewerSchema`, `unknown` | This build can open a newer schema if `runnerFloor <= build`. The array lists later applied version numbers in order. A successful plan alone does not establish that the build can run. |
+| `ledgerSha256`, `buildSha256` | Digests of the full applied ledger (including later versions) and all this build's migrations, respectively. |
+| `pending`, `sql` | Ordered filenames, and on success the corresponding `{file, sha256, sql}` entries with the exact file text. Both arrays are empty when current or ahead. |
+| `beforeCompatible` | Pending files through 0044 on an existing store. Stop the previous release before applying these. |
+| `refusals`, `unchecked`, `skipped` | Filenames for refusals, checks that could not run and checks skipped on an empty store, respectively. Only the last is allowed on success. |
+| `validationPending` | Registered `{table, name}` constraints still awaiting validation, even when no files are pending. |
+
+Each digest is lowercase hex SHA-256 of the UTF-8 bytes of `JSON.stringify([[version, name, sha256], ...])`,
+without spaces or a final newline. Versions are numbers from 1 in order. For `NNNN_name.sql`, use the bare
+`name` and lowercase hex SHA-256 of the exact UTF-8 SQL including comments and trailing whitespace. Exclude
+the separate check files. An empty ledger hashes `[]`. A successful plan guarantees contiguous versions and
+matching checksums for every applied version this build knows. It cannot verify later versions against local files.
+
+`migrate --json` returns `formatVersion`, `version`, `build`, `applied` (filenames applied by this invocation) and
+`validationPending`. Exit 0 means validation finished. **Exit 3 means all SQL has committed and final validation remains.**
+Resolve the cause and run `migrate --json` again even with zero pending files. A server with `AGENTRUN_MIGRATE=off`
+does not retry. Text mode keeps its warning and exit 0 for deferred validation.
+
+Both commands exit 1 on refusal, a check that cannot run, a gap, a changed checksum or a database error.
+A refused or unchecked plan reports filenames and omits SQL entries. Other failures may leave no object.
+Exit 2 indicates bad arguments, configuration or SQLite. On failure, stop and plan again before any retry.
+Planning never reserves the database for a later apply.
+
+`migrate` takes no owner lock, so the server of the release before keeps serving while it runs, which is safe for the
+migrations from 0045 on: each works with the release before it. A file numbered 0044 or before may not (the server that
+applied it held the owner lock, so the release before had stopped), and `migrate --plan` names each such pending file:
+stop the release before's servers and runners before `migrate` applies it. A server opens a store
+a later release migrated, as long as the store's runner floor is at most its own version: it logs the versions it does
+not know and runs, so rolling the server back needs no database restore. Every migration after 0044 works with the
+release before it, and none raises the floor. Every process still refuses a store whose applied file differs from its
+own copy of that version (its sha256). A runner opens a store a later server migrated as long as the store's runner floor is at most this runner's
 schema version. Additive migrations leave the floor where it was, so the earlier runners keep running. A migration marked
 breaking raises the floor, and each earlier runner then stops as above and exits 3. It notices at its next floor read,
 up to 10 s after the migration commits, and keeps claiming until then; its drain and its hand-back then run its own
@@ -485,12 +563,26 @@ removes only what the runners of the release before it no longer use (CONTRIBUTI
 its runs to the claim's lease, which another runner takes when it lapses. To check a store before a deploy,
 `agentrun-serve store-schema` prints its schema version and runner floor beside the version this build knows, as one
 line of JSON, and changes nothing. A running server reports the same values in `GET /v2/capabilities` (`store_schema`).
-`agentrun-serve store-schema --build` prints only the build's own versions, with no store. Never deploy a server whose
-build is older than the store: it refuses the store.
+`agentrun-serve store-schema --build` prints only the build's own versions, with no store. A server whose build is
+older than the store opens it while the store's runner floor is at most its version, and refuses it past that.
+
+Before applying any pending SQL, startup checks the whole pending set against the
+[migration rules](../CONTRIBUTING.md#changing-the-stores-postgres-schema). A refusal names the file,
+statement number, rule and remedy. Use a corrected build and leave applied files unchanged.
+The marked batch limit bounds how many rows one statement can update. The time a full backfill holds
+locks depends on how it runs. Adjacent ordinary files share a transaction and hold locks until it ends.
+A [concurrent index build](../docs/postgres-migrations.md#build-an-index) commits the preceding batch first.
+Use a direct connection or session pooling so the migration lock spans the build. Only the build suspends
+Postgres lock, statement and transaction timeouts. Index repair still bounds the concurrent drop.
+On a self-hosted server, automatic migration waits for the build before serving and holds the owner lock.
+A startup deadline can interrupt it. For a large index, run `agentrun-serve migrate` separately while
+the compatible previous release serves, then start the new server with `AGENTRUN_MIGRATE=off`.
+After an interruption, plan again. A committed batch may still need validation before the next index.
 
 On SIGTERM a runner claims nothing more and lets each busy run finish its turn for up to `--drain-timeout` (default 6 s),
 so a model request in flight is not cut and sent again; then it stops the loops left where they can resume and hands
-their runs back. A loop that does not stop is given up 25 s after that. A browser's release, or a lost create's recovery
+their runs back. A run answered while its runner is stopping goes on, on the same computer, while that runner still has
+time. A loop that does not stop is given up 25 s after that. A browser's release, or a lost create's recovery
 under way, is waited for up to a computer provider's cleanup bound (30 s) and 10 s of margins from the SIGTERM, so with
 the default drain a runner is done within 40 s: give it 45 s before a SIGKILL, more with a drain over 15 s. An embedder
 that raises a provider's `cleanupMs` (and the runner's) above the default gives the runner a grace of at least
@@ -498,7 +590,15 @@ that raises a provider's `cleanupMs` (and the runner's) above the default gives 
 
 ## With Docker Compose: a server and two runners
 
-`compose.yaml` in this directory runs the server and two runners on one `/data` volume (SQLite). In this directory, once:
+`compose.yaml` in this directory (not the one at the repository's root) runs the server and two runners on one `/data`
+volume (SQLite). Get the files and go to this directory:
+
+```sh
+git clone --branch main --single-branch https://github.com/Parcha-ai/agentrun.git
+cd agentrun/deploy
+```
+
+Then, once:
 
 ```sh
 printf 'AGENTRUN_SEAL_KEY=%s\n' "$(openssl rand -base64 32)" > .env && chmod 600 .env
@@ -508,7 +608,7 @@ A model key in `.env` (`ANTHROPIC_API_KEY=...`, say) is optional: with none, Con
 it's up. Then:
 
 ```sh
-docker compose up -d --build     # --build: this checkout's image, until a published one carries the runner command
+docker compose up -d             # the published image, :beta; add --build to build this checkout's instead
 docker compose logs server       # the server's link and, the first time, its token
 docker compose logs runner-1     # Runner runner-1 ready: ...
 ```

@@ -51,9 +51,9 @@ function cliOf(env, seen) {
 }
 
 /** A proxy to `upstream`. The first request answered with a stream passes its first whole event and then, on `cut()`,
- *  loses its connection; the next request (the reconnect) waits until `release()`, and `resumed` resolves with its
- *  Last-Event-ID once it came. A request answered otherwise passes as it is. `seen` holds each request's Last-Event-ID
- *  and status, for the failure messages. */
+ *  loses its connection; the next stream request (the reconnect) waits until `release()`, and `resumed` resolves with its
+ *  Last-Event-ID once it came. Any other request (the follow's read of a run that waits on a person) passes as it is.
+ *  `seen` holds each stream request's Last-Event-ID and status, for the failure messages. */
 async function cuttingProxy(t, upstream) {
   const seen = [];
   let cut;
@@ -64,6 +64,11 @@ async function cuttingProxy(t, upstream) {
   const resumed = new Promise((resolve) => (reconnected = resolve));
   let phase = "first";
   const base = await loopback(t, async (req, res) => {
+    const stream = /text\/event-stream/.test(req.headers.accept ?? "");
+    if (!stream) {
+      const up = request(new URL(req.url, upstream), { method: req.method, headers: { ...req.headers, host: new URL(upstream).host } }, (answer) => (res.writeHead(answer.statusCode, answer.headers), answer.pipe(res)));
+      return void req.pipe(up);
+    }
     const record = { lastEventId: req.headers["last-event-id"] };
     seen.push(record);
     if (phase === "cut") {
@@ -356,10 +361,58 @@ test("a run waiting on its spend cap is paused at it, in the wait's line and in 
   });
   const waited = await cli(["runs", "wait", "r1", "--base-url", base]);
   assert.equal(waited.code, 8, waited.err);
-  assert.equal(waited.err, "Run r1 is paused at its spend cap: raise it with `agentrun runs raise-cap r1 --max-cost-usd 0.2`, then `agentrun runs wait r1`.\n");
+  assert.equal(waited.err, "Run r1 is paused at its spend cap ($0.05 spent of its $0.05 cap): raise it with `agentrun runs raise-cap r1 --max-cost-usd 0.2` (the suggested cap), then `agentrun runs wait r1`.\n");
   const skill = readFileSync(new URL("../skills/agentrun-cli/SKILL.md", import.meta.url), "utf8");
   assert.match(skill, /A run paused at its spend cap, or waiting for a tool call to be approved, exits 8/);
   assert.doesNotMatch(skill, /stopped at its spend cap|stops at its cap/);
+});
+
+test("a start or a message refused 402 for funds (insufficient_credits) prints the server's answer, then where to add funds: its next_action URL, else its top_up_url; no cap is sent unasked", async (t) => {
+  const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
+  const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);
+  const bodies = [];
+  const refusals = {
+    "/agents/notes/runs": { error: { code: "insufficient_credits", message: "The workspace has no credits left.", details: { reason: "balance_exhausted" }, next_action: { type: "person", url: "https://console.example.com/billing", description: "Add credits" } } },
+    "/runs/r1/messages": { error: { code: "insufficient_credits", message: "Not enough credits for this turn.", details: { reason: "insufficient_credits", top_up_url: "https://console.example.com/top-up" } } },
+  };
+  const base = await loopback(t, async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const path = new URL(req.url, "http://host").pathname.replace(/^\/v2/, "");
+    if (req.method === "GET" && path.endsWith("/timeline")) return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ run_id: "r1", status: "input_required", state: "idle", reset: false, rows: [], drop: [], next_after: 1, unchanged: false, has_more: false, final: false }));
+    bodies.push(body && JSON.parse(body));
+    res.writeHead(402, { "content-type": "application/json" }).end(JSON.stringify(refusals[path] ?? { error: { code: "not_found", message: path } }));
+  });
+  const started = await cli(["runs", "start", "notes", "--body", '{"input":{"content":"hi"}}', "--wait", "--base-url", base]);
+  assert.equal(started.code, 1, started.err);
+  assert.match(started.err, /The workspace has no credits left/, "the server's answer first");
+  assert.match(started.err, /The workspace is out of credits: add funds at https:\/\/console\.example\.com\/billing \(Add credits\), then run the command again\./);
+  const messaged = await cli(["runs", "message", "r1", "--content", "more", "--wait", "--base-url", base]);
+  assert.equal(messaged.code, 1, messaged.err);
+  assert.match(messaged.err, /The workspace is out of credits: add funds at https:\/\/console\.example\.com\/top-up, then run the command again\./);
+  assert.ok(bodies.every((body) => !("max_cost_usd" in body)), `no cap sent: ${JSON.stringify(bodies)}`);
+});
+
+test("a 402 whose balance other open runs hold (details.reason held_by_other_runs, or held_elsewhere) says the server's answer and no add-funds line: it frees by itself", async (t) => {
+  const env = { ...keptEnv(), AGENTRUN_BOXES: "none" };
+  const cli = cliOf({ ...env, AGENTRUN_API_KEY: "fake-test-key" }, []);
+  const refusals = {
+    "/agents/notes/runs": { error: { code: "insufficient_credits", message: "Run r0 holds this workspace's balance; it frees when that run ends.", details: { reason: "held_by_other_runs", top_up_url: "https://console.example.com/top-up" } } },
+    "/runs/r1/messages": { error: { code: "insufficient_credits", message: "Another run holds the balance.", details: { reason: "insufficient_credits", held_elsewhere: true, top_up_url: "https://console.example.com/top-up" } } },
+  };
+  const base = await loopback(t, async (req, res) => {
+    for await (const _ of req);
+    const path = new URL(req.url, "http://host").pathname.replace(/^\/v2/, "");
+    res.writeHead(402, { "content-type": "application/json" }).end(JSON.stringify(refusals[path] ?? { error: { code: "not_found", message: path } }));
+  });
+  const started = await cli(["runs", "start", "notes", "--body", '{"input":{"content":"hi"}}', "--base-url", base]);
+  assert.equal(started.code, 1, started.err);
+  assert.match(started.err, /holds this workspace's balance/);
+  assert.doesNotMatch(started.err, /add funds/);
+  const messaged = await cli(["runs", "message", "r1", "--content", "more", "--base-url", base]);
+  assert.equal(messaged.code, 1, messaged.err);
+  assert.match(messaged.err, /Another run holds the balance/);
+  assert.doesNotMatch(messaged.err, /add funds/);
 });
 
 test("a run a person stopped (pending kind stopped) is said to be stopped; one idle on nothing named (its harness ended its turn) is not", async (t) => {

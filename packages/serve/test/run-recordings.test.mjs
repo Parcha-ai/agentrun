@@ -250,7 +250,7 @@ test("the run view lists a run's recordings, the files route serves one ranged a
   const past = await fetch(at, { headers: { ...auth, range: `bytes=${bytes.length}-` } });
   assert.deepEqual([past.status, past.headers.get("content-range"), (await past.json()).error.code], [416, `bytes */${bytes.length}`, "range_not_satisfiable"]);
   const download = await fetch(`${at}?download=1`, { headers: auth });
-  assert.equal(download.headers.get("content-disposition"), `attachment; filename="${TAG}.mp4"`);
+  assert.equal(download.headers.get("content-disposition"), `attachment; filename="${TAG}.mp4"; filename*=UTF-8''${TAG}.mp4`);
   await download.arrayBuffer();
 
   // Read-only: no write, no delete; the file is as it was.

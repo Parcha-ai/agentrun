@@ -122,6 +122,18 @@ export function holdIn(entries: readonly JournalEntry[]): HoldRead {
   return { up, state, ...(take !== undefined ? { take } : {}), ended, ...(last !== undefined ? { last } : {}) };
 }
 
+/** Whether the current computer's run has begun its final hand-back wait. */
+export function holdFinishingIn(entries: readonly JournalEntry[]): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.kind !== COMPUTER_HOLD_KIND) continue;
+    const data = dataOf(entry);
+    if (data.finishing === true) return true;
+    if (data.up === true) return false;
+  }
+  return false;
+}
+
 /** A row the runner has not dealt with yet (neither taken nor refused). */
 const untaken = (command: Command): boolean => command.takenAt === null && command.refused === null;
 

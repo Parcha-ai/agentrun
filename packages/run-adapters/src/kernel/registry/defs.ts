@@ -17,15 +17,21 @@ export type ToolDef = {
   readonly source: "host";
   /** Its name in the kernel's grammar, `source:toolkit/action`. */
   readonly gateName: string;
-  /** The settings key the tool gate reads for it: bash's for the whole shell family. */
+  /** The settings key the tool gate reads for it: read's for grep, bash's for the whole shell family. */
   readonly settingsKey: string;
   readonly description: string;
   readonly parameters: object;
   /** A call the kernel may run again after a crash (it changes nothing). */
   readonly replaySafe: boolean;
+  readonly lineOffset?: true;
   /** A shell tool: held to bash's setting; a watcher runs unasked under ask. */
   readonly shell?: { readonly family: "bash"; readonly watcher: boolean };
 };
+
+/** The parameters of every tool whose long output keeps its end (bash's: its last lines, then where the whole is saved). */
+const END_KEPT = new WeakSet<object>();
+/** Whether a result of the tool with these `parameters` is cut at its start, so its end stays. */
+export const keepsEnd = (parameters: object): boolean => END_KEPT.has(parameters);
 
 const READ_WORDS = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 /** read's sentence on a computer: it opens an image anywhere in the computer. */
@@ -69,6 +75,8 @@ const EDIT_PARAMETERS = {
   required: ["path", "edits"],
 };
 const BASH_WORDS = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
+/** Said only on a computer, which ends what a command leaves running when the command ends. */
+const BASH_LEFT_RUNNING_SENTENCE = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
 
 /** bash's timeout, said: the default and this run's ceiling, and, where background processes run, where longer work goes. */
 export function bashTimeoutWords(maxExecS: number, background: boolean): { sentence: string; parameter: string } {
@@ -82,6 +90,13 @@ export function bashTimeoutWords(maxExecS: number, background: boolean): { sente
 const MIB = BACKGROUND_LOG_BYTES / (1024 * 1024);
 const ID_SCHEMA = { type: "string", pattern: "^[1-9][0-9]*$", description: "The process's id, as bash_background answered it (\"1\")." };
 const schema = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", additionalProperties: false, properties, required });
+const GREP_WORDS = "Search the run's folder with a regex. The server answers without running a shell command. Results are capped and may be sampled. Large files are skipped. Each match gives the path, line number and text.";
+const GREP_PARAMETERS = schema({
+  pattern: { type: "string", description: "Regular expression to search for, without lookaround or backreferences." },
+  path: { type: "string", description: "File or folder relative to the run's folder. Omit to search the whole folder." },
+  glob: { type: "string", description: "Match file names with *, ** and ?. A glob with a slash matches paths from the run's folder." },
+  maxMatches: { type: "integer", minimum: 1, description: "Maximum number of matching lines to return." },
+}, ["pattern"]);
 const BACKGROUND_DEFS = [
   {
     name: "bash_background",
@@ -130,22 +145,24 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
   name,
   source: "host",
   gateName: `host:${toolkit}/${name}`,
-  settingsKey: toolkit === "shell" ? "bash" : name,
+  settingsKey: toolkit === "shell" ? "bash" : name === "grep" ? "read" : name,
   description,
   parameters,
   replaySafe,
   ...(toolkit === "shell" ? { shell: { family: "bash" as const, watcher: watcher === true } } : {}),
 });
 
-/** The model-visible host tools of a run, in the order the model sees them: read, write and edit always; bash where
+/** The model-visible host tools of a run, in the order the model sees them: read, write and edit always, grep where
+ *  the host offers server-side search, bash where
  *  the run has a shell, its words bounded by `maxExecS`; and the five background tools on a computer. */
-export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace }): readonly ToolDef[] {
+export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean }): readonly ToolDef[] {
   const { maxExecS, shell } = options;
   const defs: ToolDef[] = [
-    host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true),
+    { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
+  if (options.grep) defs.push(host("grep", "fs", GREP_WORDS, GREP_PARAMETERS, true));
   if (shell === "none") return defs;
   const words = bashTimeoutWords(maxExecS, shell === "computer");
   const bashParameters = {
@@ -156,11 +173,12 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace }): 
     },
     required: ["command"],
   };
-  defs.push(host("bash", "shell", `${BASH_WORDS}${words.sentence}`, bashParameters, false));
+  END_KEPT.add(bashParameters);
+  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
   if (shell === "local") return defs;
   for (const tool of BACKGROUND_DEFS) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
   return defs;
 }
 
 /** The kinds whose computer brings the computer's tools, each under its own settings key. */
-export const CAPABILITY_KINDS: readonly CapabilityKind[] = Object.freeze(["desktop", "phone"]);
+export const CAPABILITY_KINDS: readonly CapabilityKind[] = Object.freeze(["desktop", "phone", "embedded"]);

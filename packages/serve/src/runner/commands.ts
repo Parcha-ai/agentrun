@@ -3,6 +3,7 @@
 // taken_at is set once: by the loop's journal commit that applies it, or by the runner's refusal with a reason.
 import { originOf } from "../timeline/index.js";
 import type { Command } from "./loop-contract.js";
+import type { CommandReceipt } from "../store/mutation-receipt.js";
 import type { CommandWrite } from "../store/store.js";
 
 /** stop and cancel both end the run, stopped: a cancel's end says it was cancelled, as main's cancel ends a run for good.
@@ -20,7 +21,7 @@ export interface CommandInput {
 
 /** The store's insert: refuses a run that is final (RunFinal) in the insert itself, so it never races the run's end. */
 export interface CommandSink {
-  command(runId: string, command: { kind: string; body: Record<string, unknown> }, options?: CommandWrite): Promise<Command>;
+  command(runId: string, command: { kind: string; body: Record<string, unknown> }, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
 }
 
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
@@ -40,6 +41,8 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
   switch (kind) {
     case "stop":
     case "cancel":
+      // Sent under an Idempotency-Key, it carries that key's origin (`key`), so a retry finds it in the store.
+      if (body.key !== undefined && !text(body.key)) return `a ${kind}'s key is text`;
       return body.reason === undefined || typeof body.reason === "string" ? undefined : `a ${kind}'s reason is text`;
     case "steer":
       if (!text(body.text)) return "a steer needs its text";
@@ -95,7 +98,7 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
 
 /** Inserts a command row for a run, after checking its kind and body. Rejects RunFinal (from the store) when the run is
  *  final, and a TypeError for a kind or body no runner would take. */
-export async function sendCommand(store: CommandSink, runId: string, input: CommandInput, options?: CommandWrite): Promise<Command> {
+export async function sendCommand(store: CommandSink, runId: string, input: CommandInput, options?: CommandWrite): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }> {
   if (!COMMAND_KINDS.has(input.kind)) {
     throw new TypeError(`a command's kind is one of ${[...COMMAND_KINDS].join(", ")}, not ${JSON.stringify(input.kind)}`);
   }
@@ -107,4 +110,4 @@ export async function sendCommand(store: CommandSink, runId: string, input: Comm
 
 /** The reason a command still untaken when its run ended is refused with: the store's own words (the write that makes a
  *  run final refuses such rows itself). */
-export { endedReason } from "../store/store.js";
+export { endedReason, refusedByEnd } from "../store/store.js";

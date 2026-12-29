@@ -1,10 +1,12 @@
-// EXPERIMENTAL (a pi pane, pi-attach.ts): the operations of pi's own read, write, edit and bash tools
+// EXPERIMENTAL (pane-bridge.ts): the operations of pi's own read, write, edit and bash tools
 // (pi-pane-extension.ts), run in the pane's sandbox over the computer protocol's process calls alone
 // (process.start/read/write/signal/wait), which the claim's computer (the pane loop's claimBox, computerForClaim)
 // answers as any computerd does. Each operation is one program in the sandbox, run as the sandbox runs every program (its tool user, its minimal
 // environment), in /workspace unless told: nothing of the runner's environment goes in, and no file is read or written
 // anywhere but in the sandbox.
+import { noteLine } from "../workspace/workspace.js";
 import { MAX_CHUNK_BYTES, MAX_READ_WAIT_MS, type ComputerClient, type Result } from "@parcha/agentrun-computer";
+import { until } from "../until.js";
 
 /** Where a program runs unless told: the sandbox's folder, the agent's workspace (codex-attach.ts BOX_CWD). */
 const CWD = "/workspace";
@@ -12,12 +14,13 @@ const CWD = "/workspace";
 const EXIT_WAIT_MS = 30_000;
 /** The most of a program's stderr kept for a failure's words (its tail). */
 const STDERR_KEPT = 4096;
-/** The bytes of a file its probe reads: what pi reads of a file to tell an image (its utils/mime.ts). */
+/** Number of leading bytes the file probe reads for image detection. */
 export const PROBE_BYTES = 4100;
 
 /** A program's end in the sandbox: its exit code (null for a program a signal ended, or Archil's killed one), and the
  *  tail of its stderr. */
-export type BoxEnd = { readonly exitCode: number | null; readonly stderr: string };
+/** `note`: what the sandbox's folder has to say after the program (a file not saved). */
+export type BoxEnd = { readonly exitCode: number | null; readonly stderr: string; readonly note?: string };
 
 export type BoxRunOptions = {
   readonly cwd?: string;
@@ -42,17 +45,34 @@ const value = <T>(result: Result<T>, what: string): T => {
 
 const abortError = (signal: AbortSignal) => (signal.reason instanceof Error ? signal.reason : new Error("aborted"));
 
+/** A start can take effect even when its reply never arrives. */
+export class ProcessStartTimeout extends Error {}
+
+// Bound only the wait for an ID. The box is already acquired, and the command itself can run longer.
+const START_WAIT_MS = 30_000;
+async function waitForStart<T>(started: Promise<T>, signal?: AbortSignal): Promise<T> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new ProcessStartTimeout(
+    "Sandbox process start timed out. The command may have run. Check its effects before retrying.",
+  )), START_WAIT_MS);
+  try {
+    return await until(started, signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** `argv` run in the sandbox to its end: its output to the callbacks as it comes, both streams read to their last byte. */
 export async function boxRun(client: ComputerClient, argv: readonly string[], options: BoxRunOptions = {}): Promise<BoxEnd> {
   const { signal } = options;
   if (signal?.aborted) throw abortError(signal);
-  const call = <T>(method: string, params: unknown) => client.call(method as never, params as never) as Promise<Result<T>>;
-  const { id } = value(await call<{ id: string }>("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) }), "process.start");
-  const kill = () => void call("process.signal", { id, signal: "KILL" }).catch(() => undefined);
-  signal?.addEventListener("abort", kill, { once: true });
+  const wait = <T>(pending: Promise<T>) => signal ? until(pending, signal) : pending;
+  const call = <T>(method: string, params: unknown) => wait(client.call(method as never, params as never, { signal }) as Promise<Result<T>>);
+  // Abort the wait locally. Cancelling process.start on the wire would discard the ID needed to stop a late start.
+  const started = client.call("process.start", { argv: [...argv], cwd: options.cwd ?? CWD, ...(options.env && Object.keys(options.env).length ? { env: { ...options.env } } : {}), ...(options.stdin !== undefined ? { stdin: true } : {}) });
   let stderr = "";
   try {
-    // An abort that came while the start was answered fired no listener (none was on yet): the program is killed here.
+    const { id } = value(await waitForStart(started, signal), "process.start");
     if (signal?.aborted) throw abortError(signal);
     const feed = async (bytes: Uint8Array) => {
       for (let at = 0; ; at += MAX_CHUNK_BYTES) {
@@ -65,6 +85,7 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
     const drain = async (stream: "stdout" | "stderr", take: (data: Buffer) => void) => {
       for (let offset = 0; ;) {
         const page = value(await call<{ data: string; nextOffset: number; dropped?: number; exited: boolean }>("process.read", { id, stream, offset, waitMs: MAX_READ_WAIT_MS }), "process.read");
+        if (signal?.aborted) throw abortError(signal);
         if (page.dropped) options.onDropped?.(stream, page.dropped);
         const data = Buffer.from(page.data, "base64");
         if (data.length) take(data);
@@ -81,15 +102,15 @@ export async function boxRun(client: ComputerClient, argv: readonly string[], op
       ...(options.stdin !== undefined ? [feed(options.stdin)] : []),
     ]);
     for (;;) {
-      const exit = value(await call<{ running: boolean; exitCode: number | null }>("process.wait", { id, timeoutMs: EXIT_WAIT_MS }), "process.wait");
+      const exit = value(await call<{ running: boolean; exitCode: number | null; note?: string }>("process.wait", { id, timeoutMs: EXIT_WAIT_MS }), "process.wait");
       if (signal?.aborted) throw abortError(signal);
-      if (!exit.running) return { exitCode: exit.exitCode, stderr };
+      if (!exit.running) return { exitCode: exit.exitCode, stderr, ...(exit.note === undefined ? {} : { note: exit.note }) };
     }
   } catch (error) {
-    kill();
+    void started.then((reply) => {
+      if (reply.ok) return client.call("process.signal", { id: reply.value.id, signal: "KILL" });
+    }).catch(() => undefined);
     throw signal?.aborted ? abortError(signal) : error;
-  } finally {
-    signal?.removeEventListener("abort", kill);
   }
 }
 
@@ -143,5 +164,7 @@ export async function boxWrite(client: ComputerClient, path: string, content: Ui
  *  code. Output the sandbox dropped is said where it was cut, in a line of its own. */
 export async function boxExec(client: ComputerClient, command: string, cwd: string, onData: (data: Buffer) => void, signal?: AbortSignal, env?: Readonly<Record<string, string>>): Promise<number | null> {
   const onDropped = (stream: "stdout" | "stderr", bytes: number) => onData(Buffer.from(`\n[${bytes} bytes of output were dropped here: the sandbox keeps only the last part of a command's ${stream}]\n`));
-  return (await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) })).exitCode;
+  const end = await boxRun(client, ["bash", "-c", command], { cwd, onStdout: onData, onStderr: onData, onDropped, ...(signal ? { signal } : {}), ...(env ? { env } : {}) });
+  if (end.note !== undefined) onData(Buffer.from(noteLine(end.note)));
+  return end.exitCode;
 }

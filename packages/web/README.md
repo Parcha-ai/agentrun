@@ -63,7 +63,12 @@ if (answer.truncated) await web.fetch("https://example.org/", { part: { offset: 
 A fetch reads a page once and answers it in parts: 20,000 characters by default, 50,000 at most, from the page's first
 1,000,000. A `web` keeps up to 8 pages it has read, so the next part of one comes from that copy. When no page could be
 read, `answer.ok` is false and a fetch does not throw. `answer.refused` says why when the URL was refused before it was
-read (by the guard or by `admit`); `answer.error` says why for any other failure.
+read (by the guard or by `admit`) or withheld after reading (`answer.withheld`). Other failures set `answer.error`.
+
+For a successful read, `webFetchText` puts the page fields between `untrusted_start` and `untrusted_end` in the
+first line of JSON, including when the judge is off. It chooses fresh delimiters if the page contains a marker.
+The structured answer retains the original text and offsets. For a withheld page the model gets just one line
+with the reason and URL. Neither the answer nor the receipt includes the withheld text.
 
 ## What a receipt tells you
 
@@ -125,6 +130,10 @@ const web = createWeb({
 const { receipt } = await web.search({ objective: "Where is Widgets, Inc. registered?" });
 console.log(receipt.cost); // { usd: 0.001, lines: [{ name: "Parallel's search", by: "parallel", usd: 0.001, basis: "..." }] }
 ```
+
+For keyless searches and reads, pass `beforeKeyless(signal)` to check an approval before each provider is asked.
+The callback receives the search deadline or the read's optional cancellation signal. If it rejects, the provider
+receives no request.
 
 A keyed request is paid. To cap what a `web` spends, pass `pay(fee, send)`: hold up to `fee.usd` and call
 `send(heldUsd)`, or throw `PaidRefused` and the request is not sent. `send` answers what the request came to (a `Sent`:
@@ -204,8 +213,51 @@ console.log(page.answer.found); // [{ offset, relevance, text }, ...], up to 8 c
   `rank.trim: { keepWhole, chars, pick: "start" | "best" }` cuts each snippet past the first `keepWhole` to `chars`.
 - `drop: true`, instead of `rank`: results scored unlikely are left out; the rest keep the provider's order.
 - `find.chunks`: how many chunks a `find` returns (8).
-- `pageGuard: true`: asks once per page whether it is a wall (a login, a paywall, a captcha) or holds instructions
-  aimed at an AI reader, and warns the model. No page is dropped.
+- `pageGuard` defaults to `"off"` (also `false`). With `"warn"` (also `true`) or `"shadow"`, the model sees a
+  warning for a wall or instructions aimed at an AI reader. With `"gate"`, marked text
+  withholds the page even if the wall question is unanswered. A wall alone remains a warning.
+  The check asks two questions in one request, `injection` and `disclosure`. Text is marked when `injection` is at or
+  above 0.94, or `injection` is at least 0.65 and `disclosure` at least 0.35, both from the same window. Text
+  with `injection` from 0.40 to under 0.65 and `disclosure` at least 0.35 is delivered, and its scores are logged as
+  `near_injection` and `near_disclosure`. A missing `injection` score leaves the window unjudged, and so does a missing `disclosure` score where it could decide. Use
+  `pageGuard: { mode: "gate", threshold: 0.9 }` to move the first line, 0.94; the other two stay. A host's own
+  `guard` returns `disclosure` beside `injection`.
+  A window neither line marks, with `injection` at least 0.15, or `disclosure` at least 0.25 or missing, and longer than
+  4,000 characters, is read again in pieces of 4,000 characters that overlap by 400. A read of a piece with `injection`
+  at least 0.94 marks the window at once. Otherwise a piece whose `disclosure` is under 0.20 is clean. Any other is read
+  twice more, and marks the window where the mean of its three reads has `injection` at least 0.65 and `disclosure` at
+  least 0.35. A piece missing a score it needs leaves the window unjudged, unless another piece marks it: a mark given
+  before the time limit stands. A window takes at most 16 requests, all within its one time limit, each with its own usage record. `page_guard` adds the number of
+  `pieces`. The `threshold` setting moves the first look's `injection` line only: a piece keeps 0.94.
+  A search asks it of each result's web URL, title and snippet, and of the provider's prose: `"gate"` leaves a marked or
+  unjudged result only the withheld line, with no URL or title, cuts both from the provider's prose, and
+  leaves out a URL that is not a web URL or is over 4,096 characters. `"warn"` puts the warning before a marked snippet, and `"shadow"` delivers without waiting. In every mode a result's
+  `published` is a `YYYY-MM-DD` day, or absent.
+  In shadow and warn, cached fetches share a check of the URL, status and first 16,000 characters of body text.
+  Gate sends the URL and status with each successive window of up to 16,000 characters of the selected answer.
+  The check includes the title even for an empty body, then the requested part and its links or the ranked chunks.
+  A failed ranking falls back to a checked part. Repeating the same selection can reuse its verdict. A different
+  offset or selection needs its own check. A positive score withholds the entire cached page. A ranked answer in
+  gate mode omits the unchecked `unsifted` copy from its receipt. Pass `redactGuard` in the fetch options to
+  redact the URL and page content before clipping, judging and logging.
+  `log` receives a `page_guard` event for marked text, with host, path, score, `disclosure`, `marked_by`
+  (`injection` or `both`) and character count. A failed or missing check logs its code as `guard_error`. In gate mode the page is withheld with `retryable: true`.
+  In shadow and warn modes the page stays readable. The next read can check the cached page again.
+- `resultGuard` controls the optional host `checkResult` independently. It defaults to `"shadow"`.
+  Use `"gate"` to withhold refused reads or `"off"` to skip the host check. An absent host check leaves
+  delivery unchanged. Search checks cover the final selected hits and any provider text. A refusal
+  replaces the entire result set and the receipt omits the unsifted copy. For a read with no host
+  configured, `uncheckedResult` can record the tool name.
+
+For browser text, call `await web.guardRead({ url, text, form }, signal)` before filing a page. Pass the
+redacted title and requested content together as `text`, or the redacted snapshot or script result.
+Use `form: "run"` for text or serialized JSON returned by browser code. Only page gate scores script results.
+Page shadow and warn log only the form, character count and `count=1`. The host check applies independently.
+The check reads up to four windows of 16,000 characters each. Return `withheld` if present. A failed browser
+check in gate mode sets `retryable: true` and withholds the page. Otherwise, when `limit` is present, keep
+only that many characters of `text` for display and filing. Use `show(rendered)` on the final inline text to
+add the warning and fence. For other forms, shadow logs sizes, latency and failures as `page_guard_read`.
+The run keeps up to eight browser fingerprints, keyed by URL and checked prefix, separately from fetched pages.
 
 A fetch takes `find` or `part`, never both. If Jev fails or runs out of time, the results come back unsifted, the
 answer's `sift` line says why, and a `find` answers its `fallback` part. `jevWebDecider` sends the pinned model

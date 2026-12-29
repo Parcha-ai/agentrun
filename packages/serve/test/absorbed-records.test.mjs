@@ -14,3 +14,16 @@ test("a session's spend less its absorbed providers' charges", () => {
   assert.equal(sessionSpendOf(own).spentUsd, 0.25);
   assert.equal(withoutAbsorbed(records, new Set()), records, "none absorbed: the records as read");
 });
+
+test("a model request admitted against an absorbed provider stays out when a fallback deployment of another provider served it", () => {
+  // Admitted against `absorbed` (held at $0, never put to the cap), answered by an openai deployment: the host pays for it
+  // as it was admitted, so the run's own figures leave it out, as the kernel cap books it to the absorbed provider.
+  const records = [
+    { kind: RUNNER_RECORDS.request, data: { turn: 1, model: "m", charged_by: "absorbed", heldUsd: 0 } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 1, usd: 3, servedHost: "api.openai.com" } },
+    { kind: RUNNER_RECORDS.request, data: { turn: 2, model: "m", charged_by: "openai", heldUsd: 1 } },
+    { kind: RUNNER_RECORDS.turn, data: { turn: 2, usd: 1, servedHost: "api.openai.com" } },
+  ];
+  assert.equal(sessionSpendOf(records).spentUsd, 4);
+  assert.equal(sessionSpendOf(withoutAbsorbed(records, new Set(["absorbed"]))).spentUsd, 1);
+});

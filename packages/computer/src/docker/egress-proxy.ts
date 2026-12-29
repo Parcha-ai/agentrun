@@ -12,6 +12,7 @@
 //    one more request through this proxy, checked the same way;
 //  - SOCKS5 BIND and UDP ASSOCIATE are refused by name, and so is an HTTP upgrade;
 //  - a computer has a cap on connections open at once and a budget of connections in all, each refused by name;
+//  - mail (SMTP_PORTS: 25, 465, 587 and 2525) is refused before any lookup, open or a list, so an open box sends no mail;
 //  - a log line holds the host, the port, the address and the class, never a path, a query, a header or a body;
 //  - with a list (`allow`), a host off it and any port but 80 and 443 are refused before any lookup, so a name off the
 //    list never leaves the host (no DNS channel out); an IP literal is reached only inside a CIDR on the list, of its
@@ -105,6 +106,16 @@ const listedHost = (names: readonly string[], host: string): boolean => {
 
 /** The ports a list opens: plain HTTP and HTTPS. */
 export const LISTED_PORTS: readonly number[] = [80, 443];
+
+/** Mail's ports, relay (25), submission over TLS (465), submission (587) and the alternate submission port mail services
+ *  offer (2525): refused under every form, so a box whose network is open sends no mail. A list opens none of them anyway.
+ *  The Go proxy's SMTPPorts (daemon/internal/egress), kept in step. */
+export const SMTP_PORTS: readonly number[] = [25, 465, 587, 2525];
+
+/** Connections in all through one computer's proxy, for its life: under a list, and when its network is open, where a
+ *  long session's package installs from many hosts open far more. The Go proxy's MaxConnections and MaxOpenConnections. */
+export const MAX_CONNECTIONS = 20_000;
+export const OPEN_MAX_CONNECTIONS = 100_000;
 
 /** Connections open at once through one computer's proxy when its operator sets no cap (`maxTunnels`). */
 export const DEFAULT_MAX_TUNNELS = 64;
@@ -231,6 +242,12 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
 
 	/** Resolve, check, admit and dial: the upstream socket once it connects, or the refusal. */
 	const reach = async (kind: string, host: string, port: number): Promise<{ socket: Socket; address: string } | { refused: Refusal }> => {
+		// Mail first: a mail port is class smtp whether its host is listed or not.
+		if (SMTP_PORTS.includes(port)) {
+			const shown = /^[A-Za-z0-9._:-]+$/.test(host) ? host : "the host";
+			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=smtp`);
+			return { refused: { status: 403, reason: "smtp", socks: 2, words: `${shown}:${port} is mail (SMTP), which this box's network does not carry` } };
+		}
 		const unlisted = offList(host, port);
 		if (unlisted) {
 			log(`egress ${kind} host=${hostOf(host)} port=${port} ip=- class=${unlisted.reason}`);

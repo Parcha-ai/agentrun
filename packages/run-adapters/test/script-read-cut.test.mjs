@@ -61,3 +61,10 @@ test("a script's JSON read replayed from its record is handed the same note", as
   const again = await toolBridge(next, [reader(JSON_READ)], { budget: { contextWindow: WINDOW }, outsideTurn: () => true }).call('read', {}, 'exec-3');
   assert.equal(again.text, once.text);
 });
+
+test("a byte bound (what a harness hands its model of a result) cuts the model's own read, never a script's", async () => {
+  const text = 'x'.repeat(5_000);
+  const read = async (key, options) => (await toolBridge(await drive(key), [reader(text)], { budget: { maxBytes: 1_000 }, ...options }).call('read', {}, 'b')).text;
+  assert.ok((await read('bm', {})).length <= 1_000);
+  assert.equal(await read('bs', { outsideTurn: () => true }), text);
+});

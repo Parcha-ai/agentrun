@@ -1,11 +1,14 @@
 // A fake of the slice of Archil's `disk` SDK the archil provider calls (src/archil.ts): `new Archil({ apiKey, region })`
-// and its `sandboxes` (create, get, list), each Sandbox's run, stop, pause, resume and delete, and each
-// process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
+// and its `sandboxes` (create, get, list), each Sandbox's run, start, stop, pause, resume, fork, setTimeout, delete, its
+// outbound rule (getNetwork, updateNetwork) and its port tokens, and each process's output, sendInput, closeStdin, kill, disconnect and wait. It plays the vendor's sandboxes over the adapter's
 // one fake host (fake-host.mjs): a sandbox is a fake machine, whose root shell runs the adapter's scripts (the Archil
 // helper's verbs among them) and whose computerd answers the bridge, so the provider's create, files and delete go
 // through computerd as they would in Archil. Any other command (a test's own `sh -c ...`, `cat`) runs as a real process
 // on this machine, so exit codes, stderr, binary stdin and kill are real. Nothing reaches the network, and no SDK is
 // loaded.
+//
+// A lasting sandbox's calls (src/archil-lasting.ts) can each lose their answer, or hang: fail(). Every sandbox handle is
+// its own, as the SDK's are, with the fields it was read with.
 //
 // What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
 // running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
@@ -134,10 +137,17 @@ function deferred() {
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
- * ["resume", id], ["delete", id]), records (each sandbox by id), fake (the fake host), spawned (the real processes it
+ * ["resume", id], ["delete", id]), holdPauses (set true, a pause stays "pausing" until endPause(id), as Archil's first
+ * pause of a large box does for minutes: pause() answers once paused, as the SDK's does, and until then resume, stop
+ * and delete are refused 409 in Archil's words, a second pause taken), records (each sandbox by id), fake (the fake host), spawned (the real processes it
  * started), machineOf(id), exits(ms, which) (a promise of every shell exit pending now, or those which(state) keeps,
  * rejected after ms naming each shell still open; a shell's state is its command's kind, its sandbox, whether it is
  * attached and whether its process ended).
+ * For lasting sandboxes: fail(name, { taken, status, times, hang, after }) makes the next `times` calls of that name throw
+ * as the SDK does for a lost answer (no status, or the one given), after Archil took the call (taken) or before; with hang
+ * the call answers only once the function fail() gives is called; `after` calls go through first. seed(fields) puts a
+ * sandbox on the account as it is, settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
+ * resume in its passing state until settle.
  */
 export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
 	const calls = [];
@@ -147,6 +157,27 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	/** Each shell not yet exited, by its exit promise: what it runs and how far it got. */
 	const pending = new Map();
 	const fake = fakeHost(hostOptions);
+	const held = { pauses: false, moves: false };
+	/** The faults waiting, by the call's name (fail). */
+	const faults = new Map();
+	/** The SDK's error for a request whose answer never came: no HTTP status. */
+	const noAnswer = (status) => (status === undefined ? new TypeError("fetch failed") : new ArchilApiError(status, "internal_error", "Internal server error"));
+	/** One call of the SDK's, with the fault set for it, if any. */
+	async function faulty(name, call) {
+		const fault = faults.get(name);
+		if (fault === undefined || fault.after-- > 0) return call();
+		if (--fault.times <= 0) faults.delete(name);
+		if (fault.hang) {
+			const answer = fault.taken ? await call() : undefined;
+			await fault.hang;
+			return fault.taken ? answer : call();
+		}
+		if (fault.taken) await call();
+		throw noAnswer(fault.status);
+	}
+	/** Archil's 409s for a box whose pause is under way, in the words read live 12-22. */
+	const stillPausing = () => new ArchilApiError(409, "conflict", "Sandbox is still pausing; retry once it is paused");
+	const otherIntent = () => new ArchilApiError(409, "conflict", "Sandbox is already shutting down with a different lifecycle intent");
 	const now = () => new Date();
 	const missing = (id) => new ArchilApiError(404, "sandbox_not_found", `Sandbox ${id} not found`);
 	const record = (id) => {
@@ -180,6 +211,16 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	for (const other of others) {
 		const id = randomUUID();
 		records.set(id, { id, name: other.name, labels: { ...(other.labels ?? {}) }, status: other.status ?? "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: undefined, network: undefined });
+	}
+
+	/** A sandbox on the account as given: by default one that denies all outbound traffic and pauses at its limit. */
+	function seed(fields = {}) {
+		const id = randomUUID();
+		const network = fields.network ?? { egress: { default: "deny" } };
+		const m = fake.add({ labels: fields.labels ?? {}, image: "seeded", network: network.egress?.default === "deny" ? "none" : "open" });
+		const rec = { id, name: `seeded-${id.slice(0, 8)}`, labels: {}, status: "running", vcpuCount: 1, memSizeMiB: 2048, createdAt: now(), children: new Set(), machine: m.id, network, maxTtlSeconds: 86_400, idleTtlSeconds: 0, onTimeout: "pause", mounts: [], endpoints: [], ports: [], tokens: new Map(), ...fields };
+		records.set(id, rec);
+		return rec;
 	}
 
 	/**
@@ -325,6 +366,11 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			memSizeMiB: rec.memSizeMiB,
 			createdAt: rec.createdAt,
 			...(rec.exitReason === undefined ? {} : { exitReason: rec.exitReason }),
+			maxTtlSeconds: rec.maxTtlSeconds,
+			idleTtlSeconds: rec.idleTtlSeconds ?? 0,
+			onTimeout: rec.onTimeout,
+			mounts: structuredClone(rec.mounts ?? []),
+			...(rec.endpoints === undefined ? {} : { endpoints: structuredClone(rec.endpoints) }),
 			async run(command, options = {}) {
 				calls.push(["run", rec.id, command, structuredClone({ ...options })]);
 				const now = record(rec.id);
@@ -333,40 +379,117 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const { argv, mark } = argvOf(command, options.env);
 				return processOf(now, argv, mark);
 			},
-			async stop() {
-				calls.push(["stop", rec.id]);
+			async start(options = {}) {
+				calls.push(["start", rec.id]);
 				const now = record(rec.id);
-				if (now.status === "pausing") throw new ArchilApiError(409, "sandbox_pausing", "a pause is in progress");
-				endProcesses(now);
-				now.status = "stopped";
+				if (now.status === "running") return sandboxOf(now);
+				if (now.status !== "stopped") throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}, not stopped`);
+				now.status = held.moves && options.wait === false ? "pending" : "running";
 				return sandboxOf(now);
 			},
-			async pause() {
+			async stop(options = {}) {
+				calls.push(["stop", rec.id]);
+				const now = record(rec.id);
+				if (now.status === "pausing") throw otherIntent();
+				endProcesses(now);
+				now.status = held.moves && options.wait === false ? "stopping" : "stopped";
+				return sandboxOf(now);
+			},
+			async pause(options = {}) {
 				calls.push(["pause", rec.id]);
 				const now = record(rec.id);
+				if (options.wait === false) {
+					if (!["running", "pausing", "paused", "stopped"].includes(now.status)) throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}`);
+					if (now.status !== "running") return sandboxOf(now);
+					closeConnections(fake.machines.get(now.machine));
+					now.status = held.moves ? "pausing" : "paused";
+					return sandboxOf(now);
+				}
 				if (now.status === "pending") throw new ArchilApiError(409, "sandbox_pending", "a pending sandbox cannot pause");
 				// Attached connections close; the processes stay for a reattach.
 				closeConnections(fake.machines.get(now.machine));
-				now.status = "paused";
+				if (now.status === "pausing") await now.paused.promise;
+				else if (held.pauses) {
+					now.status = "pausing";
+					now.paused = deferred();
+					await now.paused.promise;
+				} else now.status = "paused";
 				return sandboxOf(now);
 			},
-			async resume() {
+			async resume(options = {}) {
 				calls.push(["resume", rec.id]);
 				const now = record(rec.id);
 				if (now.status === "running") return sandboxOf(now);
+				if (now.status === "pausing") throw stillPausing();
 				if (now.status !== "paused") throw new ArchilApiError(409, "sandbox_not_paused", `Sandbox ${rec.id} is ${now.status}, not paused`);
-				now.status = "running";
+				if (held.resuming) await held.resuming;
+				now.status = held.moves && options.wait === false ? "pending" : "running";
+				held.resumed?.();
 				return sandboxOf(now);
+			},
+			async setTimeout(options) {
+				calls.push(["setTimeout", rec.id, options]);
+				const now = record(rec.id);
+				if (now.status !== "running") throw new Error("only a running sandbox takes a new timeout");
+				if (now.timeoutError) throw now.timeoutError;
+				now.maxTtlSeconds = options.timeoutSeconds;
+				now.idleTtlSeconds = options.idleTtlSeconds;
+				return sandboxOf(now);
+			},
+			/** As the SDK's: a pause of the source first, which leaves a stopped one as it is and takes a running one's memory. */
+			async fork({ name, labels } = {}) {
+				calls.push(["fork", rec.id, structuredClone({ name, labels })]);
+				const source = record(rec.id);
+				const memory = source.status === "running";
+				if ([...records.values()].some((other) => other.name === name && other.status !== "deleted")) throw new ArchilApiError(409, "sandbox_name_conflict", `Sandbox name ${name} is already in use`);
+				const { network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts } = structuredClone({ ...source, children: undefined, tokens: undefined, paused: undefined });
+				const made = seed({ name, labels: { ...(labels ?? source.labels) }, status: held.moves ? "pending" : "running", network, vcpuCount, memSizeMiB, maxTtlSeconds, idleTtlSeconds, onTimeout, mounts, forkedFrom: memory ? "memory" : "disk" });
+				return sandboxOf(made);
+			},
+			async getNetwork() {
+				calls.push(["getNetwork", rec.id]);
+				return structuredClone(record(rec.id).network ?? { egress: { default: "allow" } });
+			},
+			async updateNetwork(network) {
+				calls.push(["updateNetwork", rec.id, structuredClone(network)]);
+				const now = record(rec.id);
+				if (now.status !== "running") throw new ArchilApiError(409, "sandbox_not_running", `Sandbox ${rec.id} is ${now.status}, not running`);
+				if (!now.keepsRule) now.network = structuredClone(network);
+				return structuredClone(now.network);
+			},
+			async listPorts() {
+				calls.push(["listPorts", rec.id]);
+				return structuredClone(record(rec.id).ports ?? []);
+			},
+			async createPortToken(port, options = {}) {
+				calls.push(["createPortToken", rec.id, port, structuredClone(options)]);
+				const now = record(rec.id);
+				const id = randomUUID();
+				now.tokens.set(id, { id, port });
+				return { id, port, hostname: `${port}-${rec.id}.sandboxes.example.com`, token: `port-secret-${id}` };
+			},
+			async listPortTokens() {
+				calls.push(["listPortTokens", rec.id]);
+				return [...record(rec.id).tokens.values()].map((token) => ({ ...token }));
+			},
+			async deletePortToken(token) {
+				calls.push(["deletePortToken", rec.id, token]);
+				if (!record(rec.id).tokens.delete(token)) throw new ArchilApiError(404, "port_token_not_found", `Port token ${token} not found`);
 			},
 			async delete() {
 				calls.push(["delete", rec.id]);
 				const now = record(rec.id);
+				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
 				if (m) m.deleted = true;
 			},
 		};
+		for (const name of ["start", "stop", "pause", "resume", "fork", "setTimeout", "getNetwork", "updateNetwork", "createPortToken", "listPortTokens", "deletePortToken", "delete"]) {
+			const call = sandbox[name].bind(sandbox);
+			sandbox[name] = (...args) => faulty(name, () => call(...args));
+		}
 		return sandbox;
 	}
 
@@ -380,18 +503,20 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			}
 			const id = randomUUID();
 			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, baseImage: request.baseImage };
+			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
 			records.set(id, rec);
 			return sandboxOf(rec);
 		},
-		async get(id) {
-			calls.push(["get", id]);
-			return sandboxOf(record(id));
-		},
-		async list(options = {}) {
-			calls.push(["list", structuredClone(options)]);
-			return [...records.values()].filter((rec) => rec.status !== "deleted").map(sandboxOf);
-		},
+		get: (id) =>
+			faulty("get", async () => {
+				calls.push(["get", id]);
+				return sandboxOf(record(id));
+			}),
+		list: (options = {}) =>
+			faulty("list", async () => {
+				calls.push(["list", structuredClone(options)]);
+				return [...records.values()].filter((rec) => rec.status !== "deleted" && (rec.name ?? "").startsWith(options.namePrefix ?? "")).map(sandboxOf);
+			}),
 	};
 
 	class Archil {
@@ -409,6 +534,33 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		fake,
 		spawned,
 		machineOf,
+		seed,
+		settle: (id, status) => void (records.get(id).status = status),
+		fail: (name, { taken = false, status, times = 1, hang = false, after = 0 } = {}) => {
+			const gate = hang ? deferred() : undefined;
+			faults.set(name, { taken, status, times, after, hang: gate?.promise });
+			return () => gate?.resolve();
+		},
+		set moves(hold) {
+			held.moves = hold;
+		},
+		/** Called as a resume takes, before it answers. */
+		set onResume(hook) {
+			held.resumed = hook;
+		},
+		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
+		set slowResume(until) {
+			held.resuming = until;
+		},
+		set holdPauses(hold) {
+			held.pauses = hold;
+		},
+		/** The pause of `id` under way, ended: the box reads paused. */
+		endPause: (id) => {
+			const rec = record(id);
+			rec.status = "paused";
+			rec.paused.resolve();
+		},
 		/** Every call of a name, as recorded. */
 		named: (name) => calls.filter(([what]) => what === name),
 		/** Every shell exit pending now, settled: each process's grace run out. A shell that never exits fails it in words. */

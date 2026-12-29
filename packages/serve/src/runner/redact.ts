@@ -6,8 +6,8 @@
 import { isUtf8 } from "node:buffer";
 import { widestForm } from "../held-form.js";
 import { heldNumber, redactedAnswer } from "../key-refusal.js";
-import { heldNeedles, MIN_SECRET, valueMatcher } from "../learn/secrets.js";
-import { cutAt, merged } from "../redact/match.js";
+import { heldNeedles, MIN_SECRET, redactSecrets, valueMatcher } from "../redact/secrets.js";
+import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
@@ -34,7 +34,7 @@ function withOffered<R extends Redact>(cut: R, offered: () => readonly string[])
   return Object.defineProperty(cut, "offered", { value: offered, enumerable: false });
 }
 
-/** What leaves text as it is: a runner given no secrets to cut. */
+/** What leaves text as it is, for a caller that asks for no cut by name. */
 export const keepText: Redact = withHeldValues((text) => text, () => []);
 
 /** Whether a redactor can cut `value`: one shorter than MIN_SECRET, whitespace aside, matches too much text by chance (a
@@ -58,14 +58,20 @@ export function offeredSecrets(env: NodeJS.ProcessEnv, extra: readonly string[] 
   return offeredHostSecrets(env, [...SECRET_NAMES.map((name) => env[name] ?? ""), ...extra]);
 }
 
+const NONE: readonly string[] = [];
+
+/** `text` cut by secret shapes alone, where no value is held. One that holds no shape is itself, read whole: an answer's
+ *  read in pieces (redactedAnswer) withholds a long run it finds no place to cut, an image's base64 say, for a held
+ *  value that may be split there, and here is none. One that holds a shape is cut as it is beside a held value. */
+const shapesCut = (text: string): string => (!text || redactSecrets(text, NONE, Number.POSITIVE_INFINITY) === text ? text : redactedAnswer(text, NONE));
+
 /** The redactor over `values`: each one, in every form, replaced with "[redacted]"; one shorter than MIN_SECRET,
- *  whitespace aside, is left out. With none, text is left as it is. `offered`: each one it can cut, read apart from what
- *  it keeps (mustSeed). */
+ *  whitespace aside, is left out. Secret-shaped text is replaced too, whatever `values` holds: with none, by its shape
+ *  alone. `offered`: each one it can cut, read apart from what it keeps (mustSeed). */
 export function secretRedactor(values: readonly string[]): Redact {
   const kept = [...new Set(values.filter(cuttable))];
   const offered = [...new Set(values.filter(cuttable))];
-  if (offered.length === 0) return keepText;
-  return withOffered(withHeldValues((text) => (text && kept.length ? redactedAnswer(text, kept) : text), () => kept), () => offered);
+  return withOffered(withHeldValues((text) => (kept.length ? redactedAnswer(text, kept) : shapesCut(text)), () => kept), () => offered);
 }
 
 /** The redactor over every secret this process's environment holds (offeredSecrets): a runner's default when it is
@@ -118,12 +124,14 @@ export function requestCut(redact: Redact, options: { readonly keep?: boolean; r
   let keptChars = 0;
   const ready = (now: readonly string[]): void => {
     if (now.length === values.length && now.every((value, at) => value === values[at])) return;
-    values = [...now];
+    const held = [...now];
     kept.clear();
     keptChars = 0;
-    const needles = heldNeedles(values);
-    left = valueMatcher(values);
+    const needles = heldNeedles(held);
+    left = valueMatcher(held);
     shortest = shortestForm(needles);
+    // Last: values that could not be made ready are made again for the next text, never taken as ready.
+    values = held;
   };
   return (text) => {
     if (!text) return text;
@@ -366,20 +374,34 @@ export class HeldLeft extends Error {
 export function bytesHold(redact: Redact): (latin1: string) => boolean {
   const known = redact.heldValues;
   if (known === undefined) return (latin1) => redact(latin1) !== latin1;
-  return (latin1) => {
-    const values = known();
-    if (values.length === 0) return false;
-    const spelled = values.map((value) => Buffer.from(value, "utf8").toString("latin1"));
-    if (heldSpans(latin1, [...new Set([...values, ...spelled])]).length > 0) return true;
-    const wide = values.flatMap((value) => {
+  // Made again only when the values change: a new array per text derives every value's forms, and their search tables,
+  // again for each text (heldNeedles and maybeIn keep both by array).
+  let values: readonly string[] = [];
+  let plain: readonly string[] = [];
+  let wide: readonly string[] = [];
+  let binaryMin = BINARY_PIECE_MIN;
+  const ready = (now: readonly string[]): void => {
+    if (now.length === values.length && now.every((value, at) => value === values[at])) return;
+    const held = [...now];
+    const spelled = held.map((value) => Buffer.from(value, "utf8").toString("latin1"));
+    // The same list when none is spelled otherwise (ASCII values), so their forms are derived and kept once.
+    plain = spelled.every((value, at) => value === held[at]) ? held : [...new Set([...held, ...spelled])];
+    wide = held.flatMap((value) => {
       const le = Buffer.from(value, "utf16le");
       return [le.toString("latin1"), Buffer.from(le).swap16().toString("latin1")];
     });
-    if (wide.some((form) => latin1.includes(form))) return true;
-    const plain = [...new Set([...values, ...spelled])];
     // Decoded binary runs read from the shortest held form's length, as requestCut reads them: a short value
     // percent-encoded between unprintable bytes inside base64 is a run shorter than BINARY_PIECE_MIN.
-    const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMinOf(shortestForm(heldNeedles(values))));
+    binaryMin = binaryMinOf(shortestForm(heldNeedles(held)));
+    // Last: values that could not be made ready are made again for the next text, never taken as ready.
+    values = held;
+  };
+  return (latin1) => {
+    ready(known());
+    if (values.length === 0) return false;
+    if (heldSpans(latin1, plain).length > 0) return true;
+    if (maybeIn(latin1, wide).some((form) => latin1.includes(form))) return true;
+    const reads = decodedReads(latin1, fileReadBudget(latin1.length), binaryMin);
     // Each read for every form the held rule finds in place (a value JSON-escaped in a decoded JSON text among them).
     return reads === undefined || reads.some((read) => heldSpans(read, plain).length > 0);
   };
@@ -406,6 +428,8 @@ export interface HeldRedact extends Redact {
   /** Forget what run `runId` carried, once the runner lets its claim go: a later run's writes are never cut of it. The
    *  values stay held (`hold`). */
   dropCarried(runId: string): void;
+  /** How many values it holds (`hold`): a count, never a value, for the runner's stall line (runner/main.ts). */
+  heldCount(): number;
   /** What this redactor is made of, for a cut made in a worker (run-cut-pool.ts) that makes the same redactor again from
    *  them: its base's values (undefined when the base does not know them) and the values held since. Raw secrets, as
    *  heldValues: a function's answer, never a field, and the function is not enumerable. */
@@ -425,20 +449,29 @@ export function mustHold(redact: HeldRedact | undefined, where: string): HeldRed
 export function heldRedactor(base: Redact): HeldRedact {
   if (isHeld(base)) return base;
   const held = new Set<string>();
+  /** `held` as one array, made again only when `hold` adds a value it did not hold: redactedAnswer's needles are derived
+   *  once per array (redact/secrets.ts derivedOf), so a new array per text derived every held value's forms again for
+   *  every text, and a run's end, cutting each of its records, held the runner's loop for seconds. */
+  let heldList: readonly string[] = [];
   /** Each run's carried values and their cut, made at its first use after a carry. */
   const carried = new Map<string, { values: Set<string>; cut?: Redact }>();
   const cut = ((text: string) => {
-    const once = base(text);
-    return once && held.size ? redactedAnswer(once, [...held]) : once;
+    // A base that holds none cuts by shape alone, which the held values' cut does too: one read, not two.
+    const once = heldList.length && base.heldValues?.().length === 0 ? text : base(text);
+    return once && heldList.length ? redactedAnswer(once, heldList) : once;
   }) as HeldRedact;
   /** Every value handed to `hold` that a redactor can cut, read apart from what it keeps (mustSeed). */
   const offered = new Set<string>();
   cut.hold = (values) => {
+    let grew = false;
     for (const value of values) {
       if (!cuttable(value)) continue;
       offered.add(value);
+      if (held.has(value)) continue;
       held.add(value);
+      grew = true;
     }
+    if (grew) heldList = [...held];
   };
   cut.carry = (runId, values) => {
     cut.hold(values);
@@ -454,6 +487,7 @@ export function heldRedactor(base: Redact): HeldRedact {
     return run.cut;
   };
   cut.dropCarried = (runId) => void carried.delete(runId);
+  cut.heldCount = () => held.size;
   // Its values are the base's and every one held since; a base that does not know its own leaves them unknown.
   const known = base.heldValues;
   if (known) withHeldValues(cut, () => [...new Set([...known(), ...held])]);
@@ -839,17 +873,28 @@ export const SHAPE_REACH = 8_192;
  *  least) or left by what it took, so the output's first `keep - shift` characters come from text before `keep` (the
  *  rule redactedLive keeps a streamed tail back by). A `cut` that does not know its values (no heldValues) cuts text of
  *  at most `keep` characters and shows only leftOutNote for a longer one: with no widest form known, no head of it is
- *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. */
-export function headCut(cut: Redact, text: string, keep: number): string {
+ *  shown. Cuts at most `keep` plus the wider of SHAPE_REACH and the widest form, however long `text` is. `bytes`: the
+ *  whole line's size when `text` is only its head (a line read in part, output-lines.ts): its note says that size, and
+ *  it always has one. */
+export function headCut(cut: Redact, text: string, keep: number, bytes?: number): string {
   const values = cut.heldValues?.();
-  if (values === undefined) return text.length <= keep ? cut(text) : leftOutNote(bytesOf(text));
+  if (values === undefined) return text.length <= keep && bytes === undefined ? cut(text) : leftOutNote(bytes ?? bytesOf(text));
   const widest = widestForm(values);
-  if (text.length <= keep + widest) return cut(text);
+  if (text.length <= keep + widest && bytes === undefined) return cut(text);
   const read = text.slice(0, keep + Math.max(widest, SHAPE_REACH));
   const out = cut(read);
   const shift = read.length - out.length + 2 * (out.split("[redacted]").length - 1);
   let shown = Math.max(0, Math.min(out.length, keep - shift));
   // Never half of a character written as a surrogate pair.
   if (shown > 0 && shown < out.length && (out.charCodeAt(shown - 1) & 0xfc00) === 0xd800) shown -= 1;
-  return `${out.slice(0, shown)}${leftOutNote(bytesOf(text))}`;
+  return `${out.slice(0, shown)}${leftOutNote(bytes ?? bytesOf(text))}`;
+}
+
+/** `text` as one line of text: each line break (\r, \n, U+2028, U+2029) and every other control character but the tab
+ *  (C0, DEL, C1: a terminal's escape sequences among them) written as its escape (\n, \r, \u001b, ...), so what a line
+ *  holds is shown as text and never as a line of its own or a terminal's command. Applied after a cut (headCut), never
+ *  before: a cut finds a held value as the run wrote it, and a value holding a character JSON leaves raw (U+2028, DEL,
+ *  C1) is not found once escaped, so the whole line would be redacted. */
+export function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => (c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`));
 }

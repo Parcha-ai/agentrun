@@ -39,6 +39,48 @@ test("the model-visible tools, by name and in order: main's box list on a comput
   assert.deepEqual(createRegistry({ maxExecS: 600, shell: "computer", executors: injected }).list().map((tool) => tool.name), COMPUTER);
 });
 
+test("grep is a read the host opts into, with or without a shell", () => {
+  for (const [shell, names] of [["none", NONE], ["local", LOCAL], ["computer", COMPUTER]]) {
+    const options = { maxExecS: 600, shell };
+    assert.deepEqual(hostToolDefs(options).map((tool) => tool.name), names);
+    assert.deepEqual(hostToolDefs({ ...options, grep: false }).map((tool) => tool.name), names);
+    const defs = hostToolDefs({ ...options, grep: true });
+    assert.deepEqual(defs.map((tool) => tool.name), [...NONE, "grep", ...names.slice(NONE.length)]);
+    const grep = defs.find((tool) => tool.name === "grep");
+    assert.deepEqual([grep.gateName, grep.settingsKey, grep.replaySafe], ["host:fs/grep", "read", true]);
+    assert.deepEqual(grep.parameters.required, ["pattern"]);
+    assert.equal(grep.parameters.additionalProperties, false);
+    assert.deepEqual(Object.fromEntries(Object.entries(grep.parameters.properties).map(([key, value]) => [key, value.type])),
+      { pattern: "string", path: "string", glob: "string", maxMatches: "integer" });
+    assert.equal(grep.parameters.properties.maxMatches.minimum, 1);
+  }
+});
+
+test("grep gives the hands the regex, path and limits and keeps their answer whole", async () => {
+  const options = { maxExecS: 600, shell: "none", executors: injected };
+  const registry = createRegistry({ ...options, grep: true });
+  const calls = [];
+  const text = "notes/a.md:2:two\n(cut: more lines match than the 1 shown)";
+  const hands = { async grep(...args) { calls.push(args); return text; } };
+  const args = { pattern: "^two", path: "notes", glob: "*.md", maxMatches: 1 };
+  assert.deepEqual(await registry.invoke("grep", args, { hands }), { text });
+  assert.deepEqual(await registry.invoke("grep", { pattern: "two" }, { hands }), { text });
+  assert.match(await errorOf(createRegistry(options).invoke("grep", args, { hands })), /no host tool grep/);
+  assert.deepEqual(calls, [["^two", "notes", { glob: "*.md", maxMatches: 1 }], ["two", ".", {}]]);
+});
+
+test("grep refuses bad arguments before searching, answers a failure and throws on an abort", async () => {
+  const registry = createRegistry({ maxExecS: 600, shell: "none", grep: true, executors: injected });
+  let calls = 0;
+  const hands = { async grep() { calls++; throw new Error("search failed"); } };
+  for (const args of [{}, { pattern: "x", path: false }, { pattern: "x", glob: 1 }, { pattern: "x", maxMatches: 0 }, { pattern: "x", ignoreCase: true }]) {
+    assert.ok(await errorOf(registry.invoke("grep", args, { hands })));
+  }
+  await assert.rejects(registry.invoke("grep", { pattern: "x" }, { hands, signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.equal(calls, 0);
+  assert.deepEqual(await registry.invoke("grep", { pattern: "x" }, { hands }), { text: "", error: "search failed" });
+});
+
 test("ruled change: with no computer, bash runs in the run's folder (asked first), and the background tools are not offered", () => {
   assert.deepEqual(hostToolDefs({ maxExecS: 600, shell: "local" }).map((tool) => tool.name), LOCAL);
   assert.equal(defaultPermissionOf("bash", { computer: false }), "ask");
@@ -90,6 +132,17 @@ test("bash is bounded: no timeout runs at the default, more than the hands' ceil
   assert.match(words.description, /at most 295 s; for longer work use bash_background\.$/);
 });
 
+test("on a computer, bash's description says a program the command leaves running is ended with it; with another shell it does not", () => {
+  const bashOf = (shell) => hostToolDefs({ maxExecS: 295, shell }).find((tool) => tool.name === "bash");
+  const start = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
+  const leftRunning = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
+  const bounded = ` Each command is stopped after ${BASH_DEFAULT_TIMEOUT_S} s by default, at most 295 s`;
+  assert.equal(bashOf("local").description, `${start}${bounded}.`);
+  assert.equal(bashOf("none"), undefined);
+  for (const shell of ["local", "none"]) assert.doesNotMatch(JSON.stringify(hostToolDefs({ maxExecS: 295, shell })), /leaves running|bash_background/);
+  assert.equal(bashOf("computer").description, `${start}${leftRunning}${bounded}; for longer work use bash_background.`);
+});
+
 test("a failure is an answer, its words apart from the output: a timed-out bash keeps what it printed first, then the timeout and the cap's words", async () => {
   // bash's own run over the hands, as a host gives it: the output as text, a timeout as the answer's error.
   const run = async (args, call) => {
@@ -128,7 +181,7 @@ test("the background tools run on the computer's processes: start, read, write s
   t.after(() => hands.processes.reap());
   const call = (name, args) => registry().invoke(name, args, { hands });
   const started = await call("bash_background", { command: "echo hello; read line; echo got $line" });
-  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\.$/);
+  assert.match(started.text, /^Started background process 1 \(process group \d+\)\. Its output goes to background\/1\/output\.log in work\/: read it with bash_output \{"id": "1"\}, write its stdin with bash_input, end it with bash_signal\. It is ended when this run ends: say so to a person who expects it to stay\.$/);
   assert.equal(started.details.id, "1");
   await until(async () => (await call("bash_output", { id: "1" })).text.includes("hello"), "the first line");
   const sent = await call("bash_input", { id: "1", text: "there\n" });

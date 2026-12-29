@@ -4,7 +4,7 @@
  * Native code itself decodes these saved claims without signature verification. We use them
  * only to refuse unproven policy portability; destination sign-in remains independently required. */
 import type { SourceNativeAccount } from "./source-snapshot-types.js";
-import { valueMatcher } from "../learn/secrets.js";
+import { valueMatcher } from "../redact/secrets.js";
 import { keyShaped } from "../secret-name.js";
 
 const object = (value: unknown): Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};

@@ -50,6 +50,27 @@ test("a page stops at the limit with has_more, and the next one from its cursor 
   assert.equal(log.page(Date.now() * 1000 - 10 ** 9, 2).reset, true);
 });
 
+test("a cursor another server handed out resets, though it falls inside this server's own numbers", () => {
+  // Two servers on one store, both up, read the same run: each numbers the changes it saw.
+  const [one, two] = [new ChangeClock(1), new ChangeClock(2)].map((clock) => new RowLog(clock));
+  one.sync([row("a")]);
+  two.sync([row("a"), row("b"), row("c")]);
+  one.sync([row("a"), row("b")]);
+  const cursor = one.page(0, 100).next_after;
+  two.sync([row("a"), row("b"), row("c"), row("d")]);
+  assert.ok(two.base < cursor && cursor < two.last, "the cursor is inside the other server's range");
+  const page = two.page(cursor, 100);
+  assert.deepEqual([page.reset, page.rows.map((r) => r.id)], [true, ["a", "b", "c", "d"]], "every row, none skipped");
+  assert.equal(two.page(page.next_after, 100).unchanged, true, "its own cursor is read as before");
+});
+
+test("change numbers stay microseconds since 1970, below the bits a client may keep its own count in", () => {
+  const before = Date.now() * 1000;
+  const log = new RowLog(new ChangeClock(4095));
+  log.sync([row("a")]);
+  assert.ok(log.last < 2 ** 51 && Math.abs(log.last - before) < 60 * 10 ** 6, `${log.last} against ${before}`);
+});
+
 test("a row `keep` names stays served when the rows no longer hold it; any other missing row is dropped", () => {
   const log = new RowLog(new ChangeClock());
   const row = (id, summary) => ({ id, kind: "user_message", summary, timestamp: "2026-01-01T00:00:00.000Z" });
@@ -118,4 +139,55 @@ test("a full read's re-render of a big run with nothing changed since does no wr
   assert.deepEqual([clock.current - changes, log.last - last], [0, 0], "no writes");
   assert.deepEqual(log.rows(), served, "every row as it was");
   assert.equal(log.page(last, 10).unchanged, true, "a reader at the last change sees nothing new");
+});
+
+test("preparing a long diff yields before applying it and keeps cursor, drops and byte accounting intact", async () => {
+  const rows = Array.from({ length: 20_000 }, (_, n) => row(String(n)));
+  const log = new RowLog(new ChangeClock());
+  log.sync([row("gone"), row("0", "old")]);
+  const cursor = log.last;
+  let yielded = false;
+  setImmediate(() => { yielded = true; });
+  const prepared = await RowLog.prepare(rows);
+  assert.ok(yielded);
+  assert.equal(log.last, cursor);
+  assert.ok(prepared.apply(log));
+  assert.deepEqual(log.page(cursor, rows.length + 1).drop, ["gone"]);
+  const bytes = log.bytes;
+  assert.equal(log.sync(rows), false);
+  assert.equal(log.bytes, bytes);
+  assert.equal(prepared.apply(log), false);
+});
+
+test("the first timeline page copies rows before publication and numbers a reused build for each log", async () => {
+  let copies = 0;
+  const rows = [row("a"), row("b"), row("usage", "total", "usage")].map((item) => ({
+    ...item,
+    get summary() { copies++; return item.summary; },
+  }));
+  const prepared = await RowLog.prepare(rows, true);
+  const first = new RowLog(new ChangeClock());
+  const before = copies;
+  prepared.apply(first);
+  assert.equal(copies, before, "publishing a fresh log reads no summary again");
+  assert.deepEqual(first.rows().map((r) => [r.id, r.seq]), [["a", 0], ["b", 1], ["usage", 2]]);
+  const second = new RowLog(new ChangeClock());
+  second.sync([row("earlier")]);
+  prepared.apply(second);
+  assert.deepEqual(second.rows().map((r) => [r.id, r.seq]), [["a", 1], ["b", 2], ["usage", 3]]);
+  assert.equal(first.rows()[0].seq, 0);
+});
+
+test("a first poll overtaken by another build or containing repeated ids matches synchronous publication", async () => {
+  const rows = [row("a"), row("a", "updated"), row("b"), row("c")];
+  for (const earlier of [[], [row("b"), row("gone")]]) {
+    const prepared = await RowLog.prepare(rows, true);
+    const log = new RowLog(new ChangeClock());
+    const expected = new RowLog(new ChangeClock());
+    for (const one of [log, expected]) one.sync(earlier);
+    prepared.apply(log);
+    expected.sync(rows);
+    assert.deepEqual(log.rows(), expected.rows());
+    assert.equal(log.bytes, expected.bytes);
+  }
 });

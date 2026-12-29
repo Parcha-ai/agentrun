@@ -111,4 +111,5 @@ test("capabilities say the server takes a caller's run_id: features.caller_run_i
   const caps = await api("GET", "/capabilities");
   assert.equal(caps.status, 200);
   assert.equal(caps.body.features?.caller_run_id, true, JSON.stringify(caps.body.features));
+  assert.equal(caps.body.features?.workspace_disk_learns, false, "this server takes no workspace header, so no start names its workspace's disk");
 });

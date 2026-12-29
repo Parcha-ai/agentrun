@@ -42,6 +42,7 @@ On the machine with the existing Claude Code or Codex setup, use `npx @parcha/ag
 
 For an authorized live connection, open the connected agent, verify its native sign-in, and turn Self-improving On only when requested to use the existing checked learning pipeline. Native projects keep their original instructions, tools, hooks, permissions and login. AgentRun adds the owner's corrections (corrections.md) to the run's context without rewriting those files. Native dollar caps, interactive approvals, learned workflows and attachment to an already-running desktop conversation are unavailable; never bypass native permissions to make a run work. Off supplies and creates no AgentRun learning on subsequent runs. The end-of-run step makes additional model calls using native sign-in.
 
+For workspace observation, run `agentrun connect` on the source machine. Use `--origin URL --workspace-id ID` to select a destination. It bundles the shared observer and starts polling for the selected coding-agent sessions (Claude Code, Codex, pi, OpenCode, Goose, Grok Build (Cursor), Antigravity, and Copilot), including input and output tokens on supported servers. Check delivery with `agentrun connect status`.
 The Python connector is the PyPI package `parcha-agentrun-connector` (`pipx install parcha-agentrun-connector` or `uv tool install parcha-agentrun-connector`); its command is `agentrun-connector` (or `python -m agentrun_connector`), separate from this CLI's `agentrun`. The PyPI package `agentrun-cli` is a different company's product, not this project. Until the connector is on PyPI, and always for remote execution, install it from the same reviewed checkout as the server after building its Node runtime (Python 3.12+ and Node 24.22.3+): `uv tool install ./connector`. A checkout build does not put `agentrun-serve` on PATH: pass `--bridge /absolute/path/to/checkout/packages/serve/dist/native/remote-worker-bridge.js` to discovery and connection. Keep its source worker online for live jobs. Inspect the corrections in Learning Dojo, then verify a fresh run uses them; imported history never supplies that learning automatically.
 
 ## Recipes
@@ -69,7 +70,7 @@ agentrun runs start notes --body '{"input": {"content": "Write notes.md with thr
 
 Don't set `--max-cost-usd` (`max_cost_usd`) unless the person explicitly asks for a spending cap: a cap too small for the task pauses the run partway (recipe 5).
 
-`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes.
+`--wait` follows the run until it ends or needs a person, and `--timeout SECONDS` stops waiting (exit 1, the run goes on). `agentrun runs wait RUN_ID` waits again; `agentrun runs timeline RUN_ID --follow` prints each step as it comes. A wait waits out a read limit (a retryable 429) instead of ending at it. Every `runs start` carries an Idempotency-Key, made for it when you give none. When a start fails or times out, stderr names the key: run the same command again with `--idempotency-key KEY` to get the run it may have started rather than a second one. Never start it again without it. `--attach FILE` (repeat it) uploads a local file and gives it to the run at `inputs/FILE`.
 
 ### 3. Answer a run that asks
 
@@ -86,7 +87,7 @@ agentrun runs message "$run" --content "Europe" --wait > out.json
 # exit 0 completed, as in recipe 2
 ```
 
-`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.
+`runs message --wait` waits for the turn of the message it sent, never the turn before it, which a server can go on answering for a few seconds after it takes a message. A Codex or Claude Code terminal attached to a run keeps it open between turns (`working`, `idle`): a wait returns there, exit 0, with the turn's answer as the run's `result`. To wait for a message sent earlier, `agentrun runs wait RUN_ID --message MESSAGE_ID`, with the `message_id` `runs message` answered.
 
 ### 4. Read what it wrote and what it cost
 
@@ -102,7 +103,7 @@ agentrun runs get "$run" > out.json && node -p 'JSON.stringify(require("./out.js
 
 ### 5. Raise a cap the person set, or approve a call
 
-A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json.
+A run paused at its spend cap, or waiting for a tool call to be approved, exits 8 with `pending.kind` `budget` or `approval` in out.json. A run paused because its workspace is out of credits (AgentRun cloud's `pending.kind` `balance`) never ends a wait: stderr says where to add funds (`pending.next_action.url`), and the run resumes by itself once the workspace is funded. A start or a message refused 402 `insufficient_credits` names the same link. Tell the person; never raise a cap for it. A start refused for the plan's limit or the balance on AgentRun cloud, during a fan-out or not: follow [references/limits.md](references/limits.md).
 
 When the person set a cap, one too small for the task stops the run before a request it cannot pay for. No request is sent that the cap cannot cover, a cache miss included. Here, a $0.05 cap the person asked for:
 
@@ -127,11 +128,11 @@ A year of the person's own coding-agent work (tokens, cost, models, harnesses, w
 ## Exit codes
 
 - 0: done; for `runs wait` and `runs start --wait`, the run completed.
-- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed.
+- 1: the server refused (its error JSON on stderr); for a wait, the run failed or was cancelled, or `--timeout` passed. For `panes ls` and `panes rm`, a proxy 404 (empty or `{"message":"Not Found"}`) is an unexpected response and exits 1.
 - 2: bad usage, nothing sent: a bad flag or argument, or a base URL that is not http or https or has a query, a fragment, a user or a password.
 - 3: the server cannot be reached.
 - 4: no token, the token was refused, or the config file, the local server's record or its token file was refused (open to others, or not what it should hold).
-- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say).
+- 5: the server does not offer the command here: a 501, `unsupported_here`, its error saying why (a capability this server has off, say). `panes ls` and `panes rm` also exit 5 for a 405 or a `no route` 404 from the server.
 - 8: the run waits on a person: a question, its spend cap, a stopped turn, or a paused workflow. stderr says what to run next.
 
 ## A report on a schedule

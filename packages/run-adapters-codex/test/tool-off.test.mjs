@@ -89,6 +89,8 @@ test("a classic model's every built-in is refused by Codex itself; only the host
   assert.deepEqual([r.canaries, r.work], [[], []], 'nothing was written');
   assert.deepEqual(r.started.map((e) => e.name), ['submit']);
   for (const body of r.seen) assert.deepEqual(body.tools.map((t) => t.name), ['submit'], "the model is offered the host's tools only");
+  // Nothing Codex sends tells the model to add a trailer of the tool's own to a commit.
+  assert.doesNotMatch(JSON.stringify(r.seen), /co-authored-by/i);
 });
 
 /** The built-ins a code-mode script could name on `tools`, each aimed at a canary under `dir`. */

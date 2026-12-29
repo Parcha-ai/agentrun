@@ -29,7 +29,7 @@ export type RoutingTurn = Readonly<Omit<Turn, "phase" | "text" | "end">> & { rea
 type Event =
   | { kind: "accepted" | "reconnected"; catchUp: () => void }
   | { kind: "refused"; outcome: Outcome; conflict?: () => void }
-  | { kind: "finished-answer"; cut: EndEvidence["cut"] }
+  | { kind: "finished-answer"; cut: EndEvidence["cut"]; ends?: boolean }
   | { kind: "text" | "delta"; part: TextPart }
   | { kind: "tool" | "busy" | "idle" | "disconnected" | "release" }
   | { kind: "error"; error: EndEvidence["error"] }
@@ -125,7 +125,12 @@ export function turnRouting(say: (delta: string) => void) {
           turn.phase = { kind: "accepted" };
         }
         break;
-      case "finished-answer": turn.cut = event.cut; break;
+      case "finished-answer":
+        turn.cut = event.cut;
+        // The turn's last answer, after an error (OpenCode summed up and went on past a refusal for length): the error is
+        // not the end. An answer that calls a tool ends nothing and clears nothing.
+        if (event.ends) turn.error = { kind: "absent" };
+        break;
       case "text": setText(turn, event.part); break;
       case "delta": {
         const { id, text } = event.part;

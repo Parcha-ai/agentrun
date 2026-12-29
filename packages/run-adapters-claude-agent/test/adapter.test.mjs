@@ -7,12 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
-import { createHarnessRunner, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { foldSession, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
-import { transcriptOf } from '@parcha/agentrun-kernel/process';
+import { createHarnessRunner, HOST_CALL_STOP_MS, LET_GO_TEXT, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { foldSession, INTERRUPTED_TEXT, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
+import { STOPPED_BEGUN_CALL, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ClaudeAgentThinkingOff, claudeAgentAdapter, thinkingOf } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
+import { uuidFrom } from '../dist/ids.js';
 
 process.env.AGENTRUN_CLAUDE_AGENT_STANDIN = '1';
 const test = (name, fn) => nodeTest(name, { timeout: 60_000 }, fn);
@@ -117,7 +118,7 @@ test("the CLI runs no skill's shell or command hook and reads no file of its hos
     assert.deepEqual(await runNode({ kind: 'agent', label: 'q', system: [], user: 'Go.', schema: SCHEMAS.Out, tools: [] }), { answer: 'ok' });
     const [options] = seen;
     assert.equal(options.plugins !== undefined, skills !== undefined, 'the skills plugin is loaded with skills only');
-    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
+    assert.deepEqual(options.settings, { disableSkillShellExecution: true, disableAllHooks: true, includeCoAuthoredBy: false, permissions: { deny: ['Read(//**)'] } }, `skills: ${skills ? 'yes' : 'no'}`);
   }
 });
 
@@ -407,19 +408,110 @@ test("an interrupt as a never tool's outcome is still being written: the next tu
   const session = await adapter.open(spec, { store, writer, models, signal: new AbortController().signal, onEvent: () => {} });
   await session.send('pay');
   await until(() => held, 'the charge outcome in flight');
-  // The interrupt halts the drive; the harness gives a call in flight 5 s (harness.ts, `settled`), and the next turn
-  // opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
+  // The interrupt halts the drive; the harness gives a call in flight HOST_CALL_STOP_MS (harness.ts, `settled`), and the
+  // next turn opens a new drive. The outcome is held past that grace. Today this passes on the raw writer too: the halted
   // harness's last flush writes through the same drive's queue, behind the held outcome, so it cannot finish (and the
   // next drive cannot open) before the outcome lands. The serialized writer (serial.ts, K11 in serial.test.mjs) makes
   // that ordering the writer's, not the harness's habit; this test keeps the end-to-end property.
   const next = (async () => { await session.interrupt(); await session.send('and then?'); return session.turnEnd(); })();
-  await new Promise((resolve) => setTimeout(resolve, 6_000));
+  await new Promise((resolve) => setTimeout(resolve, HOST_CALL_STOP_MS + 1_000));
   release();
   await next;
   await session.close();
   assert.equal(charged, 1, 'the charge ran once');
   const outcome = [...foldSession(spec.key, await raw.read()).effects.values()].find((e) => e.name === 'tool.charge');
   assert.equal(outcome?.status, 'completed', `the charge ran and paid, but the log says ${outcome?.status}${outcome?.error ? ` (${outcome.error.message.slice(0, 60)})` : ''}`);
+});
+
+test("a stopped call that ignores its stop is let go at HOST_CALL_STOP_MS: the CLI is answered once in the let-go words, the stop returns at the bound, and the log keeps one interrupted outcome for the call", async (t) => {
+  let charged = 0;
+  let inside;
+  const reached = new Promise((resolve) => { inside = resolve; });
+  const gone = new AbortController();
+  t.after(() => gone.abort());
+  // A paid call that ignores its abort and never answers on its own.
+  const charge = { name: 'charge', description: 'Charge the card.', inputSchema: { type: 'object' }, replay: 'never', call: () => { charged += 1; inside(); return new Promise((resolve) => gone.signal.addEventListener('abort', () => resolve({ text: 'never' }), { once: true })); } };
+  const spec = { key: 'step:let-go', label: 'pay', system: [], tools: [charge], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const answered = [];
+  const events = [];
+  const { adapter } = await claude(t, { script: ['call charge {"amount":5}', 'say done'], sdk: { onCallEnd: (call) => answered.push(call) } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
+  await session.send('pay');
+  await reached;
+  const ending = session.turnEnd();
+  const stoppedAt = Date.now();
+  await session.interrupt();
+  const took = Date.now() - stoppedAt;
+  assert.ok(took >= HOST_CALL_STOP_MS - 500 && took < HOST_CALL_STOP_MS + 5_000, `the stop returned ${took} ms after it, at the ${HOST_CALL_STOP_MS} ms bound`);
+  assert.equal((await ending).status, 'interrupted');
+  // A person's stop: the host settles the turn the stop left open.
+  if (session.state === 'open_turn') await session.settleOpenTurn();
+  await session.close();
+
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(answered.map(({ isError, text }) => ({ isError, text })), [{ isError: true, text: `charge was ${LET_GO_TEXT}` }], 'the CLI was answered once, in the let-go words');
+  assert.deepEqual(events.filter((e) => /^tool_/.test(e.type)).map((e) => e.type), ['tool_start'], 'one tool_start and no tool_end');
+  assert.deepEqual(events.filter((e) => e.type === 'error'), [], 'no error on the live stream');
+  const records = await store.read(spec.key);
+  const outcomes = [...foldSession(spec.key, records).effects.values()].filter((e) => e.name === 'tool.charge');
+  assert.deepEqual(outcomes.map((e) => [e.status, e.error?.interrupted, e.error?.message]), [['failed', true, INTERRUPTED_TEXT]], 'one interrupted outcome, the kernel\'s');
+  const written = JSON.stringify(records);
+  assert.equal(written.split(INTERRUPTED_TEXT).length - 1, 1, 'the interrupted outcome is written once');
+  assert.ok(!/was not run|let go/.test(written), 'no raw error, and nothing of the answer the log never mirrored');
+});
+
+/** A stop of a `charge` call whose CLI stream ends at the stop (the SDK's process transport closes the CLI on the query's
+ *  abort), the call answering `answerAfterMs` after the stop, or never. The ms from the stop to `interrupt()`'s return,
+ *  how often the charge ran, and the call's outcomes in the log. */
+async function stoppedWithClosedCli(t, answerAfterMs) {
+  let charged = 0;
+  let inside;
+  const reached = new Promise((resolve) => { inside = resolve; });
+  let answer;
+  const gone = new AbortController();
+  t.after(() => gone.abort());
+  // A paid call that ignores its abort: it answers when the test says, or never.
+  const charge = { name: 'charge', description: 'Charge the card.', inputSchema: { type: 'object' }, replay: 'never', call: () => {
+    charged += 1;
+    inside();
+    return new Promise((resolve) => { answer = resolve; gone.signal.addEventListener('abort', () => resolve({ text: 'never' }), { once: true }); });
+  } };
+  const spec = { key: 'step:closed-cli', label: 'pay', system: [], tools: [charge], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { adapter } = await claude(t, { script: ['call charge {"amount":5}', 'say done'], sdk: { endOnAbort: true } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  await session.send('pay');
+  await reached;
+  const ending = session.turnEnd();
+  const stoppedAt = Date.now();
+  if (answerAfterMs !== undefined) setTimeout(() => answer({ text: 'charged $5' }), answerAfterMs);
+  await session.interrupt();
+  const took = Date.now() - stoppedAt;
+  assert.equal((await ending).status, 'interrupted');
+  if (session.state === 'open_turn') await session.settleOpenTurn();
+  await session.close();
+  const outcomes = [...foldSession(spec.key, await store.read(spec.key)).effects.values()].filter((e) => e.name === 'tool.charge');
+  return { took, charged, outcomes };
+}
+
+test("a stop whose CLI stream ends at once waits for a call still running that answers 8 s later, inside HOST_CALL_STOP_MS: its own outcome is kept, once", async (t) => {
+  // 8 s is past the 5 s a stopped drive gave a call before, and inside HOST_CALL_STOP_MS: the drive's own end waits for it.
+  const LATE_MS = 8_000;
+  assert.ok(LATE_MS > 5_000 && LATE_MS < HOST_CALL_STOP_MS);
+  const { took, charged, outcomes } = await stoppedWithClosedCli(t, LATE_MS);
+  assert.ok(took >= LATE_MS - 500 && took < HOST_CALL_STOP_MS, `the stop waited for the call's answer: ${took} ms after the stop`);
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(outcomes.map((e) => e.status), ['completed'], "the call's own outcome, once");
+});
+
+test("a stop whose CLI stream ends at once lets a call that never answers go at HOST_CALL_STOP_MS: the log keeps one interrupted outcome for it", async (t) => {
+  const { took, charged, outcomes } = await stoppedWithClosedCli(t, undefined);
+  assert.ok(took >= HOST_CALL_STOP_MS - 500 && took < HOST_CALL_STOP_MS + 5_000, `the stop returned ${took} ms after it, at the ${HOST_CALL_STOP_MS} ms bound`);
+  assert.equal(charged, 1, 'the charge ran once');
+  assert.deepEqual(outcomes.map((e) => [e.status, e.error?.interrupted, e.error?.message]), [['failed', true, INTERRUPTED_TEXT]], "one interrupted outcome, the kernel's");
 });
 
 test("a crash inside a never tool's call: the next process recovers the turn, and the call is reported, never run again", async (t) => {
@@ -515,6 +607,14 @@ test("a turn a halt ended with a reason (the transcript mirror's) ends failed an
     assert.equal((await ending).status, 'interrupted', stop);
     if (stop === 'interrupt') await b.close();
   }
+});
+
+test("a stopped drive gives a call still running HOST_CALL_STOP_MS before its own teardown, as the other harnesses do", () => {
+  // Structural: the kernel holds a stop for a host call still running whatever this grace is (a call landing 8 s after
+  // an interrupt ends the turn at 8 s with a 5 s grace too), so only the drive's teardown (the CLI and the VM's
+  // processes) waits on it, and no run-level row can tell it from 5 s.
+  const source = readFileSync(new URL('../src/harness.ts', import.meta.url), 'utf8');
+  assert.match(source, /if \(calls\.size\) await settled\(\[\.\.\.calls\], ctx\.signal, HOST_CALL_STOP_MS\);/);
 });
 
 test("the adapter ends an aborted turn only through the kernel's abortedOutcome, and keeps no interrupted end of its own", () => {
@@ -841,7 +941,6 @@ test("a follow-up's own prompt the host names to the settle (`opening`) is withd
 // sent twice. A stopped drive writes nothing more, so it never happens.
 test("a stop while the CLI's transcript lines are still in their coalesce window, and one after they reached the log: the settle carries the prompt exactly when the history the next CLI restores lacks it, so the model has it once, never twice and never none", async (t) => {
   const { JournalSessionStore } = await import('../dist/store.js');
-  const { uuidFrom } = await import('../dist/ids.js');
   const { NativeJournal } = await import('@parcha/agentrun-kernel/process');
   const outcomes = [];
   for (const [label, settleMs] of [['in the window', 0], ['after it', 500]]) {
@@ -904,19 +1003,26 @@ test("a prompt a crash left placed and unrecorded, sent again in the recovery me
   assert.equal(seen[1], 'and now?', 'the next message is its own: the prompt is not sent a second time');
 });
 
-test("a second crash in the same open turn: recovery 1 handed over and never recorded, then recovery 2 recorded, then a stop: the settle does not carry the prompt again, and the next message's turn is its own", async (t) => {
+for (const [name, covers, more] of [
+  ['', '00000000-0000-4000-8000-000000000001', undefined],
+  [', a second message placed between them', uuidFrom('note:s1'), 'And a sixth.'],
+]) test(`a second crash in the same open turn: recovery 1 handed over and never recorded, then recovery 2 recorded${name}, then a stop: the settle does not carry what it said again, and the next message's turn is its own`, async (t) => {
   const { placeSubmissions } = await import('@parcha/agentrun-kernel/process');
   let inside;
   const reached = new Promise((resolve) => { inside = resolve; });
   const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: (_args, { signal }) => { inside(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true })); } };
-  const spec = { key: 'claude:recovered-twice', label: 'recovered', system: [], tools: [wait], context: 'fresh' };
+  const spec = { key: `claude:recovered-twice${name}`, label: 'recovered', system: [], tools: [wait], context: 'fresh' };
   const store = memorySessionStore();
   const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
   // The first crash: the prompt placed, the CLI never told. The second: recovery 1 covered it and was never recorded.
   const dead = await openDrive({ writer: await store.open(spec.key), signal: new AbortController().signal });
   await dead.submit({ id: 's1', kind: 'prompt', text: 'Write five files.' });
   await placeSubmissions(dead, dead.pending());
-  await dead.effect('covers:00000000-0000-4000-8000-000000000001', { name: 'covers', replay: 'safe', input: { ids: ['s1'] } }, async () => true);
+  await dead.effect(`covers:${covers}`, { name: 'covers', replay: 'safe', input: { ids: ['s1'] } }, async () => true);
+  if (more) {
+    await dead.submit({ id: 's2', kind: 'prompt', text: more });
+    await placeSubmissions(dead, dead.pending());
+  }
   const seen = [];
   const { adapter: claudeAdapter } = await claude(t, { script: ['call wait {}'], sdk: { onMessage: (m) => seen.push(m.text) } });
   const a = await claudeAdapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
@@ -929,6 +1035,84 @@ test("a second crash in the same open turn: recovery 1 handed over and never rec
   await a.send('and now?');
   await a.turnEnd();
   await a.close();
-  assert.match(seen[0] ?? '', /Write five files\./, 'setup: recovery 2 carried the prompt');
+  assert.ok(['Write five files.', more ?? ''].every((words) => seen[0]?.includes(words)), 'setup: recovery 2 carried what was unread');
   assert.equal(seen.at(-1), 'and now?', `the next message is its own: ${JSON.stringify(seen)}`);
+});
+
+/** A first-process session of `script` over a `lookup` tool: its events, with each `answerLost` the adapter says in them. */
+async function lostAnswers(t, script, call = async () => ({ text: 'found' })) {
+  const { adapter } = await claude(t, { script });
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call };
+  const spec = { key: 'step:lost', label: 'task', system: [], tools: [lookup], context: 'fresh' };
+  const store = memorySessionStore();
+  const events = [];
+  const session = await adapter.open(spec, {
+    store, writer: await store.open(spec.key), signal: new AbortController().signal, models: { beforeRequest: async () => {}, afterRequest: async () => {} },
+    onEvent: (event) => events.push(event), answerLost: (callId) => events.push({ type: 'answer_lost', callId }),
+  });
+  t.after(() => session.close());
+  await session.send('Look it up.');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  return events.filter((e) => e.type === 'answer_lost' || e.type === 'tool_start' || e.type === 'tool_end');
+}
+
+test('a CLI that dies mid-turn: the host is told every answer so far may be lost, before the resumed turn calls anything', async (t) => {
+  let n = 0;
+  const events = await lostAnswers(t, ['exit-during lookup {}', 'call lookup {}'], async () => ({ text: `found ${(n += 1)}` }));
+  const lost = events.findIndex((e) => e.type === 'answer_lost');
+  assert.equal(events.filter((e) => e.type === 'answer_lost').length, 1, JSON.stringify(events));
+  assert.equal(events[lost].callId, undefined);
+  assert.ok(events.slice(lost + 1).some((e) => e.type === 'tool_start'), `the resumed turn's call comes after: ${JSON.stringify(events)}`);
+});
+
+test('a call the CLI cancels runs on and ends as it would, and the host is told its answer did not reach the model', async (t) => {
+  let aborted;
+  const events = await lostAnswers(t, ['cancel-during lookup {}'], async (_args, { signal }) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    aborted = signal.aborted;
+    return { text: 'found' };
+  });
+  assert.equal(aborted, false, 'the cancel does not abort the tool');
+  const end = events.find((e) => e.type === 'tool_end');
+  assert.deepEqual([end.isError, end.result], [false, 'found']);
+  assert.deepEqual(events.filter((e) => e.type === 'answer_lost').map((e) => e.callId), [end.callId]);
+});
+
+test('a joined stop delivers the interrupted call before settlement', async (t) => {
+  const started = Promise.withResolvers();
+  const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', async call(_args, { signal }) {
+    started.resolve();
+    await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    throw new Error('cut');
+  } };
+  const spec = { key: 'step:joined', label: 'chat', system: [], tools: [wait], context: 'fresh' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const { adapter } = await claude(t, { attach: true, script: ['call wait {}'], sdk: { endOnAbort: true } });
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  const frames = [];
+  session.attach({ send: (frame) => frames.push(frame) }, { submit: (text) => session.send(text), interrupt: () => session.interrupt() });
+  await until(() => frames.some((f) => f.history), 'joined history');
+  await session.send('go');
+  await started.promise;
+  const lines = async () => (await store.read(spec.key)).flatMap((r) => r.data?.input?.streams?.claude?.entries ?? []).map((e) => e.data);
+  const asked = async () => (await lines()).find((line) => line.message?.content?.[0]?.type === 'tool_use');
+  for (let i = 0; i < 100 && !(await asked()); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  const call = await asked();
+  assert.ok(call, 'the journal holds the call before the stop');
+  const id = call.message.content[0].id;
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  const before = frames.length;
+  await session.stopCalls();
+  const answers = (await lines()).filter((line) => line.message?.content?.[0]?.tool_use_id === id);
+  assert.equal(answers.length, 1);
+  assert.deepEqual(answers[0].message.content, [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text: STOPPED_BEGUN_CALL }], is_error: true }]);
+  const sent = frames.slice(before).map((f) => f.message);
+  assert.deepEqual(sent.map((m) => m.type), ['user', 'result']);
+  assert.equal(sent[0].uuid, answers[0].uuid);
+  assert.deepEqual(sent[0].tool_result_meta, [{ id, non_execution_kind: 'cancelled' }]);
+  await session.settleOpenTurn({ stopped: true });
+  assert.equal(frames.length, before + 2);
 });

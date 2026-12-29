@@ -52,7 +52,7 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
 
   const view = await viewOverStore(store, "run-1", deps);
   assert.deepEqual(view, {
-    run_id: "run-1",
+    run_id: "run-1", after_message_id: null,
     agent_id: "agent-1",
     agent_version: 1,
     console_url: `${ORIGIN}/#/runs/run-1`,
@@ -68,6 +68,7 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
     claim: null,
     created_at: iso(T0),
     updated_at: iso(T0 + 5_000),
+    completed_turn: `2.${T0 + 5_000}`,
     ended_at: iso(T0 + 5_000),
     result: { output: null, final_answer: "Booked.", artifact: ANSWER_IS_REPORT },
     error: null,
@@ -105,6 +106,43 @@ test("a completed run's view reads the whole answer, cost and shape from the sto
   assert.equal(moment.live, false);
 });
 
+test("a completed run whose last copy of its files did not land says so in folder_sync_failed, its newest one, and keeps its status and result; one whose copies all landed has no such field", async (t) => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write it." }, title: "Write it", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await conversation(store, claim, { ask: "Write it.", answer: "Written.", usd: 0.25 });
+  assert.ok(!("folder_sync_failed" in (await viewOverStore(store, "run-1", deps))), "nothing failed");
+  const journal = store.journal(claim);
+  const note = async (code, words, at) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.folder_sync_failed", data: { words, code, timed_out: code === "timeout", deadline_ms: 15_000, provider: "daytona", ...(at === undefined ? {} : { at }) } } });
+  await commitWrites(journal, [await note("timeout", "It did not finish within 15 s.")], context);
+  assert.deepEqual((await viewOverStore(store, "run-1", deps)).folder_sync_failed, { reason: "timeout", message: "It did not finish within 15 s.", at: null }, "a note with no time");
+  await commitWrites(journal, [await note("gone", "It failed.", T0 + 4_000)], context);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Written.", costUsd: 0.25, endedAt: T0 + 5_000 });
+  const view = await viewOverStore(store, "run-1", deps);
+  assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed.", at: iso(T0 + 4_000) });
+  assert.equal(view.status, "completed");
+  assert.equal(view.result.final_answer, "Written.");
+  assert.equal(view.error, null);
+});
+
+test("a run paused before its copy answered reads paused with no folder_sync_failed yet, and names the failure once the copy did not land", async (t) => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write it." }, title: "Write it", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await conversation(store, claim, { ask: "Write it.", answer: "Which one?", usd: 0.25 });
+  await store.runs.update(claim, { state: "parked", summary: "Waiting." });
+  const before = await viewOverStore(store, "run-1", deps);
+  assert.ok(!["completed", "failed", "cancelled"].includes(before.status), `a pause is no end: ${before.status}`);
+  assert.ok(!("folder_sync_failed" in before) && !("completed_turn" in before));
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.folder_sync_failed", data: { words: "It failed.", code: "unavailable", timed_out: false, deadline_ms: 15_000, provider: "daytona", at: T0 + 4_000 } } }], context);
+  const after = await viewOverStore(store, "run-1", deps);
+  assert.equal(after.status, before.status);
+  assert.deepEqual(after.folder_sync_failed, { reason: "failed", message: "It failed.", at: iso(T0 + 4_000) });
+});
+
 test("a queued run (created, not yet claimed) reads queued and working, its cost 0", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);
@@ -112,7 +150,7 @@ test("a queued run (created, not yet claimed) reads queued and working, its cost
 
   const view = await viewOverStore(store, "run-1", deps);
   assert.deepEqual(view, {
-    run_id: "run-1", agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
+    run_id: "run-1", after_message_id: null, agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
     status: "queued", state: "working", title: "Queued run", input: { message: "Hi" }, file_ids: [], place: { mode: "runner" }, claim: null,
     created_at: iso(T0), updated_at: iso(T0), ended_at: null,
     result: null, error: null, review: null, pending: null,
@@ -167,7 +205,7 @@ test("a working run reads working/working and live, its updated_at and last_prog
 
   const view = await viewOverStore(store, "run-1", liveDeps);
   assert.deepEqual(view, {
-    run_id: "run-1", agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
+    run_id: "run-1", after_message_id: null, agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
     status: "working", state: "working", title: "Working run", input: { message: "Do it." }, file_ids: [], place: { mode: "runner" }, claim: { runner: "runner-a", epoch: 1, until: iso(T0 + 60_000) },
     created_at: iso(T0), updated_at: iso(T0 + 10_000), ended_at: null,
     result: null, error: null, review: null, pending: null,
@@ -267,7 +305,7 @@ test("a working CLI run's last_progress_at takes an entry's message time when it
   ], context);
   clock.now = T0 + 1_000;
   await store.live.put([{ claim, state: {} }]);
-  // An input written into the open turn (adapter-loop.ts CliRecord input, opens=false): its time is its message's.
+  // An input written into the open turn (runner/loop/cli-record.ts CliRecord input, opens=false): its time is its message's.
   await commitWrites(journal, [await entry(KINDS.input, { data: { origin: { kind: "api" } }, model: [{ role: "user", content: "And this.", timestamp: T0 + 900_000 }] })], context);
   // A call's sent mark (CliRecord sent): no `at`, no message.
   await commitWrites(journal, [await entry(KINDS.callSent, { data: { callId: "toolu_1" } })], context);
@@ -551,6 +589,10 @@ test("the moment of a run parked at its cap reads paused with the pause words, s
   // The write half's raiseCap reads moment.paused to resume the run, as it does for a cap-paused run on main, and names the
   // follow-up the runner sends for this pause: its budget entry's id (moment.pause).
   assert.equal(moment.pause, String(budget.id));
+  // A message left untaken as it parked resumes nothing: the run still says what it waits for.
+  await store.command("run-1", { kind: "steer", body: { text: "one more thing", message_id: "m1" } });
+  const waiting = await viewOverStore(store, "run-1", deps);
+  assert.deepEqual([waiting.status, waiting.pending?.kind], ["input_required", "budget"]);
   const result = await raiseCap(store, moment, 11);
   assert.deepEqual(result, { resumed: true, messageId: `agentrun:raise:${budget.id}` });
   // Right after the raise, before its runner takes it, the run reads as going on: never input_required on the cap it
@@ -619,7 +661,7 @@ test("a failed run's view serves its error from the row, with an unknown cost", 
 
   const view = await viewOverStore(store, "run-1", deps);
   assert.deepEqual(view, {
-    run_id: "run-1", agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
+    run_id: "run-1", after_message_id: null, agent_id: "agent-1", agent_version: 1, console_url: `${ORIGIN}/#/runs/run-1`, revision: "rev-1", kind: "agentic", labels: {}, sha: null,
     status: "failed", state: "idle", title: "Try it", input: {}, file_ids: [], place: { mode: "runner" }, claim: null,
     created_at: iso(T0), updated_at: iso(T0 + 3_000), ended_at: iso(T0 + 3_000),
     result: null, error: { code: "run_failed", message: "The model refused.", retryable: false }, review: null, pending: null,
@@ -652,7 +694,7 @@ test("a failed run serves the provider's refusal text from its journal, cut of s
 });
 
 /** A failed run's served error: its journal's `entries` ([kind, message]), then its end with `summary`. An entry marked
- *  `sub` is a subagent's, whose conversation the tool call before it (`called`) opened. */
+ *  `sub` is a subagent's, whose conversation the tool call before it (`called`) opened; one of `ended` is an end's. */
 async function failedError(t, { harness = "pi", entries, summary }) {
   const { store } = await storeOn(t);
   await agent(store);
@@ -670,12 +712,12 @@ async function failedError(t, { harness = "pi", entries, summary }) {
       writes.push({ type: "conversation", value: { id: conversationId, owner: { conversationId: ROOT, taskId } } });
     }
     const id = await journal.mintId();
-    writes.push({ type: "entry", value: { id, conversationId, kind, model: [{ timestamp: T0, ...message }] } });
+    writes.push({ type: "entry", value: kind === "agentrun.end" ? { id, conversationId, kind, model: [], data: message } : { id, conversationId, kind, model: [{ timestamp: T0, ...message }] } });
     if (message.stopReason === "toolUse") call = { assistant: id, callId: message.content[0].id };
   }
   await commitWrites(journal, writes, context);
   await store.runs.update(claim, { state: "failed", summary, endedAt: T0 + 2_000 });
-  return (await viewOverStore(store, "run-1", deps)).error;
+  const { error, pending } = await viewOverStore(store, "run-1", deps); assert.ok(!pending, "a failed run waits for nothing, its key neither"); return error;
 }
 const asked = (content) => ["pi.user", { role: "user", content }];
 const modelError = (errorMessage, sub = false) => ["pi.assistant", { role: "assistant", stopReason: "error", errorMessage, content: [] }, sub];
@@ -702,6 +744,18 @@ test("a failed run whose end says only that it gave no answer serves the model e
   assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), modelError("529 Overloaded")]), "529 Overloaded");
   assert.equal(await message([asked("go"), modelError(SOCKET), asked("try again"), called("c1")]), NO_ANSWER);
   assert.equal(await message([asked("go"), called("c1"), modelError(SOCKET, true)]), NO_ANSWER, "a subagent's");
+});
+
+test("a run that went on from an end and then failed before its next turn serves that failure's words, never the error the turn before it ended on", async (t) => {
+  const ended = (state, summary, more) => ["agentrun.end", { state, summary, ...more }];
+  const stopped = [asked("go"), modelError(SOCKET), ended("stopped", SOCKET)];
+  for (const harness of ["claude-agent", "codex"]) {
+    for (const [what, entries] of [["its end in the journal", [...stopped, ended("failed", NO_SANDBOX)]], ["failed by the store, no end of its own", stopped], ["it had waited on its spent key", [...stopped.slice(0, 2), ended("stopped", SOCKET, { modelKeySpent: { said: SOCKET, at: new Date(T0).toISOString() } }), ended("failed", NO_SANDBOX)]]]) {
+      assert.equal((await failedError(t, { harness, entries, summary: NO_SANDBOX })).message, NO_SANDBOX, `${harness}: ${what}`);
+    }
+    const again = [...stopped, asked("go on"), modelError("529 Overloaded"), ended("failed", "529")];
+    assert.equal((await failedError(t, { harness, entries: again, summary: "529" })).message, "529 Overloaded", `${harness}: the error of the turn it failed in`);
+  }
 });
 
 test("a CLI run that ended on its turn's error serves that error whole, as its error row keeps it, not its summary's cut of it", async (t) => {
@@ -951,3 +1005,322 @@ test("the run read carries the agent's approvals setting (never when unattended)
   const view2 = await viewOverStore(store, "run-2", deps);
   assert.equal(view2.approvals, "ask");
 });
+
+// Replay the same root entries and final row on either store. The expectations below are the
+// public records in full, including which fields are absent from a list item.
+const request = (content) => ({
+  kind: "pi.user", model: [{ role: "user", content, timestamp: T0 }],
+});
+const reply = (text) => ({
+  kind: "pi.assistant",
+  model: [{ role: "assistant", stopReason: "length", content: [{ type: "text", text }], usage: { cost: { total: 1 } }, timestamp: T0 }],
+});
+const endEntry = (data) => ({ kind: "agentrun.end", data });
+const oldCut = "the model stopped at its output limit (32 tokens) before finishing its answer";
+const capWords = "the run's $1.00 cap stopped the model at 32 tokens before it finished its answer: raise the cap to at least $2.00 to let it finish";
+
+async function writeRoot(store, claim, entries) {
+  const journal = store.journal(claim);
+  const writes = [{ type: "conversation", value: { id: ROOT } }];
+  for (const entry of entries) {
+    writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } });
+  }
+  await commitWrites(journal, writes, context);
+}
+
+async function expectEnd(t, { entries, summary, reopen = false }, { error, result, refused = 0 }) {
+  const { store, file } = await storeOn(t);
+  await agent(store);
+  await store.runs.create(
+    { id: "draft", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { message: "Draft it." }, title: "Draft", place: { mode: "runner" }, max_cost_usd: 1 } },
+  );
+  const claim = await store.claim("draft", "runner-a", { leaseMs: 60_000 });
+  await writeRoot(store, claim, entries);
+  await store.runs.update(claim, { state: "failed", summary, endedAt: T0 + 2_000, costUsd: 1 });
+
+  if (reopen) await store.close();
+  const reader = reopen ? (await storeOn(t, { file })).store : store;
+  const fixed = { ...deps, now: () => T0 + 3_000 };
+  const item = {
+    run_id: "draft",
+    agent_id: "agent-1",
+    agent_version: 1,
+    console_url: "https://run.test/#/runs/draft",
+    revision: "rev-1",
+    kind: "agentic",
+    labels: {},
+    sha: null,
+    status: "failed",
+    state: "idle",
+    title: "Draft",
+    created_at: "2026-11-08T05:00:00.000Z",
+    ended_at: "2026-11-08T05:00:02.000Z",
+    error,
+    review: null,
+    pending: null,
+    cost: { usd: 1, basis: "estimate", charge_state: null, cap_usd: 1 },
+    stopped_for: null,
+    budget_refused_calls: refused,
+    archived_at: null,
+    imported_from: null,
+    trigger: null,
+    learning: null,
+    path: "agent",
+    workflow: null,
+  };
+  assert.deepEqual(await viewOverStore(reader, "draft", fixed), {
+    ...item,
+    after_message_id: null,
+    input: { message: "Draft it." },
+    file_ids: [],
+    place: { mode: "runner" },
+    claim: null,
+    updated_at: "2026-11-08T05:00:02.000Z",
+    result,
+    audit_of: null,
+    learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
+    paid_calls_refused: [],
+    approvals: "ask",
+    workflow_calls: [],
+    first_choice: null,
+    poll_after_ms: 0,
+    last_progress_at: null,
+  });
+  assert.deepEqual(await summaryOverStore(reader, "draft", fixed), item);
+}
+
+test("a cap cut keeps the paid text and names the cap on the run and its list item", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("Chapter one"),
+      endEntry({ state: "failed", summary: capWords, stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: capWords,
+  }, {
+    error: { code: "run_failed", message: capWords, retryable: false, details: { reason: "cap_cut" } },
+    result: { output: null, final_answer: "Chapter one" },
+  });
+});
+
+test("a cap cut keeps the paid text and names the reason even when the wording changes", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("Chapter one"),
+      endEntry({ state: "failed", summary: "The budget ran out.", stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: "The budget ran out.",
+  }, {
+    error: { code: "run_failed", message: "The budget ran out.", retryable: false, details: { reason: "cap_cut" } },
+    result: { output: null, final_answer: "Chapter one" },
+  });
+});
+
+test("a restored run from before cuts were recorded keeps its last answer without inferring a reason", async (t) => {
+  await expectEnd(t, {
+    reopen: true,
+    entries: [request("Draft it."), reply("Unfinished"), endEntry({ state: "failed", summary: oldCut })],
+    summary: oldCut,
+  }, {
+    error: { code: "run_failed", message: oldCut, retryable: false },
+    result: { output: null, final_answer: "Unfinished" },
+  });
+});
+
+test("a follow-up reads its own cut and cannot borrow the previous turn's answer", async (t) => {
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      reply("First draft"),
+      endEntry({ state: "failed", summary: oldCut, stop: "output_limit", outputTokens: 32 }),
+      request("Start again."),
+      endEntry({ state: "failed", summary: capWords, stop: "cap_cut", outputTokens: 32 }),
+    ],
+    summary: capWords,
+  }, {
+    error: { code: "run_failed", message: capWords, retryable: false, details: { reason: "cap_cut" } },
+    result: { output: null, final_answer: null },
+  });
+});
+
+test("a replayed refusal counts once and the learner's refused call does not count", async (t) => {
+  const refusal = { kind: "agentrun.cap_refused", data: { callId: "draft-call", capUsd: 1 } };
+  await expectEnd(t, {
+    entries: [
+      request("Draft it."),
+      refusal,
+      refusal,
+      {
+        kind: "agentrun.end-of-run.turn",
+        data: { role: "person", requestId: "learn-reflect-draft", text: "Look back." },
+      },
+      { kind: "agentrun.cap_refused", data: { callId: "learn-call", capUsd: 1 } },
+      endEntry({ state: "failed", summary: "Draft failed." }),
+    ],
+    summary: "Draft failed.",
+  }, {
+    error: { code: "run_failed", message: "Draft failed.", retryable: false },
+    result: null,
+    refused: 1,
+  });
+});
+
+test("the run and list show the second question after a reply in the same claim", async (t) => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create(
+    { id: "room", agentId: "agent-1", revisionId: "rev-1" },
+    { body: { input: { message: "Book a room." }, title: "Book a room", place: { mode: "runner" } } },
+  );
+  const claim = await store.claim("room", "runner-a", { leaseMs: 60_000 });
+  const ask = (id, question, at) => [
+    { kind: "pi.assistant", model: [{
+      role: "assistant", stopReason: "toolUse", timestamp: at,
+      content: [{ type: "toolCall", id, name: "ask_person", arguments: { question } }],
+    }] },
+    { kind: "pi.tool-result", model: [{ role: "tool", toolCallId: id, content: [{ type: "text", text: "ok" }], timestamp: at }] },
+    { kind: "agentrun.person.asked", data: { callId: id, inClaim: true, at } },
+  ];
+  const entries = [
+    request("Book a room."),
+    ...ask("ask-1", "Which floor?", T0 + 1_000),
+    request("Third."),
+    { kind: "agentrun.person.asked", data: { callId: "ask-1", inClaim: true, answered: true } },
+    ...ask("ask-2", "Which room?", T0 + 2_000),
+  ];
+  await writeRoot(store, claim, entries);
+  await store.runs.update(claim, { summary: "Waiting for your reply" });
+  for (const read of [viewOverStore, summaryOverStore]) {
+    const { status, state, pending } = await read(store, "room", { ...deps, now: () => T0 + 3_000 });
+    assert.deepEqual({ status, state, pending }, {
+      status: "input_required", state: "waiting",
+      pending: { kind: "question", question: "Which room?", asked_at: "2026-11-08T05:00:02.000Z" },
+    });
+  }
+});
+
+/** A Codex run on a runner that has held its first turn for an attached terminal: the person's message, the turn, its
+ *  answer, the turn's end, then the hold entry. Returns the claim and a writer for more root entries. */
+async function heldCodexRun(t, { answer = "The first answer.", hold = true, sealed = null } = {}) {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "First agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Held", place: { mode: "runner" } }, sealed });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await store.live.put([{ claim, state: {} }]);
+  const turn = (role, text) => ({ kind: "agentrun.message", data: { role, text } });
+  await writeRoot(store, claim, [turn("person", "Go."), { kind: "agentrun.turn.start", data: { at: T0 + 1 } }, turn("model", answer), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 2 } }, ...(hold ? [{ kind: "agentrun.turn.held", data: { at: T0 + 3 } }] : [])]);
+  const more = async (entries) => {
+    const journal = store.journal(claim);
+    await commitWrites(journal, await Promise.all(entries.map(async (entry) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } }))), context);
+  };
+  return { store, clock, claim, more, turn, now: { ...deps, now: () => clock.now } };
+}
+
+test("a working and idle run held open for an attached terminal serves its turn's answer as its result, and null again once the next turn starts", async (t) => {
+  const { store, more, turn, now } = await heldCodexRun(t);
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", { output: null, final_answer: "The first answer." }]);
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }]);
+  const next = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([next.status, next.state, next.result], ["working", "working", null]);
+  // The second turn ends and holds: its own answer.
+  await more([turn("model", "The second answer."), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 5 } }, { kind: "agentrun.turn.held", data: { at: T0 + 6 } }]);
+  assert.deepEqual((await viewOverStore(store, "run-1", now)).result, { output: null, final_answer: "The second answer." });
+  // A person's next message ends it at once, before the runner takes it.
+  const { sendCommand } = await import("../dist/runner/commands.js");
+  await sendCommand(store, "run-1", { kind: "steer", body: { text: "And then?" } });
+  const sent = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([sent.status, sent.state, sent.result], ["working", "working", null]);
+});
+
+test("a held run whose turn its client stopped serves what that turn said as its result, never the answer before it", async (t) => {
+  const { HELD_FOR_CLIENTS } = await import("../dist/runner/journal-kinds.js");
+  const { store, more, turn, now } = await heldCodexRun(t);
+  // An Esc in the terminal: the phase row before the turn's end keeps the run between turns, then the hold.
+  const stopped = [{ kind: "agentrun.phase", data: { summary: HELD_FOR_CLIENTS, at: T0 + 5 } }, { kind: "agentrun.turn.end", data: { status: "interrupted", at: T0 + 6 } }, { kind: "agentrun.turn.held", data: { at: T0 + 7 } }];
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }, ...stopped]);
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", { output: null, final_answer: null }]);
+});
+
+test("a run whose turn ended with no hold entry, and one no runner holds, serve no result", async (t) => {
+  const none = await heldCodexRun(t, { hold: false });
+  const read = await viewOverStore(none.store, "run-1", none.now);
+  assert.deepEqual([read.state, read.result], ["idle", null]);
+  const lapsed = await heldCodexRun(t);
+  // The claim's lease ran out: no runner holds the run.
+  lapsed.clock.now = T0 + 120_000;
+  assert.equal((await viewOverStore(lapsed.store, "run-1", lapsed.now)).result, null);
+});
+
+test("a hold is over once a newer turn ended with no hold entry, and once the run ended: a trigger's message that reopens it is never served the old answer", async (t) => {
+  const { store, more, turn, now } = await heldCodexRun(t);
+  // The second turn ends with no client holding.
+  await more([turn("person", "Next."), { kind: "agentrun.turn.start", data: { at: T0 + 4 } }, turn("model", "The second answer."), { kind: "agentrun.turn.end", data: { status: "completed", at: T0 + 5 } }]);
+  const unheld = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([unheld.status, unheld.state, unheld.result], ["working", "idle", null]);
+
+  const again = await heldCodexRun(t);
+  await again.more([{ kind: "agentrun.end", data: { state: "completed", at: T0 + 4 } }]);
+  await again.store.runs.update(again.claim, { state: "ended", outcome: "completed", summary: "The first answer.", endedAt: T0 + 4 });
+  assert.equal((await viewOverStore(again.store, "run-1", again.now)).result.final_answer, "The first answer.");
+  // A trigger's message reopens the run and a runner claims it: working and idle until the message's turn starts.
+  await again.store.runs.reopen("run-1", { kind: "steer", body: { message_id: "m", text: "Go on.", answers: false } }, { endedAt: T0 + 4 });
+  const next = await again.store.claim("run-1", "runner-b", { leaseMs: 60_000 });
+  await again.store.live.put([{ claim: next, state: {} }]);
+  const reopened = await viewOverStore(again.store, "run-1", again.now);
+  assert.deepEqual([reopened.status, reopened.state, reopened.result], ["working", "idle", null]);
+});
+
+test("a held run this server must withhold serves no result", async (t) => {
+  // What its launch was handed is sealed with a key this server does not hold, so its words cannot be cut of it.
+  const { store, now } = await heldCodexRun(t, { sealed: Buffer.from("sealed with another key") });
+  const view = await viewOverStore(store, "run-1", now);
+  assert.deepEqual([view.status, view.state, view.result], ["working", "idle", null]);
+  assert.equal(JSON.stringify(view).includes("The first answer."), false);
+});
+
+test("a held turn's answer that holds a secret is served cut of it, as a completed run's is", async (t) => {
+  const KEY = ["not-a-secret", "held-turn-key", "0123456789abcdef"].join("-");
+  const { store, now } = await heldCodexRun(t, { answer: `The key is ${KEY}.` });
+  const view = await viewOverStore(store, "run-1", { ...now, serverSecrets: () => [KEY] });
+  assert.equal(JSON.stringify(view).includes(KEY), false);
+  assert.deepEqual(view.result, { output: null, final_answer: "The key is [redacted]." });
+});
+
+/** Each message that opens a turn of pi's: a person's or client's, and a trigger's, which pi writes under the host's kind. */
+for (const [whose, kind] of [["a client's", "pi.user"], ["a trigger's", "agentrun.input"]]) {
+  test(`a pi run's hold ends at its next turn, which opens with ${whose} message: ended with no hold entry, that turn serves no result; a subagent's turn ends no hold`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await agent(store);
+    await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Held", place: { mode: "runner" } } });
+    const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+    await store.live.put([{ claim, state: {} }]);
+    const now = { ...deps, now: () => clock.now };
+    const turn = (ask, answer, at, opens = "pi.user") => [
+      { kind: opens, model: [{ role: "user", content: ask, timestamp: at }] },
+      { kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: answer }], timestamp: at + 1 }] },
+    ];
+    const journal = store.journal(claim);
+    const entriesIn = (conversationId, entries) => Promise.all(entries.map(async (entry) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, ...entry } })));
+    // The first turn calls a subagent, whose conversation is read after all of the root's.
+    const [asked, answer] = turn("Go.", "The first answer.", T0);
+    const [call, task, child] = [await journal.mintId(), await journal.mintId(), await journal.mintId()];
+    await commitWrites(journal, [
+      { type: "conversation", value: { id: ROOT } },
+      ...(await entriesIn(ROOT, [asked])),
+      { type: "entry", value: { id: call, conversationId: ROOT, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "c1", name: "subagent", arguments: { prompt: "Look it up." } }], timestamp: T0 }] } },
+      { type: "task", value: { id: task, conversationId: ROOT, kind: "pi.tool", version: 1, input: { assistant: call, callId: "c1" }, state: { status: "terminal", outcome: { status: "completed", value: null } }, background: false, abortRequested: false } },
+      { type: "conversation", value: { id: child, owner: { conversationId: ROOT, taskId: task } } },
+      ...(await entriesIn(child, turn("Look it up.", "Found.", T0))),
+      ...(await entriesIn(ROOT, [{ kind: "pi.tool-result", model: [{ role: "toolResult", toolCallId: "c1", toolName: "subagent", content: [{ type: "text", text: "Found." }], isError: false, timestamp: T0 }] }, answer, { kind: "agentrun.turn.held", data: { at: T0 + 2 } }])),
+    ], context);
+    const held = await viewOverStore(store, "run-1", now);
+    assert.deepEqual([held.status, held.state, held.result], ["working", "idle", { output: null, final_answer: "The first answer." }]);
+    await commitWrites(journal, await entriesIn(ROOT, turn("Next.", "The second answer.", T0 + 3, kind)), context);
+    const next = await viewOverStore(store, "run-1", now);
+    assert.deepEqual([next.status, next.state, next.result], ["working", "idle", null]);
+  });
+}

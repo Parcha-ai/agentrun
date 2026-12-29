@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { agent, follow, scratch, scratchDir, serve } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
+import { runOffer } from "./harness-offer-support.mjs";
 
 /** The gateway's key in these tests: no real one. */
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
@@ -76,6 +77,40 @@ async function opencodeServe(t, gw) {
   return { api, standIn, data };
 }
 
+test("opencode keeps the original model on a follow-up and uses the edited model on a new run", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  gw.release();
+  const { api } = await opencodeServe(t, gw);
+  const firstModel = "openai/gpt-6.1-sol";
+  const nextModel = "openai/gpt-6-luna";
+  const original = agent("named", { harness: "opencode", model: firstModel });
+  const created = await api("POST", "/agents", original);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const models = () => gw.seen.map(({ body }) => body.model);
+  const start = async () => {
+    const run = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    const { after } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+    return { id, after };
+  };
+
+  const { id, after } = await start();
+  assert.deepEqual(models(), [firstModel]);
+
+  const { version: _, ...definition } = original.definition;
+  const edit = await api("PUT", "/agents/named/definition", { definition: { ...definition, model: nextModel } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.body));
+  const message = await api("POST", `/runs/${id}/messages`, { content: "Say it again." });
+  assert.equal(message.status, 202, JSON.stringify(message.body));
+  await follow(api, id, ["completed"], { after, deadlineMs: 60_000 });
+  assert.deepEqual(models(), [firstModel, firstModel]);
+
+  const fresh = await start();
+  assert.notEqual(fresh.id, id);
+  assert.deepEqual(models(), [firstModel, firstModel, nextModel]);
+});
+
 test("an opencode run whose cap can't cover one request's least pauses before anything reaches the gateway, as every harness does: input_required, waiting on its cap, at $0, in plain words", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
   gw.release();
@@ -114,7 +149,7 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   const gw = await gateway(t);
   const { api, standIn, data } = await opencodeServe(t, gw);
   // How many fit at once is this host's memory (admission.test.mjs).
-  const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "opencode");
+  const offer = runOffer((await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "opencode"));
   assert.deepEqual(offer, { id: "opencode", available: true, steer: false, default_model: "agent-model/gpt-test", run_memory_mib: 704 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
@@ -129,7 +164,7 @@ test("a run on opencode goes through the adapter's proxy to serve's gateway, pri
   // In a folder of the drive's own in the session's folder in the run's scratch (project-root.ts); the model is told the
   // scratch folder, the alias of its workspace that its file tools take (cli-run-spec.ts).
   const scratchFolder = scratchDir(data, run.body.run_id);
-  assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/[0-9]+/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
+  assert.match(await readlink(`/proc/${child.pid}/cwd`), new RegExp(`^${realpathSync(scratchFolder).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/harness/run/opencode-cwd-[A-Za-z0-9]{6}$`), "in a folder of the drive's own under the run's scratch folder");
   const started = canonicalCliProcessStart(await cliProcessStart(child.pid), [[realpathSync(data), "<data>"], [data, "<data>"], [process.env.TMPDIR ?? "", "<tmp>"], [gw.origin, "<provider>"], [standIn, "<stand-in>"]]);
   assertCliProcessStart(started, [GATEWAY_KEY]);
   await recordCliProcessStart("opencode/default", started);

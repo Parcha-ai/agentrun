@@ -18,6 +18,23 @@ import { fauxTable } from "./fixtures/faux-table.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
+// monid kept off the network. The opencode row's server runs on real models (no faux), so it checks the monid key it
+// starts with against monid's listing (key-check.ts: GET /v1/endpoints?limit=1). That one check is answered here as monid
+// being unreachable, which leaves the key not checked, as a faux server leaves it. Any other request to monid.ai is
+// refused and noted, for the last test to read. Never restored: this file runs in its own process.
+const monid = { checks: 0, refused: [] };
+const fetchAsGiven = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+  if (url.hostname !== "monid.ai" && !url.hostname.endsWith(".monid.ai")) return fetchAsGiven(input, init);
+  const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  if (method === "GET" && url.hostname === "api.monid.ai" && url.pathname === "/v1/endpoints" && url.searchParams.get("limit") === "1") {
+    monid.checks += 1;
+    return Promise.reject(new TypeError("fetch failed", { cause: { code: "ENOTFOUND" } }));
+  }
+  monid.refused.push(`${method} ${url.hostname}${url.pathname}`);
+  return Promise.reject(new Error("this test reaches nothing on monid.ai"));
+};
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SETTLED = ["input_required", "completed", "failed", "cancelled"];
 const ENDED = ["completed", "failed", "cancelled"];
@@ -201,3 +218,6 @@ test("claude-agent: a turn stopped between a refused paid call and its next requ
   assert.equal(await monidRuns(log), 0, "the refused call never sent");
 });
 
+test("nothing above reached monid: no request to monid.ai was left for the network", () => {
+  assert.deepEqual(monid.refused, []);
+});

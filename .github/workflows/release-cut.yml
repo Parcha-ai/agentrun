@@ -23,6 +23,12 @@ on:
 
 permissions: {}
 
+# A download git makes over https that brings under 1,000 bytes a second for 60 seconds fails, and actions/checkout runs a failed
+# fetch again, up to three times. Git has no limit of its own: a fetch that hung ran into its job's timeout, and the release was lost.
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+  GIT_HTTP_LOW_SPEED_TIME: '60'
+
 concurrency:
   group: release-cut
   cancel-in-progress: false
@@ -37,6 +43,8 @@ jobs:
       # The commit and the tag (Git Data API), and the release run.
       contents: write
       actions: write
+      # release-cut.mjs --wait-for-release reads the npm-release deployments of release runs' upload jobs not started.
+      deployments: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

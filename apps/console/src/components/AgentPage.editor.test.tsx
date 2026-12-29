@@ -431,7 +431,7 @@ describe("AgentPage settings navigation", () => {
     const makeCurrent = button(host, "Make current");
     expect(makeCurrent?.disabled).toBe(false);
     await act(async () => makeCurrent!.click());
-    await until(() => !!host.querySelector('[aria-label="About this agent"]')?.textContent?.includes("rev 1 current"));
+    await until(() => !!host.querySelector('[aria-label="About this agent"]')?.textContent?.includes("rev 1 of"));
     expect(writes).toEqual([{ method: "POST", path: `${path}/current`, body: { revision: "r1" } }]);
     expect(host.querySelector<HTMLTextAreaElement>("textarea")?.value).toBe("Earlier instructions.");
   });

@@ -8,9 +8,9 @@
 // (providerFor), through computer-keys.ts (providerOptions, testConnection), which maps a key's name onto the option it
 // fills. A run's claim is refused by the workspace's resolver (workspace/resolve-computer.ts resolveComputer).
 import { type ComputerProvider, connectOf, type GpuCapability, type HostCommand, imagesOf, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
-import { BOX_ALLOW_ENV, boxAllowOf } from "./box-settings.js";
+import { BOX_ALLOW_ENV, boxAllowOf, boxAllowSetIn } from "./box-settings.js";
 import { KEY_TABLE, type KeyChoice, keyChoices, type KeyTable, type ProviderFactories, type ProviderSettings, providerOptions, settingOptions, testConnection, unsetSettingsWhy } from "./computer-keys.js";
-import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
+import { COMPUTER_KINDS, type ComputerKind, type ComputerSetting, keptHere, kindSettings, recordOf, type RecordView } from "./computer-setting.js";
 import { inArchilMode } from "./archil-settings.js";
 import { daemonUp, type DockerDaemon, noDockerWords } from "./docker-daemon.js";
 import { ApiError, invalid } from "./errors.js";
@@ -24,8 +24,8 @@ import type { PairedComputerRow, Store } from "./store/index.js";
 import { clearLastStart, lastStartsOf, type LastStartView, readLastStart } from "./workspace/provider-last-start.js";
 import type { PairedView } from "./computer-attach.js";
 import { dialApartWords, RUNNER_APART_WORDS, withPaired } from "./workspace/attached-computers.js";
-import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, needsNetwork, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
-import { restartWith } from "./start-switches.js";
+import { aLabel, type ComputerSettingKind, entryHere, folderKindOf, type KindRegistry, type ShellPlace, networkConflict, networkRefusal, runFolderOf, shellChoiceOf, unmountedWhy } from "./workspace/resolve-computer.js";
+import { dockerImagesOf } from "./workspace/computer-deps.js";
 
 // Every request to a computer's keys is a secret write (secret-writes.ts), whatever its body (a value, a null, an empty
 // body or none), as saveToolKey's is: the server's one dispatch check keeps it to the owner's session before any provider
@@ -90,7 +90,7 @@ export interface ComputerRoutesOptions {
   readonly answers?: (provider: string) => Promise<DockerDaemon>;
   /** The person's own computers paired with this server (computer-attach.ts): the store's rows and each one's view, with
    *  its runs_refused as this module reads it. Each is one more provider of its kind (attached-computers.ts pairedEntry),
-   *  ready while it is attached. Absent: none. */
+   *  ready while attached if the server permits its network. Absent: none. */
   readonly paired?: { rows(): Promise<readonly PairedComputerRow[]>; viewOf(row: PairedComputerRow, serves: readonly ComputerSettingKind[], runsRefused: string | null): Promise<PairedView> };
   /** No runner in this server's process (ServeOptions.runnerApart): while no runner relays (`relayed`), no run here can
    *  use a computer whose socket the server's attach hub takes, a paired computer's or a dial provider's machine's. Each
@@ -114,7 +114,7 @@ export interface ComputerRoutesOptions {
  *  with this computer holds on this server now (resolve-computer.ts runFolderOf, the claim's rule, in this server's mode
  *  and with the provider as this server has it): a bind of this machine, an Archil mount or a synced folder; null where
  *  it holds none. */
-export type ProviderView = { id: string; name: string; metered: boolean; secrets: KeyMeta[]; required: string[]; picked?: string[]; ready: boolean; why?: string; last_start: LastStartView | null; runs_refused: string | null; folder: MountKind | null; network?: string; images?: string[]; persistent?: { images?: string[] }; gpu?: GpuView } & ShellChoice;
+export type ProviderView = { id: string; name: string; metered: boolean; secrets: KeyMeta[]; required: string[]; picked?: string[]; ready: boolean; why?: string; last_start: LastStartView | null; runs_refused: string | null; folder: MountKind | null; network?: string; images?: string[]; own_images?: { names: string; builds: boolean }; persistent?: { images?: string[] }; gpu?: GpuView } & ShellChoice;
 /** A choice's shell (workspace runShellOf, in this server's mode), the host tools it gives (the kernel registry's
  *  hostToolDefs for that shell) and what it leaves out in words (absent on a computer that mounts the folder). */
 export type ShellChoice = { shell: ShellPlace; host_tools: string[]; shell_note?: string };
@@ -131,12 +131,12 @@ export const VENDOR_NETWORK_WORDS = "the vendor's own network; this server's all
 export const OPERATOR_LIST_WORDS = "open unless this server sets AGENTRUN_BOX_ALLOW; then only those hosts";
 
 /** A computer that needs a network where this server's AGENTRUN_BOX_ALLOW is none: a run of it is refused at its start
- *  and at its claim (resolve-computer.ts noNetworkRefusal), so Settings says so and never offers it. */
+ *  and at its claim (resolve-computer.ts networkRefusal), so Settings says so and never offers it. */
 export const NETWORK_REFUSED_WORDS = `needs a network, which this server refuses: its ${BOX_ALLOW_ENV} is none`;
 
 /** Why a provider whose computers can't run with no network is not ready where this server has none. */
 const noNetworkWhy = (provider: ProviderEntry): string =>
-  `${provider.label} needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network): pick a computer that runs with no network, or ${restartWith(`${BOX_ALLOW_ENV} set to a host list`)}`;
+  `${provider.label} needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network): pick a computer that runs with no network`;
 
 /** What this server's allow-list means for a provider's computers, by the network forms it declares: words for one that
  *  makes "none" alone, "open" alone, or "open" and "allow" but no "none" (a browser behind its own proxy); none where
@@ -249,11 +249,24 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   async function view({ scoped = false }: { scoped?: boolean } = {}): Promise<{ kinds: KindView[]; paired: PairedView[] }> {
     const mode = await modeNow();
     const settings = await settingsNow();
+    const allow = boxAllowOf(env as NodeJS.ProcessEnv);
+    const explicit = boxAllowSetIn(env as NodeJS.ProcessEnv);
+    const blocked = (provider: ProviderEntry): boolean => networkConflict(provider.network, allow, explicit);
+    const networkWhy = (kind: ComputerKind, provider: ProviderEntry): string | undefined => {
+      if (!blocked(provider)) return undefined;
+      return allow === "none" ? noNetworkWhy(provider) : networkRefusal(provider.label, kind, allow);
+    };
     // The paired computers, each one more provider of its kind; one not attached now is not ready, saying so.
     const rows = options.paired && !scoped ? await options.paired.rows() : [];
     const listed = withPaired(options.kinds, rows);
     const relays = await relaysNow();
-    const paired = await Promise.all(rows.map((row) => options.paired!.viewOf(row, listed.PROVIDERS.find((provider) => provider.id === row.id)?.kinds ?? [], runsRefused({ id: row.id, label: row.name }, relays, settings, true))));
+    // Settings shows the paired card in place of its provider row. A live socket can still be unusable for runs.
+    const paired = await Promise.all(rows.map((row) => {
+      const provider = listed.PROVIDERS.find((one) => one.id === row.id)!;
+      const kind = provider.kinds[0];
+      const refusal = kind && networkWhy(kind, provider);
+      return options.paired!.viewOf(row, provider.kinds, refusal ?? runsRefused(provider, relays, settings, true));
+    }));
     const offline = new Map(rows.flatMap((row, at) => (paired[at]!.online ? [] : [[row.id, `${row.name} is not attached now: open its driver on that computer, which dials this server`] as const])));
     const pairedIds = new Set(rows.map((row) => row.id));
     // Every provider's keys in one read: each a SecretMeta named for its provider, set by the environment or the store row
@@ -263,15 +276,16 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const saved = new Set(slots.filter((slot) => metas.get(slot.secret)!.set).map((slot) => slot.env));
     // Each provider as this server has it: the mounts its saved keys turn on, whether this server names its image, and no
     // Archil mount where its settings make its machines dial this server.
+    // The images an agent may name for a sandbox on this machine's container engine (AGENTRUN_DOCKER_IMAGES), checked at
+    // the server's start, so a value here reads.
+    const dockerImages = dockerImagesOf(env);
     const kinds = { ...listed, PROVIDERS: listed.PROVIDERS.map((provider) => entryHere(provider, (name) => saved.has(name) || envValue(env, name) !== undefined, settingOptions(provider.id, settings, keyTable))) };
     const noExec = mode === "disk" ? await options.noExec?.() : undefined;
     const choice = (setting: ComputerSetting): ShellChoice => shellChoiceOf(setting, mode === "disk" ? 2 : 1, kinds, noExec);
     // The run's folder a computer of this choice holds, by the rule the claim picks it by, over the same providers.
     const folderOf = (setting: ComputerSetting): MountKind | null => runFolderOf(setting, mode === "disk" ? 2 : 1, kinds) ?? null;
-    // Under this server's AGENTRUN_BOX_ALLOW none, a computer that needs a network is refused at a
-    // run's start and its claim (resolve-computer.ts noNetworkRefusal), so it is never ready here, whatever its keys.
-    const refusedOpen = (provider: ProviderEntry): boolean => boxAllowOf(env as NodeJS.ProcessEnv) === "none" && needsNetwork(provider.network);
-    const unusable = (kind: ComputerKind, provider: ProviderEntry): string | undefined => modeRefusal(kind, provider, mode) ?? (refusedOpen(provider) ? noNetworkWhy(provider) : undefined);
+    const unusable = (kind: ComputerKind, provider: ProviderEntry): string | undefined =>
+      modeRefusal(kind, provider, mode) ?? networkWhy(kind, provider);
     // Each provider that binds a folder of this machine asked once for the view: its daemon answers, or why not.
     const daemons = new Map(await Promise.all(kinds.PROVIDERS.filter(local).map(async (provider) => [provider.id, await answers(provider.id)] as const)));
     // Each provider's last start beside its `ready`, which says only that it is set up here: a provider whose starts fail
@@ -290,20 +304,30 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
           // The images an agent's computer.image may name for this kind: those of its configurations that serve it.
           const serving = provider.capabilities.filter((one) => kinds.servingRefusals(one, kind).length === 0);
           const images = imagesOf(serving, provider.defaultImage?.[kind]);
-          const network = refusedOpen(provider) ? NETWORK_REFUSED_WORDS : networkWords(provider.network, kind);
+          // A sandbox's image of the agent's own, where its provider takes one (descriptor.ts images; kinds.ts imageChoice):
+          // what a name is there, and whether it builds one from a spec. None where this server refuses them (dialImages),
+          // nor on this machine's container engine while its operator lists no image an agent may name (computerSpecOf
+          // would refuse every one at the run's start), so the console offers no Image field to fill in for nothing.
+          const own = kind === "sandbox" && provider.images !== undefined && provider.images.refused === undefined && (provider.local !== true || dockerImages.length > 0) ? provider.images : undefined;
+          const network = blocked(provider)
+            ? (allow === "none" ? NETWORK_REFUSED_WORDS : `open network, cannot enforce ${BOX_ALLOW_ENV}`)
+            : networkWords(provider.network, kind);
           // A sandbox's GPUs: only a sandbox takes them (computer-setting.ts computerIssues).
           const gpu = kind === "sandbox" ? sandboxGpu(kinds, provider) : undefined;
-          // The configurations of this kind that keep an agent's own computer (computer-setting.ts persistenceIssues).
-          const keeping = serving.filter((one) => one.persistence !== undefined);
+          // The configurations of this kind that keep an agent's own computer here (computer-setting.ts keptHere, the rule
+          // persistenceIssues saves by).
+          const keeping = kind === "none" ? [] : serving.filter((one) => keptHere(kind, one));
           const keptImages = images.filter((image) => keeping.some((one) => (one.image ?? provider.defaultImage?.[kind]) === image));
           const persistent = keeping.length === 0 ? undefined : images.length > 0 ? { images: keptImages } : {};
           const picked = provider.keys.filter((key) => key.picked).map((key) => secretName("computer", provider.id, key.name));
-          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), last_start: lastStarts.get(provider.id) ?? null, runs_refused: runsRefused(provider, relays, settings, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
+          return { id: provider.id, name: provider.label, metered: provider.metered, secrets: provider.keys.map((key) => metas.get(secretName("computer", provider.id, key.name))!), required: provider.keys.filter((key) => key.required).map((key) => secretName("computer", provider.id, key.name)), ...(picked.length > 0 ? { picked } : {}), ready: why === undefined, ...(why ? { why } : {}), last_start: lastStarts.get(provider.id) ?? null, runs_refused: runsRefused(provider, relays, settings, pairedIds.has(provider.id)), folder: folderOf({ kind, provider: provider.id } as ComputerSetting), ...(network ? { network } : {}), ...(images.length > 0 ? { images } : {}), ...(own ? { own_images: { names: own.names, builds: own.builds } } : {}), ...(persistent ? { persistent } : {}), ...(gpu ? { gpu: gpuView(gpu, provider, mode) } : {}), ...choice({ kind, provider: provider.id } as ComputerSetting) };
         });
         const offered = kind === "none" || serving.some((provider) => unusable(kind, provider) === undefined);
         const why = offered ? undefined
-          : serving.length && serving.every(refusedOpen) ? `every provider of a ${kind} computer needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network)`
-          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : `no provider serves a ${kind} computer`;
+          : serving.length && serving.every(blocked) ? (allow === "none"
+            ? `every provider of a ${kind} computer needs a network, and this server's ${BOX_ALLOW_ENV} is none (no network)`
+            : `no provider of a ${kind} computer can enforce the ${BOX_ALLOW_ENV} host list`)
+          : serving.length ? `no provider of a ${kind} computer can reach this server's run folders` : kind === "embedded" ? "no embedded computer is paired" : `no provider serves a ${kind} computer`;
         return { kind, offered, ...(why ? { why } : {}), groups: [...spec.required, ...spec.optional], tools: [...tools(kind)], settings: kindSettings(kind), record: recordOf(kind, options.env?.PATH), providers, ...(kind === "none" ? choice({ kind: "none" }) : {}) };
       }),
       paired,
@@ -402,7 +426,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
   /** The provider an agent's own computer lives on (workspace/agent-computer.ts reconcileAgentComputer deletes it
    *  through it), or a named volume (computers-held.ts deleteVolumeAnswer, through its deleteVolume): made from its saved keys and the server's settings, with the create() options of the configuration
    *  `image` selects, and the store's ledger (the factories'). Throws, in words, when it cannot be made here. */
-  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume">> {
+  async function providerFor(providerId: string, image: string | undefined): Promise<Pick<ComputerProvider, "release" | "deleteVolume" | "available">> {
     const entry = providerOf(providerId);
     if (!entry) throw new Error(`this server has no computer provider ${JSON.stringify(providerId)}`);
     const options = providerOptions(providerId, await keysOf(entry), await settingsNow(), keyTable);
@@ -410,9 +434,9 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
     const make = Object.hasOwn(factories, providerId) ? factories[providerId] : undefined;
     if (typeof make !== "function") throw new Error(`this server cannot make ${aLabel(entry.label)} provider`);
     const configuration = image === undefined ? undefined : entry.capabilities.find((one) => one.image === image);
-    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume">>;
+    const made = (await make({ ...options.options, ...((configuration?.options ?? {}) as Record<string, string>) })) as unknown as Partial<Pick<ComputerProvider, "release" | "deleteVolume" | "available">>;
     if (typeof made.release !== "function") throw new Error(`this server's ${entry.label} provider cannot release a computer`);
-    return made as Pick<ComputerProvider, "release" | "deleteVolume">;
+    return made as Pick<ComputerProvider, "release" | "deleteVolume" | "available">;
   }
 
   return { view, saveKeys, test, choices, providerFor };

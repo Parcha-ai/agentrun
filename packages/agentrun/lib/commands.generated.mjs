@@ -515,6 +515,28 @@ export const COMMANDS = [
   {
     "command": [
       "agents",
+      "panes"
+    ],
+    "operationId": "listAgentPanes",
+    "method": "GET",
+    "path": "/agents/{agent_id}/panes",
+    "pathParams": [
+      "agent_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "EXPERIMENTAL: the agent's panes that have not ended"
+  },
+  {
+    "command": [
+      "agents",
       "resolve-source-sync"
     ],
     "operationId": "resolveSourceSync",
@@ -1169,6 +1191,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,
@@ -1294,6 +1322,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Only the computers whose start gave this name."
+      },
+      {
+        "name": "lookup_only",
+        "type": "string",
+        "required": false,
+        "description": "In a workspace, and as the only parameter: the Idempotency-Key a start was sent with. Answers the first run made under it as `id`, with `computers` empty, and starts nothing. No run under it in this workspace is 404 not_found with `details.reason` `no_start_under_key`, and a run deleted since is one with `run_deleted` and its `id`; a start still at work under it is 409 idempotency_in_progress."
       }
     ],
     "headers": [],
@@ -1392,6 +1426,12 @@ export const COMMANDS = [
         ],
         "required": false,
         "description": ""
+      },
+      {
+        "name": "live",
+        "type": "boolean",
+        "required": false,
+        "description": "Read current vendor capacity where supported. This reserves nothing."
       },
       {
         "name": "gpu_type",
@@ -3412,6 +3452,47 @@ export const COMMANDS = [
   {
     "command": [
       "local",
+      "register-push-device"
+    ],
+    "operationId": "registerPushDevice",
+    "method": "PUT",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "platform",
+        "type": "string",
+        "enum": [
+          "ios",
+          "android"
+        ],
+        "required": true,
+        "description": ""
+      },
+      {
+        "name": "token",
+        "type": "string",
+        "required": true,
+        "description": "The device's Expo push token."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Register a phone to be told when a run asks a question"
+  },
+  {
+    "command": [
+      "local",
       "restore-suggestion"
     ],
     "operationId": "restoreSuggestion",
@@ -3535,6 +3616,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Test the Archil account key at its region's control plane"
+  },
+  {
+    "command": [
+      "local",
+      "unregister-push-device"
+    ],
+    "operationId": "unregisterPushDevice",
+    "method": "DELETE",
+    "path": "/push/devices/{device_id}",
+    "pathParams": [
+      "device_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Stop pushing to a phone"
   },
   {
     "command": [
@@ -3863,6 +3966,42 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
+    "query": [
+      {
+        "name": "last_message_id",
+        "type": "string",
+        "required": false,
+        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      }
+    ],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "End the run"
+  },
+  {
+    "command": [
+      "runs",
+      "changes"
+    ],
+    "operationId": "getRunChanges",
+    "method": "GET",
+    "path": "/runs/{run_id}/changes",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
     "query": [],
     "headers": [],
     "bodyFlags": [],
@@ -3871,7 +4010,7 @@ export const COMMANDS = [
     "bodyTypes": [],
     "secretBody": false,
     "raw": false,
-    "summary": "End the run"
+    "summary": "What a run changed in files, step by step"
   },
   {
     "command": [
@@ -3930,6 +4069,12 @@ export const COMMANDS = [
         ],
         "required": true,
         "description": "The protocol method."
+      },
+      {
+        "name": "sealed_as",
+        "type": "string",
+        "required": false,
+        "description": "A name for this call, in printable ASCII with no space. When given, the call's params are kept sealed under the server's seal key from the moment they are stored until the computer's runner opens them, bound to the run, the method and this name; a server or runner that cannot do so refuses the call."
       }
     ],
     "hasBody": true,
@@ -4024,10 +4169,12 @@ export const COMMANDS = [
         "enum": [
           "low",
           "medium",
-          "high"
+          "high",
+          "xhigh",
+          "max"
         ],
         "required": false,
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions."
       },
       {
         "name": "max_cost_usd",
@@ -4042,6 +4189,30 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
+      },
+      {
+        "name": "github",
+        "type": "string",
+        "enum": [
+          "operator"
+        ],
+        "required": false,
+        "description": "`operator` allows the runner to request a GitHub installation token. With AGENTRUN_COMMAND_GRANTS=strict, only trusted operations such as workspace repository checkout can use it. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token."
+      },
+      {
+        "name": "egress",
+        "type": "string",
+        "enum": [
+          "open"
+        ],
+        "required": false,
+        "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it."
+      },
+      {
         "name": "cap_pricing",
         "type": "string",
         "enum": [
@@ -4054,7 +4225,17 @@ export const COMMANDS = [
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "on_model_key_spent",
+        "type": "string",
+        "enum": [
+          "wait",
+          "fail"
+        ],
+        "required": false,
+        "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, the run folder's files and finished steps kept. Such a run spends only its caller's keys, a completed one too: a message that starts a turn without `model_key` is 422 `model_key_required`, nothing written. The run's computer is let go while it waits, once the run folder is saved: anything on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes if that last save fails. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422)."
       },
       {
         "name": "raises",
@@ -4070,6 +4251,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
+      },
+      {
+        "name": "onepassword_token",
+        "type": "string",
+        "required": false,
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token."
       },
       {
         "name": "workflow_first",
@@ -4114,13 +4301,16 @@ export const COMMANDS = [
         "name": "pane",
         "type": "string",
         "enum": [
-          "codex",
-          "pi",
-          "claude",
-          "agy"
+          "codex"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a Codex session for an agent whose computer is a sandbox. Its model uses a Responses route. Attach with `agentrun codex` through GET /v2/runs/{run_id}/attach/codex. Its agent loop runs on the runner. Every command runs in a sandbox made when the session first needs one, with the agent's workspace mounted. A start joins the live pane named by `pane_name`, or the newest live pane when no name is given, and returns that run (`existing`). An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget."
+      },
+      {
+        "name": "pane_name",
+        "type": "string",
+        "required": false,
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way."
       }
     ],
     "hasBody": true,
@@ -4531,7 +4721,16 @@ export const COMMANDS = [
           "light"
         ],
         "required": false,
-        "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`."
+        "description": "`light`, with `status=working` and no other filter but `limit` and `cursor`: the runs last listed working, in `working` (`runs` is empty), read from the runs' rows with no run's view built, so it costs the same however long the runs. A run that ended, or that its runner let go and whose new status is not listed yet, is not in it; a run paused with nothing to do is, from the moment it pauses, with `idle_paused`. A run a runner holds can read as it was when last listed (`behind`), which is usually seconds and has no bound on a busy server: read the run itself (`GET /runs/{run_id}`) before acting on its status or cost. A run left out may still be working: read it too. A server of an earlier build ignores `view` and answers the full list in `runs`, with no `working`."
+      },
+      {
+        "name": "spend",
+        "type": "string",
+        "enum": [
+          "true"
+        ],
+        "required": false,
+        "description": "`true`, with `view=light` only: each entry of `working` also carries `spend`, what the run has booked so far on paid tools and computer time, under `tools` and `time` as `GET /runs/{run_id}/usage` names them. Browser time and model tokens are not in it. A server of an earlier build refuses the request (400)."
       }
     ],
     "headers": [],
@@ -4568,14 +4767,32 @@ export const COMMANDS = [
       {
         "name": "content",
         "type": "string",
-        "required": true,
+        "required": false,
         "description": "At most `limits.max_message_chars`. Not only whitespace."
+      },
+      {
+        "name": "max_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`."
+      },
+      {
+        "name": "after_message_id",
+        "type": "string",
+        "required": false,
+        "description": "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time."
       },
       {
         "name": "question_asked_at",
         "type": "string",
         "required": false,
         "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
+      },
+      {
+        "name": "follow_up_after",
+        "type": "string",
+        "required": false,
+        "description": "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn."
       },
       {
         "name": "expect_mode",
@@ -4586,7 +4803,7 @@ export const COMMANDS = [
           "follow_up"
         ],
         "required": false,
-        "description": "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run). A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value."
+        "description": "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run), and by a run held live between turns (`working`/`idle`: a runner holds it, as it holds a Codex run for its attached client) as its next turn, in the same run. A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value."
       },
       {
         "name": "said",
@@ -4605,6 +4822,24 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call. On a message it replaces the run's key from the run's next model request on, a turn still going included, and it is the first key of a run that started on the server's (mint one per turn); a message without one keeps the key the run holds, which is none once its last turn ended: then, where the server holds no key for the run's model, the message is 422 `model_key_required` and nothing is written. A run that asked to learn (RunCreate `learning: {settings}`) never spends the server's key: a message to it that brings none once its last turn ended is `400 learning_needs_cap`, nothing written."
+      },
+      {
+        "name": "revision",
+        "type": "string",
+        "required": false,
+        "description": "The version of its agent the run goes on with, by id (GET /agents/{agent_id}/revisions): the run, its conversation, its folder, its spend and its cap stay, and from this message's turn on its model, instructions, tools and skills are that version's. Taken only from the launch hook's host (403 otherwise), with or without `trigger_firing`, and only for a run that has completed (412 `precondition_failed`, `details.reason` `mode_not_expected`, otherwise). The version the run is on already changes nothing. With `revision`, `mcp_auth`, `keys` and `onepassword_token` are the run's whole: one left out leaves the run with none. A `model_key` left out is kept. A run that began without learning stays without it; on a version that does not learn, its own learning ends. The run's cap is never the version's: a run without one stays without, and what the turn may spend is what is left of the run's own."
+      },
+      {
+        "name": "effort",
+        "type": "string",
+        "required": false,
+        "description": "Only beside `revision`: the reasoning effort the run goes on at, as RunCreate `effort` takes it. Absent: the version's own."
+      },
+      {
+        "name": "onepassword_token",
+        "type": "string",
+        "required": false,
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; an empty one (`\"\"`) leaves the run with no token from that claim on (`capabilities.features.empty_run_secrets`), taken whatever runner is there, and the run is then as one started without a token: a self-hosted server reads its 1Password references with the server's own; a message without the field keeps the token the run holds, which is none once the run ended."
       }
     ],
     "hasBody": true,
@@ -4661,10 +4896,16 @@ export const COMMANDS = [
     "headers": [],
     "bodyFlags": [
       {
+        "name": "after_message_id",
+        "type": "string",
+        "required": false,
+        "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it."
+      },
+      {
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "The ceiling the run stands under from this raise (RunCreate `ceiling_usd`), at or above the raised cap (422 `invalid` below it); it may be lower than the last one. Left out: none, the raised cap alone. Sent with a raise only: a ceiling alone raises nothing (422)."
+        "description": "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted."
       },
       {
         "name": "max_cost_usd",
@@ -4729,6 +4970,28 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": true,
     "summary": "One file's raw bytes"
+  },
+  {
+    "command": [
+      "runs",
+      "recordings"
+    ],
+    "operationId": "listRunRecordings",
+    "method": "GET",
+    "path": "/runs/{run_id}/recordings",
+    "pathParams": [
+      "run_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "A run's computer, by kind, and the videos recorded of it"
   },
   {
     "command": [
@@ -4849,10 +5112,12 @@ export const COMMANDS = [
         "enum": [
           "low",
           "medium",
-          "high"
+          "high",
+          "xhigh",
+          "max"
         ],
         "required": false,
-        "description": "How hard a run works. It sets the model's thinking level, and adds a short note on how to work right after the agent's instructions, on every harness: low answers directly, medium plans briefly and checks once, high plans each part, fills the gaps and reviews. A run started with none thinks at its agent revision's own thinking level, else the host's default, and gets no note."
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions."
       },
       {
         "name": "max_cost_usd",
@@ -4867,10 +5132,34 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "operator_system",
+        "type": "string",
+        "required": false,
+        "description": "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it."
+      },
+      {
         "name": "revision",
         "type": "string",
         "required": false,
         "description": "The agent's revision the run starts on: one of its revisions' ids (GET /agents/{agent_id}/revisions `revisions[].revision`), an older one or the current. Default the agent's current revision (GET /agents/{agent_id} `revision`). An id that is not one of the agent's revisions is 422 not_an_option under `revision`, nothing started."
+      },
+      {
+        "name": "github",
+        "type": "string",
+        "enum": [
+          "operator"
+        ],
+        "required": false,
+        "description": "`operator` allows the runner to request a GitHub installation token. With AGENTRUN_COMMAND_GRANTS=strict, only trusted operations such as workspace repository checkout can use it. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token."
+      },
+      {
+        "name": "egress",
+        "type": "string",
+        "enum": [
+          "open"
+        ],
+        "required": false,
+        "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it."
       },
       {
         "name": "cap_pricing",
@@ -4885,7 +5174,17 @@ export const COMMANDS = [
         "name": "ceiling_usd",
         "type": "number",
         "required": false,
-        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). The cap stays where the run stops and parks for a raise; the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+        "description": "How far the run's host may raise its cap without asking anyone: at or above the cap (`max_cost_usd`, or what `limits` add up to; 422 `invalid` below it, 422 `not_allowed` without a cap). For a pane, check `capabilities.budgets.pane_ceiling` first. Start with the funded `max_cost_usd` and use PATCH /runs/{run_id} to raise it up to `ceiling_usd`. The pane refuses requests that cannot fit the current cap. A raise applies to subsequent requests, and the ceiling persists across raises and reattachments. For other runs the cap stays where the run stops and parks for a raise, and the wrap-up (the note that tells the model to finish, and the refusal of its tool calls near the end) counts what is left against the higher of the two, so a host that grows the cap in steps is not told to finish at each step. A raise (PATCH /runs/{run_id}) carries the ceiling the run stands under from there, and one without it leaves the run its cap alone. On a run on its own model key (`model_key`) with budgets (`limits`), a raise that names a ceiling says its host raised that key with it: the key then holds what the raised budgets give it, and a model request the key cannot hold parks the run for a raise (`spend_cap_reached`, `pending.kind` budget) while the ceiling is above the cap, where without one it fails the run. While the ceiling is above the cap, a model request the cap or that key would send with less output than it asks is not sent: the run parks for a raise to the least cap that sends it whole (`pending.least_cap_usd`), where without a ceiling, or with one below that least cap, it is sent with that less output and an answer it cuts fails the run (`cap_cut`). Requests sized to an output share (agy) are still sent cut under a ceiling, without parking. Absent: the cap alone, as before. A server whose `capabilities.budgets.ceiling` is not true refuses the field (422)."
+      },
+      {
+        "name": "on_model_key_spent",
+        "type": "string",
+        "enum": [
+          "wait",
+          "fail"
+        ],
+        "required": false,
+        "description": "What the run does when the model gateway refuses a request on its own `model_key` because the key's budget is spent, or the key or its team is blocked, before any provider was called. `fail`, the default: the run fails, as before. `wait`: the turn ends and the run waits, status input_required, state idle, `pending.kind` model_key_spent; the next message (with its new `model_key`) starts the next turn of the same run, its conversation, the run folder's files and finished steps kept. Such a run spends only its caller's keys, a completed one too: a message that starts a turn without `model_key` is 422 `model_key_required`, nothing written. The run's computer is let go while it waits, once the run folder is saved: anything on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes if that last save fails. Holds for the whole run. It acts on a run with a `model_key` of its own, on pi, claude-agent, codex, opencode and the ACP harnesses that run on a model key; a workflow run, a pane, a media program, a backend SDK run and cursor (billed to its own plan) fail as before. An upstream provider's refusal (a 402, a rate limit), a revoked key and the run's own cap end the run as before. A server whose `capabilities.features.model_key_spent_wait` is not true refuses the field (422)."
       },
       {
         "name": "raises",
@@ -4901,6 +5200,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's own model key: a key for the model gateway at AGENT_MODEL_BASE_URL, such as a LiteLLM virtual key minted for this run, which every model request tied to the run carries in place of the server's own key (its turns, its subagents, its learned workflows' nodes, a workflow's model nodes, its end-of-run compile turn, and the learning work it starts: a learned workflow's check replay runs and an audit's shadow run). AgentRun never mints, lists or revokes it. Sealed into the run's launch bound to the gateway's origin, read at each claim (a reclaim after a crash among them), erased from the store by the write that ends the run's turn. A replay or shadow run the run starts while its claim holds the key takes a copy sealed for that run alone, erased by the write that ends that run (or its purge): such a run starts at the run's end, capped at its share of what learning's safety bound for the run leaves then (its cap and max($2, 2x the cap) past it, less all it spent; a run's cap bounds its job, never its learning; too little left: it is dropped, nothing spent, `learning_bound`), and it is listed in the run's `learning_work` until it ends; revoke the key once the run is terminal and `learning_work.state` is not `running`. Never in its saved body, its timeline, its view, a log or an Idempotency-Key's fingerprint (a retry with a new key answers the first request's run, its first key kept). The harness, its tools and its sandbox never see it. 422 `invalid` at `model_key` for a key under 8 characters (no cut could hold it) or one with a character that is not visible ASCII (a space, a control character, anything past ASCII); 422 at `model_key` when the run's model never goes to that gateway (no AGENT_MODEL_BASE_URL here, a native run, or a model routed elsewhere). Absent, the run spends on the server's key for its route; where the server holds none (no AGENT_MODEL_API_KEY, none saved in Settings), a start without it is 422 `model_key_required`, never a failure at its first model call."
+      },
+      {
+        "name": "onepassword_token",
+        "type": "string",
+        "required": false,
+        "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token."
       },
       {
         "name": "workflow_first",
@@ -4945,13 +5250,16 @@ export const COMMANDS = [
         "name": "pane",
         "type": "string",
         "enum": [
-          "codex",
-          "pi",
-          "claude",
-          "agy"
+          "codex"
         ],
         "required": false,
-        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a live session of this CLI, for an agent whose computer is a sandbox. `codex`: a Codex session, whose model is on a Responses route; the person's own Codex attaches through GET /v2/runs/{run_id}/attach/codex (`agentrun codex`). `pi`: a pi session (`pi --mode rpc`) on the run's model, on either of pi's wires; `agentrun pi` attaches its TUI through GET /v2/runs/{run_id}/attach/pi. `claude`: the pinned Claude Code CLI whole, on the run's model on an Anthropic Messages route; `agentrun claude` attaches the person's terminal to it through GET /v2/runs/{run_id}/attach/claude, and each terminal is a conversation of its own, a new one or one gone on with. `agy`: Antigravity's pinned agy CLI whole, on a Gemini model (the server's model gateway's, or one through OpenRouter), its tools the session's own sandbox MCP server's and the run's MCP tools alone; `agentrun agy` attaches through GET /v2/runs/{run_id}/attach/agy, each terminal a conversation as Claude Code's are. Its agent loop runs on the runner; every command, and every call of a pi session's (or a Claude Code or agy session's) own file tools, runs in a sandbox made when the session first needs one, with the agent's workspace mounted (one folder for each agent, which its every pane shares). An agent has at most one live pane: a start of its CLI answers that run (`existing`), and a start of the other CLI is 409 `agent_not_runnable`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits`, `cap_pricing` and `ceiling_usd` (its one budget is `max_cost_usd`, every model request priced at its worst case)."
+        "description": "EXPERIMENTAL, on a server started with AGENTRUN_EXPERIMENTAL_CODEX_TUI=1 (422 `not_allowed` otherwise): the run is a Codex session for an agent whose computer is a sandbox. Its model uses a Responses route. Attach with `agentrun codex` through GET /v2/runs/{run_id}/attach/codex. Its agent loop runs on the runner. Every command runs in a sandbox made when the session first needs one, with the agent's workspace mounted. A start joins the live pane named by `pane_name`, or the newest live pane when no name is given, and returns that run (`existing`). An agent has at most one live pane unless the server says more (`AGENTRUN_PANES_PER_AGENT`), and a start past that is 409 `pane_limit`. The run goes on while nobody is attached, parks once nothing has used it for a while, and an attach wakes it with its threads as they were. It ends only when it is stopped. With `hold`, 422. With what a pane never applies, 422 `not_an_option` at that field: `file_ids` (its session works in the agent's workspace, where uploads are never put), `limits` and `cap_pricing`. A pane prices requests at their worst case against `max_cost_usd`. If `capabilities.budgets.pane_ceiling` is true, `ceiling_usd` can bound future raises of that cap. Joining an existing pane keeps its budget."
+      },
+      {
+        "name": "pane_name",
+        "type": "string",
+        "required": false,
+        "description": "EXPERIMENTAL, with `pane` alone (422 `not_an_option` otherwise): the pane's name, 1 to 32 lowercase letters, digits and dashes. A start joins the agent's live pane of this name (200, `existing`) or makes it. Without it a start joins the agent's newest live pane, else makes `main`, as before panes had names. How many of an agent's panes may be live at once is the server's (`AGENTRUN_PANES_PER_AGENT`: unset, 1; 0 or `unlimited`, no maximum), and stays 1 on a server whose panes all mount the agent's one workspace folder (GET /agents/{agent_id}/panes `max_panes`). A start of a new name past it is 409 `pane_limit`, its `details.panes` naming each live pane, nothing made. A start of a name whose pane has a stop or a cancel asked of it ends that pane when no runner ever claimed it (queued: it holds nothing) and takes its place. Claimed once, that pane is still stopping: the start is 409 `agent_not_runnable`, retryable, with `details.reason` `pane_stopping` and `details.run_id` naming it, nothing made, and the pane stays listed, and counts against the maximum, until it ends. A start of a new name while the panes filling the maximum are all stopping is refused the same way."
       }
     ],
     "hasBody": true,
@@ -5004,8 +5312,22 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
-    "headers": [],
+    "query": [
+      {
+        "name": "last_message_id",
+        "type": "string",
+        "required": false,
+        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      }
+    ],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [],
     "hasBody": false,
     "bodyRequired": false,
@@ -6021,6 +6343,16 @@ export const COMMANDS = [
         "type": "string",
         "required": true,
         "description": "Why the host starts no run for the firing, in plain words: a failure's code or reason, never a person's data or a key."
+      },
+      {
+        "name": "reason",
+        "type": "string",
+        "enum": [
+          "failed",
+          "cancelled"
+        ],
+        "required": false,
+        "description": "What ended the host's job: `failed`, the default, or `cancelled`, which is no failure of the trigger's."
       }
     ],
     "hasBody": true,
@@ -6269,7 +6601,18 @@ export const COMMANDS = [
     "multiSegment": [],
     "query": [],
     "headers": [],
-    "bodyFlags": [],
+    "bodyFlags": [
+      {
+        "name": "approvals",
+        "type": "string",
+        "enum": [
+          "ask",
+          "never"
+        ],
+        "required": false,
+        "description": "The agent's own approvals, as its definition keeps them."
+      }
+    ],
     "hasBody": true,
     "bodyRequired": true,
     "bodyTypes": [

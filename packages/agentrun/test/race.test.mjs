@@ -270,7 +270,7 @@ function waited(runs) {
     if (timeline) {
       const run = runs[decodeURIComponent(timeline[1])];
       const ended = ENDED.has(run.status) && run.final !== false;
-      return { status: 200, body: { run_id: run.run_id, status: run.status, rows: [], next_after: 1, unchanged: !ended, has_more: false, final: ended, poll_after_ms: 100 } };
+      return { status: 200, body: { run_id: run.run_id, status: run.status, state: run.state, rows: [], next_after: 1, unchanged: !ended, has_more: false, final: ended, poll_after_ms: 100 } };
     }
     const one = /^\/runs\/([^/?]+)$/.exec(path);
     if (one) return { status: 200, body: runs[decodeURIComponent(one[1])] };
@@ -330,6 +330,16 @@ test("race start --wait past --timeout exits 1 and names each lane still running
   assert.doesNotMatch(out.err, /Lane 1/);
 });
 
+test("race start --wait goes on past a lane's turn end while a terminal holds its run open: that lane is not done", { timeout: 60_000 }, async (t) => {
+  const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "done" } }), "run-2": runOf("run-2", 2, "pi", "b", "working", { state: "idle", result: { output: null, final_answer: "so far" } }) };
+  const { agentrun } = await fake(t, starting(runs));
+  const began = Date.now();
+  const out = await agentrun(["race", "start", "--lane", "pi/a", "--lane", "pi/b", "--task", "x", "--label", "w", "--wait", "--timeout", "1"]);
+  assert.equal(out.code, 1, out.err);
+  assert.ok(Date.now() - began >= 1_000, "the lane is waited for until --timeout");
+  assert.match(out.err, /^Lane 2 \(pi\/b\) is still working after 1 s; it goes on: see agentrun race show w --wait\.$/m);
+});
+
 test("race start --wait: a lane waiting on an approval ends the wait for that lane, says where to answer it, exit 8 when no lane failed", { timeout: 60_000 }, async (t) => {
   const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "done" } }), "run-2": runOf("run-2", 2, "pi", "b", "input_required", { pending: { kind: "approval", id: "ap-1", tool: "bash", summary: "rm -rf build" } }) };
   const { agentrun } = await fake(t, starting(runs));
@@ -386,12 +396,35 @@ test("race start --wait: a lane completed whose timeline is not final yet (end-o
 test("race show LABEL --wait with more runs than one page under the label never reports the race done: exit 1, said on stderr", { timeout: 60_000 }, async (t) => {
   const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "one" } }), "run-2": runOf("run-2", 2, "pi", "b", "completed", { result: { final_answer: "two" } }) };
   const wait = waited(runs);
-  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? { status: 200, body: { runs: [runs["run-1"], runs["run-2"]], next_cursor: "c2" } } : (wait(method, path) ?? { status: 404, body: {} })));
+  // A full page of 50, two of them lanes and the rest a judge's runs, with a cursor.
+  const judged = Array.from({ length: 48 }, (_, i) => ({ ...runs["run-1"], run_id: `judge-${i}`, labels: { race: "w", role: "judge" } }));
+  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? { status: 200, body: { runs: [runs["run-1"], runs["run-2"], ...judged], next_cursor: "c2" } } : (wait(method, path) ?? { status: 404, body: {} })));
   const out = await agentrun(["race", "show", "w", "--wait"]);
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /^More than 50 runs carry the label race:w: only the first 50 were followed, so the race is not reported done\.$/m);
   const json = await agentrun(["race", "show", "w", "--wait", "--json"]);
   assert.equal(JSON.parse(json.out).more, true);
+});
+
+test("race show LABEL reads on past pages cut short or left empty: a small race is shown whole, and --wait reports it done", { timeout: 60_000 }, async (t) => {
+  const runs = { "run-1": runOf("run-1", 1, "pi", "a", "completed", { result: { final_answer: "one" } }), "run-2": runOf("run-2", 2, "pi", "b", "completed", { result: { final_answer: "two" } }) };
+  const wait = waited(runs);
+  const pages = { "": { runs: [runs["run-2"]], next_cursor: "c1" }, c1: { runs: [], next_cursor: "c2" }, c2: { runs: [runs["run-1"]], next_cursor: null } };
+  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? { status: 200, body: pages[new URLSearchParams(path.slice("/runs?".length)).get("cursor") ?? ""] } : (wait(method, path) ?? { status: 404, body: {} })));
+  const shown = await agentrun(["race", "show", "w"]);
+  assert.equal(shown.code, 0, shown.err);
+  assert.deepEqual([JSON.parse(shown.out).lanes.map((lane) => lane.run_id), JSON.parse(shown.out).more], [["run-1", "run-2"], undefined]);
+  const out = await agentrun(["race", "show", "w", "--wait"]);
+  assert.equal(out.code, 0, out.err);
+  assert.doesNotMatch(out.err, /More than/);
+});
+
+test("race show LABEL ends with a server that always answers an empty page and a cursor: at most 50 reads", { timeout: 60_000 }, async (t) => {
+  let reads = 0;
+  const { agentrun } = await fake(t, async (method, path) => (path.startsWith("/runs?") ? (reads++, { status: 200, body: { runs: [], next_cursor: "again" } }) : { status: 404, body: {} }));
+  const out = await agentrun(["race", "show", "w"]);
+  assert.notEqual(out.code, 0);
+  assert.equal(reads, 50);
 });
 
 /** A hosted server's refusal of run-create fields it does not carry (its 422 field_not_carried, by field). */

@@ -1,0 +1,276 @@
+#!/bin/sh
+# op (the dev box image's): the 1Password CLI, installed for the user who runs it on that user's first call. The image
+# does not carry the binary itself, because 1Password's terms give no right to redistribute it. The first call downloads
+# the pinned release from 1Password's own download host over https and runs it only once three checks pass: the zip's
+# SHA-256 and the op binary's SHA-256 are the ones pinned here, and gpgv finds op.sig, the detached signature in the
+# zip, a good signature by 1Password's code-signing key (embedded below, its fingerprint pinned), from a key that has
+# neither expired nor been revoked. Then op and op.sig go into a folder of the user's,
+# $HOME/.local/share/agentrun-op/v<version>, and after them a stamp naming what was checked: "gpg" after gpgv's check,
+# "sha256" where gpgv was missing and the pinned sums alone were. Every call after that runs op from there when it is a
+# regular file, the stamp names the pinned sum, and op's size is the one the stamp recorded. A "sha256" stamp, where
+# gpgv is there now, has op checked against op.sig first, under the same rules: a good one makes the stamp "gpg", a bad
+# one sets aside the op, op.sig and stamp it checked (never ones another call has put since) and runs nothing, and a
+# check that cannot be made at all for a reason of this computer's (no base64 or sha256sum, no scratch folder) leaves
+# the cache as it is and runs op, as without gpgv. Anything gpgv says other than one good signature by the pinned key is
+# a refusal. Anything else (a folder or a link where op should be, too) is replaced by a fresh download, checked again.
+# Each entry is put by renaming a checked copy over its path, so racing calls each find a whole one. The size is the
+# cheap check, not a second hash: only the user can write that folder, and that user could rewrite the stamp or this
+# script's PATH just as well. A failed check removes the download, says which check failed, and runs nothing. The first
+# call needs egress to cache.agilebits.com, and tries once. It holds no account and no token: signing in is op's own
+# business, with whatever the run gives it.
+set -eu
+
+# The release, pinned for each architecture: the sums of 1Password's zip and of the op inside it, read from the
+# published v2.43.0 zips. A sum that reads TODO-pin stops the first call, saying so. There is no other download.
+OP_VERSION=2.43.0
+OP_ZIP_SHA256_AMD64=bf8618bc435d44f024459f31c7e6c55f7497dcc4f05caf0168c59edd1facc751
+OP_ZIP_SHA256_ARM64=1c346b87679da8e9457a0a2895501c5a3b9289f00f3bfdfdfdffd485eddf9857
+OP_SHA256_AMD64=146b8df0456c97298137edbb15cde30ab84f7aec8aac3ba18dfb0b23184b76a2
+OP_SHA256_ARM64=5ecbc161a1d821f57dabf0d76bb9d0a87a82caa563c3058c34490b31ced95be8
+# 1Password's code-signing key's primary fingerprint, as gpgv's VALIDSIG status line ends with it, and the sha256 of
+# the key below as decoded, which tells a key damaged in this file apart from anything a download can do.
+OP_KEY_FINGERPRINT=3FEF9748469ADBE15DA7CA80AC2D62742012EA22
+OP_KEY_SHA256=ecd06dc2e2e94e4e9d7cffef9f5376d3a87df19067986f7ac60139ab245a6bf0
+
+# The key, as https://downloads.1password.com/linux/keys/1password.asc dearmored (gpgv reads no armor), in base64:
+#   curl -fsSL https://downloads.1password.com/linux/keys/1password.asc | gpg --dearmor | base64 -w 76
+# It expires on 2032-05-16, and gpgv reads a signature by an expired key as EXPKEYSIG, which is refused: by then this
+# key is replaced with the one 1Password publishes, which extends it.
+op_key() {
+	base64 -d <<'KEY'
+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
+fRg9P4I7jHwe0BN3iNAG1nKbGg==
+KEY
+}
+
+say() { echo "op (agentrun dev image): $*" >&2; }
+
+case "$(uname -m)" in
+x86_64 | amd64) arch=amd64; zip_sum=$OP_ZIP_SHA256_AMD64; sum=$OP_SHA256_AMD64 ;;
+aarch64 | arm64) arch=arm64; zip_sum=$OP_ZIP_SHA256_ARM64; sum=$OP_SHA256_ARM64 ;;
+*) say "no 1Password CLI download for $(uname -m)"; exit 1 ;;
+esac
+case "$OP_VERSION:$zip_sum:$sum" in *TODO-pin*) say "the 1Password CLI's version and sha256 are not pinned in this image yet, so nothing is downloaded"; exit 1 ;; esac
+
+dir="${HOME:?HOME is not set}/.local/share/agentrun-op/v$OP_VERSION"
+stamp="$dir/op.verified"
+part= new= new_sig= new_stamp= aside=
+trap 'rm -rf "$part" "$new" "$new_sig" "$new_stamp" "$aside"' EXIT
+trap 'exit 1' HUP INT TERM
+
+# What a call killed outright (no trap runs on KILL) leaves: entries it staged or set aside in the folder, and its
+# download folder. Each is named PREFIX.<pid>.XXXXXX by the call that made it; sweep FOLDER PREFIX... removes one only
+# when it is an hour old or more, its pid is no longer a process, and (in the shared temp folder) it is this user's own
+# folder. So nothing else that shares a prefix is touched, nor a call that is paused, and never op, op.sig or the stamp.
+# A sweep that fails (a folder it may no longer write) is let go: it never stops a call.
+sweep() {
+	folder=$1
+	shift
+	for prefix; do
+		for entry in "$folder/$prefix".*.??????; do
+			pid=${entry#"$folder/$prefix".}
+			pid=${pid%.??????}
+			case "$pid" in '' | *[!0-9]*) continue ;; esac
+			! kill -0 "$pid" 2>/dev/null || continue
+			[ -n "$(find "$entry" -prune -user "$(id -u)" -mmin +60 2>/dev/null)" ] || continue
+			case "$prefix" in agentrun-op) [ -d "$entry" ] && [ ! -L "$entry" ] || continue ;; esac
+			rm -rf "$entry" 2>/dev/null || true
+		done
+	done
+}
+if command -v find >/dev/null; then
+	[ ! -d "$dir" ] || sweep "$dir" .op .op.sig .op.verified .aside
+	sweep "${TMPDIR:-/tmp}" agentrun-op
+fi
+
+# put FILE PATH: FILE, staged in PATH's folder, renamed over PATH, so a call that reads PATH finds the old entry or the
+# whole new file, never a gap, and of calls racing here the last one wins. mv -T replaces a file or a link itself, never
+# what a link points at, and refuses a folder: a folder at PATH is renamed aside first, as "PATH/", which the kernel
+# refuses unless PATH is still a folder then, so no call ever moves or removes a file another call just put there.
+put() {
+	for try in 1 2 3; do
+		mv -f -T "$1" "$2" 2>/dev/null && return 0
+		if [ -d "$2" ] && [ ! -L "$2" ]; then
+			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX")
+			mv -T "$2/" "$aside/gone" 2>/dev/null || true
+			rm -rf "$aside"
+		fi
+	done
+	mv -f -T "$1" "$2"
+}
+
+# put_stamp KIND: the stamp, put after op and op.sig, naming the check KIND (gpg or sha256), op's sum and op's size;
+# non-zero when it cannot be written.
+put_stamp() {
+	new_stamp=$(mktemp "$dir/.op.verified.$$.XXXXXX") || return 1
+	printf '%s %s %s\n' "$1" "$sum" "$(wc -c <"$dir/op" | tr -d ' ')" >"$new_stamp" || return 1
+	put "$new_stamp" "$stamp"
+}
+
+# count ERE: how many of gpgv's status lines match ERE.
+count() { printf '%s\n' "$status" | grep -c -E "$1" || :; }
+# signed OP SIG: 0 only when gpgv exits 0 and its status is exactly one good signature by the pinned key: one NEWSIG,
+# one GOODSIG of the pinned key's long key id, one VALIDSIG whose last field (the primary key's fingerprint) is the
+# pinned one, and no line but those
+# and KEY_CONSIDERED and SIG_ID. Anything else gpgv says about a SIG it was given is a refusal, 1, with $why naming the
+# first line not allowed (an expired or revoked key, a bad signature, no signature data at all, or a line this shim
+# does not know). 2, no check made, is only for what the files checked cannot cause: no base64 or sha256sum here. An
+# embedded key that does not decode to its pinned sum is this shim's own defect: it says so and exits, running nothing
+# and setting nothing aside. $part holds the key and gpgv's home.
+signed() {
+	why=
+	for x in base64 sha256sum; do command -v "$x" >/dev/null || { why="$x is missing"; return 2; }; done
+	op_key >"$part/key.gpg" 2>/dev/null || :
+	[ "$(sha256sum <"$part/key.gpg" | cut -c1-64)" = "$OP_KEY_SHA256" ] || { say "the embedded 1Password key in this shim is broken (its sha256 is not the pinned $OP_KEY_SHA256), so nothing runs"; exit 1; }
+	grc=0
+	status=$(gpgv --homedir "$part" --status-fd 1 --keyring "$part/key.gpg" "$2" "$1" 2>/dev/null) || grc=$?
+	why=$(printf '%s\n' "$status" | sed -n -E '/^$/d; /^\[GNUPG:\] (NEWSIG|KEY_CONSIDERED|SIG_ID|GOODSIG|VALIDSIG)( |$)/d; s/^\[GNUPG:\] ([A-Z_]+).*/gpgv says \1/p; t; s/.*/gpgv printed a line that is not a status line/p' | head -n 1) || :
+	[ -z "$why" ] && [ "$grc" = 0 ] || { why=${why:-"gpgv exited $grc"}; return 1; }
+	[ "$(count '^\[GNUPG:\] NEWSIG( |$)')" = 1 ] && [ "$(count '^\[GNUPG:\] GOODSIG ')" = 1 ] && [ "$(count '^\[GNUPG:\] VALIDSIG ')" = 1 ] &&
+		[ "$(count "^\[GNUPG:\] VALIDSIG .* $OP_KEY_FINGERPRINT\$")" = 1 ] || { why="no single good signature by the pinned key"; return 1; }
+	# GOODSIG names the signing key by its long key id, the fingerprint's last 16 hex characters: the pinned key's too.
+	kid=$(printf '%s\n' "$status" | sed -n -E 's/^\[GNUPG:\] GOODSIG ([0-9A-Fa-f]{16}) .*/\1/p' | tr a-f A-F)
+	[ "$kid" = "$(printf '%s' "$OP_KEY_FINGERPRINT" | cut -c25-40)" ] || { why="the good signature's key id is not the pinned key's"; return 1; }
+}
+unchecked() { say "op.sig could not be checked ($why), so the pinned sha256 sums are all that was checked, as without gpgv"; }
+# ident PATH: its device and inode, which renaming keeps and putting another entry there changes; empty without stat.
+ident() { stat -c '%d:%i' "$1" 2>/dev/null || :; }
+# set_aside PATH ID: PATH renamed into $aside, its name added to $moved. The identity check needs stat. With an ID, PATH
+# goes only while it is still the entry this call checked: one another call has put there since stays, and one that
+# changed between the look and the rename goes back unless its path is taken. With no ID (no stat), PATH goes as it is:
+# a refused cache left in place would be refused on every call, and a call racing here fails safe at worst.
+set_aside() {
+	[ -n "$aside" ] || return 0
+	if [ -n "$2" ]; then
+		[ "$(ident "$1")" = "$2" ] || return 0
+		mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
+		[ "$(ident "$aside/${1##*/}")" = "$2" ] || { mv -n -T "$aside/${1##*/}" "$1" 2>/dev/null || :; return 0; }
+	else
+		mv -T "$1" "$aside/${1##*/}" 2>/dev/null || return 0
+	fi
+	moved="${moved:+$moved, }${1##*/}"
+}
+refused() { say "op.sig is not a good signature by 1Password's code-signing key ($OP_KEY_FINGERPRINT)${why:+ ($why)}, so $1"; exit 1; }
+
+kind= stamped_sum= stamped_size=
+if [ -f "$dir/op" ] && [ ! -L "$dir/op" ] && [ -x "$dir/op" ] && [ -f "$stamp" ] && [ ! -L "$stamp" ]; then
+	read -r kind stamped_sum stamped_size <"$stamp" || true
+	[ "$stamped_sum $stamped_size" = "$sum $(wc -c <"$dir/op" | tr -d ' ')" ] || kind=
+fi
+case "$kind" in
+gpg) exec "$dir/op" "$@" ;;
+sha256)
+	command -v gpgv >/dev/null || exec "$dir/op" "$@"
+	if [ -f "$dir/op.sig" ] && [ ! -L "$dir/op.sig" ]; then
+		seen_stamp=$(ident "$stamp") seen_op=$(ident "$dir/op") seen_sig=$(ident "$dir/op.sig")
+		# No scratch folder for the key and gpgv's home is no check at all.
+		rc=2 why="no scratch folder could be made in ${TMPDIR:-/tmp} (TMPDIR)"
+		part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX" 2>/dev/null) || part=
+		if [ -n "$part" ]; then
+			rc=0
+			signed "$dir/op" "$dir/op.sig" || rc=$?
+		fi
+		if [ "$rc" = 1 ]; then
+			# What this call checked goes aside, the stamp first so no call trusts op from here: the next call downloads
+			# again. An entry another call has put since is not what was checked, and stays.
+			moved=
+			aside=$(mktemp -d "$dir/.aside.$$.XXXXXX" 2>/dev/null) || aside=
+			set_aside "$stamp" "$seen_stamp"
+			set_aside "$dir/op" "$seen_op"
+			set_aside "$dir/op.sig" "$seen_sig"
+			[ -z "$moved" ] || refused "it set aside $moved and nothing runs"
+			refused "nothing runs; nothing was set aside (none of it is still what this call checked, or $dir cannot be written)"
+		fi
+		# No check could be made: the cache runs as it would without gpgv, its stamp still sha256 for a later call. A
+		# stamp that cannot be upgraded (a folder made read-only) leaves op to run all the same.
+		if [ "$rc" != 0 ]; then
+			unchecked
+		elif ! put_stamp gpg 2>/dev/null; then
+			say "op.sig is good, but the stamp in $dir could not be upgraded to gpg, so a later call checks op.sig again"
+		fi
+		rm -rf "$part"
+		trap - EXIT
+		exec "$dir/op" "$@"
+	fi
+	;;
+esac
+
+# base64 only decodes the key for gpgv: without it, signed() says no check could be made, as without gpgv.
+for x in curl unzip sha256sum; do command -v "$x" >/dev/null || { say "$x is needed for the first call"; exit 1; }; done
+part=$(mktemp -d "${TMPDIR:-/tmp}/agentrun-op.$$.XXXXXX" 2>/dev/null) || {
+	say "no download folder could be made in ${TMPDIR:-/tmp}: set TMPDIR to a folder this user can write"
+	exit 1
+}
+url="https://cache.agilebits.com/dist/1P/op2/pkg/v${OP_VERSION}/op_linux_${arch}_v${OP_VERSION}.zip"
+say "installing the 1Password CLI v$OP_VERSION for this user, from $url"
+curl -fsSL --proto =https --connect-timeout 20 --max-time 600 -o "$part/op.zip" "$url" || {
+	say "the download failed: the 1Password CLI needs egress to cache.agilebits.com, once, to cache it (on a server that limits its boxes' hosts, add it to AGENTRUN_BOX_ALLOW)"
+	exit 1
+}
+got=$(sha256sum "$part/op.zip" | cut -c1-64)
+[ "$got" = "$zip_sum" ] || { say "the download reads sha256 $got, not the pinned $zip_sum, so it was removed and nothing runs"; exit 1; }
+unzip -q -o "$part/op.zip" op op.sig -d "$part/unpacked" || { say "the download holds no op and op.sig, so it was removed and nothing runs"; exit 1; }
+got=$(sha256sum "$part/unpacked/op" | cut -c1-64)
+[ "$got" = "$sum" ] || { say "the op in the download reads sha256 $got, not the pinned $sum, so it was removed and nothing runs"; exit 1; }
+checked=sha256
+if command -v gpgv >/dev/null; then
+	rc=0
+	signed "$part/unpacked/op" "$part/unpacked/op.sig" || rc=$?
+	case "$rc" in
+	0) checked=gpg ;;
+	1) refused "the download was removed and nothing runs" ;;
+	*) unchecked ;;
+	esac
+else
+	say "gpgv is not installed, so 1Password's signature is not checked: the pinned sha256 sums are"
+fi
+
+mkdir -p "$dir"
+new=$(mktemp "$dir/.op.$$.XXXXXX")
+cat "$part/unpacked/op" >"$new"
+chmod 0755 "$new"
+[ "$(sha256sum "$new" | cut -c1-64)" = "$sum" ] || { say "the copy of op in $dir does not read the pinned sha256, so nothing runs"; exit 1; }
+new_sig=$(mktemp "$dir/.op.sig.$$.XXXXXX")
+cat "$part/unpacked/op.sig" >"$new_sig"
+put "$new" "$dir/op"
+put "$new_sig" "$dir/op.sig"
+put_stamp "$checked"
+rm -rf "$part"
+trap - EXIT
+exec "$dir/op" "$@"

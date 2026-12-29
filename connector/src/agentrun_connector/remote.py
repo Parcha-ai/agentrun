@@ -23,16 +23,19 @@ import threading
 import time
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.request import Request, build_opener
+from urllib.request import build_opener
 from uuid import uuid4
 
 from . import __version__
-from .network import APIError, NoRedirect, origin, read_credential
+from .network import APIError, NoRedirect, http_request, origin, read_credential
 from .state import State
 from .source_sync import SourcePublisher, SnapshotExportError, SNAPSHOT_BYTES, CONSENT as SYNC_CONSENT, approved_roots, adoption
 
 MAX_BYTES = 4_000_000
 CANCEL_WRITE_SECONDS = .25
+BRIDGE_NEEDS_NODE = 'node is not on the PATH, and --bridge runs with it. Install Node 24.22.3 or later.'
+BRIDGE_NOT_INSTALLED = ('agentrun-serve is not on the PATH, and it supplies the source bridge. Install @parcha/agentrun-serve on this machine, '
+                        'or pass --bridge with the path of packages/serve/dist/native/remote-worker-bridge.js in a built checkout.')
 BRIDGE_STOPPED = 'The source bridge stopped; an uncertain native operation is not replayed.'
 
 
@@ -51,8 +54,8 @@ def request(api_origin, credential, method, route, body=None, *, max_bytes=MAX_B
         raise ValueError('Remote request exceeds its size limit.')
     if not route.startswith('/v2/connectors') or '\n' in route or '\r' in route:
         raise ValueError('Invalid connector route.')
-    req = Request(origin(api_origin) + route, data=raw, method=method,
-                  headers={'Authorization': 'Bearer ' + credential, 'Content-Type': 'application/json'})
+    req = http_request(origin(api_origin) + route, data=raw, method=method,
+                       headers={'Authorization': 'Bearer ' + credential, 'Content-Type': 'application/json'})
     try:
         with build_opener(NoRedirect).open(req, timeout=10) as response:
             data = response.read(MAX_BYTES + 1)
@@ -67,7 +70,9 @@ def request(api_origin, credential, method, route, body=None, *, max_bytes=MAX_B
             detail = json.loads(error.read(65536))
         except (ValueError, HTTPException, OSError):
             detail = {}
-        raise APIError(error.code, detail) from None
+        if not isinstance(detail, dict):
+            detail = {}
+        raise APIError(error.code, detail, authenticated=bool(credential)) from None
     except HTTPException:
         # A partial response cannot acknowledge a durable payload. Keep it retryable without
         # letting source-sync transport failure terminate unrelated native execution.
@@ -94,8 +99,11 @@ class Bridge:
             raise ValueError('Invalid source bridge bound.')
         self.max_bytes = max_bytes
         command = ['node', str(Path(path).expanduser().resolve())] if path else ['agentrun-serve', 'remote-bridge']
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        try:
+            self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        except FileNotFoundError as error:
+            raise ValueError(BRIDGE_NEEDS_NODE if path else BRIDGE_NOT_INSTALLED) from error
         self.pending, self.lock, self.write_lock = {}, threading.Lock(), threading.Lock()
         self.stopped, self.close_lock = threading.Event(), threading.Lock()
         self.on_event = on_event or (lambda message: None)
@@ -882,8 +890,21 @@ def safe_message(error):
     if isinstance(error, APIError):
         if 300 <= error.status < 400:
             return 'The destination redirected the request; credentials were not forwarded.'
-        if error.status in (401, 403):
+        if error.status == 401:
             return 'The enrollment or connector credential was rejected. Request a fresh enrollment token.'
+        if error.is_api_permission_denial():
+            api_code, required_scope = error.permission_denial_detail()
+            if api_code == 'scope_denied':
+                if required_scope:
+                    return f'The credential lacks the required API scope ({required_scope}). Supply a credential with {required_scope}.'
+                return 'The credential lacks the required API scope. Supply a credential with the needed scope.'
+            if api_code == 'workspace_denied':
+                return 'This account or credential does not have access to the selected workspace.'
+            if api_code == 'role_denied':
+                return 'Your team role in this workspace does not permit managing connectors.'
+            return 'The enrollment or connector credential was rejected. Request a fresh enrollment token.'
+        if error.status == 403:
+            return f'The request was blocked before it reached AgentRun (HTTP {error.status}), likely by a proxy or network filter.'
         return f'The destination refused the connector request (HTTP {error.status}).'
     # Errors from native output are already redacted by the bridge. Transport/OS errors are intentionally generic.
     if isinstance(error, ValueError):

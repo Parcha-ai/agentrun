@@ -5,30 +5,16 @@
 // link signs no browser in. Either stands in for the Bearer header on /v2, and for a write only from this origin with a JSON body, or
 // with any body on a route that takes bytes (a PUT or POST marked `raw` in server.ts).
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { readFile, realpath, stat } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { extname, join, sep } from "node:path";
 import type { Owner } from "./owner.js";
-import { fileURLToPath } from "node:url";
 import { ApiError } from "./errors.js";
+import { acceptsHtml, rawPathOf } from "./http-request.js";
 import { CONSOLE_MOVED, preRouteOf } from "./pre-routes.js";
-import { hostPort, hostRefusedPage, movedPage } from "./host-check.js";
-import { serveFile } from "./serve-file.js";
+import { hostFix, hostName, hostPort, hostRefusedPage, movedFix, movedPage } from "./host-check.js";
+import { CONSOLE_DIR, file, HTML, refuse, SECURITY, send, SHARE_PAGE_CSP } from "./console-files.js";
 
-// img-src names Google's favicon service and the four hosts it redirects to: the console's Keys page shows a provider's
-// icon from it (apps/console/src/components/ProviderIcon.tsx), sent with no referrer. `blob:` is the page's own object
-// URLs: a workflow run's page images, which the console reads with its client and draws from the bytes
-// (packages/workflow-ui/src/components/NodeDrawer.tsx RunImage). frame-src: this origin's pages (a run's own HTML runs
-// in artifact-frame.html, sandboxed) and the page's own object URLs: a run's PDF, read from its route and typed
-// application/pdf by the console whatever the route said (ArtifactView.tsx PdfView), so the browser's PDF viewer shows it and
-// it never reads as a page. Everything else is this origin's.
-const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob: https://www.google.com https://t0.gstatic.com https://t1.gstatic.com https://t2.gstatic.com https://t3.gstatic.com; frame-src 'self' blob:; base-uri 'none'; form-action https://github.com; frame-ancestors 'none'";
-const SECURITY = { "content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" };
-/** The share page's CSP (share.html at /share/<run>): this origin's scripts, styles, data and images, and nothing from
- *  anywhere else. It is the page a share host serves, under the same policy; no favicon host, so a URL in a run's answer
- *  can never make a third party fetch anything. */
-export const SHARE_PAGE_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const HTML = "text/html; charset=utf-8";
+export { SHARE_PAGE_CSP };
+
 /** The page a run's own HTML runs inside (apps/console public/artifact-frame.html): the console frames it sandboxed with
  *  scripts alone, an opaque origin, and sends it the run's page, which it frames with nothing allowed (the page's scripts never
  *  run: WebRTC answers to no policy) under this policy: its own inline script, inline style, images, media and fonts as data, and nothing fetched, sent or framed from anywhere but this page's
@@ -45,12 +31,6 @@ export function hstsHeaders(publicUrl: string | undefined): Record<string, strin
     return {};
   }
 }
-/** The console's build, beside the server. */
-const CONSOLE_DIR = fileURLToPath(serveFile("dist/console/"));
-/** The kinds of file Vite builds the console into; any other is not served. */
-const CONSOLE_TYPES: Record<string, string> = { ".html": HTML, ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2", ".woff": "font/woff" };
-/** A segment of an asset's path as sent: no dot segment, no hidden file, no percent-encoding, no separator. */
-const CONSOLE_SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 /** Addresses the console had before it took "/", and the old page's setup and sign-in, which the printed setup link
  *  still names: each sends the browser to "/", which keeps the link's #code. */
 const MOVED = new Set(CONSOLE_MOVED);
@@ -133,23 +113,52 @@ export const heldSessions = (req: IncomingMessage) => cookiesOf(req, ownerCookie
 /** Whether the request holds a session the owner signed in. */
 export const signedIn = (req: IncomingMessage, owner: Owner) => heldSessions(req).some((value) => owner.valid(value));
 
-function send(req: IncomingMessage, res: ServerResponse, status: number, type: string, body: Buffer | string, headers: Record<string, string> = {}): void {
-  const bytes = typeof body === "string" ? Buffer.from(body) : body;
-  res.writeHead(status, { ...SECURITY, "content-type": type, "content-length": bytes.length, ...headers });
-  res.end(req.method === "HEAD" ? undefined : bytes);
-}
 /** A browser's answer for a Host the server refuses (host-check.ts): 403, a fixed page under the console's CSP. */
-export const sendHostRefused = (req: IncomingMessage, res: ServerResponse) => send(req, res, 403, HTML, hostRefusedPage(req.socket.localPort ?? 0));
+const sendHostRefused = (req: IncomingMessage, res: ServerResponse) => send(req, res, 403, HTML, hostRefusedPage(req.socket.localPort ?? 0));
 /** Whether `raw` is the console's own page, or one of the addresses that send a browser to it (MOVED). */
-export const consoleEntry = (raw: string) => raw === "/" || MOVED.has(raw);
+const consoleEntry = (raw: string) => raw === "/" || MOVED.has(raw);
 /** A browser's answer for the console under the server's earlier public address (public-address.ts): 308 to the new one,
  *  `to`, whose console takes the link's #fragment along (a browser keeps it across a redirect). no-store, so no browser
  *  keeps the redirect: the address may change back. */
-export const sendMoved = (res: ServerResponse, to: string) => (res.writeHead(308, { ...SECURITY, location: `${to}/`, "content-length": 0 }), void res.end());
+const sendMoved = (res: ServerResponse, to: string) => (res.writeHead(308, { ...SECURITY, location: `${to}/`, "content-length": 0 }), void res.end());
 /** A browser's answer for any other page under the earlier public address: 403, a fixed page that links to `to`. */
-export const sendMovedPage = (req: IncomingMessage, res: ServerResponse, to: string) => send(req, res, 403, HTML, movedPage(to));
-const refuse = (req: IncomingMessage, res: ServerResponse, error: ApiError) =>
-  send(req, res, error.status, "application/json", JSON.stringify(error.body(String(res.getHeader("x-request-id") ?? ""))), error.headers);
+const sendMovedPage = (req: IncomingMessage, res: ServerResponse, to: string) => send(req, res, 403, HTML, movedPage(to));
+
+/** The same loopback name check precedes HTTP routes and upgrades. */
+export const refusesHost = (req: IncomingMessage, names: ReadonlySet<string> | undefined) =>
+  names && !names.has(hostName(req.headers.host) ?? "");
+
+/** Answer a redirect or a Host refusal. Return false to continue routing the request. */
+export function answerHost(
+  req: IncomingMessage,
+  res: ServerResponse,
+  moved: { from: string; to: string } | undefined,
+  names: ReadonlySet<string> | undefined,
+  fail: (error: ApiError) => void,
+): boolean {
+  // Under the server's earlier public address (public-address.ts): a browser that opens the console is sent on to the new
+  // address, whatever the listener. No other route is: on loopback, the rest is refused as any other name is, in words
+  // that name the new address. That name passes the Host check for this one fixed answer alone, which reads nothing of
+  // the request but its path: it is a name this server's operator set before, and a page that rebound it reads no data.
+  if (moved !== undefined && hostName(req.headers.host) === moved.from) {
+    const browser = acceptsHtml(req);
+    if (browser && (req.method === "GET" || req.method === "HEAD") && consoleEntry(rawPathOf(req))) {
+      sendMoved(res, moved.to);
+      return true;
+    }
+    if (names) {
+      if (browser) sendMovedPage(req, res, moved.to);
+      else fail(new ApiError("forbidden", `unexpected Host header: ${movedFix(moved.to)}`));
+      return true;
+    }
+  }
+  // On loopback, a Host that is not one of its names (host-check.ts) is a page that rebound a name of its own to this
+  // address. A browser is shown a page that says which names work; a script, the same in the error.
+  if (!refusesHost(req, names)) return false;
+  if (acceptsHtml(req)) sendHostRefused(req, res);
+  else fail(new ApiError("forbidden", `unexpected Host header: ${hostFix(req.socket.localPort ?? 0)}`));
+  return true;
+}
 
 /** `takesBytes`: whether a request of `method` to `path` (under /v2) goes to a route whose body is bytes (server.ts). */
 /** `publicUrl`: the address people open (AGENTRUN_PUBLIC_URL); an https one adds HSTS to every page answer (hstsHeaders). */
@@ -157,37 +166,6 @@ const refuse = (req: IncomingMessage, res: ServerResponse, error: ApiError) =>
 type PageServer = { token: string; authFailed?: (route: string, reason: string) => void; owner?: Owner; sessions?: ConsoleSessions; console?: string | undefined; takesBytes?: (method: string | undefined, path: string) => boolean; publicUrl?: string };
 
 const redirect = (res: ServerResponse, location: string, headers: Record<string, string> = {}) => (res.writeHead(303, { ...SECURITY, location, "content-length": 0, ...headers }), void res.end());
-
-/** A file of the console: a known type inside `dir`, read through no link that leaves it. Vite's hashed assets are cached
- *  for a year; index.html is no-store. `hosted`: answer headers of its own (a CSP), and for a share host the page's text
- *  rewritten. */
-async function file(req: IncomingMessage, res: ServerResponse, raw: string, dir: string, rel: string, status = 200, hosted?: { headers: Record<string, string>; rewrite?: (text: string) => string }): Promise<void> {
-  const missing = () => refuse(req, res, new ApiError("not_found", `no file ${raw} in the console`));
-  const type = CONSOLE_TYPES[extname(rel).toLowerCase()];
-  if (!type || !rel.split("/").every((segment) => CONSOLE_SEGMENT.test(segment))) return missing();
-  const [root, real] = await Promise.all([realpath(dir).catch(() => null), realpath(join(dir, rel)).catch(() => null)]);
-  if (!root || !real) {
-    // A refusal (a wrong link token) stays a refusal on a server without its console: only a plain miss is a 404.
-    return rel === "index.html" ? send(req, res, status === 200 ? 404 : status, "text/plain; charset=utf-8", "This server was built without its console: run pnpm install --frozen-lockfile && pnpm run build at the repository's root, which builds the console first, then start the server again.\n") : missing();
-  }
-  if (!real.startsWith(root + sep) || !(await stat(real)).isFile()) return missing();
-  const bytes = await readFile(real);
-  send(req, res, status, type, hosted?.rewrite ? hosted.rewrite(bytes.toString("utf8")) : bytes, { "cache-control": rel.startsWith("assets/") ? "public, max-age=31536000, immutable" : "no-store", ...hosted?.headers });
-}
-
-/** A share host's pages' CSP (share-host.ts): the local preview's, so a public page, as the owner's preview of it, makes no
- *  outbound fetch (a graph's image URL among them). */
-export const SHARE_HOST_CSP = SHARE_PAGE_CSP;
-const HOSTED = { "content-security-policy": SHARE_HOST_CSP, "x-robots-tag": "noindex" };
-/** The page's asset URLs as Vite writes them with base "./" (`./assets/x`), moved under the share host's /r/_assets/: the
- *  page answers at /r/<id> and /r/<id>/, where a relative URL would land elsewhere. */
-const hostedAssets = (text: string) => text.replace(/(\s(?:src|href)=["'])\.\/assets\//g, "$1/r/_assets/");
-/** A share host's page for a share (the console's share.html), its asset URLs under /r/_assets/, under SHARE_HOST_CSP.
- *  `status`: 410 for a deleted share and 404 for none, where the page's own read of the bundle says why. */
-export const sendHostedSharePage = (req: IncomingMessage, res: ServerResponse, dir: string | undefined, status = 200) => file(req, res, "/r/<id>", dir ?? CONSOLE_DIR, "share.html", status, { headers: HOSTED, rewrite: hostedAssets });
-/** A share host's asset at /r/_assets/`rel`: the console's assets/`rel`, the same rules as /assets/. */
-export const sendHostedAsset = (req: IncomingMessage, res: ServerResponse, raw: string, dir: string | undefined, rel: string) =>
-  rel.endsWith(".html") ? refuse(req, res, new ApiError("not_found", `no file ${raw} in the console`)) : file(req, res, raw, dir ?? CONSOLE_DIR, `assets/${rel}`, 200, { headers: HOSTED });
 
 async function answer(req: IncomingMessage, res: ServerResponse, raw: string, server: PageServer, held: boolean): Promise<void> {
   if (req.method !== "GET" && req.method !== "HEAD") return refuse(req, res, new ApiError("method_not_allowed", `the console answers GET and HEAD; ${req.method} is not one`, {}, { allow: "GET, HEAD" }));

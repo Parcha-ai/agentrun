@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { Playground } from "./Playground";
 import { agentFixture } from "@/fixtures";
-import { wordsOf } from "@/test/picker";
+import { optionsOf, pick, picker, valueOf, wordsOf } from "@/test/picker";
 
 // The Playground's Agent and Revision fields are the console's picker, not native <select>s, which a phone opens
 // detached from the field: each opens its list right under itself (anchored "bottom start"; the walk measures the real
@@ -80,6 +80,41 @@ describe("Playground's Agent and Revision pickers", () => {
     // The request is built once it has its input.
     await act(async () => { const ta = t.host.querySelector("textarea")!; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(ta, "Check it."); ta.dispatchEvent(new Event("input", { bubbles: true })); });
     expect(t.host.textContent).toContain('"revision":"rv1"');
+  });
+
+  it("offers the server's global effort choices for a workflow in Playground", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(Playground, {
+      agents: [agentFixture("lead-scorer")], efforts: ["low", "high"], origin: "http://serve.test",
+      effortHarnesses: [{ id: "pi", effort_levels: ["low"] }],
+    })));
+    expect((await optionsOf(picker(host, "Effort")!)).map(o => o.value)).toEqual(["", "low", "high"]);
+  });
+
+  it("uses each revision's model and drops an incompatible effort from the request", async () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    const agent = { ...base, definition: { ...base.definition, harness: "pi", model: "custom/new" } };
+    const revisions = [REVISIONS[0], { ...REVISIONS[1], definition: { harness: "pi", model: "custom/old" } }];
+    const sent: unknown[] = [];
+    act(() => root!.render(createElement(Playground, {
+      agents: [agent], revisions, efforts: ["medium"], origin: "http://serve.test",
+      effortHarnesses: [{ id: "pi", effort_levels: ["low"], model_effort_levels: { "custom/new": ["xhigh"], "custom/old": ["high"] } }],
+      onSend: async (_, body) => { sent.push(body); return { status: 200, ms: 1, body: {} }; },
+    })));
+    const field = () => picker(host, "Effort")!;
+    const text = host.querySelector("textarea")!;
+    act(() => { Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(text, "Check it."); text.dispatchEvent(new Event("input", { bubbles: true })); });
+    expect((await optionsOf(field())).map(o => o.value)).toEqual(["", "xhigh"]);
+    await pick(field(), "xhigh");
+    await pick(picker(host, "Revision")!, "rv1");
+    expect(valueOf(field())).toBe("");
+    expect((await optionsOf(field())).map(o => o.value)).toEqual(["", "high"]);
+    await act(async () => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Send request")!.click());
+    expect(sent).toEqual([{ input: { content: "Check it." }, revision: "rv1" }]);
+    await pick(picker(host, "Revision")!, "rv2");
+    expect((await optionsOf(field())).map(o => o.value)).toEqual([""]);
   });
 
   it("Esc closes the list and leaves the value as it was", async () => {

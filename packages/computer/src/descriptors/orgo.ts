@@ -38,6 +38,7 @@ export const ORGO_PARKED = [
 
 export const ORGO = defineProvider({
 	id: "orgo",
+	availability: "quota",
 	label: "Orgo",
 	// The workspace this server's computers live in: every Orgo provider lists only it. Unsaved, it is the key's account's
 	// one workspace; with several, a person picks one by name in Settings (orgo-workspaces.ts).

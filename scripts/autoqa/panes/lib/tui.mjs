@@ -85,7 +85,6 @@ export async function tuiScenario(x, kit, dir) {
   if (x.o["no-tui"]) return x.R.skip(sc, "enabled", "--no-tui", K);
   if (kit.tmux("-V").status !== 0) return x.R.skip(sc, "tmux", "no tmux", K);
   if (!kit.has(x.k.word)) return x.R.skip(sc, "cli_has_command", `the CLI at --cli has no \`agentrun ${x.k.word}\``, K);
-  const sev = x.k.screen && !x.k.screen.calibrated ? "warn" : "fail";
   const agent = await makeAgent(x, sc, `${x.tag}-${x.k.name}-tui`);
   if (!agent) return;
   const name = (n) => `${x.k.name}-${n}`;
@@ -106,7 +105,7 @@ export async function tuiScenario(x, kit, dir) {
   const tp = now();
   await kit.typeLine(A.s, `Reply with exactly: ${mark}`);
   const replied = await kit.until(A.s, (t) => t.split(mark).length - 1 >= 2, 120_000, tp);
-  x.R.check(sc, "prompt_answered", replied !== null, `${replied} ms`, { ...K, severity: sev });
+  x.R.check(sc, "prompt_answered", replied !== null, `${replied} ms`, K);
   x.R.time(`${x.k.name}_tui_reply_ms`, replied);
   await sleep(1500);
   kit.save(A.s, name("02-reply"));
@@ -118,7 +117,7 @@ export async function tuiScenario(x, kit, dir) {
   const te = now();
   kit.keys(A.s, "Escape");
   const stopped = await kit.until(A.s, (t) => m.interrupted.test(t) || !m.busy.test(t), 20_000, te);
-  x.R.check(sc, "esc_stops_turn", busy !== null && stopped !== null, `busy seen ${busy !== null}; stopped ${stopped} ms after Esc`, { ...K, severity: sev });
+  x.R.check(sc, "esc_stops_turn", busy !== null && stopped !== null, `busy seen ${busy !== null}; stopped ${stopped} ms after Esc`, K);
   x.R.time(`${x.k.name}_tui_esc_ms`, stopped);
   await sleep(1500);
   kit.save(A.s, name("04-after-esc"));
@@ -137,7 +136,7 @@ export async function tuiScenario(x, kit, dir) {
   await kit.typeLine(A.s, RECALL_QUESTION);
   const kept = await kit.until(A.s, (t) => recallAnswer(t, mark) !== undefined, 120_000, tq);
   const answer = recallAnswer(kit.screen(A.s, 300), mark);
-  x.R.check(sc, "first_tui_context_kept_after_join", answer === "kept", `${kept} ms; A's answer ${answer === "kept" ? "kept the earlier token" : answer === "lost" ? "lost it (NONE)" : "never came"}`, { ...K, severity: sev });
+  x.R.check(sc, "first_tui_context_kept_after_join", answer === "kept", `${kept} ms; A's answer ${answer === "kept" ? "kept the earlier token" : answer === "lost" ? "lost it (NONE)" : "never came"}`, K);
   await sleep(1500);
   kit.save(A.s, name("07-first-after-join"));
   kit.save(B.s, name("07b-second-sees-first"));
@@ -160,7 +159,7 @@ export async function tuiScenario(x, kit, dir) {
   if (runId) await x.c.api("POST", `/runs/${runId}/stop`, {});
 }
 
-/** Wakes a parked pane (`--park-run KIND:RUN`, idle past the server's park) with `agentrun <word> --run`, timed. */
+/** Wakes a parked pane (`--park-run codex:RUN`, idle past the server's park) with `agentrun <word> --run`, timed. */
 export async function parkScenario(x, kit, dir, runId) {
   const sc = "park";
   const K = { kind: x.k.name };

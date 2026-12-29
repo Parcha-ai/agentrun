@@ -121,11 +121,13 @@ test("with accounts off (AGENTRUN_ACCOUNTS=0), the AGENTRUN_PUBLIC_URL name is s
   assert.equal(await status("evil.example"), 403);
 });
 
-test("demo: with no --port the server takes the first free port from its default", { timeout: 120_000 }, async (t) => {
+test("demo: with no --port the server skips a held port within the default range", { timeout: 120_000 }, async (t) => {
   const busy = await heldFirstFree(t);
   const { base } = await serve(t, []);
   const port = Number(new URL(base).port);
-  assert.ok(port > busy, `${port} passes over ${busy}, which is in use`);
+  // A lower port can become free while the child starts. listen-on-contract.test.mjs checks the search order.
+  assert.ok(port >= 7340 && port < 7440, `${port} is outside the default range 7340–7439`);
+  assert.notEqual(port, busy, `port ${busy} is still held`);
 });
 
 // The default model is the server's reading of its keys (model.ts' hostModel), never fixed at its start: a key saved in

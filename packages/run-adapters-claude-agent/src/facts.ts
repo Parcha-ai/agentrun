@@ -28,10 +28,15 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   webSearch: "native",
   // Its model is Anthropic's, on its own settings, never the gateway's default for the other harnesses.
   ownModel: true,
+  // The CLI summarises its conversation by itself, at a window of its own (env.ts CLAUDE_WINDOW).
+  vendorWindow: true,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.
   forwardsRoute: true,
   // Anthropic's ids hold no dot; OpenRouter names the same models with dots (anthropic/claude-sonnet-5.5).
   normalizeModel: (model: { provider: string; modelId: string }) => (model.provider === "anthropic" ? { ...model, modelId: model.modelId.replaceAll(".", "-") } : model),
+  // Its own sub-agents (the adapter's `subagents`): TaskStop stops one, and its settings hold how many work at once and how
+  // deep they nest.
+  subagents: Object.freeze({ stopsOne: true, limits: Object.freeze({ number: true, depth: true }) }),
   install: Object.freeze({ npmLine: CLAUDE_AGENT_SDK_INSTALL, spec: `@anthropic-ai/claude-agent-sdk@${CLAUDE_AGENT_SDK_VERSION}`, codes: Object.freeze({ install: "CLAUDE_AGENT_NOT_INSTALLED", pins: "CLAUDE_AGENT_PIN_MISMATCH" }) }),
   // The CLI drops a tool whose schema fails the kernel's check, or whose root holds anyOf, allOf or oneOf (measured on
   // the pinned CLI), without a word.
@@ -39,6 +44,12 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   nativeTools: Object.freeze({ WebSearch: "web_search", WebFetch: "web_fetch", Bash: "bash", Read: "read", Write: "write", Edit: "edit" }),
   // The SDK's in-process server serves every host tool as `mcp__hands__<host tool>`.
   hostName: (given: string) => given.replace(/^mcp__hands__/, ""),
+  // The CLI's own words, all of its result's text, for an input over the window it allows the model, ending the turn
+  // before any request is sent (measured on the pinned CLI): a limit of the run's, not a failure of the harness.
+  refusedForItsWindow: (error: string) => error.trim().endsWith("Prompt is too long"),
+  // The CLI's own words for a connection to its model that broke off at every try, ending the turn (measured on the pinned
+  // CLI, lost-connection-real.test.mjs). A provider's own refusal has its status in the same place, and is not one.
+  modelNotAnswering: (error: string) => /^(?:claude-agent: )?API Error: Connection to the API was lost \(/.test(error.trim()),
   // Its first request's own input before the agent's prompt, measured on the pinned CLI (versions.ts).
   baseInputTokens: CLAUDE_AGENT_BASE_INPUT_TOKENS,
   schemaProblems: (tool: string, schema: Record<string, unknown>) => [...toolSchemaProblems(tool, schema), ...["anyOf", "allOf", "oneOf"].filter((key) => key in schema).map((key) => `/${key}: the Claude Agent CLI drops a tool whose root has ${key}`)],

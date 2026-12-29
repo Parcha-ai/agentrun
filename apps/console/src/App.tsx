@@ -72,7 +72,7 @@ import { approvalRefusal } from "@/lib/approval";
 import { computerRefusal } from "@/lib/computerAsk";
 import { stepsBack, trackHistory } from "@/lib/back";
 import { holdsMove } from "@/lib/useUnsavedChangesGuard";
-import { allPages, type Capabilities, ClientError, createClient, type ImportOffer, type ImportState, problemOf, type RunsFilter } from "@/lib/client";
+import { allPages, type Capabilities, ClientError, createClient, newestRuns, type ImportOffer, type ImportState, problemOf, type RunsFilter } from "@/lib/client";
 import { chatGPTView } from "@/lib/chatgpt";
 import { claudeLoginView, LOGIN_HARNESS, loginServes } from "@/lib/claudeLogin";
 import { createConnection } from "@/lib/connection";
@@ -715,7 +715,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
     setMissionError(null); setMissionReading(true);
     const from = rangeFrom(statsRange);
     // A session's usage is queryable without pretending it is a server agent with its own run endpoint.
-    Promise.all([v2.statsOver({ ...(from ? { from } : {}), ...(statsAgent ? { agent: statsAgent } : {}) }), sessionSelected ? Promise.resolve({ runs: [] }) : statsAgent ? v2.listAgentRuns(statsAgent, 10) : v2.listRuns(10)])
+    Promise.all([v2.statsOver({ ...(from ? { from } : {}), ...(statsAgent ? { agent: statsAgent } : {}) }), sessionSelected ? Promise.resolve({ runs: [] }) : newestRuns((limit, cursor) => statsAgent ? v2.listAgentRuns(statsAgent, limit, cursor) : v2.listRuns(limit, cursor), 10)])
       .then(([s, r]) => {
         if (!live) return;
         setMission(missionFrom(s, r.runs));
@@ -749,7 +749,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
     // still one the last read did not list.
     const failedSeen = failedSeenRef;
     // Up to 100 runs of each status, newest first; each read lands apart, and one that fails keeps its section's last answer.
-    const upTo = (status: RunStatus) => allPages((cursor) => v2.listRuns(50, cursor, { status }), (p) => p.runs, 2);
+    const upTo = (status: RunStatus) => newestRuns((limit, cursor) => v2.listRuns(limit, cursor, { status }), 100).then((read) => read.runs);
     // With them, every active agent, for which wait for their owner's OK on what they learned (`learning.pending`): a
     // run that ends leaving learned workflows shows in Needs you at the next read. A failed read keeps the last answer.
     const waiting = () => allPages((cursor) => v2.listAgents({ archived: false, cursor }), (p) => p.agents)
@@ -1050,7 +1050,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
             </div>}
             {where.operation === "apply-template" ? <div className="min-h-0 flex-1 overflow-auto"><TemplatesPage key={where.template ?? ""} v2={v2} name={where.template} go={go} playground draft={where.draft} freeIds={c ? freeModels(c.harnesses).map((m) => m.id) : undefined} /></div> : where.operation === "list-runs" ? <RunsRequest key={`list:${where.playgroundAgent ?? ""}:${where.status ?? ""}:${where.archived ?? false}:${where.source ?? ""}:${where.from ?? ""}:${where.to ?? ""}:${where.model ?? ""}`} v2={v2} origin={location.origin} agentId={where.playgroundAgent} filter={{ status: where.status, archived: where.archived, source: where.source, from: where.from, to: where.to, model: where.model }} /> : where.operation ? <AgentRequest key={`${where.operation}:${where.playgroundAgent ?? ""}:${where.draft ?? ""}`} v2={v2} operation={where.operation} origin={location.origin} agentId={where.playgroundAgent} draft={where.draft} harnesses={editorCaps.harnesses} routePrefix={c?.models?.route_prefix} /> : <>
               {/* Another requested agent is another request: a fresh Playground, its draft not carried over. */}
-              <Playground key={where.playgroundAgent ?? ""} lead={operationPicker} notice={noModel} agents={agents?.filter((a) => !a.archived_at)} revisions={revs} efforts={efforts} origin={location.origin} agentId={pick ?? undefined} onAgent={setPick} onRevision={(revision, definition) => setPlaygroundRevision({ revision, definition })} onSend={send} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} removeUpload={v2.deleteUpload} onMoveToRunner={moveToRunner} onOpenRun={(id) => go(`#/runs/${encodeURIComponent(id)}`)}
+              <Playground key={where.playgroundAgent ?? ""} lead={operationPicker} notice={noModel} agents={agents?.filter((a) => !a.archived_at)} revisions={revs} efforts={efforts} effortHarnesses={editorCaps.harnesses} origin={location.origin} agentId={pick ?? undefined} onAgent={setPick} onRevision={(revision, definition) => setPlaygroundRevision({ revision, definition })} onSend={send} limits={caps?.limits} {...(demo ? { upload: demoUpload } : {})} removeUpload={v2.deleteUpload} onMoveToRunner={moveToRunner} onOpenRun={(id) => go(`#/runs/${encodeURIComponent(id)}`)}
                 live={(id) => <LiveRun key={id} v2={v2} runId={id} caps={caps} agentName={agentName} />} />
               {startError && <div className="m-8 border p-4" role="alert"><p className="text-lead text-destructive-text">The agents could not be read: {startError}</p><Button size="sm" className="mt-3" type="button" onClick={() => setRetry((n) => n + 1)}>Try again</Button></div>}
             </>}

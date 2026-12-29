@@ -26,12 +26,14 @@ after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 function answer(step, i) {
   const events = [{ type: "response.created", response: { id: `resp_${i}`, object: "response", created_at: 1, model: "gpt-test", status: "in_progress", output: [] } }];
-  if (step.call) {
-    const item = { type: "function_call", id: `fc_${i}`, call_id: step.callId, name: step.call, arguments: JSON.stringify(step.args), status: "completed" };
-    events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, arguments: "" } });
-    events.push({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: 0, delta: item.arguments });
-    events.push({ type: "response.output_item.done", output_index: 0, item });
-  } else {
+  const calls = step.calls ?? (step.call ? [step] : []);
+  for (const [at, one] of calls.entries()) {
+    const item = { type: "function_call", id: `fc_${i}_${at}`, call_id: one.callId, name: one.call, arguments: JSON.stringify(one.args), status: "completed" };
+    events.push({ type: "response.output_item.added", output_index: at, item: { ...item, arguments: "" } });
+    events.push({ type: "response.function_call_arguments.delta", item_id: item.id, output_index: at, delta: item.arguments });
+    events.push({ type: "response.output_item.done", output_index: at, item });
+  }
+  if (!calls.length) {
     const item = { type: "message", id: `msg_${i}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: step.text, annotations: [] }] };
     events.push({ type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } });
     events.push({ type: "response.content_part.added", item_id: item.id, output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
@@ -88,6 +90,58 @@ test("on the pinned OpenCode, the host's tool runs through the adapter, each req
   assert.match(last, /Look up x\./, "the follow-up's process has the first turn back");
   assert.match(last, /found: x/);
   assert.match(last, /And now\?/);
+});
+
+/** One turn whose model makes `calls` in one answer and then says "Done.": what ran, what the gate was asked, the events and each call's answer. */
+async function turnOf(key, names, calls, gate = async () => "allow") {
+  const seen = [];
+  const fetch = async (_url, init) => {
+    const i = seen.length;
+    seen.push(JSON.parse(init.body));
+    return new Response(answer(i === 0 ? { calls } : { text: "Done." }, i), { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const ran = [];
+  const gated = [];
+  const events = [];
+  const tools = names.map((name) => ({ name, description: "Look a thing up.", inputSchema: { type: "object", properties: { q: { type: "string" } } }, replay: "safe", call: async (args, { callId }) => { ran.push([name, callId]); return { text: `found: ${args.q}` }; } }));
+  const a = openCodeAdapter({ model: "gpt-test", provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, price: () => 0.001, sessionsDir: join(ROOT, `${key}-sessions`), fetch });
+  const io = { writer: await memorySessionStore().open(key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, cwd: mkdtempSync(join(ROOT, "work-")), onEvent: (e) => events.push(e), gate: async (call) => { gated.push([call.tool, call.callId]); return gate(call); } };
+  const session = await a.open({ key, label: "task", system: ["You look things up."], tools, context: "fresh" }, io);
+  await session.send("Look up x.");
+  const end = await session.turnEnd();
+  await session.close();
+  const told = Object.fromEntries((seen[1]?.input ?? []).filter((item) => item.type === "function_call_output").map((item) => [item.call_id, item.output]));
+  return { end, sent: seen.length, ran: ran.sort(), gated: gated.sort(), started: events.filter((e) => e.type === "tool_start").map((e) => [e.name, e.callId]).sort(), told };
+}
+
+test("on the pinned OpenCode, a call of a host tool in other letters is that tool's: it runs once, is asked about and recorded under the tool's own name, and is answered", { skip, timeout: 60_000 }, async () => {
+  const got = await turnOf("case", ["lookup"], [{ call: "Hands_Lookup", callId: "call_case", args: { q: "x" } }]);
+  const one = [["lookup", "call_case"]];
+  assert.deepEqual(got, { end: { status: "completed" }, sent: 2, ran: one, gated: one, started: one, told: { call_case: "found: x" } });
+});
+
+test("on the pinned OpenCode, the same call in both spellings in one answer: each runs once, under its own id", { skip, timeout: 60_000 }, async () => {
+  const got = await turnOf("both", ["lookup"], [{ call: "HANDS_LOOKUP", callId: "call_a", args: { q: "x" } }, { call: "hands_lookup", callId: "call_b", args: { q: "x" } }]);
+  const both = [["lookup", "call_a"], ["lookup", "call_b"]];
+  assert.deepEqual(got, { end: { status: "completed" }, sent: 2, ran: both, gated: both, started: both, told: { call_a: "found: x", call_b: "found: x" } });
+});
+
+test("on the pinned OpenCode, a tool whose own name has capitals runs by that name; in other letters it is no tool, and is answered at once", { skip, timeout: 60_000 }, async () => {
+  const got = await turnOf("own-case", ["getWeather"], [{ call: "hands_getWeather", callId: "call_own", args: { q: "x" } }]);
+  const one = [["getWeather", "call_own"]];
+  assert.deepEqual(got, { end: { status: "completed" }, sent: 2, ran: one, gated: one, started: one, told: { call_own: "found: x" } });
+  const from = Date.now();
+  const other = await turnOf("not-own-case", ["getWeather"], [{ call: "hands_getweather", callId: "call_not", args: { q: "x" } }]);
+  assert.ok(Date.now() - from < 25_000, "nothing waited for it");
+  assert.deepEqual([other.end.status, other.sent, other.ran, other.gated, other.started], ["completed", 2, [], [], []]);
+  assert.match(other.told.call_not, /unavailable tool/);
+});
+
+test("on the pinned OpenCode, a tool the run may not use stays refused in other letters, and OpenCode's own tools do too", { skip, timeout: 60_000 }, async () => {
+  const got = await turnOf("denied-case", ["lookup"], [{ call: "Hands_Lookup", callId: "call_no", args: { q: "x" } }, { call: "Bash", callId: "call_bash", args: { command: "echo a", description: "a" } }], async () => "deny");
+  assert.deepEqual([got.end.status, got.sent, got.ran, got.gated], ["completed", 2, [], [["lookup", "call_no"]]]);
+  assert.doesNotMatch(got.told.call_no, /found/);
+  assert.match(got.told.call_bash, /unavailable tool/);
 });
 
 test("on the pinned OpenCode, a host tool's result as long as the host's bound reaches the model whole: never cut and saved to a file the model has no tool to read", { skip, timeout: 120_000 }, async () => {

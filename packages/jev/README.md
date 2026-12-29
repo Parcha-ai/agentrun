@@ -98,6 +98,12 @@ const runJudge = createJevRunner({
 });
 ```
 
+### Choosing a model
+
+The default provider, `typesafe`, sends `jev-1.16.0`. A call's `model` overrides the runner's `model`, which overrides the default. The receipt reports the model the provider returned. If you tuned thresholds on another version, name that version explicitly until you have checked the new scores.
+
+[TypeSafe's aliases](https://docs.typesafe.ai/models) can change. On December 17, 2026, `jev-latest` points to `jev-1.14.0` and `jev-preview` to `jev-1.16.0`.
+
 ### Through OpenRouter
 
 Jev is also served by OpenRouter's System One path, on the same request shape. Choose it with `provider`:
@@ -109,7 +115,7 @@ const runJudge = createJevRunner({ provider: "openrouter" });             // key
 const byEnv = createJevRunner({ provider: jevProviderFromEnv(process.env) }); // OpenRouter only when only OPENROUTER_API_KEY is set
 ```
 
-`provider: "openrouter"` sends to `https://openrouter.ai/api/v1/systemone` (an explicit `baseURL` wins) and defaults the model to `~typesafe/jev-latest`; pin `typesafe/jev-1.14` when a result must be reproducible. It never falls back to `TYPESAFE_API_KEY`: with no OpenRouter key it is a configuration error. The default provider is `typesafe` and nothing changes for it. `provider` cannot be combined with `client`.
+`provider: "openrouter"` sends to `https://openrouter.ai/api/v1/systemone` (an explicit `baseURL` wins) and defaults to `typesafe/jev-1.16`. Set `model` to select another version. It never falls back to `TYPESAFE_API_KEY`: with no OpenRouter key it is a configuration error. `provider` cannot be combined with `client`.
 
 Cost: when the response reports `usage.cost` (USD) it is `cost_usd`; otherwise a configured `pricing` estimate is used; otherwise `cost_usd` is `null`, never 0. A `usage` with a cost and no token counts is accepted and returns `usage: null`.
 
@@ -146,12 +152,12 @@ Successful results retain `answers`, reported `model`, reported token `usage`, a
 
 ## Images and Box questions
 
-Jev 1.13 and 1.14 read still images, and Jev 1.14 can answer a Box question: where in an image something is. TypeSafe leaves both off unless a request says it carries one, and the runner says so for you: it sends `TypeSafe-Danger-Zone-Images: true` on every request that carries an image or a Box question and on no other.
+Jev 1.13 and later read still images. Jev 1.14 and later also answer Box questions that locate objects in images. TypeSafe leaves both off unless a request says it carries one, and the runner says so for you: it sends `TypeSafe-Danger-Zone-Images: true` on every request that carries an image or a Box question and on no other.
 
 ```ts
 import { createJevRunner, type JevJudge } from '@parcha/agentrun-jev';
 
-const judge: JevJudge = createJevRunner({ model: 'jev-1.14.0' });
+const judge: JevJudge = createJevRunner({ model: 'jev-1.16.0' });
 const { answers, usage, cost_usd } = await judge({
   label: 'door', kind: 'judge',
   state: 'The camera shows <photo>.',
@@ -165,7 +171,7 @@ const { answers, usage, cost_usd } = await judge({
 ```
 
 - `assets` maps each reference, a string that appears literally in `state` or in a question's `instructions` or `criteria`, to the image. The runner builds the SDK's image from the bytes and sends it as a multipart file part. Each reference must appear inside a string value of the state, an instruction or a criterion (a question id or an option name does not count), or the request is refused.
-- A Box question needs a model named for it: `model: 'jev-1.14.0'`, a later version, or `'jev-preview'`. The runner checks the name, so it refuses a Box on `jev-latest` whatever version that alias points at. A Box on any other model, or a Box with no image, is refused with `JevError` code `invalid_request` before any request. `model` can also be named per call.
+- The TypeSafe default supports Box. If you set `model`, use `'jev-1.14.0'`, a later version, or `'jev-preview'`. The runner checks the name, so it refuses a Box on `jev-latest` whatever version that alias points at. A Box on any other model, or a Box with no image, is refused with `JevError` code `invalid_request` before any request. `model` can also be named per call.
 - Before any request, the runner also refuses what Jev would reject: a file that is not PNG or JPEG (the bytes are checked against `mime`), an empty file, a file over 16 MiB, a reference nothing uses. It does not check pixel dimensions (each side 280 to 1568, total 78,400 to 2,458,624 pixels) or the 32 MiB request limit; Jev rejects those with a 400 or 413, which surfaces as a typed `http` error.
 - Images are billed as input tokens at the text price, and `usage.input_tokens` counts them. `cost_usd` is as for text: the provider's reported cost, else your `pricing` applied to the counted tokens, else `null`. `request_sha256` names each image by its own SHA-256, so the same request hashes the same and a different image does not.
 - A Box answer is always a box (there is no "not found"): ask a noul question in the same request to check presence. Edges and confidence are checked to lie in [0, 1] and the box to run forward (`top <= bottom`, `left <= right`); a confidence the provider omits is `null`.

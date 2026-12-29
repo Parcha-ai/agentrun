@@ -9,7 +9,8 @@ import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { CODEX_VERSION } from "@parcha/agentrun-harness-codex";
+import { CODEX_VERSION, walkBeyondOthers } from "@parcha/agentrun-harness-codex";
+import { fileURLToPath } from "node:url";
 import { CODEX_SEED_WAIT_MS, codexOf, codexStateSeedRoot, startCodexStateSeed } from "../dist/adapters.js";
 import { heldCodexStateSeed } from "../dist/codex-seed-held.js";
 import { harnessesOf } from "../dist/harness-install.js";
@@ -20,6 +21,14 @@ import { heldRedactor } from "../dist/runner/redact.js";
 import { openSqliteStore } from "../dist/store/index.js";
 import { fauxLoops, until } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
+
+// The seed is made only from a Codex no other user could change: every folder on the way to it root's or this user's,
+// none writable by its group or others (walkBeyondOthers). These rows link the harness into this checkout's own
+// node_modules (support.mjs linkHarnesses), so a checkout made under a umask that leaves group write on (0o002, a regular
+// Ubuntu user's) can hold no Codex here: said, and skipped, except where a missing one must fail (CI's
+// AGENTRUN_CODEX_REQUIRE_BINARY).
+const checkout = walkBeyondOthers(fileURLToPath(new URL("../../../node_modules/@openai/codex", import.meta.url)));
+const seeded = "why" in checkout && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" ? `this checkout can hold no Codex for a seed: ${checkout.why}` : false;
 
 const needs = { model: { provider: "openai", modelId: "gpt-6-luna" }, models: { getModel: () => undefined } };
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -59,7 +68,7 @@ async function channelPair(t) {
 /** The runner's Held for a claim of `harness` (run-child-host.ts heldFor), as a run's process reaches it. */
 const heldOf = (data, harness) => heldFor({ store: {}, sealKey: Buffer.alloc(32), env: {}, data }, { claim: { runId: "run-1", epoch: 1 }, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {}).held;
 
-test("a Codex run of the runner's own user starts on the seed its runner holds: handed the five databases' bytes for the checked binary, with nothing of the seed on disk", async (t) => {
+test("a Codex run of the runner's own user starts on the seed its runner holds: handed the five databases' bytes for the checked binary, with nothing of the seed on disk", { skip: seeded }, async (t) => {
   const codex = await import("@parcha/agentrun-harness-codex");
   const { data, seed, lines } = await runnerHolding(t);
   assert.equal(lines.length, 1);
@@ -81,7 +90,7 @@ test("a Codex run of the runner's own user starts on the seed its runner holds: 
   assert.deepEqual(shasOf(given.stateSeed), shasOf(seed));
 });
 
-test("a same-user run's writes never reach the next run's copy: each is handed a copy over its channel, and whatever a run writes, in its copy or under the data's harnesses, the next gets the bytes the runner made", async (t) => {
+test("a same-user run's writes never reach the next run's copy: each is handed a copy over its channel, and whatever a run writes, in its copy or under the data's harnesses, the next gets the bytes the runner made", { skip: seeded }, async (t) => {
   const { data, seed } = await runnerHolding(t);
   const made = shasOf(seed);
   const { runnerSide, childSide } = await channelPair(t);
@@ -107,7 +116,7 @@ test("a same-user run's writes never reach the next run's copy: each is handed a
   assert.deepEqual(shasOf(heldCodexStateSeed(data, "codex")), made, "the runner's own bytes unchanged");
 });
 
-test("only a Codex claim's run is handed the seed: a run of another harness asks and gets nothing", async (t) => {
+test("only a Codex claim's run is handed the seed: a run of another harness asks and gets nothing", { skip: seeded }, async (t) => {
   const { data } = await runnerHolding(t);
   const { runnerSide, childSide } = await channelPair(t);
   const held = heldOf(data, "claude-agent");
@@ -119,7 +128,7 @@ test("only a Codex claim's run is handed the seed: a run of another harness asks
   assert.ok(heldCodexStateSeed(data, undefined) === undefined, "a claim that names no harness gets none");
 });
 
-test("a runner of its own user's runs settles its seed before its first claim: its start returns with the seed held (or, past the wait, said to be none), and a run queued before it is claimed after", async (t) => {
+test("a runner of its own user's runs settles its seed before its first claim: its start returns with the seed held (or, past the wait, said to be none), and a run queued before it is claimed after", { skip: seeded }, async (t) => {
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-same-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   await linkHarnesses(data);
@@ -147,7 +156,7 @@ test("a runner of its own user's runs settles its seed before its first claim: i
   assert.ok(atClaim.every((at) => at.held === held));
 });
 
-test("a runner of its own user's runs waits for its seed at most CODEX_SEED_WAIT_MS: a make not done by then is stopped, said once, and its runs start without one", async (t) => {
+test("a runner of its own user's runs waits for its seed at most CODEX_SEED_WAIT_MS: a make not done by then is stopped, said once, and its runs start without one", { skip: seeded }, async (t) => {
   const codex = await import("@parcha/agentrun-harness-codex");
   assert.equal(CODEX_SEED_WAIT_MS, 5_000);
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-same-"));
@@ -176,7 +185,7 @@ test("a runner of its own user's runs waits for its seed at most CODEX_SEED_WAIT
   assert.equal(lines.length, 1);
 });
 
-test("a binary check slower than CODEX_SEED_WAIT_MS holds a runner's claims no longer than the wait, and when it ends no make starts and no seed is held", async (t) => {
+test("a binary check slower than CODEX_SEED_WAIT_MS holds a runner's claims no longer than the wait, and when it ends no make starts and no seed is held", { skip: seeded }, async (t) => {
   const codex = await import("@parcha/agentrun-harness-codex");
   const data = mkdtempSync(join(tmpdir(), "agentrun-codex-same-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));

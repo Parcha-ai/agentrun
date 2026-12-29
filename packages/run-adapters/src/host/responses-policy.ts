@@ -1,3 +1,4 @@
+import { estimatedTokens } from "./text-tokens.js";
 import type { ReasoningSeen } from "./proxy.js";
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -63,14 +64,20 @@ const CONTENT_DELTAS: ReadonlySet<string> = new Set([
   "response.function_call_arguments.delta", "response.custom_tool_call_input.delta",
 ]);
 
-/** The bytes of content one Responses stream event carries: a content delta's text, UTF-8, never the framing around it
- *  (its sequence number, item id, indexes, logprobs, obfuscation); 0 for every other event. */
-export function responsesContentBytes(event: string): number {
+/** The text of content one Responses stream event carries: a content delta's, never the framing around it (its sequence
+ *  number, item id, indexes, logprobs, obfuscation); "" for every other event. */
+function responsesContentText(event: string): string {
   const data = event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart()).join("\n");
-  if (!data.startsWith("{")) return 0;
+  if (!data.startsWith("{")) return "";
   const parsed = JSON.parse(data) as { type?: unknown; delta?: unknown };
-  return typeof parsed.type === "string" && CONTENT_DELTAS.has(parsed.type) && typeof parsed.delta === "string" ? Buffer.byteLength(parsed.delta, "utf8") : 0;
+  return typeof parsed.type === "string" && CONTENT_DELTAS.has(parsed.type) && typeof parsed.delta === "string" ? parsed.delta : "";
 }
+
+/** The bytes of content one Responses stream event carries, UTF-8. */
+export const responsesContentBytes = (event: string): number => Buffer.byteLength(responsesContentText(event), "utf8");
+
+/** The estimated tokens of that content (ProviderPolicy.contentTokensOf). */
+export const responsesContentTokens = (event: string): number => estimatedTokens(responsesContentText(event));
 
 /** A Responses body with its output limited to `max` tokens, reasoning included: never raised, and never longer. */
 export function limitResponsesOutput(body: Record<string, unknown>, max: number): Record<string, unknown> {

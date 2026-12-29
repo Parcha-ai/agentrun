@@ -1,7 +1,7 @@
 // A person's follow-up to a completed CLI run (claude-agent, codex), as the runner runs it: the run ends, the store reopens
 // it with the follow-up's steer (runs.reopen), and the runner claims it again and runs that steer as a new turn on the
 // session the run's journal holds. The follow-up answers, the run ends again, and both turns are on its timeline. Before
-// the CLI record wrote a reopen's follow-up as its own entry (adapter-loop.ts CliRecord.followUp), the reopened run was
+// the CLI record wrote a reopen's follow-up as its own entry (runner/loop/cli-record.ts CliRecord.followUp), the reopened run was
 // claimed and sat running for good: its row waited on a pi submission no CLI harness writes. pi's case is
 // runner-follow-up-reopen.test.mjs. (rt-hand-1's probe.)
 // claude-agent runs the pinned SDK and CLI, linked as a first use installs them, against a fake Anthropic; codex runs on
@@ -21,7 +21,6 @@ const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { CODEX_STANDIN_ENV } = await import("../dist/adapters.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
@@ -87,7 +86,7 @@ for (const harness of Object.keys(HARNESSES)) {
     await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model } });
     await server.flush?.();
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 7), routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
-    runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }) });
+    runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }) });
     const rows = async () => (await runTimeline(server, RUN, ctx)).map((row) => [row.kind, row.text ?? row.summary ?? row.tool_name]);
 
     const first = await until(async () => { const row = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null && row; }, "the first turn's end");
@@ -128,7 +127,7 @@ for (const harness of Object.keys(HARNESSES)) {
     const row = await server.command(RUN, { kind: "steer", body: { text: "And once more?" } });
     await server.flush?.();
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 7), routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
-    runner = startRunner({ store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }) });
+    runner = startRunner({ store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }) });
     const rows = async () => (await runTimeline(server, RUN, ctx)).map((one) => [one.kind, one.text ?? one.summary ?? one.tool_name]);
 
     const end = await until(async () => { const now = await server.runs.get(RUN); return ["ended", "failed", "stopped"].includes(now.state) && now.runner === null && now; }, "the run's end");

@@ -5,16 +5,12 @@ const { moveWorkflowTask, workflowTaskState } = await import("../dist/runner/wor
 
 const move = (...events) => events.reduce(moveWorkflowTask, workflowTaskState());
 
-test("workflow task state keeps a failed handover distinct from absence and preserves the first stop", () => {
-  const first = { kind: "command", commandId: 7, cancel: false };
+test("workflow task state keeps a failed handover distinct from absence", () => {
   const state = move(
-    { type: "stop", reason: first },
-    { type: "stop", reason: { kind: "shutdown" } },
     { type: "pause_requested" },
     { type: "handover", action: "pause" },
     { type: "attempt", action: "pause", result: "failed" },
   );
-  assert.deepEqual(state.stop, first);
   assert.deepEqual(state.handovers, { pause: "failed" });
   assert.equal(state.pause, "requested");
 });

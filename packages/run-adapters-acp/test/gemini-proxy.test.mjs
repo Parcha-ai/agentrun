@@ -7,8 +7,13 @@ import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
-import { AGY_OUTPUT_SHARE, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, streamFailureOf } from '@parcha/agentrun-harness-acp';
+import { GEMINI_VISIBLE_MARGIN, geminiImageTokens, KEEPALIVE_MS, OPENAI_IMAGE_TOKENS_MAX, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { AGY_OUTPUT_SHARE, AGY_PIN, AGY_RETRIED_STATUSES, AGY_SIDE_MODEL, AGY_TRIES, agyToolName, applyGemini, geminiAnswer, GEMINI_THINKING_ALLOWED, geminiPolicy, geminiProxy, geminiRoutes, geminiUsage, interruptedReplies, limitGeminiOutput, STEP_FAILED, STEP_FAILED_CODE, STEP_TRIES_MOST, streamFailureOf, toldFull } from '@parcha/agentrun-harness-acp';
+import { withoutComments } from '../dist/host/gemini-proxy.js';
+
+// Every request here comes from this test's own process, never agy's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file but for the test that enforces it.
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
 
 const MODEL = 'gemini-4-neon';
 const PROVIDER_KEY = 'fake-provider-key-the-agent-never-holds';
@@ -60,7 +65,7 @@ const reservationOf = (body) => {
  *  reach the run's words. */
 /** `answer`: a function of the request's body and its place (from 1) that gives the streamed answer's events, each a list
  *  of the candidate's parts, and how it ends (`finish`): the last event carries the finish and the usage. */
-async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, fail = [], answer } = {}) {
+async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCount: 80, thoughtsTokenCount: 20 }, finish = 'STOP', pad = 0, hold = false, budget, spentAs, fail = [], answer } = {}) {
   const requests = [];
   /** `budget`: the gateway's reservation on the run key (reservationOf): what it holds now, and the requests it refused. */
   const gate = { held: 0, refused: 0 };
@@ -104,7 +109,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
         if (left <= 1e-12) {
           gate.refused++;
           res.writeHead(422, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422' } }));
+          res.end(JSON.stringify({ error: { message: `Budget has been exceeded! Key=agentrun:test Current cost: ${gate.held}, Max budget: ${budget}`, type: 'budget_exceeded', param: null, code: '422', ...spentAs } }));
           return;
         }
         const reserved = Math.min(reservationOf(body), left);
@@ -140,7 +145,7 @@ async function fakeGemini({ usage = { promptTokenCount: 1000, candidatesTokenCou
   return { url: `http://127.0.0.1:${server.address().port}`, requests, gate, release: () => held.splice(0).forEach((res) => res.end()), close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
 }
 
-async function started(t, { origin: originOptions, server, tools = ['echo'], auth, asks, before, log } = {}) {
+async function started(t, { origin: originOptions, server, tools = ['echo'], auth, gateway, asks, before, log, contextWindow, fetch: sends } = {}) {
   const origin = await fakeGemini(originOptions);
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -149,10 +154,10 @@ async function started(t, { origin: originOptions, server, tools = ['echo'], aut
   // `before`: the host's admission of each request (a run cap's beforeRequestOf), else none.
   const booking = await modelPortFor(writer, { key: 's1', onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); }, ...(before ? { beforeRequest: before } : {}) });
   const halted = [];
-  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}) }, price, ...(log ? { log } : {}) });
+  const factory = geminiProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY, ...(auth ? { auth } : {}), ...(gateway ? { gateway } : {}) }, price, ...(log ? { log } : {}), ...(sends ? { fetch: sends } : {}) });
   // `asks`: each request the proxy asks the session's booking to admit (its input bound, its output), as it asked.
   const models = asks ? new Proxy(booking.models, { get: (target, name) => (name === 'beforeRequest' ? (request) => { asks.push(request); return target.beforeRequest(request); } : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) : booking.models;
-  const proxy = await factory({ models, tools, ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
+  const proxy = await factory({ models, tools, ...(contextWindow ? { contextWindow } : {}), ...(server ? { server } : {}), halt: (reason) => halted.push(reason) });
   t.after(() => proxy.close());
   const url = proxy.env.GOOGLE_GEMINI_BASE_URL;
   const key = proxy.env.GEMINI_API_KEY;
@@ -496,8 +501,8 @@ test("a gateway's budget reservation (LiteLLM's) holds a native request at its p
   assert.deepEqual([(await first).status, (await side).status], [200, 200]);
 });
 
-test("the gateway refusing the run key's spent budget ends the run in those words: agy never writes the error as its answer", async (t) => {
-  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0 } });
+for (const [shape, spentAs] of [["budget_exceeded", undefined], ["invalid_request_error", { type: "invalid_request_error", litellm_error_type: "budget_exceeded" }]]) test(`the gateway refusing the run key's spent budget (error type ${shape}) ends the run in those words: agy never writes the error as its answer`, async (t) => {
+  const { origin, post, turn, halted } = await started(t, { origin: { budget: 0, spentAs } });
   const answer = await post(turn, agyBody());
   assert.equal(origin.gate.refused, 1);
   assert.notEqual(answer.status, 422, 'agy is not handed the gateway\'s error to retry or write up');
@@ -567,15 +572,30 @@ test("a side call's answer does not start the turn's count again: only the turn'
   assert.equal(halted.length, 1, `the turn's ${AGY_TRIES}th failure in a row, a side call's answer between`);
 });
 
-test(`a gateway that drops the connection is the proxy's 502 to agy, which it asks again: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('reset') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 502);
+/** Each of `n` tries of the turn's step gets `status`; its next is refused unsent, and the run ends saying so. */
+async function endsAfter(t, n, fail, status) {
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: Array(n).fill(fail) } });
+  for (let i = 1; i <= n; i++) {
+    assert.equal((await post(turn, agyBody())).status, status);
     assert.equal(halted.length, 0, `#${i}: agy asks again`);
   }
-  assert.equal((await post(turn, agyBody())).status, 502);
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, n, 'the next one is never sent');
+  assert.equal(String(halted[0]?.message), `${STEP_FAILED_CODE}: ${STEP_FAILED}`);
+}
+
+test(`a connection dropped once the request was sent may be paid: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'reset', 502));
+
+test("a side call's or a summary's broken answers are none of the turn's tries", async (t) => {
+  const n = 6;
+  const { origin, post, turn, halted } = await started(t, { origin: { fail: [...Array(STEP_TRIES_MOST - 1).fill('stream-late-500'), ...Array(n).fill('stream-late-500'), 'stream-late-500'] } });
+  const summary = agyBody({ extra: { contents: [{ role: 'user', parts: [{ text: 'Write a continuation summary' }] }] } });
+  for (let i = 1; i < STEP_TRIES_MOST; i++) await post(turn, agyBody());
+  for (let i = 0; i < n; i++) assert.equal((await post(turn, i ? sideBody() : summary)).status, 200);
+  assert.equal((await post(turn, agyBody())).status, 200, 'the last try of its own');
+  assert.equal((await post(turn, agyBody())).status, 402);
+  assert.equal(origin.requests.length, STEP_TRIES_MOST + n);
   assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(502\\)`));
 });
 
 test("an error on a side call (no tools) ends nothing: agy gets it as it came", async (t) => {
@@ -625,16 +645,7 @@ test("a stream's end read for its error: the error's code, else 500; whether the
   assert.equal(streamFailureOf(''), undefined);
 });
 
-test(`an error after the model's words in a turn's stream is asked again whatever its code: the ${AGY_TRIES}th in a row ends the run`, async (t) => {
-  const { post, turn, halted } = await started(t, { origin: { fail: Array(AGY_TRIES).fill('stream-late-500') } });
-  for (let i = 1; i < AGY_TRIES; i++) {
-    assert.equal((await post(turn, agyBody())).status, 200);
-    assert.equal(halted.length, 0, `#${i}: agy asks again`);
-  }
-  await post(turn, agyBody());
-  assert.equal(halted.length, 1);
-  assert.match(String(halted[0]?.message), new RegExp(`${AGY_TRIES} times in a row \\(500 inside its answer\\)`));
-});
+test(`an error after the model's words in a turn's stream may be paid, whatever its code: ${STEP_TRIES_MOST} in a row, and the run ends`, (t) => endsAfter(t, STEP_TRIES_MOST, 'stream-late-500', 200));
 
 test("a turn's stream that ends clean starts the count again; a side call's stream error ends nothing", async (t) => {
   const fails = Array(AGY_TRIES - 1).fill('stream-503');
@@ -1199,3 +1210,287 @@ test("a pane's cut answer names the cap for the step asked again: every part it 
   await policy.capCutAnswer(new Response(JSON.stringify(whole), { headers: { 'content-type': 'application/json' } }), { capUsd: 1, raiseToUsd: 1.42 }, { path: `/v1beta/models/${MODEL}:generateContent`, body }).text();
   assert.deepEqual(named, [{ capUsd: 1, raiseToUsd: 1.42 }]);
 });
+
+test("agy's gateway counts a stopped request's input at LiteLLM's Gemini countTokens, with its contents, system instruction and tools, and reads only a count its provider made", async () => {
+  const { geminiStoppedCounter } = await import('@parcha/agentrun-harness-acp');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:streamGenerateContent'), '/v1beta/models/gemini-4-neon:countTokens');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:generateContent'), '/v1beta/models/gemini-4-neon:countTokens');
+  assert.equal(geminiStoppedCounter.path('/v1beta/models/gemini-4-neon:countTokens'), undefined);
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], systemInstruction: { parts: [{ text: 'be brief' }] }, tools: [{ functionDeclarations: [{ name: 'f' }] }], generationConfig: { maxOutputTokens: 9 }, input: 'hi' };
+  assert.deepEqual(geminiStoppedCounter.body(body), { contents: body.contents, systemInstruction: body.systemInstruction, tools: body.tools });
+  assert.deepEqual(geminiStoppedCounter.body({}), { contents: [] });
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 12_500, litellm_count_source: 'provider' }), 12_500);
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 9_000, litellm_count_source: 'local_estimate' }), undefined, "the gateway's own estimate");
+  assert.equal(geminiStoppedCounter.tokensOf({ totalTokens: 9_000 }), undefined, 'no source said');
+  // Behind a gateway (a bearer key) only: Google's own API keeps no gateway record to stand in for.
+  assert.equal(geminiPolicy({ model: 'gemini-4-neon' }).countStoppedInput, geminiStoppedCounter);
+  assert.equal(geminiPolicy({ model: 'gemini-4-neon', auth: 'x-goog-api-key' }).countStoppedInput, undefined);
+});
+
+test("a failed count of a stopped request's input fails no turn: only a generation endpoint's answer can be the turn's", async () => {
+  const { watchTurnFailures } = await import('@parcha/agentrun-harness-acp');
+  const halts = [];
+  const base = async () => new Response('{"error":{"code":404}}', { status: 404, headers: { 'content-type': 'application/json' } });
+  const watched = watchTurnFailures((reason) => halts.push(reason.message), base);
+  // The count carries the turn's contents and tools, as the turn's own request does.
+  const body = JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }], tools: [{ functionDeclarations: [{ name: 'f' }] }] });
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:countTokens', { method: 'POST', body });
+  assert.deepEqual(halts, [], 'a count that answered 404 halts nothing');
+  await watched('https://gateway.invalid/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse', { method: 'POST', body });
+  assert.equal(halts.length, 1, "the turn's own request that answered 404 still fails the turn");
+});
+
+// A turn's request the cap refuses for room reaches the host as the turn's own answering request (no `side`, no
+// `unanswered`, no `host`): the run's loop parks a turn whose own request was refused, whatever agy says of the turn
+// after it (it writes the refusal as its answer and ends end_turn). Sized to the output share all the same, which is a
+// mark of its own; agy's title, no answer of the turn, is `unanswered`.
+test("a turn's request the cap refuses reaches the host as the turn's own answering request, its title as no answer", async (t) => {
+  for (const [body, own] of [[agyBody(), true], [agyBody({ ours: [] }), true], [compactBody(), true], [sideBody(), false]]) {
+    const asks = [];
+    const { post, turn, origin } = await started(t, { asks, before: async (request) => {
+      // As the runner's port: a refusal for room is thrown with its code and figures.
+      const answer = await capped(1)({ ...request, spentUsd: 0.99 });
+      if ('refuse' in answer) throw Object.assign(new Error(answer.refuse), { code: answer.code, figures: answer.figures });
+      return answer;
+    } });
+    const answer = await post(turn, body);
+    // A turn's request needs its least (17,408 tokens at HIGH): refused, nothing sent. The title's few hundred fit.
+    if (own) {
+      assert.notEqual(answer.status, 200, `refused: ${answer.text}`);
+      assert.equal(origin.requests.length, 0, 'nothing was sent');
+    }
+    const [asked] = asks;
+    assert.deepEqual([asked.side, asked.host, asked.unanswered === true], [undefined, undefined, !own], JSON.stringify({ side: asked.side, host: asked.host, unanswered: asked.unanswered }));
+    assert.ok(asked.outputShare, 'sized to its share either way');
+  }
+});
+
+// agy sums its conversation up by the prompt its last answer reported, and its own figure for a full one is far past a
+// smaller window: from AGY_SUMMARY_SHARE of the session's window it is told a full count (toldFull).
+const toldOf = (text) => text.split(/(?:\r?\n){2}/).filter(Boolean).map((event) => JSON.parse(event.replace(/^data: /, '')).usageMetadata).filter(Boolean);
+
+test("from its part of the session's window an answer tells agy a full count; below it, without a window and in what is booked, the provider's stands", async (t) => {
+  let prompt = 0;
+  const usage = () => ({ promptTokenCount: prompt, cachedContentTokenCount: Math.floor(prompt / 2), candidatesTokenCount: 80, thoughtsTokenCount: 20, totalTokenCount: prompt + 100 });
+  for (const contextWindow of [100_000, 200_000, undefined]) {
+    const { post, turn, ends } = await started(t, { origin: { usage }, contextWindow });
+    for (prompt of [54_999, 55_000, 109_999, 110_000]) {
+      const [told] = toldOf((await post(turn, agyBody())).text);
+      const full = contextWindow !== undefined && prompt === (contextWindow === 100_000 ? 55_000 : 110_000);
+      if (contextWindow === 100_000 && prompt > 55_000) continue;
+      assert.deepEqual(told, full ? { ...usage(), promptTokenCount: 524_288, totalTokenCount: 524_388 } : usage(), `${prompt} of ${contextWindow}`);
+    }
+    assert.deepEqual(ends.map((each) => [each.input, each.cacheRead, each.output]), [[27_500, 27_499, 100], [27_500, 27_500, 100], [55_000, 54_999, 100], [55_000, 55_000, 100]], 'booked as counted');
+  }
+});
+
+test('an answer that is no stream passes as it came', async (t) => {
+  const usage = { promptTokenCount: 90_000, candidatesTokenCount: 80, thoughtsTokenCount: 20 };
+  const { post } = await started(t, { origin: { usage }, contextWindow: 100_000 });
+  const { status, text } = await post(`/v1beta/models/${MODEL}:generateContent`, agyBody());
+  assert.equal(status, 200);
+  assert.deepEqual(JSON.parse(text).usageMetadata, usage);
+});
+
+test('every piece of one answer is told alike; after a summary agy is told again only a stretch further on', () => {
+  const next = toldFull(100_000);
+  const piece = (prompt, finishReason) => JSON.stringify({ candidates: finishReason ? [{ finishReason }] : [], usageMetadata: { promptTokenCount: prompt, totalTokenCount: prompt } });
+  /** Whether an answer of these pieces is told full, the same for each. */
+  const read = (summary, prompts) => {
+    const change = next(summary);
+    const told = prompts.map((prompt) => (change(piece(prompt)) === undefined ? prompt : JSON.parse(change(piece(prompt))).usageMetadata.promptTokenCount));
+    assert.equal(new Set(told.map((each) => each === 524_288)).size, 1, 'alike');
+    return told[0] === 524_288;
+  };
+  const answer = (...prompts) => read(false, prompts);
+  /** A summary's answer, its finish in the piece with its count or in one of its own; `null`: it broke off before. */
+  const summary = (prompt, finish = 'with') => {
+    const change = next(true);
+    const pieces = finish === 'with' ? [piece(prompt, 'STOP')] : finish === null ? [piece(prompt)] : [piece(prompt), '{"candidates":[{"finishReason":"STOP"}]}'];
+    assert.deepEqual(pieces.map((each) => change(each)), pieces.map(() => undefined), "a summary's own answer is told as counted");
+  };
+  assert.equal(next()('{"candidates":[]}'), undefined);
+  assert.equal(next()('data that is no JSON "promptTokenCount"'), undefined);
+  assert.equal(answer(54_000, 56_000), false, 'its first count says which');
+  assert.equal(answer(60_000, 60_000, 60_010), true);
+  assert.equal(answer(61_000), true, 'and each step until agy asks for its summary: a stopped one may not have reached it');
+  assert.equal(answer(62_000), true);
+  summary(62_500);
+  assert.equal(answer(20_000), false, 'summed up');
+  assert.equal(answer(56_000), true, 'and again when it has filled');
+  // One that broke off made none: the next step is told again, and the summary after it counts.
+  summary(57_000, null);
+  assert.equal(answer(58_000), true);
+  // Left large by its summary: told a stretch of the window further on.
+  summary(70_000, 'apart');
+  assert.deepEqual([50_000, 62_499, 62_500].map((prompt) => answer(prompt)), [false, false, true]);
+  // One that won next to nothing is not asked for again, until the conversation is below its line once more.
+  summary(80_000);
+  assert.deepEqual([72_000, 90_000, 120_000, 40_000, 56_000].map((prompt) => answer(prompt)), [false, false, false, false, true]);
+  // What asks for one after an answer that was not told full is a step like any other.
+  assert.equal(answer(40_000), false);
+  assert.equal(read(true, [56_000]), true);
+  assert.equal(answer(57_000), true, 'and it moved no line');
+  assert.equal(answer(600_000), false, 'past its own figure agy needs no telling');
+  // A process's first request may be the summary the one before it was told to ask for.
+  const later = toldFull(100_000);
+  assert.equal(later(true)(piece(70_000, 'STOP')), undefined);
+  assert.equal(later()(piece(69_000)), undefined, 'which won nothing');
+});
+
+/** The Gemini policy's proxy before a provider that writes `pieces(n)` for its nth request, each piece apart, then ends or
+ *  (`{ error }`) breaks off: what agy gets of each request, and what the host is told of it. */
+async function piecewise(t, contextWindow, pieces) {
+  let n = 0;
+  const told = [];
+  const fetch = async () => {
+    const list = pieces(++n);
+    return new Response(new ReadableStream({
+      async start(c) {
+        for (const each of list) {
+          await new Promise((resolve) => setImmediate(resolve));
+          if (each.error) return c.error(new Error(each.error));
+          c.enqueue(new TextEncoder().encode(each));
+        }
+        c.close();
+      },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const proxy = await startModelProxy({ policy: geminiPolicy({ model: MODEL, tools: ['echo'], ...(contextWindow ? { contextWindow } : {}) }), model: MODEL, origin: 'https://provider.invalid', credential: () => PROVIDER_KEY, price, log: () => {}, hooks: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async (usage, _ticket, { end }) => { told.push({ usage, end }); } }, fetch }, 'the-run-key');
+  t.after(() => proxy.close());
+  const ask = async (body = agyBody()) => {
+    const res = await globalThis.fetch(`${proxy.url}/v1beta/models/${MODEL}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': proxy.key }, body: JSON.stringify(body) });
+    let text = '';
+    try {
+      for await (const chunk of res.body) text += Buffer.from(chunk).toString();
+    } catch { /* The answer broke off. */ }
+    return text;
+  };
+  return { ask, told };
+}
+const said = (text, prompt, finishReason) => `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text }] }, ...(finishReason ? { finishReason } : {}) }], ...(prompt ? { usageMetadata: { promptTokenCount: prompt, candidatesTokenCount: 5, totalTokenCount: prompt + 5 } } : {}) })}`;
+const dataOf = (text) => text.split(/\r?\n/).filter((line) => line.startsWith('data: ')).map((line) => JSON.parse(line.slice(6)));
+
+test("an answer's last event reaches agy whatever line end follows it, below its line and past it", async (t) => {
+  const error = 'data: {"error":{"code":503,"message":"overloaded","status":"UNAVAILABLE"}}';
+  for (const prompt of [1_000, 60_000]) for (const [how, last, ends] of [
+    ['no line end', said('two', prompt, 'STOP'), ['']],
+    ['one line feed', said('two', prompt, 'STOP'), ['\n']],
+    ['a CRLF split between two pieces', said('two', prompt, 'STOP'), ['\r', '\n']],
+    ['a CRLF CRLF split between two pieces', said('two', prompt, 'STOP'), ['\r\n\r', '\n']],
+    ['an error event with no line end', error, ['']],
+    ['an error event and one line feed', error, ['\n']],
+  ]) {
+    const got = [];
+    for (const contextWindow of [undefined, 100_000]) {
+      const { ask, told } = await piecewise(t, contextWindow, () => [`${said('one', prompt)}\r\n\r\n`, last.slice(0, 20), `${last.slice(20)}${ends[0]}`, ...ends.slice(1)]);
+      const events = dataOf(await ask());
+      got.push({ parts: events.map((each) => each.error?.message ?? each.candidates[0].content.parts[0].text), told });
+      assert.equal(events[0].usageMetadata.promptTokenCount, contextWindow && prompt === 60_000 ? 524_288 : prompt);
+    }
+    assert.deepEqual(got[0].parts, ['one', last === error ? 'overloaded' : 'two'], how);
+    assert.deepEqual(got[1], got[0], `${how}, ${prompt}: the same events, booked the same`);
+  }
+});
+
+test('an answer that breaks off once it was told full is booked as without a window, and the next message is answered', async (t) => {
+  const got = [];
+  for (const contextWindow of [undefined, 100_000]) {
+    const { ask, told } = await piecewise(t, contextWindow, (n) => (n === 1 ? [`${said('one', 60_000)}\r\n\r\n`, said('cut', 60_000).slice(0, 40), { error: 'reset' }] : [`${said('whole', 60_100, 'STOP')}\r\n\r\n`]));
+    const [first, second] = [dataOf(await ask()), dataOf(await ask())];
+    assert.equal(first.length, 1, 'no half event');
+    assert.deepEqual([first[0], second[0]].map((each) => each.usageMetadata.promptTokenCount), contextWindow ? [524_288, 524_288] : [60_000, 60_100]);
+    assert.equal(second[0].candidates[0].content.parts[0].text, 'whole');
+    got.push(told);
+  }
+  assert.equal(got[0].length, 2);
+  assert.deepEqual(got[1], got[0]);
+});
+
+test("a summary that breaks off or is stopped after its first count leaves agy told; words a person wrote and a side call's answer move nothing", async (t) => {
+  const told = async (ask, body) => dataOf(await ask(body))[0].usageMetadata.promptTokenCount === 524_288;
+  const whole = (prompt) => [`${said('ok', prompt, 'STOP')}\r\n\r\n`];
+  const summary = compactBody();
+  {
+    const { ask } = await piecewise(t, 100_000, (n) => [whole(60_000), [`${said('half', 60_500)}\r\n\r\n`, { error: 'reset' }], whole(61_000), whole(61_500), whole(20_000), whole(56_000)][n - 1]);
+    assert.deepEqual([await told(ask), await told(ask, summary), await told(ask), await told(ask, summary), await told(ask), await told(ask)], [true, false, true, false, false, true]);
+  }
+  // A person's message in the summary's words that takes the conversation past the line: a step, told as one.
+  {
+    const wrote = { ...agyBody(), contents: summary.contents };
+    const { ask } = await piecewise(t, 100_000, (n) => [whole(50_000), whole(61_000), whole(61_500), whole(20_000), whole(56_000)][n - 1]);
+    assert.deepEqual([await told(ask), await told(ask, wrote), await told(ask, summary), await told(ask), await told(ask)], [false, true, false, false, true]);
+  }
+  // A side call between a summary and the next step: the step says what the summary won, which is nothing.
+  {
+    const side = { contents: [{ role: 'user', parts: [{ text: 'Title this.' }] }], generationConfig: { maxOutputTokens: 256 } };
+    const { ask } = await piecewise(t, 100_000, (n) => [whole(60_000), whole(60_500), whole(300), whole(61_000), whole(62_000)][n - 1]);
+    assert.deepEqual([await told(ask), await told(ask, summary), await told(ask, side), await told(ask), await told(ask)], [true, false, false, false, false]);
+  }
+});
+
+test("an event stream's comment lines are taken out, however its pieces fall, and all else goes on byte for byte", async () => {
+  const cases = [
+    [': keepalive\n\n', ''],
+    [': a\r\n\r\ndata: {"a":": b"}\r\n\r\n: c\r\n\r\n: d\r\n\r\ndata: é\r\n\r\n', 'data: {"a":": b"}\r\n\r\ndata: é\r\n\r\n'],
+    ['event: x\n: inside\ndata: 1\n\n: before\ndata: 2\n\n\n', 'event: x\ndata: 1\n\ndata: 2\n\n\n'],
+    ['data: 1\n: after\n\ndata: cut', 'data: 1\n\ndata: cut'],
+  ];
+  const read = async (type, bytes, size) => {
+    const pieces = Array.from({ length: Math.ceil(bytes.length / size) }, (_, n) => bytes.subarray(n * size, (n + 1) * size));
+    const body = new ReadableStream({ start: (c) => { for (const piece of pieces) c.enqueue(piece); c.close(); } });
+    return (await withoutComments(async () => new Response(body, { status: 200, headers: { 'content-type': type } }))('http://x')).text();
+  };
+  for (const [sent, got] of cases) {
+    const bytes = Buffer.from(sent);
+    for (let size = 1; size <= bytes.length; size++) assert.equal(await read('text/event-stream; charset=utf-8', bytes, size), got, `${JSON.stringify(sent)} in pieces of ${size}`);
+    assert.equal(await read('application/json', bytes, bytes.length), sent, 'no event stream: as it came');
+  }
+});
+
+test('agy is written no comment line by its proxy, neither the proxy\'s own on a silent stream nor one the provider sent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const turnOfLoop = () => new Promise((resolve) => setImmediate(resolve));
+  let provider;
+  const { url, headers, turn, ends } = await started(t, { fetch: async () => new Response(new ReadableStream({ start: (c) => void (provider = c) }), { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const event = (text, end = {}) => `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text }] }, ...end }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 2 } })}\r\n\r\n`;
+  const [first, last] = [event('one'), event('two', { finishReason: 'STOP' })];
+  const asked = fetch(`${url}${turn}`, { method: 'POST', headers: headers(), body: JSON.stringify(agyBody()) });
+  let got = '';
+  const read = (async () => { for await (const piece of (await asked).body.pipeThrough(new TextDecoderStream())) got += piece; })();
+  const silence = async () => { for (let n = 0; n < 2; n++) { t.mock.timers.tick(KEEPALIVE_MS); for (let k = 0; k < 50; k++) await turnOfLoop(); } };
+  const send = (text) => provider.enqueue(new TextEncoder().encode(text));
+  while (!provider) await turnOfLoop();
+  await silence();
+  send(`: from the provider\n\n${first}`);
+  while (!got.includes('one')) await turnOfLoop();
+  await silence();
+  send(last);
+  provider.close();
+  await read;
+  assert.equal(got, first + last);
+  assert.equal(ends.length, 1);
+});
+
+test('agy is the version its thresholds were measured on', () => {
+  assert.equal(AGY_PIN.version, '1.5.14', 'a new agy: run test/agy-binary.test.mjs on its binary (AGENTRUN_TEST_AGY) before this line is changed. It skips without one, and says whether agy still sums a long conversation up in time (AGY_FULL, asksSummary)');
+});
+
+for (const [what, words] of [['step', 'go on'], ["conversation's summary", 'Write a continuation summary']])
+  test(`a gateway's count of a ${what}'s input is no try of it: one whose answers break off is asked ${STEP_TRIES_MOST} times`, async (t) => {
+    const asked = { count: 0, model: 0 };
+    const broken = () => new ReadableStream({ async start(out) {
+      out.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'HALF' }] } }] })}\n\n`));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      out.close();
+    } });
+    const { post, turn } = await started(t, { gateway: 'litellm', fetch: async (input) => {
+      const counts = String(input).endsWith(':countTokens');
+      asked[counts ? 'count' : 'model'] += 1;
+      return counts ? Response.json({ totalTokens: 1_000, litellm_count_source: 'provider' }) : new Response(broken(), { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const body = agyBody();
+    body.contents = [...body.contents, { role: 'user', parts: [{ text: words }] }];
+    for (let n = 0; n < STEP_TRIES_MOST + 2; n += 1) await post(turn, body).catch(() => undefined);
+    assert.deepEqual(asked, { count: STEP_TRIES_MOST, model: STEP_TRIES_MOST });
+  });

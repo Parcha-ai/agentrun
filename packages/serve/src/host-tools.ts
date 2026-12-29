@@ -1,7 +1,6 @@
-// The host tools of a run on a harness other than pi: its coding tools, from the run's coding source (coding-tools.ts:
-// pi's own read, write and edit on the run's environment, or in a box those, bash and the background tools on the
-// box's), so their arguments, their confinement and their refusals are pi's, word for word, pi's web_fetch, the public-host
-// guard included, and web_search, which stay on this machine.
+// Non-pi harnesses use the run's shared coding tools. Local calls use the run's environment.
+// Boxed calls use the box for file operations, bash and background commands.
+// Web search and guarded web fetch run through the host's web tools.
 // pi's tools take only the environment, their output and their diagnostics from a call's API, and a paid one its call's
 // id and the run's store, so that is all a call here gives them: the output's tail or head as the tool keeps it (pi's
 // limits), then the diagnostics, also when the tool failed. read, the web tools, bash_output and bash_list may run again
@@ -45,7 +44,7 @@ export type ToolResults = Map<string, { text: string; isError: boolean }>;
  *  piExecutor) has no run Harness and gives none of these three (RUN_ONLY_MEMBERS); the coding tools it runs read none.
  *  `memo` and `taskId` are a pi tool task's own, which a host tool runs in none of: they are not given here, but to a tool
  *  whose binding runs each call once (RUNS_ONCE), whose `memo` is the call's own. */
-export const HOST_API_MEMBERS = ["env", "callId", "commit", "output", "outputWindow", "retainedOutput", "diagnostic", "agent", "models", "conversationId", "snapshot", "waitForTask"] as const;
+export const HOST_API_MEMBERS = ["env", "callId", "caller", "commit", "output", "outputWindow", "retainedOutput", "diagnostic", "agent", "models", "conversationId", "snapshot", "waitForTask"] as const;
 /** The members a host tool's api gives only on a run's Harness: a remote executor's api has none of them. */
 export const RUN_ONLY_MEMBERS = ["conversationId", "snapshot", "waitForTask"] as const;
 type HostApi = Pick<ToolExecutionApi, (typeof HOST_API_MEMBERS)[number]> & Partial<Pick<ToolExecutionApi, "memo">>;
@@ -88,7 +87,7 @@ export interface HostToolCtx {
  *  after or beside it, reads it. pi's memo is a tool task's, durable across that task's invocations, which lets pi run a
  *  cut call again from what it kept; a call that runs once has one invocation. So a run that resumes with such a call in
  *  flight (its runner stopped or crashed) has that call ended interrupted by the record's open ("may or may not have
- *  taken effect", runner/adapter-loop.ts openCliRecord), never runs it again, and the model goes on from that answer.
+ *  taken effect", runner/loop/cli-record.ts openCliRecord), never runs it again, and the model goes on from that answer.
  *  After a crash the session it drove is the binding's reconcile's to take back on the next claim; a runner's own stop
  *  lets it go (the loop's beforeRelease on a shutdown). */
 export const RUNS_ONCE = { replay: "never", memo: "call" } as const;
@@ -130,6 +129,8 @@ export function hostToolOf(name: string, tool: ToolRegistration, ctx: HostToolCt
       // The call's id and the run's store, as pi's: a paid call marks and books its charge there.
       const api = hostApi({
         env, callId,
+        // The harness's model made the call, so pi's bash reads no long output back from its file for a program.
+        caller: "model",
         commit: ctx.commit,
         output: (chunk) => out.push(chunk), outputWindow: undefined, retainedOutput: () => out.retained(),
         diagnostic: (note) => void notes.push(note.message),

@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
@@ -59,11 +59,12 @@ test("each run's process starts where its runner started from, unless the runner
   // The V8 flag and the OOM score's import are run-child-argv.test.mjs's; here, which files.
   const tsc = (argv) => {
     assert.equal(argv[0], process.execPath);
-    assert.deepEqual(argv.slice(2).map((arg) => (arg === "--import" ? arg : relative(PACKAGE, arg))), ["--import", "dist/runner/run-child-oom.js", "--import", "dist/secrets.js", "dist/runner/run-child.js"]);
+    const dist = join(PACKAGE, "dist");
+    assert.deepEqual(argv.slice(2), ["--import", pathToFileURL(join(dist, "runner/run-child-oom.js")).href, "--import", pathToFileURL(join(dist, "secrets.js")).href, join(dist, "runner/run-child.js")]);
   };
   const bundled = (argv, folder) => {
     assert.equal(argv[0], process.execPath);
-    assert.deepEqual(argv.slice(2), ["--import", join(folder, "run-child-oom.js"), "--import", join(folder, "secrets.js"), join(folder, "run-child.js")], "the bundle's run-child under the bundle's own secrets");
+    assert.deepEqual(argv.slice(2), ["--import", pathToFileURL(join(folder, "run-child-oom.js")).href, "--import", pathToFileURL(join(folder, "secrets.js")).href, join(folder, "run-child.js")], "the bundle's run-child under the bundle's own secrets");
   };
   const from = pathToFileURL(`${BUNDLE}/`).href;
   for (const env of [{}, { [RUN_CHILD_BUNDLE_ENV]: "0" }, { [RUN_CHILD_BUNDLE_ENV]: "true" }]) tsc(childArgv(env, undefined));
@@ -111,7 +112,7 @@ assert.equal(await import(${JSON.stringify(pathToFileURL(join(PACKAGE, "dist/sec
 assert.equal(typeof globalThis[Symbol.for("agentrun.runner-bundle")], "string", "the process says it is the bundle's");
 process.stdout.write("one instance");
 `;
-  const ran = spawnSync(process.execPath, ["--import", join(BUNDLE, "secrets.js"), "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  const ran = spawnSync(process.execPath, ["--import", pathToFileURL(join(BUNDLE, "secrets.js")).href, "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, "one instance");
 });
@@ -128,7 +129,7 @@ const bundle = ${JSON.stringify(pathToFileURL(`${BUNDLE}/`).href)};
 const own = loaded.filter((url) => !url.startsWith(bundle) && url.startsWith("file:"));
 process.stdout.write(JSON.stringify({ exports: Object.keys(kernel).length, kernel: own.filter((url) => /\\/(?:run-adapters|agentrun-kernel)\\//.test(url)).length, inBundle: loaded.filter((url) => url.startsWith(bundle) && /run-adapters|agentrun-kernel/.test(url)).length, third: own.filter((url) => /\\/node_modules\\/(?:typebox|yaml|zod)\\//.test(url)) }));
 `;
-  const ran = spawnSync(process.execPath, ["--import", join(BUNDLE, "secrets.js"), "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
+  const ran = spawnSync(process.execPath, ["--import", pathToFileURL(join(BUNDLE, "secrets.js")).href, "--input-type=module", "-e", script], { encoding: "utf8", cwd: PACKAGE, env: { PATH: process.env.PATH, HOME: process.env.HOME } });
   assert.equal(ran.status, 0, ran.stderr);
   const said = JSON.parse(ran.stdout);
   assert.ok(said.exports > 0 && said.kernel > 0, `the kernel loads, from its own package's files: ${ran.stdout}`);
@@ -177,5 +178,5 @@ test("a runner started through the launcher from the bundle's bin.js claims a ru
   assert.equal(last.status, "completed", `${JSON.stringify((await api("GET", `/runs/${run.body.run_id}`)).body)}\n${lines.join("\n")}`);
   assert.ok(JSON.stringify(rows).includes("On Say hello.: done."), "the faux model's answer");
   assert.ok(runChildren.size > 0, "the run's process was seen");
-  for (const line of runChildren) assert.ok(line.includes(join(BUNDLE, "run-child.js")) && line.includes(join(BUNDLE, "secrets.js")), `the run's process started from the bundle: ${line}`);
+  for (const line of runChildren) assert.ok(line.includes(join(BUNDLE, "run-child.js")) && line.includes(pathToFileURL(join(BUNDLE, "secrets.js")).href), `the run's process started from the bundle: ${line}`);
 });

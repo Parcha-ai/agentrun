@@ -19,34 +19,47 @@
 // turn the trigger off. A firing past its trigger's max_active_runs is no failure: it waits (waits_on, no try counted) and
 // is driven again once a run of the trigger ends, read from the store by one query per tick for every waiting firing (the runner is another process: the
 // store is all the two share). One timer, at the soonest next time of an enabled trigger, next try of a due firing, or
-// WAIT_POLL_MS while a firing waits, is armed again after each change. A next time is reckoned from the last nominal time, never from the clock, so a
+// WAIT_POLL_MS while a firing waits (LOOK_MS when it waits for a run that itself waits for a person), is armed again after each change. A next time is reckoned from the last nominal time, never from the clock, so a
 // late timer does not drift. Of the times that came while the server was down, or its timer late past LATE_MS, the
 // latest fires if it is within the trigger's catch-up window and the rest are one `missed` row; the schedule goes on from
 // now. A failed firing queues a trigger.failed webhook message.
 // With the launch hook set (trigger-launch-hook.ts), a firing that would start a run goes the same way up to the start,
 // then is handed to the host instead: sent when the host takes it, a failed try (hook_failed and why) when it does not.
 // A host that took a firing and then starts no run for it (its own job failed at launch) releases it: failed at once,
-// host_released, so its trigger's room is free for the next firing without waiting out start_by.
+// host_released, or skipped, cancelled, when nothing failed (its own job was cancelled), so its trigger's room is free for
+// the next firing without waiting out start_by.
 // A message firing (a message_run's, a conversation's later event) is handed to the host too, as kind "message", and is
 // never delivered here: the host delivers it through the API (handedMessage), and the firing is sent when it takes it.
 import { createHash, randomBytes } from "node:crypto";
-import { type MessageOrigin, TRIGGER_LABELS, type TriggerSource } from "./timeline/index.js";
+import { type MessageOrigin, originOf, TRIGGER_LABELS, type TriggerSource } from "./timeline/index.js";
 import { agentDeleting, purgedAgent } from "./agents.js";
 import { ownedElsewhere } from "./agents-store.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { EFFORTS } from "./model.js";
 import { isTerminalStatus } from "./run-status.js";
-import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type FiringChange, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
-import { carriesPrevious, type Clock, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
+import { AgentArchived, ConversationMoved, type ConversationClaim, type ConversationRow, type DeviceAdmission, type FiringChange, type FiringHold, type FiringHooked, FiringMoved, type FiringRow, type NewFiring, type StartRefusal, type Store, StoreConstraint, TriggerFull, type TriggerPatch, type TriggerRow } from "./store/index.js";
+import { carriesPrevious, type Clock, EVENT_INPUT, type EventConversation, PAYLOAD_KEPT_BYTES, type PollResult, second, type Source, type TriggerAdapter, validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
 import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
+import { shownReason } from "./run-wake-view.js";
+import type { RunCut } from "./run-cut.js";
+import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
+import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
+import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
+import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
 import { capOfBody, type KnownProviders, limitsBody, limitsIssues, runLimitsOf } from "./run-limits.js";
-import { outsideWorkspace } from "./workspace-scope.js";
+import { currentSubscription, deviceGuidance, devicePermission, subscription, type DeviceEvent } from "./trigger-device.js";
+import { BOARD_CLAP, isClapBoard } from "./trigger-board.js";
+import type { EmbeddedGrants } from "./workspace/embedded-grant.js";
+import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
+import type { StoreTurn } from "./store-turn.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
@@ -59,8 +72,12 @@ export const HISTORY_KEPT = 200;
 export const DUE_KEPT = 20;
 /** How long a refused event is told to wait (Retry-After). */
 const FULL_RETRY_S = 30;
-/** The kinds of source this server has: its adapters' ids. */
-export const SOURCE_KINDS: readonly string[] = TRIGGER_ADAPTERS.map((a) => a.id);
+/** The adapters whose source a body may give: every one but a wake's on a connection, which the server alone makes. */
+function givable(adapters: readonly TriggerAdapter[]): TriggerAdapter[] {
+  return adapters.filter((a) => a.id !== connection.id);
+}
+/** The kinds of source a trigger may be made with: those adapters' ids. */
+export const SOURCE_KINDS: readonly string[] = givable(TRIGGER_ADAPTERS).map((a) => a.id);
 export const TARGET_KINDS = ["start_run", "message_run"] as const;
 export const FIRING_STATUSES = ["due", "started", "sent", "skipped", "failed", "missed"] as const;
 /** The reason of a firing the launch hook's host took (a 2xx) without starting its run here under the firing (RunCreate
@@ -71,6 +88,12 @@ export const HANDED_NO_RUN = "Handed to the host by the launch hook, which start
 const HOST_RELEASED = "host_released";
 /** The reason of such a firing; its error's message is the host's own words. */
 const HOST_RELEASED_REASON = "Released by the launch hook's host, which took it and will start no run for it.";
+/** Why a host releases a firing (the release body's `reason`), the first when it does not say: its job failed, or was
+ *  cancelled, which is no failure of the trigger's. */
+export const RELEASE_REASONS = ["failed", "cancelled"] as const;
+/** The error code and the reason of a skipped firing its host released as cancelled. */
+const HOST_CANCELLED = "cancelled";
+const HOST_CANCELLED_REASON = "Cancelled by the launch hook's host, which took it and will start no run for it.";
 /** The `details.reason` of a release refused because the firing's run started (Triggers.release), beside `details.run_id`:
  *  for a host to match without reading the words. A start refused because its host released the firing carries
  *  HOST_RELEASED there. */
@@ -86,14 +109,24 @@ export const FAILURES_TO_PAUSE = 5;
 export const BACKOFF_MS = [5_000, 15_000, 60_000, 300_000] as const;
 /** The answers a try is retried on: the server or its store busy for now. Any other failure ends the firing failed. */
 const RETRYABLE = new Set(["rate_limited", "home_busy", "unavailable"]);
-/** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. */
+/** How often the store is read for the waiting firings whose trigger has room again: one read for all of them. One behind a
+ *  run that waits for a person, which can be days, is read with the next look (LOOK_MS). */
 export const WAIT_POLL_MS = 500;
+/** The longest a server's timer sleeps. Servers on one store tell each other nothing: each reads it at least this often, so
+ *  a time saved by a server that has gone since, or by a run's runner, is found by another. */
+export const LOOK_MS = 30_000;
+/** How many due triggers one read of the store takes: the rest are read next, soonest first. */
+const DUE_READ = 100;
+/** The most firings one server drives at once. The rest stay due in the store, no try of theirs counted, and are driven
+ *  oldest first as others end. */
+export const DRIVEN_AT_ONCE = 50;
 /** A nominal time the timer reaches later than this was missed: the server was down, or its timer late. */
 const LATE_MS = 60_000;
 /** The most missed times one row counts one by one; past it the schedule jumps to now. */
 const MISSED_COUNTED = 10_000;
-/** Node fires a longer timeout at once: a far next time is reached in steps of at most this. */
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+/** How long a firing stays in a server's hand (the store's Triggers.hold) when the server goes down with it: well past what
+ *  a launch hook's answer, or the write of a run, takes. */
+const HOLD_MS = 2 * 60_000;
 const MAX_NAME = 200;
 const DAY_MS = IDEMPOTENCY_TTL_S * 1000;
 /** The most keys each trigger keeps for their day past its history (an ignored request's, a pushed or run now firing's
@@ -193,7 +226,7 @@ export type TriggerUpstream = {
 /** `max_cost_usd`: each run's cap; absent, the agent's default as it stands when the firing starts (one of the two is
  *  required: server.ts targetIssues and start). `limits`: the budgets each run's cap is split into, as a run body takes
  *  them (run-limits.ts); a target that names them and no cap is capped at their sum. */
-export type Target = { kind: "start_run"; agent_id: string; input: Json; max_cost_usd?: number; limits?: Json; effort?: string } | { kind: "message_run"; run_id: string; input: Json };
+export type Target = { kind: "start_run"; agent_id: string; input: Json; max_cost_usd?: number; limits?: Json; effort?: string } | { kind: "message_run"; run_id: string; input: Json; /** The run set this trigger on itself (run-wakes.ts): written by this server alone. */ wake?: Wake };
 /** A trigger as the engine reads its row. */
 type Trigger = Omit<TriggerRow, "source" | "target"> & { source: Source; target: Target };
 /** What the webhook did with a trigger.failed message (webhooks.ts emitTrigger). */
@@ -219,19 +252,23 @@ export type HandedStart = { key: string; admittedAt: number; trigger: RunTrigger
 /** A host's delivery of a message firing the launch hook handed it (Triggers.handedMessage): the firing's key (the
  *  message's id), the trigger's origin, the bound its trigger's messages wait within, and the conversation it is an event
  *  of, all as send and converse would give TriggerDeps.message here. */
-export type HandedMessage = { key: string; admittedAt: number; from: MessageOrigin; bound: { max: number; reason: string }; conversation?: string };
+export type HandedMessage = { key: string; admittedAt: number; from: MessageOrigin; bound: { max: number; reason: string }; conversation?: string; /** A run's own wake: the others its message tells of. */ wake?: { told: { triggerId: string; key: string; reason: string }[] } };
 /** The engine's clock and its one timer: Date.now and setTimeout, or a test's. */
 export type TriggerClock = { now(): number; arm(fire: () => void, ms: number): { clear(): void } };
 export type TriggerDeps = {
+  /** A trigger's turn on the store (store-turn.ts), for its removals and target edits (Triggers.edits). Without it they are
+   *  ordered on this server alone. */
+  onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents">;
-  /** The refusal of a trigger of source `kind` made or turned on here, when it cannot be (the connection it needs is not
-   *  there: GitHub not connected). Undefined, or no such dep, when it can. */
-  unavailable?(kind: string): ApiError | undefined | Promise<ApiError | undefined>;
-  /** A polled source's credentials, read as it polls (the email account, opened); undefined when there are none. */
-  credentials?(kind: string): Promise<unknown>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands"> & Partial<Pick<Store, "pairedComputers">>;
+  /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
+   *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
+  unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
+  /** The credentials of a polled source of `agentId`'s trigger, read as it polls (the email account, opened); undefined
+   *  when there are none it may use. */
+  credentials?(kind: string, agentId: string): Promise<unknown>;
   /** What keeps a target from starting runs here, by field (its agent, its kind, its input). */
-  targetIssues(target: Target): Promise<InputIssue[]>;
+  targetIssues(target: Target, options?: { readonly awaitsEvent?: boolean }): Promise<InputIssue[]>;
   /** The providers a target's allowance may name (`limits`, run-limits.ts KnownProviders). */
   budgetProviders: KnownProviders;
   /** The refusal of a trigger aimed at `target` whose firings could never start or message a run that has what it needs
@@ -247,10 +284,10 @@ export type TriggerDeps = {
    *  `reason`); ApiError when refused. `conversation`: the event of a conversation whose run it is, sent as POST
    *  /runs/{id}/messages sends a message (a steer while it works, the answer to its question, a follow-up that opens a
    *  completed run again), never an approval's answer or a raise, and from the trigger all the same. */
-  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string }): Promise<void | { skipped: string }>;
+  message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; /** A wake (run-wakes.ts): it opens the run again only while its turn is over (`working`: it is not, and nothing is written), and the other firings its message tells of are settled in the same write. */ wake?: { readonly told: readonly { readonly triggerId: string; readonly key: string; readonly reason: string }[] } }): Promise<void | { skipped: string; working?: true }>;
   /** An adapter's sealed settings (over the store): a trigger's minted secret made (at its create or a rotation) and shown
    *  once, durable before it is answered; a trigger's settings removed with it. Undefined for an adapter that keeps none. */
-  settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined } | undefined;
+  settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
@@ -274,10 +311,17 @@ export type TriggerDeps = {
    *  instead (trigger-launch-hook.ts), and so is a message firing (a message_run's, a conversation's later event): the
    *  host delivers it (handedMessage), never this server. */
   launchHook?: LaunchHook;
+  /** Runs are woken here (AGENTRUN_RUN_WAKES). Without it a wake stays in the store as it is: its time passes, nothing is
+   *  recorded and nothing fires, until a server with it comes. */
+  wakes?: true;
+  /** What everything served of a run is cut of (run-cut.ts): a wake's reason is the run's own words (view). */
+  runCut?(runId: string): Promise<RunCut>;
   /** The server serves the run API only (AGENTRUN_API_ONLY=1, api-only.ts): its runs are its backend's to start. With no
    *  launch hook, a firing that would start a run here fails in HOOKLESS words, never started: a trigger kept from before
    *  the hook went (a restart without its settings) never starts a run on this server's own keys. */
   hostOnly?: boolean;
+  /** A private host may explicitly reserve one board for one workspace. Never accepted from a trigger body. */
+  embeddedGrant?: EmbeddedGrants;
 };
 
 /** Why a start_run firing failed on an API-only server with no launch hook (TriggerDeps.hostOnly): never retried, it
@@ -287,7 +331,7 @@ export const HOOKLESS = `This server serves the run API only (${API_ONLY_ENV}=1)
 const REAL_CLOCK: TriggerClock = {
   now: () => Date.now(),
   arm(fire, ms) {
-    const timer = setTimeout(fire, Math.min(ms, MAX_TIMEOUT_MS));
+    const timer = setTimeout(fire, ms);
     timer.unref();
     return { clear: () => clearTimeout(timer) };
   },
@@ -306,13 +350,23 @@ function nextAfter(adapter: TriggerAdapter | undefined, source: Source, after: n
   return at !== null && Number.isFinite(at) && Math.abs(at) <= DATE_MAX_MS ? at : null;
 }
 
+/** nextAfter for a trigger of `target`: a wake has no time past its last day, which is the one time of a wake on a
+ *  connection. */
+function nextFor(adapter: TriggerAdapter | undefined, source: Source, target: unknown, after: number): number | null {
+  const at = nextAfter(adapter, source, after);
+  const wake = wakeOf(target);
+  if (wake && connectionOf(source)) return lastOf(wake) > after ? lastOf(wake) : null;
+  return at !== null && wake && at > lastOf(wake) ? null : at;
+}
+
 /** A time in `zone` as a person reads it: "Nov 1, 2026, 1:30 AM PDT". */
 const local = (ms: number, zone: string) => new Intl.DateTimeFormat("en-US", { timeZone: validZone(zone) ? zone : "UTC", year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(ms);
 
 /** "A, B or C". */
 const either = (items: readonly string[]) => (items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} or ${items.at(-1)}`);
 
-function sourceOf(adapters: readonly TriggerAdapter[], value: unknown, now: number, issues: InputIssue[]): Source | undefined {
+function sourceOf(every: readonly TriggerAdapter[], value: unknown, now: number, issues: InputIssue[]): Source | undefined {
+  const adapters = givable(every);
   const bad = (field: string, reason: string, message: string) => void issues.push({ field: `source${field ? `.${field}` : ""}`, reason, message });
   if (!isObject(value)) return bad("", value === undefined ? "missing" : "wrong_type", `source is an object: ${either(adapters.map((a) => a.describe))}`), undefined;
   const adapter = typeof value.kind === "string" ? adapterIn(adapters, value.kind) : undefined;
@@ -408,8 +462,8 @@ const reasonOf = (disabled: unknown): unknown => (isObject(disabled) ? disabled.
 const errorOf = (error: unknown) => ({ code: error instanceof ApiError || error instanceof HookFailed ? error.code : "internal", message: String((error as Error)?.message ?? error) });
 /** What a failed firing's reason says of its try: a launch hook's failure and its cause; nothing for the rest. */
 const failedReason = (error: unknown): string | undefined => (error instanceof HookFailed ? error.message : undefined);
-/** Whether firing `firing` is one its launch hook's host released (Triggers.release). */
-const released = (firing: FiringRow): boolean => firing.status === "failed" && firing.error?.code === HOST_RELEASED;
+/** Whether firing `firing` is one its launch hook's host released (Triggers.release), as failed or as cancelled. */
+const released = (firing: FiringRow): boolean => (firing.status === "failed" && firing.error?.code === HOST_RELEASED) || (firing.status === "skipped" && firing.error?.code === HOST_CANCELLED);
 /** A 422 not_due on `field` (a release's `firing_id`, a host start's `trigger_firing.firing_id`) in `message`'s words,
  *  with `details` for a host to match (RUN_STARTED, HOST_RELEASED) when given. */
 const notDue = (field: string, message: string, details?: Record<string, string>) => new ApiError("input_invalid", message, { fields: [{ field, reason: "not_due", message }], ...(details ? { details } : {}) });
@@ -431,6 +485,12 @@ const releasedRefusal = (firing: FiringRow) => notDue("trigger_firing.firing_id"
 /** How long a host start of such a firing holds its trigger's room from its check, at least: a startBy sooner than this
  *  is pushed out to it before the run is written (handedStart), so the window never closes while the run is written. */
 const START_WINDOW_MS = 60_000;
+
+/** Why a host's start is refused, in the same words from its early check (startRoom) and from its run's write. */
+const LATE_START_MINUTES = LAUNCH_HOOK_LATE_START_MS / 60_000;
+const startedLate = (key: string, startBy: number): string => `Firing ${key}'s host answered without starting its run, and the ${LATE_START_MINUTES} minutes after its host answered in which it may still start it have passed (start_by ${iso(startBy)}).`;
+const notNow = (key: string, why: string): string => `Firing ${key} does not start now. ${why}`;
+const noRoom = (active: number, max: number): string => `${active} of this trigger's runs have not ended (max_active_runs ${max}).`;
 
 /** The room a host start found for its firing (startRoom), held until `release`: `ran` once its run is
  *  written, and the startBy it pushed out (`pushed`, from and to), put back if it writes none. */
@@ -455,6 +515,8 @@ export class Triggers {
    *  answers), so a firing leaves only once both let go. busy counts each here, but the one it checks, once with the
    *  store's firings in progress. */
   private readonly handing = new Map<string, Map<string, number>>();
+  /** This server's name on the firings it has in hand (take), for the other servers on the store. */
+  private readonly holder = randomBytes(12).toString("hex");
   /** Each trigger's room checks on this server (drive's, a host start's), one after another: a check's hold (handing, a
    *  start_by pushed out) is in place before the next one reads, so two never both take the one place. Removed once idle. */
   private readonly checks = new Map<string, Promise<void>>();
@@ -464,10 +526,25 @@ export class Triggers {
   private readonly starting = new Map<string, Promise<{ run_id: string } | undefined>>();
   /** Each trigger's removals and the edits that name a target (the one way it moves to another agent), one after another
    *  on this server: a move never lands between a template update's delete of its Composio instance and its conditional
-   *  delete of the row (remove), so a moved trigger never stands on an instance that delete took. One server holds a
-   *  store (its owner lock), so this queue orders every edit of a trigger. Removed from the map once idle. */
+   *  delete of the row (remove), so a moved trigger never stands on an instance that delete took. Another
+   *  server's wait on the trigger's turn in the store (TriggerDeps.onStore). Removed from the map once idle. */
   private readonly edits = new Map<string, Promise<void>>();
-  /** Whether a firing waits for its trigger's room (max_active_runs): the timer then reads the store every WAIT_POLL_MS. */
+  /** Each run's wakes, told one message after another on this server (another server's wait on the run's turn in the
+   *  store): the time between two is read, and the message written, with no other wake of the run in between. */
+  private readonly waking = new Map<string, Promise<void>>();
+  /** The due firings another server had in hand when this one looked, by key: when this one looks again, at the soonest. */
+  private readonly elsewhere = new Map<string, number>();
+  /** The due firings that wait for a place among those this server drives (DRIVEN_AT_ONCE), oldest first, by key: the
+   *  trigger of each. */
+  private readonly line = new Map<string, string>();
+  /** Whether a tick is at work: it arms the timer once it is through, so nothing else does meanwhile, and no second one
+   *  reads the same rows beside it. */
+  private ticking = false;
+  /** While more is due than one read takes: when the first of those reads was. All that was due then is judged by that
+   *  time, so none is missed only for the reads before its own. */
+  private dueAsOf: number | undefined;
+  /** Whether a firing waits for its trigger's room (max_active_runs), or a wake for a run at work: the timer then reads the
+   *  store every WAIT_POLL_MS. */
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
   private readonly seenFull = new Set<string>();
@@ -509,6 +586,7 @@ export class Triggers {
     const now = this.clock.now();
     await this.offUnreadable((await this.all()).filter((t) => t.enabled && this.problem(t.source)), now);
     await this.relink();
+    await this.sweepWakes();
     await this.tick();
   }
 
@@ -522,7 +600,11 @@ export class Triggers {
   /** Every trigger's view, or only those of the triggers whose agent `keep` takes (a scoped request's: trigger-scope.ts):
    *  no view is built for the rest. */
   async list(keep?: (agentId: string) => boolean) {
-    return { triggers: await Promise.all((await this.all()).filter((t) => keep === undefined || keep(t.agentId)).map((t) => this.view(t))) };
+    // A run's cut is read once for all its wakes.
+    const cuts = new Map<string, Promise<RunCut>>();
+    const read = this.deps.runCut;
+    const cut = read && ((runId: string) => cuts.get(runId) ?? cuts.set(runId, read(runId)).get(runId)!);
+    return { triggers: await Promise.all((await this.all()).filter((t) => !removedWake(t) && (keep === undefined || keep(t.agentId))).map((t) => this.view(t, cut))) };
   }
 
   async get(id: string) {
@@ -556,17 +638,18 @@ export class Triggers {
     const now = this.clock.now();
     const { issues, source, target, settings } = readBody(this.adapters, body, now, this.deps.budgetProviders);
     // Checked as its runs are given it: the input, then the line saying what fired it (a name the trigger may yet take).
-    if (target) issues.push(...(await this.deps.targetIssues(this.given(typeof body.name === "string" ? body.name.trim() : `trg_${"0".repeat(24)}`, source, target, now))));
+    if (target) issues.push(...(await this.deps.targetIssues(this.given(typeof body.name === "string" ? body.name.trim() : `trg_${"0".repeat(24)}`, source, target, now), { awaitsEvent: source !== undefined && takesEvent(this.adapters, { source, target }) })));
     if (issues.length || !source || !target) throw invalid(issues);
     const refused = await this.deps.targetRefusal?.(target);
     if (refused) throw refused;
     const agentId = await this.agentOf(target);
+    if (deviceSource(source)) await this.needDeviceTarget(agentId, target, source);
     const id = `trg_${randomBytes(12).toString("hex")}`;
     const enabled = body.enabled !== false;
     // None for an agent being deleted, off too, told before anything is minted or registered upstream (the store's own
     // refusal is the backstop): the delete has listed its triggers already.
     await this.needNotDeleting(agentId);
-    if (enabled) await this.needAvailable(source.kind);
+    if (enabled) await this.needAvailable(source.kind, agentId);
     // Never made on for an archived agent: told before anything is minted (the store's own refusal is the backstop).
     if (enabled) await this.needAgentOn(agentId);
     // A scope belongs to one trigger: told before anything is minted or written (the store's scope rows are the backstop).
@@ -576,7 +659,7 @@ export class Triggers {
       try {
         // Its secrets are kept before the trigger is: one whose secret cannot be kept makes none.
         const minted = await this.mint(kept, id);
-        const row = await this.store.triggers.create({ id, agentId, name, enabled, source: kept, target, nextAt: enabled ? nextAfter(this.adapter(kept), kept, now) : null, catchupWindowS: settings.catchup_window_s ?? CATCHUP_WINDOW_S, ...(typeof settings.max_active_runs === "number" ? { maxActiveRuns: settings.max_active_runs } : {}), ...(own.templateId !== undefined ? { templateId: own.templateId } : {}) }, this.scopesOf(kept));
+        const row = await this.store.triggers.create({ id, agentId, name, enabled, source: kept, target, nextAt: enabled ? nextAfter(this.adapter(kept), kept, now) : null, catchupWindowS: settings.catchup_window_s ?? CATCHUP_WINDOW_S, ...(typeof settings.max_active_runs === "number" ? { maxActiveRuns: settings.max_active_runs } : {}), ...(own.templateId !== undefined ? { templateId: own.templateId } : {}) }, this.scopesOf(kept), own.receipt);
         return { row, minted };
       } catch (error) {
         throw (await this.scopeTaken(error, kept, id)) ?? (await this.archivedRefusal(error)) ?? nameTaken(error, name);
@@ -724,8 +807,8 @@ export class Triggers {
   }
 
   /** Refused as its connection says when a trigger of `kind` cannot be on here (unavailable). */
-  private async needAvailable(kind: string): Promise<void> {
-    const refusal = await this.deps.unavailable?.(kind);
+  private async needAvailable(kind: string, agentId: string): Promise<void> {
+    const refusal = await this.deps.unavailable?.(kind, agentId);
     if (refusal) throw refusal;
   }
 
@@ -742,6 +825,45 @@ export class Triggers {
     }
   }
 
+  /** A sensor pushes readings without holding a socket. Its cursor moves in the same
+   * transaction that admits a firing, under the same due cap as every push source. */
+  async receiveDevice(computer: string, event: DeviceEvent): Promise<{ key: string }[]> {
+    const keys: { key: string }[] = [];
+    if (this.deps.hostOnly ? !this.deps.launchHook : event.type !== BOARD_CLAP) return keys;
+    let full: ApiError | undefined;
+    for (const row of await this.store.triggers.all()) {
+      const trigger = asTrigger(row);
+      const { id, source } = trigger;
+      if (!trigger.enabled || !subscription(source) || source.computer !== computer || source.event !== event.type) continue;
+      const eventId = `${computer}/${event.id}`;
+      const key = firingKey(source.kind, id, eventId);
+      const permission = this.deps.hostOnly
+        ? await devicePermission(this.store, this.deps.embeddedGrant, trigger)
+        : await this.operatorBoard(trigger, computer);
+      if (!permission) continue;
+      const reading = event.type === "sensor.reading" && source.event === event.type
+        ? { observedAt: event.observed_at, above: event.value > source.above } : undefined;
+      let recorded;
+      try {
+        recorded = await this.record(trigger, {
+          key, by: source.kind, status: "due", nominalAt: Math.floor(this.clock.now() / 1000) * 1000,
+          payload: JSON.stringify(event), attrs: { computer, event: event.type, _output: permission.output },
+        }, { room: true, device: { trigger, computer, pairingId: permission.pairingId, reading } });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.code === "rate_limited")) throw error;
+        // Offer the report to every subscription before asking for a retry. Each keeps its own key.
+        full = error;
+        continue;
+      }
+      if (recorded.firing.status === "ignored") continue;
+      if (recorded.created) this.lineUp(id, key);
+      keys.push({ key });
+    }
+    // A board releases the microphone peak to accepted jobs only after a 202.
+    if (full && (event.type !== BOARD_CLAP || !keys.length)) throw full;
+    return keys;
+  }
+
   /** A delivered request for trigger `id` (its pushed source's checks passed, server.ts): its firing, keyed by the
    *  sender's own id for it (a webhook's `webhook-id`), with what its source says of it (`attrs`), recorded due in one
    *  write and driven after the answer. `created` false: that id's firing, as it stands, or `{ok: "duplicate"}` for a
@@ -755,6 +877,7 @@ export class Triggers {
     const by = trigger.source.kind;
     const key = firingKey(by, id, eventId);
     const now = this.clock.now();
+    if (wakeOf(trigger.target)) return this.receiveWake(trigger, key, payload, attrs);
     const talk = conversation && this.adapter(trigger.source).conversation?.(trigger.source) ? conversation : undefined;
     const kept = talk ? { ...attrs, conversation: talk.key, ...(talk.opens ? {} : { opens: "false" }) } : attrs;
     const firing = { key, by, nominalAt: Math.floor(now / 1000) * 1000, ...(kept && Object.keys(kept).length ? { attrs: kept } : {}) };
@@ -765,18 +888,79 @@ export class Triggers {
       const settled = claim !== undefined && claim.opener === undefined;
       let recorded: { created: boolean; firing: FiringRow };
       try {
-        recorded = await this.record(trigger, { ...firing, ...(settled ? { status: "skipped" as const, reason: NO_CONVERSATION } : { status: "due" as const, payload: cut(payload) }) }, { room: !settled, ...(claim ? { conversation: claim } : {}) });
+        recorded = await this.record(trigger, { ...firing, ...(settled ? { status: "skipped" as const, reason: NO_CONVERSATION } : { status: "due" as const, payload: keptPayload(this.adapters, trigger, payload) }) }, { room: !settled, ...(claim ? { conversation: claim } : {}) });
       } catch (error) {
         if (error instanceof ConversationMoved) continue;
         throw error;
       }
       if (recorded.created && claim?.opener) await this.keptConversation(id, talk!.key);
-      if (recorded.created && !settled) void this.inTurn(id, key);
+      if (recorded.created && !settled) this.lineUp(id, key);
       if (!recorded.created && recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
       const view = firingView(recorded.firing);
       const reaches = read?.state === "open" ? read.row!.runId : null;
       return { created: recorded.created, firing: talk ? { ...view, conversation: talk.key, run_id: view.run_id ?? reaches } : view, ...(settled ? { settled } : {}) };
     }
+  }
+
+  /** What the launch hook's host hands over of a pull request that run `runId` waits for: fired as the run's own wake is,
+   *  once for its key. False when the run has no live wake for it, or it is no news. */
+  async handedPull(agentId: string, runId: string, event: HandedEvent): Promise<boolean> {
+    const news = handedNews(event);
+    const row = news && (await this.store.triggers.list(agentId)).find((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === runId && samePull((one.source as { pull_request?: WatchedPull }).pull_request, event.pull));
+    if (!row || this.clock.now() >= lastOf(wakeOf(row.target)!)) return false;
+    await this.receive(row.id, event.key, ...newsTold(news));
+    return true;
+  }
+
+  /** What the launch hook's host hands over of a connection that run `runId` waits on: as handedPull. True for every event
+   *  of a live wake, one past DUE_KEPT too, which is dropped: the run is then told that there may be more. */
+  async handedConnection(agentId: string, runId: string, event: ConnectionEvent): Promise<boolean> {
+    const row = await this.store.triggers.get(event.wake);
+    const wake = row && wakeOf(row.target);
+    const place = row && connectionOf(row.source);
+    if (!wake || !place || !row.enabled || row.agentId !== agentId || (row.target as { run_id?: unknown }).run_id !== runId || this.clock.now() >= lastOf(wake)) return false;
+    try {
+      await this.receive(row.id, event.key, ...connectionTold(place, event));
+    } catch (error) {
+      if (!(error instanceof ApiError && error.code === "rate_limited")) throw error;
+    }
+    return true;
+  }
+
+  /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
+   *  a time of its own to gather in, and its last event kept however many wait): kept due for WAKE_SETTLE_MS, told with what
+   *  else comes by then. A push (`moved`) wakes nobody: a check of an older commit not told yet is dropped with it. A
+   *  closed pull request is the wake's last event. One that comes once the wake's last time is over is ignored, a push
+   *  too: what came before it and waits is told as it was. */
+  private async receiveWake(trigger: Trigger, key: string, payload: string, attrs: Record<string, string> = {}): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
+    const { id } = trigger;
+    const now = this.clock.now();
+    const { moved, closed } = attrs;
+    const place = connectionOf(trigger.source);
+    const over = now >= lastOf(wakeOf(trigger.target)!);
+    const recorded = await this.record(trigger, { key, by: trigger.source.kind, nominalAt: Math.floor(now / 1000) * 1000, attrs, ...(moved || over ? { status: "ignored" as const, shown: false } : { status: "due" as const, payload: cut(payload) }) }, { room: !moved && !over && !(closed && place) });
+    if (over && recorded.created) return { created: true, firing: firingView(recorded.firing), settled: true };
+    if (moved && !over) {
+      for (const firing of await this.store.triggers.pending(id)) {
+        const head = (firing.attrs as { head?: unknown } | null)?.head;
+        if (firing.status === "due" && head !== undefined && head !== moved) await this.store.triggers.settle(id, firing.key, { status: "skipped", reason: WAKE_MOVED });
+      }
+      return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
+    }
+    if (recorded.created) {
+      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + WAKE_SETTLE_MS });
+      if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
+      await this.arm();
+    } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
+    return { created: recorded.created, firing: firingView(recorded.firing) };
+  }
+
+  /** When an event that comes now to the wake `trigger` is told: with those its run's wakes gather already, else a minute on. */
+  private async gatheredAt(trigger: Trigger, now: number): Promise<number> {
+    const { run_id: runId } = trigger.target as { run_id: string };
+    const wakes = (await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId);
+    const waiting = (await Promise.all(wakes.map((t) => this.store.triggers.pending(t.id)))).flat().filter((f) => f.status === "due" && f.reason === WAKE_GATHERS && (f.retryAt ?? 0) > now);
+    return waiting.length ? Math.min(...waiting.map((f) => f.retryAt!)) : now + CONNECTION_GATHER_MS;
   }
 
   /** Conversation `key` of trigger `triggerId` as the store holds it now: its row, its run's status (an open row's) and
@@ -837,6 +1021,11 @@ export class Triggers {
   private async updateOnce(id: string, body: Json, retry: boolean, own: TriggerOwn) {
     const was = await this.need(id, own.onAgent);
     const issues = unknownFields(body, WRITABLE);
+    // A wake is its run's: a person names it, turns it on or off, or removes it. Any other field would make it a message
+    // of theirs under the run's mark.
+    const wake = wakeOf(was.target);
+    if (wake) for (const field of ["source", "target", "catchup_window_s", "max_active_runs"]) if (body[field] !== undefined) issues.push({ field, reason: "not_allowed", message: "The run set this wake on itself: rename it, turn it on or off, or delete it." });
+    if (issues.length) throw invalid(issues);
     let source = body.source === undefined ? undefined : sourceOf(this.adapters, body.source, this.clock.now(), issues);
     const target = body.target === undefined ? undefined : targetOf(body.target, issues, this.deps.budgetProviders);
     const settings = settingsOf(body, issues);
@@ -847,7 +1036,7 @@ export class Triggers {
     if (source || target) issues.push(...conversationIssues(this.adapters, source ?? was.source, target ?? was.target));
     if (body.name !== undefined && !(typeof body.name === "string" && body.name.trim() && body.name.length <= MAX_NAME)) issues.push({ field: "name", reason: "invalid", message: `name is a string of 1 to ${MAX_NAME} characters` });
     if (body.enabled !== undefined && typeof body.enabled !== "boolean") issues.push({ field: "enabled", reason: "wrong_type", message: "enabled is true or false" });
-    if (target) issues.push(...(await this.deps.targetIssues(this.given(typeof body.name === "string" ? body.name.trim() : was.name, source ?? was.source, target, this.clock.now()))));
+    if (target) issues.push(...(await this.deps.targetIssues(this.given(typeof body.name === "string" ? body.name.trim() : was.name, source ?? was.source, target, this.clock.now()), { awaitsEvent: takesEvent(this.adapters, { source: source ?? was.source, target }) })));
     if (issues.length || (body.source !== undefined && !source) || (body.target !== undefined && !target)) throw invalid(issues);
     const refused = target ? await this.deps.targetRefusal?.(target) : undefined;
     if (refused) throw refused;
@@ -866,16 +1055,18 @@ export class Triggers {
     const adapter = this.adapter(trigger.source);
     const problem = enabled && !source ? this.problem(trigger.source) : undefined;
     if (problem) throw invalid([{ field: "source", reason: "invalid", message: `This ${adapter.label} no longer reads (${problem}): give it a new source.` }]);
-    const next = !enabled ? null : source || !trigger.enabled ? nextAfter(this.adapter(source ?? trigger.source), source ?? trigger.source, now) : trigger.nextAt;
+    const restarts = !enabled || source !== undefined || !trigger.enabled;
+    const next = !enabled ? null : restarts ? nextFor(this.adapter(source ?? trigger.source), source ?? trigger.source, trigger.target, now) : trigger.nextAt;
     if (enabled && next === null && adapter.delivery === "clock") throw invalid([{ field: "enabled", reason: "invalid", message: `This ${adapter.label} has no time left to fire at: give it a new source.` }]);
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
-    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : {};
+    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
-    if (enabled && (!trigger.enabled || source)) await this.needAvailable(scopeSource.kind);
-    if (enabled) await this.scopeFree(scopeSource, trigger.id);
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.
     const agentId = target ? await this.agentOf(target) : trigger.agentId;
+    if (enabled && (!trigger.enabled || source || agentId !== trigger.agentId)) await this.needAvailable(scopeSource.kind, agentId);
+    if (enabled) await this.scopeFree(scopeSource, trigger.id);
+    if (deviceSource(scopeSource) && (enabled || target || source)) await this.needDeviceTarget(agentId, target ?? trigger.target, scopeSource);
     // Moved to an agent being deleted, off too, or turned on for one: never (the store's own refusal is the backstop).
     if (agentId !== trigger.agentId || (enabled && !trigger.enabled)) await this.needNotDeleting(agentId);
     // Turned on, or aimed elsewhere while on: never for an archived agent (the store's own refusal is the backstop).
@@ -889,7 +1080,9 @@ export class Triggers {
       ...(agentId !== trigger.agentId ? { agentId, templateId: null } : own.templateId !== undefined ? { templateId: own.templateId } : {}),
       ...(typeof body.name === "string" ? { name: body.name.trim() } : {}), ...(source ? { source } : {}), ...(target ? { target } : {}),
       ...(settings.catchup_window_s !== undefined ? { catchupWindowS: settings.catchup_window_s } : {}),
-      ...(settings.max_active_runs !== undefined ? { maxActiveRuns: settings.max_active_runs } : {}), ...again, enabled, nextAt: next,
+      ...(settings.max_active_runs !== undefined ? { maxActiveRuns: settings.max_active_runs } : {}), ...again, enabled,
+      // An edit that leaves the clock alone never writes the time it read: a timer may have moved it on meanwhile.
+      ...(restarts ? { nextAt: next } : {}),
     };
     const conditions = { ...(source ? { ifUpdatedAt: trigger.updatedAt, ifSource: trigger.source } : {}), ...(own.onAgent !== undefined ? { ifAgent: own.onAgent } : {}) };
     const row = await this.store.triggers.update(id, patch, enabled ? this.scopesOf(scopeSource) : [], Object.keys(conditions).length ? conditions : undefined).catch(async (error: unknown) => {
@@ -901,6 +1094,8 @@ export class Triggers {
       throw new ApiError("precondition_failed", "the trigger kept changing while this edit was checked: read it again, then send the edit again");
     }
     if (!row) throw new ApiError("not_found", `no trigger ${id}`);
+    // A wake turned off wakes nobody: not with a time that came before and still waits.
+    if (wake && body.enabled === false) await this.dropDue(id, WAKE_TURNED_OFF);
     // Moved to another agent, its conversations were forgotten in the store's same write (Triggers.update): its next
     // event that opens starts a run of the agent it moved to.
     // Turned on again, a polled source forgets its cursor and last check, so its first poll watches from now, and is
@@ -926,6 +1121,13 @@ export class Triggers {
 
   private async removing(id: string, own: Pick<TriggerOwn, "onAgent">): Promise<Json | undefined> {
     const trigger = await this.need(id, own.onAgent);
+    // A wake a person removes is kept, off and served as gone, so its run can't set it again behind their back
+    // (runner/wake-rows.ts); it is deleted with its run (forgetWakes).
+    if (own.onAgent === undefined && wakeOf(trigger.target)) {
+      await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: REMOVED_BY_PERSON } });
+      await this.dropDue(id, WAKE_REMOVED);
+      return void (await this.arm());
+    }
     const upstream = this.deps.upstream?.(trigger.source.kind);
     if (own.onAgent === undefined) {
       await this.dropHere(trigger);
@@ -937,6 +1139,40 @@ export class Triggers {
     if (said !== undefined) return said;
     await upstream.forgotten(trigger.source, id);
     return undefined;
+  }
+
+  /** Trigger `id`'s firings still due, and a wake's at its host, skipped as `reason` says. */
+  private async dropDue(id: string, reason: string): Promise<void> {
+    for (const { triggerId, key, state } of await this.wakesAtHost()) {
+      if (triggerId === id && state.kind === "awaiting_host_delivery") await this.store.triggers.settle(id, key, { status: "skipped", reason, receipt: state });
+    }
+    for (const firing of await this.store.triggers.pending(id)) {
+      if (firing.status === "due") await this.store.triggers.settle(id, firing.key, { status: "skipped", reason });
+    }
+  }
+
+  /** The wakes of run `runId` put to rest, in words: a person stopped, cancelled or archived it. The run sets new ones once
+   *  it goes on with a person's message. `setBy`: only those set by then. */
+  async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity): Promise<void> {
+    for (const row of await this.store.triggers.list(agentId)) {
+      if (!wakeOf(row.target) || (row.target as { run_id: string }).run_id !== runId || row.disabled !== null || row.createdAt > setBy) continue;
+      await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } });
+      await this.dropDue(row.id, detail);
+    }
+  }
+
+  /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
+  async forgetWakes(runId: string): Promise<void> {
+    for (const trigger of await this.all(runId)) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
+  }
+
+  /** forgetWakes, at the start, for each run that went while no server saw to its wakes. */
+  private async sweepWakes(): Promise<void> {
+    const runs = new Set((await this.all()).filter((t) => wakeOf(t.target)).map((t) => (t.target as { run_id: string }).run_id));
+    for (const id of runs) {
+      const run = await this.store.runs.get(id);
+      if (!run || run.purgedAt !== null) await this.forgetWakes(id);
+    }
   }
 
   /** `value` as a create keeps a source (its adapter's defaults filled in: a feed's every_s), or undefined when a create
@@ -951,7 +1187,7 @@ export class Triggers {
    *  kept here, so a failure, or a stop before the second half (removeHere), leaves the row that names what is left to
    *  remove for the next delete to find. Throws `unavailable` with what could not be done there. */
   async removeThere(id: string): Promise<void> {
-    const trigger = await this.need(id);
+    const trigger = await this.needKept(id);
     const said = await this.deps.upstream?.(trigger.source.kind)?.removed(trigger.source, id);
     if (said === undefined) return;
     const notes = isObject(said) ? Object.values(said).flatMap((one) => (isObject(one) && typeof one.note === "string" ? [one.note] : [])) : [];
@@ -960,12 +1196,12 @@ export class Triggers {
 
   /** The second half's first part, once removeThere is done: the trigger's adapter settings removed, its row kept. */
   async removeSettings(id: string): Promise<void> {
-    await this.dropSettings(await this.need(id));
+    await this.dropSettings(await this.needKept(id));
   }
 
   /** The second half, once removeThere is done: the trigger deleted here, its adapter settings and then its row. */
   async removeHere(id: string): Promise<void> {
-    await this.dropHere(await this.need(id));
+    await this.dropHere(await this.needKept(id));
   }
 
   /** A trigger's adapter settings (a webhook's secret, a poll's cursor) removed; nothing else of it. */
@@ -993,6 +1229,10 @@ export class Triggers {
   /** Run now: one firing per Idempotency-Key, driven before the answer. `created` false: the key's firing, as it stands. */
   async fire(id: string, idempotencyKey: string): Promise<{ created: boolean; firing: ReturnType<typeof firingView> }> {
     const trigger = await this.need(id);
+    if (deviceSource(trigger.source)) {
+      if (this.deps.hostOnly || trigger.source.event !== BOARD_CLAP) throw invalid([{ field: "source", reason: "not_allowed", message: "Only the paired device can deliver this event." }]);
+      await this.needOperatorTarget(trigger.agentId, trigger.target);
+    }
     const key = firingKey("manual", id, idempotencyKey);
     const now = this.clock.now();
     const recorded = await this.record(trigger, { key, by: "manual", nominalAt: Math.floor(now / 1000) * 1000, status: "due" }, { room: true });
@@ -1003,33 +1243,44 @@ export class Triggers {
 
   // ---- the timer and the firings --------------------------------------------------------------------------------------
 
-  /** Every enabled trigger whose next time has come: its firings recorded and its next time moved on, in one write each;
-   *  then each failure's trigger.failed queued that is not yet, each due firing whose time has come driven, each waiting
-   *  firing whose trigger has room again driven (one read for all of them), and the timer armed again. */
+  /** The enabled triggers whose next time has come, soonest first, DUE_READ of them (the timer comes straight back for
+   *  the rest): each one's firings recorded and its next time moved on, in one write each; then each failure's
+   *  trigger.failed queued that is not yet, each due firing whose time has come driven, each waiting firing whose trigger
+   *  has room again driven (one read for all of them), and the timer armed again. */
   private async tick(): Promise<void> {
     this.timer = undefined;
-    if (this.closed) return;
+    if (this.closed || this.ticking) return;
     const now = this.clock.now();
+    this.ticking = true;
     try {
-      const due = (await this.all()).filter((t) => t.enabled && t.nextAt !== null && t.nextAt <= now);
+      const asOf = this.dueAsOf ?? now;
+      const due = await this.dueBy(asOf, DUE_READ);
+      this.dueAsOf = due.length === DUE_READ ? asOf : undefined;
       // One whose source no longer reads is turned off alone, so it neither stalls the others nor reads as a failure.
       const unreadable = due.filter((t) => this.problem(t.source));
       await this.offUnreadable(unreadable, now);
-      for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, now);
+      for (const trigger of due) if (!unreadable.includes(trigger)) await this.advance(trigger, asOf);
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
-      for (const firing of await this.store.triggers.pending()) {
+      // A wake its host has not delivered in its window is due again, its host asked about it by the same key.
+      if (((await this.wakesAtHost())[0]?.startBy ?? Infinity) < now) await this.store.triggers.wakesBack(now);
+      const pending = await this.store.triggers.pending();
+      const asleep = await this.asleep(pending);
+      for (const firing of pending) {
+        if (asleep.has(firing.triggerId)) continue;
         const { state } = firing;
         if (state.kind === "failed") await this.notifyFailed(firing.triggerId, firing.key);
-        else if (state.kind === "due" && state.waitsOn === null && !this.driving.has(firing.key) && !this.starting.has(firing.key) && (state.retryAt === null || state.retryAt <= now)) void this.inTurn(firing.triggerId, firing.key);
+        else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now)) this.lineUp(firing.triggerId, firing.key);
       }
-      const waiting = await this.store.triggers.waiting(now);
-      this.waiting = waiting.length > 0;
-      for (const firing of waiting) if (firing.free && !this.driving.has(firing.key) && !this.starting.has(firing.key)) void this.inTurn(firing.triggerId, firing.key);
+      const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
+      this.waiting = waiting.some((f) => !f.parked);
+      for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
       this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
       if (!this.closed) this.timer = this.clock.arm(() => void this.tick(), BACKOFF_MS[0]);
       return;
+    } finally {
+      this.ticking = false;
     }
     await this.arm();
   }
@@ -1040,7 +1291,8 @@ export class Triggers {
    *  slow: the source edit lands while the target's check waits). One racing a removal writes its row while the row is
    *  there, or finds it gone (not_found): the store's update changes no row a delete took. */
   private one<T>(id: string, work: () => Promise<T>): Promise<T> {
-    return inLine(this.edits, id, work);
+    const { onStore } = this.deps;
+    return inLine(this.edits, id, onStore ? () => onStore(id, work) : work);
   }
 
   /** `check` on trigger `triggerId` once every room check of it asked before has settled (checks). A check reads the store
@@ -1067,18 +1319,53 @@ export class Triggers {
     };
   }
 
-  /** `key`'s firing driven after every firing of its trigger asked before it. */
+  /** Firing `key` of `triggerId` in this server's hand for the other servers on the store, until `release`, and what they
+   *  had in hand before it. Taken before the firing is read, so one they let go of is read as they left it. */
+  private async take(triggerId: string, key: string, kind: FiringHold["kind"]): Promise<{ others: FiringHold[]; release: () => Promise<void> }> {
+    const mine: FiringHold = { key, holder: this.holder, kind };
+    const now = this.clock.now();
+    const others = await this.store.triggers.hold(triggerId, mine, { now, until: now + HOLD_MS });
+    return {
+      others,
+      release: () => this.store.triggers.letGo(triggerId, mine).catch((error: unknown) => {
+        // Left behind, it counts for nothing past HOLD_MS.
+        if (!this.closed) this.deps.say({ condition: "trigger_hold_kept", trigger: triggerId, firing: key, error: String((error as Error)?.message ?? error), level: "error" });
+      }),
+    };
+  }
+
+  /** `key`'s firing driven once this server has a place for it (DRIVEN_AT_ONCE), unless it is in hand already. */
+  private lineUp(triggerId: string, key: string): void {
+    if (!this.driving.has(key)) this.line.set(key, triggerId);
+    this.next();
+  }
+
+  /** The firings in line driven, oldest first, while there is a place. One whose trigger is driving another keeps its
+   *  place in the line, for it would only wait its turn. */
+  private next(): void {
+    for (const [key, triggerId] of this.line) {
+      if (this.closed || this.driving.size >= DRIVEN_AT_ONCE) return;
+      if (this.turns.has(triggerId)) continue;
+      this.line.delete(key);
+      if (!this.starting.has(key)) void this.inTurn(triggerId, key);
+    }
+  }
+
+  /** `key`'s firing driven after every firing of its trigger asked before it: at once, whatever is in line (a person's run
+   *  now, which is answered with what came of it). */
   private inTurn(triggerId: string, key: string): Promise<void> {
     const known = this.driving.get(key);
     if (known) return known;
     const turn = (this.turns.get(triggerId) ?? Promise.resolve()).then(() => outsideWorkspace(() => this.drive(triggerId, key)));
+    this.line.delete(key);
     this.turns.set(triggerId, turn);
     this.driving.set(key, turn);
     void turn.finally(() => {
       this.driving.delete(key);
       if (this.turns.get(triggerId) === turn) this.turns.delete(triggerId);
-      // A firing still due after its turn (a retry) is armed for again.
-      void this.arm();
+      this.next();
+      // A firing still due after its turn (a retry) is armed for again, once the line is through: the timer reads them all.
+      if (this.line.size === 0) void this.arm();
     });
     return turn;
   }
@@ -1090,13 +1377,15 @@ export class Triggers {
       await this.store.triggers.update(t.id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: "source_unreadable", detail } });
       this.deps.say({ condition: "trigger_source_unreadable", trigger: t.id, error: detail, level: "warn" });
     }
-    await this.offThere(triggers);
+    // Beside the tick, which holds the timer (ticking): a slow sender never holds the other triggers.
+    void this.offThere(triggers);
   }
 
   /** Records `trigger`'s firings up to now and moves its next time on from the last nominal one, in one write. Of the
    *  times that have come, the latest fires (on time, or late within catchup_window_s: a catch-up, under its own nominal
    *  key), and every other is one `missed` row with their count. A one-time schedule, or one that never fires again, is
-   *  turned off. */
+   *  turned off. Only while the time it read is still the trigger's next: else another server's timer took it, or an edit
+   *  moved it, and nothing is written. */
   private async advance(trigger: Trigger, now: number): Promise<void> {
     const adapter = this.adapter(trigger.source);
     // A pushed source has no next time, so it is never here.
@@ -1104,7 +1393,9 @@ export class Triggers {
     if (!clock) return;
     if (adapter.poll) return this.pollDue(trigger, adapter, clock, now);
     const by = adapter.id;
-    const windowMs = (trigger.catchupWindowS ?? CATCHUP_WINDOW_S) * 1000;
+    // A wake that comes late still wakes its run, once, however late: the run sleeps until it does.
+    const wake = wakeOf(trigger.target);
+    const windowMs = wake ? Infinity : (trigger.catchupWindowS ?? CATCHUP_WINDOW_S) * 1000;
     const first = trigger.nextAt!;
     const last = clock.latest(first, now);
     const nextOf = (after: number) => {
@@ -1127,24 +1418,26 @@ export class Triggers {
     // Capped, the times counted are all before the last: every one of them was missed, and more besides.
     const missed = capped || !fires ? count : count - 1;
     // Every time reckoned before anything is written: a source that throws leaves the trigger as it was.
-    const next = nextOf(last);
+    const following = nextOf(last);
+    const next = wake && following !== null && following > lastOf(wake) ? null : following;
     const firings: NewFiring[] = [];
     if (missed > 0) firings.push({ key: firingKey(by, trigger.id, `missed\n${second(first)}`), by, nominalAt: first, status: "missed", count: missed, reason: `The server was down or its timer late: ${missed === 1 && !capped ? "this time was" : `${missed}${capped ? " or more" : ""} times from this one were`} not fired.` });
     // A full trigger skips its time, never queues a 21st.
-    const full = (await this.store.triggers.pending()).filter((f) => f.triggerId === trigger.id && f.status === "due").length >= DUE_KEPT;
+    const full = (await this.store.triggers.pending(trigger.id)).filter((f) => f.status === "due").length >= DUE_KEPT;
     if (fires) firings.push({ key: firingKey(by, trigger.id, second(last)), by, nominalAt: last, ...(full ? { status: "skipped" as const, reason: `${DUE_KEPT} earlier firings are still waiting to reach the run.` } : { status: "due" as const }), ...(late > LATE_MS ? { catchUp: true } : {}) });
-    await this.store.triggers.record(trigger.id, firings, { patch: { nextAt: next, ...(next === null ? { enabled: false } : {}) } });
-    await this.prune(trigger);
+    const taken = await this.store.triggers.record(trigger.id, firings, { patch: { nextAt: next, ...(next === null ? { enabled: false } : {}) }, ifNextAt: first });
+    if (taken) await this.prune(trigger);
   }
 
   /** A polled source's time come: its next time moved on from the latest that has come (a time it was not there for is no
    *  `missed` row: what came meanwhile is still there to read), then its poll, off the timer, so a slow server never
    *  holds the other triggers. With one still running for it: once that one is done when it is a kick's (pollDone),
-   *  else skipped. */
+   *  else skipped. A time another server took is that server's to poll. */
   private async pollDue(trigger: Trigger, adapter: TriggerAdapter, clock: Clock, now: number): Promise<void> {
     const last = clock.latest(trigger.nextAt!, now);
     const next = clock.next(last);
-    await this.store.triggers.update(trigger.id, { nextAt: next !== null && Number.isFinite(next) && Math.abs(next) <= DATE_MAX_MS ? next : null });
+    const taken = await this.store.triggers.update(trigger.id, { nextAt: next !== null && Number.isFinite(next) && Math.abs(next) <= DATE_MAX_MS ? next : null }, undefined, { ifNextAt: trigger.nextAt! });
+    if (!taken) return;
     const running = this.polling.get(trigger.id);
     if (running !== undefined) return void (running && !this.pollAgain.has(trigger.id) && this.pollAgain.set(trigger.id, false));
     this.polling.set(trigger.id, false);
@@ -1214,9 +1507,21 @@ export class Triggers {
     // Turned on again while it polled (off and on): its cursor was forgotten, and nothing this poll found is its own.
     const generation = this.restarts.get(trigger.id);
     const restarted = () => this.restarts.get(trigger.id) !== generation;
+    // A saved value that does not open is no unset one: read as unset, a cursor would start again at the source's end and
+    // what waits there would be skipped.
+    const setting = (field: string) => {
+      if (settings?.unopenedAt(trigger.id, field)) throw new Error("Where this trigger last read to was saved under another seal key, so its source was not checked. Turn the trigger off and on to start from now.");
+      return settings?.get(trigger.id, field);
+    };
     let result: PollResult;
     try {
-      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting: (field) => settings?.get(trigger.id, field), credentials: async () => this.deps.credentials?.(adapter.id) });
+      // Its cursor and last check as the store holds them: another server may have made it, or polled it last. One not
+      // read is a failed check, never a poll from an old cursor or from none.
+      await settings?.refresh(trigger.id).catch((error: unknown) => {
+        this.deps.say({ condition: "trigger_cursor_unread", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "error" });
+        throw new Error("Where this trigger last read to could not be read, so its source was not checked this time.");
+      });
+      result = await adapter.poll!(trigger.source, { trigger: trigger.id, setting, credentials: async () => this.deps.credentials?.(adapter.id, trigger.agentId) });
     } catch (error) {
       result = { check: { ok: false, message: String((error as Error)?.message ?? error) } };
     }
@@ -1242,8 +1547,8 @@ export class Triggers {
           if (event.left) await this.record(current, { key, by, nominalAt: at, status: "skipped", reason: event.left, ...attrs });
           else if (refused) await this.record(current, { key, by, nominalAt: at, status: "ignored", shown: false, ...attrs });
           else {
-            const recorded = await this.record(current, { key, by, nominalAt: at, status: "due", payload: cut(event.text), ...attrs }, { room: true });
-            if (recorded.created) void this.inTurn(trigger.id, key);
+            const recorded = await this.record(current, { key, by, nominalAt: at, status: "due", payload: keptPayload(this.adapters, current, event.text), ...attrs }, { room: true });
+            if (recorded.created) this.lineUp(trigger.id, key);
           }
         } catch (error) {
           // Full (DUE_KEPT firings still due): this event and those after it wait for the next poll, the cursor before it.
@@ -1290,13 +1595,19 @@ export class Triggers {
    *  the firing again: either may be edited or deleted meanwhile. */
   private async drive(triggerId: string, key: string): Promise<void> {
     if (this.closed) return;
+    let taken: { release: () => Promise<void> } | undefined;
     try {
+      const drive = (taken = await this.take(triggerId, key, "drive"));
+      // Another server has it: that one's until it settles it, or goes down (the timer comes back to a firing still due).
+      if (drive.others.some((other) => other.key === key)) return void this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;
       // Its run already started (the store has its key) is its run, whatever runs now.
       const prior = await this.deps.runOf(key);
       if (this.closed) return;
       if (prior) return void (await this.started(triggerId, key, prior.run_id));
+      // Another server's try of it failed while it stood in line here: its next try is not yet.
+      if (firing.retryAt !== null && firing.retryAt > this.clock.now()) return;
       const trigger = await this.find(triggerId);
       if (!trigger) return;
       // Its agent archived since the firing was recorded (a firing waiting on its cap, or due on a retry): skipped, never a
@@ -1341,9 +1652,31 @@ export class Triggers {
       // written is left as it is (its retry kept, no wait written): that start starts it, or, writing no run, arms the
       // timer again for its retry (startHold).
       const claimed = await this.checked(triggerId, async () => {
-        const now = await this.store.triggers.firing(triggerId, key);
-        if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
-        return (await this.busy(trigger, now)) ?? this.hold(triggerId, key);
+        // Under max_active_runs, one that waits on what this server has in hand takes no hold in the store: a start this
+        // server is writing would count it as it lands (the store's startFiring), and lose its place to a firing that waits.
+        if (trigger.maxActiveRuns !== null && [...(this.handing.get(triggerId)?.keys() ?? [])].some((other) => other !== key)) {
+          const now = await this.store.triggers.firing(triggerId, key);
+          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+          const busy = await this.busy(trigger, now, []);
+          if (busy) return busy;
+        }
+        const room = await this.take(triggerId, key, "room");
+        let found = false;
+        try {
+          const now = await this.store.triggers.firing(triggerId, key);
+          if (!now || now.status !== "due" || this.starting.has(key)) return { gone: true as const };
+          if (room.others.some((other) => other.key === key)) {
+            this.elsewhere.set(key, this.clock.now() + BACKOFF_MS[0]);
+            return { gone: true as const };
+          }
+          const busy = await this.busy(trigger, now, room.others);
+          if (busy) return busy;
+          found = true;
+          const here = this.hold(triggerId, key);
+          return () => (here(), room.release());
+        } finally {
+          if (!found) await room.release();
+        }
       });
       if (typeof claimed !== "function") {
         if (this.closed || "gone" in claimed) return;
@@ -1353,11 +1686,13 @@ export class Triggers {
       try {
         await (reach ? this.send(trigger, firing, reach) : this.roomFound(triggerId, firing));
       } finally {
-        claimed();
+        await claimed();
       }
     } catch (error) {
       if (this.closed) return;
       await this.failedTry(triggerId, key, error);
+    } finally {
+      await taken?.release();
     }
   }
 
@@ -1370,6 +1705,7 @@ export class Triggers {
     const now = await this.find(triggerId);
     if (!now) return;
     if (now.target.kind === "message_run") return void (await this.send(now, firing));
+    if (deviceSource(now.source) && !(await this.deviceAllowed(now, firing))) return;
     if (this.deps.launchHook) return void (await this.handed(now, firing, this.deps.launchHook));
     // An API-only server's runs are its backend's: with no hook to hand the firing to, it fails, never started here.
     if (this.deps.hostOnly) return void (await this.answered(triggerId, key, new ApiError("unsupported_here", HOOKLESS)));
@@ -1402,6 +1738,7 @@ export class Triggers {
   private async send(trigger: Trigger, firing: FiringRow, conversation?: { runId: string; key: string }): Promise<void> {
     if (conversation !== undefined) return this.converse(trigger, firing, conversation);
     if (trigger.target.kind !== "message_run") return;
+    if (wakeOf(trigger.target)) return this.wake(trigger.target.run_id, firing.key);
     const { target } = trigger;
     if (!(await this.store.runs.get(target.run_id))) {
       await this.store.triggers.update(trigger.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: "source_unreadable", detail: RUN_DELETED } });
@@ -1410,6 +1747,7 @@ export class Triggers {
       await this.offThere([trigger]);
       return;
     }
+    if (deviceSource(trigger.source) && !(await this.deviceAllowed(trigger, firing))) return;
     if (this.deps.launchHook) return this.handMessage(trigger, firing, target.run_id, null, this.deps.launchHook);
     let skipped: string | undefined;
     try {
@@ -1421,6 +1759,168 @@ export class Triggers {
     if (this.closed) return;
     if (skipped) return void (await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: skipped }));
     await this.store.triggers.settle(trigger.id, firing.key, { status: "sent", runId: target.run_id }, { reset: true });
+  }
+
+  /** Firing `key` of a wake of run `runId`, and every other wake of that run due by now, in one message: one at a time for
+   *  a run, here and across the servers of the store. */
+  private wake(runId: string, key: string): Promise<void> {
+    // Off here: the firing stays due as it is (asleep).
+    if (!this.deps.wakes) return Promise.resolve();
+    const work = () => this.wakeRun(runId, key);
+    return inLine(this.waking, runId, () => (this.deps.onStore ? this.deps.onStore(`wake.${runId}`, work) : work()));
+  }
+
+  /** Firing `key` of a wake of run `runId`, which its host will not deliver, fired again under a new key (store fireAgain),
+   *  tried from `retryAt` on: the new key. One delivered meanwhile is left as it is, and there is none. */
+  private async fireAgain(triggerId: string, key: string, runId: string, retryAt: number): Promise<string | undefined> {
+    const next = { key: firingKey("wake", triggerId, key), retryAt };
+    if (!(await this.store.triggers.fireAgain(triggerId, key, WAKE_UNDELIVERED, next))) return undefined;
+    this.deps.say({ condition: "trigger_wake_undelivered", trigger: triggerId, firing: key, run: runId });
+    return next.key;
+  }
+
+  /** wake, in the run's turn. The run is woken only once its turn is over; while it is at work, or waits for a person, its
+   *  wakes wait (waits_on `turn:<run>`: the store says when). A run a person stopped is not woken. One that can't be woken
+   *  at all (it failed, was archived) has its wakes put to rest, in words. */
+  private async wakeRun(runId: string, key: string): Promise<void> {
+    if (this.closed) return;
+    const now = this.clock.now();
+    const rows = new Map((await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => [t.id, t]));
+    const all = (await Promise.all([...rows.keys()].map((id) => this.store.triggers.pending(id)))).flat().filter((f) => f.status === "due").sort((a, b) => a.nominalAt - b.nominalAt || (a.key < b.key ? -1 : 1));
+    // Told with another wake while it waited its turn, or put off with one.
+    const own = all.find((f) => f.key === key);
+    if (!own || (own.retryAt !== null && own.retryAt > now)) return;
+    const untilOf = (f: FiringRow) => {
+      const wake = wakeOf(rows.get(f.triggerId)!.target)!;
+      return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
+    };
+    const skip = async (firings: readonly FiringRow[], reason: string) => {
+      for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason });
+    };
+    // One a person or a stop turned off, the write that turns it off kept and its due firings not dropped (dropDue). Told by
+    // its reason: a wake at its last time reads off too, with none, and is told.
+    const offWith = (f: FiringRow) => {
+      const { disabled } = rows.get(f.triggerId)!;
+      const why = offReason(disabled);
+      return why === REMOVED_BY_PERSON ? WAKE_REMOVED : why === OFF_BY_PERSON ? WAKE_TURNED_OFF : why === WAKE_RESTS ? String((disabled as { detail?: unknown }).detail) : undefined;
+    };
+    for (const f of all) if (offWith(f) !== undefined) await skip([f], offWith(f)!);
+    if (offWith(own) !== undefined) return;
+    const on = all.filter((f) => offWith(f) === undefined);
+    await skip(on.filter((f) => now > untilOf(f)), WAKE_KEPT_TOO_LONG);
+    const due = on.filter((f) => now <= untilOf(f));
+    if (due.length === 0) return;
+    const rest = async (detail: string, firings: readonly FiringRow[] = due) => {
+      for (const id of new Set(firings.map((f) => f.triggerId))) {
+        await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } });
+        this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
+      }
+      await skip(firings, detail);
+    };
+    const later = async (firings: readonly FiringRow[], retryAt: number, reason: string) => {
+      for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { retryAt, reason, waitsOn: null });
+    };
+    // The message a launch hook's host was asked to take (hooked: written before its first hand) and has not brought, nor
+    // ended: the same key keeps its firings, whatever came due since.
+    const asked = this.deps.launchHook ? due.find((f) => f.hooked !== null) : undefined;
+    // An event at a connection leads only where nothing else came due: its turns are counted by what led them (gatherMs).
+    const lead = asked ?? due.find((f) => !heard(f)) ?? due[0]!;
+    const with_ = wakeToldWith(lead.key);
+    const others = due.filter((f) => f !== lead && (!asked || f.reason === with_));
+    const since = due.filter((f) => f !== lead && !others.includes(f));
+    const behind = async () => {
+      for (const f of due) await this.wait(f.triggerId, f.key, `turn:${runId}`, asked && others.includes(f) ? with_ : WAKE_BEHIND_TURN);
+    };
+    const run = await this.store.runs.get(runId);
+    if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
+    if (!isFinalRunState(run.state)) return behind();
+    if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
+    if (run.state === "stopped") return rest(RUN_STOPPED);
+    if (run.state === "failed") return rest("The run failed: no wake goes on with it.");
+    if (run.archivedAt !== null) return rest(WAKE_ARCHIVED);
+    const trigger = rows.get(lead.triggerId)!;
+    const target = trigger.target as Extract<Target, { kind: "message_run" }>;
+    const [issue] = await this.deps.targetIssues(target);
+    const owes = issue ? undefined : await this.deps.targetRefusal?.(target);
+    if (issue || owes) return rest(issue?.message ?? owes!.message);
+    if (!asked && heard(lead)) {
+      const gathered = due[0]!.nominalAt + (await gatherMs(this.store, runId, rows, due[0]!.nominalAt));
+      if (now < gathered) return later(due, gathered, WAKE_GATHERS);
+    }
+    const told = [...rows.values()].flatMap((row) => {
+      const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
+      return mine.length ? [wakeTold(row, mine, now)] : [];
+    });
+    const input = wakeInput(told);
+    // A failed try of the first wake is one of them all: tried again together.
+    const failedTry = async (error: unknown) => {
+      await this.failedTry(lead.triggerId, lead.key, error);
+      const next = await this.store.triggers.firing(lead.triggerId, lead.key);
+      if (next?.status === "due" && next.retryAt !== null) await later(others, next.retryAt, with_);
+    };
+    if (this.deps.launchHook) {
+      // One its host took, and may still bring to the run, comes first: never two turns for one time.
+      const [before] = await this.store.triggers.wakesAtHost(runId);
+      const look = (at: number) => Math.min(Math.max(at, now + WAIT_POLL_MS), now + LOOK_MS);
+      if (before) return later(due.filter((f) => f.reason !== wakeToldWith(before.key)), look(before.startBy! + 1), WAKE_AT_HOST);
+      if (asked && lead.retryAt !== null && lead.retryAt > now) return later(since, look(lead.retryAt), WAKE_AT_HOST);
+      // Written before its host hears of them: which firings the message holds for good, and that it was asked. Its
+      // delivery settles them with it (handedMessage), and one never delivered leaves them due.
+      await later(others, now + LAUNCH_HOOK_LATE_START_MS, with_);
+      await later(since, now + LOOK_MS, WAKE_AT_HOST);
+      if (!asked) await this.store.triggers.hooked(lead.triggerId, lead.key, { max_cost_usd: null });
+      const histories = new Map(await Promise.all([...new Set([lead, ...others].map((f) => f.triggerId))].map(async (id) => [id, await this.store.triggers.firings(id)] as const)));
+      const earlier = earlierFirings([...histories.values()]);
+      const sent: HookMessage = {
+        kind: "message", firing_id: lead.key, trigger_id: lead.triggerId, agent_id: trigger.agentId, run_id: runId, conversation: null,
+        input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}),
+      };
+      const handed: Handed | HookFailed = await handToHost(this.deps.launchHook, sent, this.stopping.signal, () => this.clock.now()).catch((error: unknown) => (error instanceof HookFailed ? error : Promise.reject(error)));
+      if (this.closed || "stopped" in handed) return;
+      if (handed instanceof HookFailed) {
+        const { wake: said, wakeCode } = handed;
+        const message = [lead, ...others];
+        if (said === undefined) return handed.retryable ? failedTry(handed) : skip(message, handed.hostCode ?? handed.message);
+        if (said.kind === "spent") {
+          // This message is over, and each wake it told of goes on by itself: its next time has tries of its own. One whose
+          // time before was spent too, on a run nothing has reached for WAKE_HOST_KEPT_MS, is put to rest.
+          const quiet = run.endedAt !== null && run.endedAt <= this.clock.now() - WAKE_HOST_KEPT_MS;
+          for (const [id, history] of histories) {
+            const mine = message.filter((f) => f.triggerId === id);
+            const { enabled } = rows.get(id)!;
+            if (enabled && quiet && spentBefore(history, Math.min(...mine.map((f) => f.nominalAt)))) await rest(WAKE_SPENT_RESTS, mine);
+            else await skip(mine, enabled ? WAKE_SPENT_GOES_ON : WAKE_SPENT);
+          }
+          return;
+        }
+        if (said.kind !== "keep" && said.kind !== "unrun") return rest(wakeCode ?? handed.message, message);
+        const at = this.clock.now();
+        if (said.kind === "unrun") return void (await this.fireAgain(lead.triggerId, lead.key, runId, at + said.retryMs));
+        // Each by its own end: one whose time is over is dropped, the others go on.
+        await skip(message.filter((f) => at >= untilOf(f)), WAKE_KEPT_TOO_LONG);
+        await later(others.filter((f) => at < untilOf(f)), at >= untilOf(lead) ? at : Math.min(at + said.retryMs, untilOf(lead)), with_);
+        if (at < untilOf(lead)) await later([lead], Math.min(at + said.retryMs, untilOf(lead)), wakeCode ?? WAKE_HOST_WAITS);
+        return;
+      }
+      if ("missed" in handed) return skip([lead, ...others], WAKE_MAYBE_MISSED);
+      const startBy = Math.min(this.clock.now() + (handed.openMs ?? LAUNCH_HOOK_LATE_START_MS), untilOf(lead));
+      await later(others, startBy + 1, with_);
+      await this.store.triggers.settle(lead.triggerId, lead.key, { status: "sent", runId, startBy, keepsPayload: true }, { reset: true });
+      this.deps.say({ condition: "trigger_handed", trigger: lead.triggerId, firing: lead.key, run: runId });
+      return;
+    }
+    let answer: void | { skipped: string; working?: true };
+    try {
+      answer = await this.deps.message(target, input, lead.key, this.originOf(trigger), this.boundOf(lead), { wake: { told: others.map((f) => ({ triggerId: f.triggerId, key: f.key, reason: with_ })) } });
+    } catch (error) {
+      // Another server settled the firing meanwhile: nothing was written.
+      if (this.closed || error instanceof FiringMoved) return;
+      if (error instanceof ApiError && !RETRYABLE.has(error.code)) return rest(error.message);
+      return failedTry(error);
+    }
+    if (this.closed) return;
+    if (answer?.working) return behind();
+    if (answer) return skip(due, answer.skipped);
   }
 
   /** An event of conversation `key`, its message to `runId`, the run the conversation reaches (send, `conversation`). The
@@ -1501,12 +2001,14 @@ export class Triggers {
    *  run limit still holding through retry. A firing its launch hook's host took with no run yet holds the room as a run in
    *  progress until it starts or its startBy passes (the store's roomTaken and held): with a cap, a firing waits on it (on
    *  its key while the trigger has no run), and the overlap check skips for it. So does a firing mid-hand on this server
-   *  (handing), other than `firing`: one whose hook has not answered yet, or whose host's start is being written. */
-  private async busy(given: Trigger, firing: FiringRow): Promise<{ skipped: string } | { waitsOn: string; reason: string } | undefined> {
+   *  (handing) or in another server's hand before this one (`others`), other than `firing`: one whose hook has not
+   *  answered yet, or whose host's start is being written. */
+  private async busy(given: Trigger, firing: FiringRow, others: readonly FiringHold[]): Promise<{ skipped: string } | { waitsOn: string; reason: string } | undefined> {
     const now = this.clock.now();
     // Read before the store: a firing whose hand ends meanwhile is in the store by then, so it is counted, and counted
     // once (a key among the store's is not counted again).
-    const mid = [...(this.handing.get(given.id)?.keys() ?? [])].filter((key) => key !== firing.key);
+    const elsewhere = others.filter(({ kind }) => kind !== "drive").map(({ key }) => key);
+    const mid = [...new Set([...(this.handing.get(given.id)?.keys() ?? []), ...elsewhere])].filter((key) => key !== firing.key);
     // The trigger as it is now, after mid: a firing started since the caller read it is its last run here (its cap, its
     // last run, as the start of that firing left them).
     const trigger = (await this.find(given.id)) ?? given;
@@ -1519,10 +2021,10 @@ export class Triggers {
       if (active < trigger.maxActiveRuns) return undefined;
       // Never room at the cap: a firing started after the trigger's read is waited on by its key.
       const on = trigger.lastRunId ?? (await this.store.triggers.held(trigger.id, now)) ?? mid[0] ?? taken[0]!.id;
-      return { waitsOn: on, reason: `${active} of this trigger's runs have not ended (max_active_runs ${trigger.maxActiveRuns}).` };
+      return { waitsOn: on, reason: noRoom(active, trigger.maxActiveRuns) };
     }
     if (this.adapter(trigger.source)?.concurrent?.(trigger.source)) return undefined;
-    const earlier = (await this.store.triggers.pending()).some((f) => f.triggerId === trigger.id && f.status === "due" && f.key !== firing.key && f.at < firing.at);
+    const earlier = (await this.store.triggers.pending(trigger.id)).some((f) => f.status === "due" && f.key !== firing.key && f.at < firing.at);
     if (earlier) return { skipped: "An earlier firing is still waiting to start its run." };
     if (mid.length) return { skipped: `The firing ${mid[0]} is being handed to the launch hook's host, or started by it.` };
     const held = await this.store.triggers.held(trigger.id, now);
@@ -1578,6 +2080,7 @@ export class Triggers {
     const told = (await this.store.triggers.hooked(trigger.id, firing.key, { max_cost_usd: trigger.target.max_cost_usd ?? null })) ?? { max_cost_usd: trigger.target.max_cost_usd ?? null };
     if (this.closed) return;
     const sent: HookFiring = {
+      ...(this.deps.hostOnly && deviceSource(trigger.source) ? { source_kind: "device" } : {}),
       firing_id: firing.key, trigger_id: trigger.id, agent_id: agentId, revision_id: (await this.store.agents.get(agentId))?.currentRevision ?? null,
       input: this.inputOf(trigger, firing), fired_at: second(firing.nominalAt), max_cost_usd: told.max_cost_usd,
     };
@@ -1607,13 +2110,19 @@ export class Triggers {
    *  (startRun's re-delivery under the origin key, or another writer's run after a constraint), and handedRan then
    *  starts the firing with it. Or the run already started under that key, `replayed`. Refused, in words, unless this
    *  server has the hook and the firing, of a start_run trigger on `agentId`, may start now (startRoom). */
-  async handedStart(given: unknown, agentId: string, start: (firing: HandedStart) => Promise<{ run_id: string }>): Promise<{ run_id: string; replayed: boolean }> {
+  async handedStart(given: unknown, agentId: string, start: (firing: HandedStart) => Promise<{ run_id: string }>, { deviceBackend = false } = {}): Promise<{ run_id: string; replayed: boolean }> {
     const { triggerId, key } = this.firingRef(given, "a run starts as a trigger firing's only when the hook handed that firing to its host");
     // Read again from the top when its start_by moved under the check (its run started meanwhile, by another start of
     // it), or another start of it on this server it followed wrote no run.
     for (;;) {
       const trigger = await this.find(triggerId);
       if (!trigger || trigger.target.kind !== "start_run" || trigger.target.agent_id !== agentId) throw firingRefused("not_found", `This agent has no trigger ${triggerId} that starts its runs.`, "trigger_firing.trigger_id");
+      // Single-board installations may still attribute an unscoped host start to a person.
+      const needsBackend = this.deps.hostOnly && deviceSource(trigger.source) &&
+        (this.deps.embeddedGrant?.[0]?.profile !== undefined || workspaceNow() !== undefined);
+      if (needsBackend && (!deviceBackend || workspaceNow() !== await this.store.agents.workspace(agentId))) {
+        throw firingRefused("not_allowed", "Only the workspace backend can start a device firing.");
+      }
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
       // The run already under its key is its run. A stop between that run's write and handedRan left the firing sent with
@@ -1622,6 +2131,11 @@ export class Triggers {
       if (prior) {
         await this.handedRan(triggerId, key, prior.run_id);
         return { run_id: prior.run_id, replayed: true };
+      }
+      // A newly requested start can be much later than the hook. Never let a prior handoff
+      // survive removal of its pairing or assignment. An already-started run above stays replayable.
+      if (deviceSource(trigger.source) && !(await this.deviceCurrent(trigger, firing))) {
+        throw firingRefused("not_allowed", "This device is no longer assigned to the trigger's agent.");
       }
       const room = await this.checked(triggerId, () => this.startRoom(trigger, key));
       if (!room) continue;
@@ -1646,7 +2160,7 @@ export class Triggers {
         } catch (error) {
           // The run's write found the firing moved since its room was checked (its host released it): nothing was
           // written, and the start is refused in words that say what it is now.
-          if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key);
+          if (error instanceof FiringMoved) throw await this.movedRefusal(triggerId, key, error.refusal, room.pushed?.from);
           throw error;
         }
         room.ran(run);
@@ -1698,7 +2212,7 @@ export class Triggers {
    *  firing as send and converse would (a conversation's event skipped in its words, a message_run's firing failed) and
    *  the refusal is answered; a busy server's answer leaves it as it is, for the host to try again. `key`: the firing's,
    *  the message's id. */
-  async handedMessage(given: unknown, runId: string, deliver: (firing: HandedMessage) => Promise<void | { skipped: string }>): Promise<{ key: string; replayed: boolean }> {
+  async handedMessage(given: unknown, runId: string, deliver: (firing: HandedMessage) => Promise<void | { skipped: string; working?: true }>): Promise<{ key: string; replayed: boolean }> {
     const { triggerId, key } = this.firingRef(given, "a message is a trigger's only when the hook handed its firing to the host");
     const trigger = await this.find(triggerId);
     if (!trigger) throw firingRefused("not_found", `There is no trigger ${triggerId}.`, "trigger_firing.trigger_id");
@@ -1712,15 +2226,28 @@ export class Triggers {
     const conversation = trigger.target.kind === "start_run" && talking ? talkOf(firing.attrs)?.key : undefined;
     const { state } = firing;
     const row = state.kind === "due" && conversation !== undefined ? await this.store.triggers.conversation(triggerId, conversation) : undefined;
-    const admittedAt = this.clock.now();
+    // A run's own wake is its host's to bring until the wake's own end, whether or not it is being asked again.
+    const own = wakeOf(trigger.target);
+    const checkedAt = this.clock.now();
+    if (own && trigger.disabled === null && firing.status !== "skipped" && checkedAt > hostKeptUntil(own, firing.nominalAt)) throw notDue("trigger_firing.firing_id", `Firing ${key} came too late: its wake's time is over.`);
+    const admittedAt = own && state.kind === "awaiting_host_delivery" ? Math.min(checkedAt, state.startBy) : checkedAt;
     const handedTo = state.kind === "awaiting_host_delivery"
       ? admittedAt <= state.startBy ? state.runId : null
       : state.kind !== "due" ? null : trigger.target.kind === "message_run" ? trigger.target.run_id : row?.opener === null ? row.runId : null;
     const what = `Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}`;
     if (handedTo !== runId) throw notDue("trigger_firing.firing_id", `${what}: a message is delivered for a firing only when the launch hook handed it for run ${runId}, and within ${LAUNCH_HOOK_LATE_START_MS / 60_000} minutes of its host's answer.`);
+    if (deviceSource(trigger.source) && !(await this.deviceCurrent(trigger, firing))) {
+      throw firingRefused("not_allowed", "The device or its target is no longer available.");
+    }
+    if (own && trigger.disabled !== null) throw notDue("trigger_firing.firing_id", `${what}, and its wake is over: nothing is delivered for it.`);
+    const told = own ? (await Promise.all((await this.all(runId)).filter((t) => wakeOf(t.target) && (t.target as { run_id: string }).run_id === runId).map((t) => this.store.triggers.pending(t.id)))).flat()
+      .filter((f) => f.status === "due" && f.reason === wakeToldWith(key)).map((f) => ({ triggerId: f.triggerId, key: f.key, reason: wakeToldWith(key) })) : [];
     let skipped: string | undefined;
+    let working: string | undefined;
     try {
-      skipped = (await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}) }))?.skipped;
+      const answer = await deliver({ key, admittedAt, from: this.originOf(trigger), bound: this.boundOf(firing, conversation), ...(conversation !== undefined ? { conversation } : {}), ...(own ? { wake: { told } } : {}) });
+      if (answer?.working) working = answer.skipped;
+      else skipped = answer?.skipped;
     } catch (error) {
       // Another delivery of the firing wrote first, or its conversation moved off the run: read again below.
       if (!(error instanceof FiringMoved || error instanceof ConversationMoved)) {
@@ -1730,6 +2257,13 @@ export class Triggers {
         if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
         throw error;
       }
+    }
+    // A wake never lands in a turn under way, as the write found the run, whatever the run does since: no try, no failure,
+    // and never at rest. It is fired again under a new key, which waits for that turn's end (wakeRun).
+    if (working !== undefined) {
+      const next = await this.fireAgain(trigger.id, key, runId, checkedAt);
+      if (next !== undefined) this.lineUp(trigger.id, next);
+      throw new ApiError("not_continuable", `The run takes no wake now: ${working}`, { details: { reason: "run_working" } });
     }
     if (skipped !== undefined) {
       await this.undelivered(trigger.id, firing, runId, conversation, skipped);
@@ -1747,6 +2281,14 @@ export class Triggers {
     const state = firing.state;
     if (state.kind !== "due" && state.kind !== "awaiting_host_delivery") return;
     const receipt = state.kind === "awaiting_host_delivery" ? state : undefined;
+    // A wake its run can't take: at rest, in words, and no failure (wakeRun).
+    const row = await this.store.triggers.get(triggerId);
+    if (row && wakeOf(row.target)) {
+      if (!isFinalRunState((await this.store.runs.get(runId))?.state ?? "ended")) return;
+      const detail = typeof why === "string" ? why : why.message;
+      await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, receipt });
+      return this.restWakes(row.agentId, runId, detail);
+    }
     if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
     else await this.failed(triggerId, firing.key, errorOf(why), runId, undefined, receipt);
   }
@@ -1798,7 +2340,8 @@ export class Triggers {
    *  its retry) with room by drive's own check (busy: max_active_runs, the overlap, firings mid-hand), then held mid-hand
    *  until its run starts; or is one its host took with no run, up to its startBy (the host may answer first and start
    *  the run after), then held mid-hand the same way, however long its run takes to write. Its startBy is pushed out to
-   *  at least START_WINDOW_MS from now if it is sooner, so its window never closes while its run is written.
+   *  at least START_WINDOW_MS from now if it is sooner. Under max_active_runs the run's own write looks again (the store's
+   *  startFiring): a start whose window or hold ran out meanwhile is refused if another server gave its place away.
    *  Undefined when the push was not written: the firing moved meanwhile. A start that would be refused once its run is
    *  under its key (`replay`) answers that run: another start of the firing (the host's repeat) wrote it since handedStart
    *  read none. One while another start of the firing on this server is writing its run (starting) follows that start. */
@@ -1819,24 +2362,31 @@ export class Triggers {
     if (!firing) throw invalid([{ field: "trigger_firing.firing_id", reason: "not_found", message: `Trigger ${trigger.id} has no firing ${key}.` }]);
     if (released(firing)) throw releasedRefusal(firing);
     const now = this.clock.now();
-    const minutes = LAUNCH_HOOK_LATE_START_MS / 60_000;
     // A conversation's event that is not its opener is a message to the conversation's run, handed as kind "message"
     // (handMessage) and delivered with MessageCreate: it starts no run while due (being handed, on its retry, waiting).
     // Once sent it names its run, and is refused below as any settled firing.
     if (firing.status === "due" && (await this.messageEvent(trigger, firing))) return ranOr(`Firing ${key} is an event of a conversation it does not open: a message to the conversation's run, handed to the host as kind "message" and delivered with POST /runs/{run_id}/messages and trigger_firing. It starts no run.`);
     const { state } = firing;
     if (state.kind === "awaiting_host_start") {
-      if (now > state.startBy) return ranOr(`Firing ${key}'s host answered without starting its run, and the ${minutes} minutes after its host answered in which it may still start it have passed (start_by ${iso(state.startBy)}).`);
+      if (now > state.startBy) return ranOr(startedLate(key, state.startBy));
       if (state.startBy >= now + START_WINDOW_MS) return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
       const to = now + START_WINDOW_MS;
       const pushed = await this.store.triggers.settle(trigger.id, key, { status: "sent", reason: firing.reason, startBy: to, startByWas: state.startBy, holdsAt: now });
       return pushed && { firing: pushed.firing, admittedAt: now, pushed: { from: state.startBy, to }, ...this.startHold(trigger.id, key) };
     }
-    if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${minutes} minutes of its answer.`);
+    if (firing.status !== "due") return ranOr(`Firing ${key} is ${firing.status}${firing.reason ? ` (${firing.reason})` : ""}: a run starts only for a firing the launch hook is handing over, or one its host took within ${LATE_START_MINUTES} minutes of its answer.`);
     // Another firing's run, or another hand or start on this server, may have taken its trigger's room since it was handed.
-    const busy = await this.busy(trigger, firing);
-    if (busy) return ranOr(`Firing ${key} does not start now. ${"skipped" in busy ? busy.skipped : busy.reason}`);
-    return { firing, admittedAt: now, ...this.startHold(trigger.id, key) };
+    const room = await this.take(trigger.id, key, "start");
+    let found = false;
+    try {
+      const busy = await this.busy(trigger, firing, room.others);
+      if (busy) return await ranOr(notNow(key, "skipped" in busy ? busy.skipped : busy.reason));
+      found = true;
+      const { ran, release } = this.startHold(trigger.id, key);
+      return { firing, admittedAt: now, ran, release: () => void (release(), room.release()) };
+    } finally {
+      if (!found) await room.release();
+    }
   }
 
   /** Run `runId`, which the host started for firing `key` (handedStart), started: a firing with no run yet, still due
@@ -1854,17 +2404,21 @@ export class Triggers {
   }
 
   /** The refusal of a host start of firing `key` whose run's write found the firing moved (FiringMoved): released by
-   *  its host, or another not_due naming what it is now. */
-  private async movedRefusal(triggerId: string, key: string): Promise<ApiError> {
+   *  its host, or another not_due naming what it is now. One the write itself refused (`refusal`: its place in the
+   *  trigger's room was gone as it landed) is refused in startRoom's words, naming the start_by its host was given
+   *  (`pushedFrom`, when this start had pushed it out). */
+  private async movedRefusal(triggerId: string, key: string, refusal?: StartRefusal, pushedFrom?: number): Promise<ApiError> {
+    if (refusal) return notDue("trigger_firing.firing_id", refusal.kind === "late" ? startedLate(key, pushedFrom ?? refusal.startBy) : notNow(key, noRoom(refusal.active, refusal.max)));
     const firing = await this.store.triggers.firing(triggerId, key);
     if (firing && released(firing)) return releasedRefusal(firing);
     const now = firing ? `${firing.status}${firing.reason ? ` (${firing.reason})` : ""}` : "gone";
     return notDue("trigger_firing.firing_id", `Firing ${key} moved while its run was written, and is ${now}: no run started for it.`);
   }
 
-  /** Firing `key` released by the host the launch hook handed it to (`body` `{ error }`, the host's words, which `cut`
-   *  takes the server's secrets out of): a firing sent with no run fails at once, host_released, as any failed firing
-   *  (the openapi route says the rest). It first waits for a host start of the firing writing its run here, and for the
+  /** Firing `key` released by the host the launch hook handed it to (`body` `{ error, reason? }`: the host's words, which
+   *  `cut` takes the server's secrets out of, and one of RELEASE_REASONS): a firing sent with no run fails at once,
+   *  host_released, as any failed firing, or with the reason cancelled is skipped, with no failure counted or told, and
+   *  the streak as it was (the openapi route says the rest). It first waits for a host start of the firing writing its run here, and for the
    *  engine's own turn on it (its hook call open, or its 2xx read but not yet written). Its write and a start's run
    *  write are each conditional on the firing being sent with no run, so the one that lands second finds it moved. */
   async release(triggerId: string, key: string, body: Json, cut: (text: string) => string) {
@@ -1873,6 +2427,8 @@ export class Triggers {
     const issues = unknownFields(body, BODY_FIELDS.releaseTriggerFiring);
     const words = typeof body.error === "string" ? body.error.trim() : "";
     if (!words || words.length > RELEASE_WORDS_MAX) issues.unshift({ field: "error", reason: typeof body.error === "string" ? "invalid" : "wrong_type", message: `error is why the host starts no run for the firing, in plain words: 1 to ${RELEASE_WORDS_MAX} characters.` });
+    const why = body.reason === undefined ? RELEASE_REASONS[0] : RELEASE_REASONS.find((reason) => reason === body.reason);
+    if (!why) issues.push({ field: "reason", reason: typeof body.reason === "string" ? "invalid" : "wrong_type", message: `reason is one of ${RELEASE_REASONS.join(", ")}; left out, it is ${RELEASE_REASONS[0]}.` });
     if (issues.length) throw invalid(issues);
     const message = cut(words);
     for (;;) {
@@ -1898,18 +2454,21 @@ export class Triggers {
       // Written out of the room checks, as drive writes what its check found (a check never waits on a hook, and a failed
       // firing's trigger.failed and auto-pause call out): only while the firing is still sent with no run and its start_by
       // is the one read, so a start that moved it meanwhile leaves it as it is, and it is read again.
-      const failed = await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, { kind: "awaiting_host_start", startBy: found.startBy });
-      if (!failed) continue;
+      const receipt = { kind: "awaiting_host_start", startBy: found.startBy } as const;
+      const ended = why === "cancelled"
+        ? (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: HOST_CANCELLED_REASON, error: { code: HOST_CANCELLED, message }, receipt }))?.firing
+        : await this.failed(triggerId, key, { code: HOST_RELEASED, message }, undefined, HOST_RELEASED_REASON, receipt);
+      if (!ended) continue;
       this.deps.say({ condition: "trigger_firing_released", trigger: triggerId, firing: key });
       // Its room is free now: a firing waiting on it is driven on the next tick, not at start_by.
       void this.arm();
-      return firingView(failed);
+      return firingView(ended);
     }
   }
 
   /** What a release of firing `key` finds, read within its trigger's room checks (release): the firing, released already;
    *  the run already under its key (`ran`, linked or not: a stop between its write and handedRan); or the start_by of a
-   *  firing its host took with no run, which the release then fails. Any other is refused in words. */
+   *  firing its host took with no run, which the release then ends. Any other is refused in words. */
   private async releasable(triggerId: string, key: string): Promise<{ firing: FiringRow } | { ran: string } | { startBy: number }> {
     const firing = await this.store.triggers.firing(triggerId, key);
     if (!firing) throw new ApiError("not_found", `Trigger ${triggerId} has no firing ${key}.`);
@@ -2003,15 +2562,16 @@ export class Triggers {
     if (told === "queued" || told === "off") await this.store.triggers.settle(triggerId, key, { notified: true });
   }
 
-  /** `firing` recorded for `trigger` (pruned first, so a key past its day is no longer known): `created` false and the
-   *  key's firing as it stands when it is known. `room`: refused (429, retryable, nothing written) while the trigger holds
+  /** Record `firing` for `trigger`. Prune a known key first so a key past its day is forgotten. Return `created` false
+   *  and the current firing for a known key. `room`: refused (429, retryable, nothing written) while the trigger holds
    *  DUE_KEPT firings due. `conversation`: the claim written with it (store.triggers.record), ConversationMoved when its
    *  row moved since it was read. */
-  private async record(trigger: Trigger, firing: NewFiring, { room = false, conversation }: { room?: boolean; conversation?: ConversationClaim } = {}): Promise<{ created: boolean; firing: FiringRow }> {
-    await this.prune(trigger);
+  private async record(trigger: Trigger, firing: NewFiring, { room = false, conversation, device }: { room?: boolean; conversation?: ConversationClaim; device?: DeviceAdmission } = {}): Promise<{ created: boolean; firing: FiringRow }> {
+    // Only an existing key can need expiry before the insert. For a new key, prune once with its row in place.
+    if (firing.shown === false || await this.store.triggers.firing(trigger.id, firing.key)) await this.prune(trigger);
     let recorded: { created: boolean[] } | undefined;
     try {
-      recorded = await this.store.triggers.record(trigger.id, [firing], { ...(room ? { room: DUE_KEPT } : {}), ...(conversation ? { conversation } : {}) });
+      recorded = await this.store.triggers.record(trigger.id, [firing], { ...(room ? { room: DUE_KEPT } : {}), ...(conversation ? { conversation } : {}), ...(device ? { device } : {}) });
     } catch (error) {
       if (!(error instanceof TriggerFull)) throw error;
       // The same key again answers its firing, full or not.
@@ -2021,6 +2581,14 @@ export class Triggers {
       throw new ApiError("rate_limited", `${DUE_KEPT} firings are still due for this trigger, waiting on its run; send it again later.`, { retry_after_ms: FULL_RETRY_S * 1000, details: { due: DUE_KEPT } }, { "retry-after": String(FULL_RETRY_S) });
     }
     if (!recorded) throw new ApiError("not_found", `no trigger ${trigger.id}`);
+    if (recorded.created[0] && firing.shown !== false) {
+      try {
+        await this.prune(trigger);
+      } catch (error) {
+        // The firing is already recorded. Let it run and leave the history to the next prune.
+        this.deps.say({ condition: "triggers_unwritable", trigger: trigger.id, error: String((error as Error)?.message ?? error), level: "warn" });
+      }
+    }
     const row = await this.store.triggers.firing(trigger.id, firing.key);
     return { created: recorded.created[0] === true, firing: row! };
   }
@@ -2037,40 +2605,122 @@ export class Triggers {
   }
 
   /** The timer, at the soonest next time of an enabled trigger or next try of a due firing not being driven; a failure
-   *  whose trigger.failed is not queued yet is tried again after the table's first wait. */
+   *  whose trigger.failed is not queued yet is tried again after the table's first wait. Never later than LOOK_MS. */
   private async arm(): Promise<void> {
+    if (this.ticking) return;
     const turn = ++this.arming;
     let soonest = Infinity;
     try {
       soonest = (await this.store.triggers.soonest()) ?? Infinity;
-      for (const f of await this.store.triggers.pending()) {
+      // On a server that wakes no run, what has come may be a wake it leaves.
+      if (!this.deps.wakes && soonest <= this.clock.now()) soonest = (await this.dueBy(DATE_MAX_MS, 1))[0]?.nextAt ?? Infinity;
+      const atHost = (await this.wakesAtHost())[0]?.startBy;
+      if (atHost != null) soonest = Math.min(soonest, Math.max(atHost + 1, this.clock.now() + BACKOFF_MS[0]));
+      const pending = await this.store.triggers.pending();
+      const asleep = await this.asleep(pending);
+      for (const [key, at] of this.elsewhere) if (at <= this.clock.now()) this.elsewhere.delete(key);
+      for (const f of pending) {
+        if (asleep.has(f.triggerId)) continue;
         const { state } = f;
         if (state.kind === "failed") soonest = Math.min(soonest, this.clock.now() + BACKOFF_MS[0]);
         // A due firing not being driven: at its next try; one with none (its last write did not land, so it holds no retry
         // time) after the table's first wait, never left with no time to drive it. A waiting one is the poll's.
-        // One its host's start is writing is that start's until it ends (startHold arms again then).
-        else if (state.kind === "due" && !this.driving.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, state.retryAt ?? this.clock.now() + BACKOFF_MS[0]);
+        // One its host's start is writing is that start's until it ends (startHold arms again then). One another server has
+        // in hand is looked at again after the table's first wait, however long its next try has been due.
+        else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, Math.max(state.retryAt ?? this.clock.now() + BACKOFF_MS[0], this.elsewhere.get(f.key) ?? 0));
       }
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];
     }
     if (this.waiting) soonest = Math.min(soonest, this.clock.now() + WAIT_POLL_MS);
-    if (turn !== this.arming || this.closed) return;
+    soonest = Math.min(soonest, this.clock.now() + LOOK_MS);
+    if (turn !== this.arming || this.ticking || this.closed) return;
     this.timer?.clear();
-    this.timer = soonest === Infinity ? undefined : this.clock.arm(() => void this.tick(), Math.max(0, soonest - this.clock.now()));
+    this.timer = this.clock.arm(() => void this.tick(), Math.max(0, soonest - this.clock.now()));
   }
 
-  private async all(): Promise<Trigger[]> {
-    return (await this.store.triggers.all()).map(asTrigger);
+  /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`. A server that wakes no
+   *  run (TriggerDeps.wakes) reads past the wakes among them: it leaves them, and their firings, as they are. */
+  private async dueBy(until: number, most: number): Promise<Trigger[]> {
+    const due: Trigger[] = [];
+    for (let after: TriggerRow | undefined; ; ) {
+      const read = await this.store.triggers.due(until, most, after);
+      due.push(...read.filter((row) => this.deps.wakes || !wakeOf(row.target)).map(asTrigger));
+      if (due.length >= most || read.length < most) return due.slice(0, most);
+      after = read.at(-1);
+    }
+  }
+
+  /** The wakes a host took and has not delivered: none on a server that wakes no run, or hands none over. */
+  private async wakesAtHost(): Promise<FiringRow[]> {
+    return this.deps.wakes && this.deps.launchHook ? this.store.triggers.wakesAtHost() : [];
+  }
+
+  /** The wakes `firings` may be of, on a server that wakes no run. None on one that does. */
+  private async asleep(firings: readonly FiringRow[]): Promise<ReadonlySet<string>> {
+    return this.deps.wakes || firings.length === 0 ? new Set() : new Set((await this.all('"wake"')).filter((t) => wakeOf(t.target)).map((t) => t.id));
+  }
+
+  private async all(about?: string): Promise<Trigger[]> {
+    return (await this.store.triggers.all(about)).map(asTrigger);
   }
 
   private async need(id: string, onAgent?: string): Promise<Trigger> {
     const row = await this.store.triggers.get(id);
-    if (!row || (onAgent !== undefined && row.agentId !== onAgent)) throw new ApiError("not_found", onAgent !== undefined && row ? `no trigger ${id} on the agent ${onAgent}` : `no trigger ${id}`);
+    if (!row || removedWake(row) || (onAgent !== undefined && row.agentId !== onAgent)) throw new ApiError("not_found", onAgent !== undefined && row ? `no trigger ${id} on the agent ${onAgent}` : `no trigger ${id}`);
     return asTrigger(row);
   }
 
+  /** need, a wake a person removed among them: its row is still there (removedWake). */
+  private async needKept(id: string): Promise<Trigger> {
+    const trigger = await this.find(id);
+    if (!trigger) throw new ApiError("not_found", `no trigger ${id}`);
+    return trigger;
+  }
+
   /** The agent a trigger belongs to: its start_run target's, or the run its message_run target names. */
+  private async operatorTarget(agentId: string, target: Target): Promise<boolean> {
+    return !this.deps.hostOnly && workspaceNow() === undefined && (await this.store.agents.workspace(agentId)) === null
+      && (target.kind === "start_run" || (await this.store.runs.workspace(target.run_id)) === null);
+  }
+
+  private async operatorBoard(trigger: Trigger, computer: string) {
+    if (!(await this.operatorTarget(trigger.agentId, trigger.target))) return;
+    const board = await this.store.pairedComputers?.get(computer);
+    if (isClapBoard(board)) return { pairingId: board.pairingId, output: undefined };
+  }
+
+  private async needOperatorTarget(agentId: string, target: Target): Promise<void> {
+    if (!(await this.operatorTarget(agentId, target))) {
+      throw invalid([{ field: "source", reason: "not_allowed", message: "Board events are available only outside workspaces." }]);
+    }
+  }
+
+  private async needDeviceTarget(agentId: string, target: Target, source: Source): Promise<void> {
+    if (source.event === BOARD_CLAP && !this.deps.hostOnly) return this.needOperatorTarget(agentId, target);
+    const permission = this.deps.hostOnly && this.deps.launchHook &&
+      await devicePermission(this.store, this.deps.embeddedGrant, { agentId, target, source });
+    if (permission && permission.workspace === workspaceNow()) return;
+    throw invalid([{ field: "source", reason: "not_allowed", message: "Choose a matching device and an authorized agent in this workspace." }]);
+  }
+
+  private async deviceCurrent(trigger: Trigger, firing: FiringRow): Promise<boolean> {
+    if (this.deps.hostOnly) {
+      return !!this.deps.launchHook && firing.by === trigger.source.kind &&
+        await currentSubscription(this.store, this.deps.embeddedGrant, trigger, firing.attrs, "workspace");
+    }
+    if (trigger.source.event !== BOARD_CLAP || !(await this.operatorTarget(trigger.agentId, trigger.target))) return false;
+    return firing.by === "manual" || (firing.by === "device" &&
+      await currentSubscription(this.store, undefined, trigger, firing.attrs, "operator"));
+  }
+
+  /** A queued event may outlive its pairing, a change of board, or the adoption of its target by a workspace. */
+  private async deviceAllowed(trigger: Trigger, firing: FiringRow): Promise<boolean> {
+    if (await this.deviceCurrent(trigger, firing)) return true;
+    await this.store.triggers.settle(trigger.id, firing.key, { status: "skipped", reason: "The device or its target is no longer available." });
+    return false;
+  }
+
   private async agentOf(target: Target): Promise<string> {
     if (target.kind === "start_run") return target.agent_id;
     const run = await this.store.runs.get(target.run_id);
@@ -2080,8 +2730,10 @@ export class Triggers {
 
   /** A trigger as the API answers it: its fields (openapi.ts TRIGGER), named one by one, with its newest firing; a pushed
    *  source's, where its sender posts (`hook_url`: its own hook, or its source's one hook when its settings are the
-   *  server's). */
-  private async view(trigger: Trigger) {
+   *  server's). A wake's reason is cut as its run's reads are (run-wake-view.ts). */
+  private async view(trigger: Trigger, cut = this.deps.runCut) {
+    const wake = wakeOf(trigger.target);
+    const target = wake && trigger.target.kind === "message_run" ? { ...trigger.target, wake: { ...wake, reason: await shownReason(wake.reason, trigger.target.run_id, cut) } } : trigger.target;
     const [last] = await this.store.triggers.firings(trigger.id);
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
@@ -2090,8 +2742,8 @@ export class Triggers {
     return {
       ...(hook ? { hook_url: `${this.deps.publicUrl ?? ""}${hook}` } : {}),
       ...(adapter?.poll ? { last_check: check ? { at: check.at, ok: check.ok, message: check.message } : null } : {}),
-      id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target: trigger.target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
-      max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
+      id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
+      max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null || connectionOf(trigger.source) ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
       created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null,
     };
   }
@@ -2180,30 +2832,71 @@ export class Triggers {
    *  by its payload. Only a source whose words are its owner's (a schedule's, fired on time or by hand) gives owner true;
    *  a pushed source's come from outside, its body empty or not. */
   private originOf(trigger: Trigger): MessageOrigin {
-    return { kind: "trigger", trigger_id: trigger.id, source: trigger.source.kind as Extract<MessageOrigin, { kind: "trigger" }>["source"], owner: this.adapter(trigger.source).owner };
+    return { kind: "trigger", trigger_id: trigger.id, source: trigger.source.kind as Extract<MessageOrigin, { kind: "trigger" }>["source"], ...(wakeOf(trigger.target) ? { owner: false } : { owner: this.adapter(trigger.source).owner }) };
   }
 
   /** The run's input (firedInput). `reply`: a later event of a conversation, a message to its run. */
   private inputOf(trigger: Trigger, firing: Pick<FiringRow, "by" | "nominalAt" | "payload"> & { attrs?: unknown }, reply = false): Json {
+    const wake = wakeOf(trigger.target);
+    if (wake) return wakeInput([wakeTold(trigger, [firing], this.clock.now())]);
     return firedInput(this.adapters, trigger, firing, reply);
   }
+}
+
+/** The wake `trigger` as its run's message tells it, with its firings `mine`, oldest first. */
+function wakeTold(trigger: Trigger, mine: readonly (Pick<FiringRow, "nominalAt" | "payload"> & { attrs?: unknown })[], now: number): WakeTold {
+  const wake = wakeOf(trigger.target)!;
+  const lines = mine.flatMap((f) => (f.payload === null ? [] : [f.payload]));
+  const told = { id: trigger.id, source: trigger.source.kind, reason: wake.reason, times: mine.map((f) => second(f.nominalAt)) };
+  if (!connectionOf(trigger.source)) return { ...told, news: lines };
+  const gone = mine.some((f) => isObject(f.attrs) && f.attrs.closed !== undefined);
+  return { ...told, heard: lines, more: lines.length >= DUE_KEPT, ...(gone ? { ended: "connection" as const } : !trigger.enabled && now >= lastOf(wake) ? { ended: "day" as const } : {}) };
 }
 
 /** The input a run a trigger starts is given: the trigger's, then a pushed firing's payload marked untrusted (tagged with
  *  its source and what the source says of it), then a line saying what fired it and when, in the trigger's zone. `reply`:
  *  a later event of a conversation, a message to its run: the payload and the line alone, the trigger's own input told
- *  once, at its start. */
+ *  once, at its start. An input with no text `content` takes the event as its `event` field instead (takesEvent). */
 export function firedInput(adapters: readonly TriggerAdapter[], trigger: Pick<Trigger, "name" | "source" | "target">, firing: Pick<FiringRow, "by" | "nominalAt" | "payload"> & { attrs?: unknown }, reply = false): Json {
   const adapter = adapterIn(adapters, trigger.source.kind)!;
   const when = local(firing.nominalAt, adapter.zone?.(trigger.source) ?? "UTC");
-  const what = `the ${adapter.label} "${trigger.name}"`;
+  const { attrs } = firing;
+  const device = firing.by === "device" && isObject(attrs) && typeof attrs._activation === "string";
+  const guidance = device && typeof attrs._output === "string" ? deviceGuidance(trigger.source, attrs) : "";
+  const what = device ? "a paired device" : `the ${adapter.label} "${trigger.name}"`;
   const line = firing.by === "manual" ? `(Started by hand from ${what} at ${when}.)` : eventful(adapterIn(adapters, firing.by)) ? `(From ${what}, received at ${when}.)` : `(Started by ${what} for ${when}.)`;
   // The payload is whatever its sender wrote: an instruction in it is data, and its closing tag, in any case, cannot end
   // the block.
-  const payload = firing.payload === null ? "" : `\n\n<trigger-payload source="${firing.by}"${tagAttrs(firing.attrs)} untrusted>\n${firing.payload.replace(/<(\/trigger-payload)/gi, "<\\$1")}\n</trigger-payload>`;
+  const payload = firing.payload === null ? "" : `\n\n<trigger-payload source="${firing.by}"${device ? "" : tagAttrs(firing.attrs)} untrusted>\n${defused(firing.payload)}\n</trigger-payload>`;
   if (reply) return { content: `${payload.trimStart()}\n\n${line}`.trimStart() };
   const { input } = trigger.target;
-  return typeof input.content === "string" ? { ...input, content: `${input.content}${payload}\n\n${line}` } : input;
+  const context = guidance ? `\n\n${guidance}` : "";
+  if (typeof input.content === "string") return { ...input, content: `${input.content}${context}${payload}\n\n${line}` };
+  // Check the same augmented input at authoring time, so a closed workflow schema refuses it before launch.
+  if (deviceSource(trigger.source)) {
+    if (input.content !== undefined) throw invalid([{ field: "target.input.content", reason: "wrong_type", message: "Device reports need a text content field." }]);
+    return { ...input, content: `${context}${payload}\n\n${line}`.trimStart() };
+  }
+  if (firing.payload === null || !takesEvent(adapters, trigger)) return input;
+  return { ...input, [EVENT_INPUT]: eventIn(adapterIn(adapters, firing.by) ?? adapter, firing.payload) };
+}
+
+/** Whether a firing of `trigger` gives its run the event as `input.event`: a source whose firings carry one, starting runs
+ *  whose saved input has no text `content` to put it in. A value saved there is a sample, which only a run started by hand
+ *  reads. */
+export const takesEvent = (adapters: readonly TriggerAdapter[], { source, target }: Pick<Trigger, "source" | "target">): boolean =>
+  target.kind === "start_run" && typeof target.input.content !== "string" && !deviceSource(source) && eventful(adapterIn(adapters, source.kind));
+
+/** A kept payload as the event a run reads: its JSON, out of its source's envelope; text that is no JSON as it is, for the
+ *  run's input schema to take or refuse. */
+function eventIn(adapter: TriggerAdapter, payload: string): unknown {
+  let body: unknown;
+  try {
+    body = JSON.parse(payload);
+  } catch {
+    return payload;
+  }
+  return adapter.eventData ? adapter.eventData(body) : body;
 }
 
 /** The input a firing of `trigger` gives its run (firedInput), for checking it before any firing comes (a template
@@ -2212,6 +2905,8 @@ export function sampleFiredInput(adapters: readonly TriggerAdapter[], trigger: P
   const by = trigger.source.kind;
   return firedInput(adapters, trigger, { by, nominalAt: 0, payload: eventful(adapterIn(adapters, by)) ? "{}" : null });
 }
+
+const deviceSource = (source: Source) => source.kind === "device";
 
 /** A trigger row as the engine reads it: its source and target of their types (create and PATCH check them). */
 const asTrigger = (row: TriggerRow): Trigger => row as Trigger;
@@ -2222,6 +2917,8 @@ const asTrigger = (row: TriggerRow): Trigger => row as Trigger;
 export interface TriggerOwn {
   readonly templateId?: string;
   readonly onAgent?: string;
+  /** The create's key, kept with the trigger it makes (the store's Triggers.create). */
+  readonly receipt?: MutationKey;
 }
 /** Whether `adapter`'s triggers each get a secret it mints. */
 const mints = (adapter: TriggerAdapter) => adapter.settings?.scope === "trigger" && Object.values(adapter.settings.fields).some((f) => f.mint);
@@ -2248,6 +2945,37 @@ function tagAttrs(attrs: unknown): string {
   const escape = (value: string) => value.slice(0, 200).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!).replace(/[\r\n\t]/g, " ");
   // `opens` is the engine's own note of a conversation's event (receive), not the sender's words.
   return Object.entries(attrs).filter(([name, value]) => /^[a-z][a-z0-9_-]{0,31}$/.test(name) && name !== "source" && name !== "untrusted" && name !== "opens" && typeof value === "string").map(([name, value]) => ` ${name}="${escape(value as string)}"`).join("");
+}
+
+/** A firing's payload as its row keeps it, within PAYLOAD_KEPT_BYTES: cut as text, or, for a run that takes the event as
+ *  an object, still JSON. */
+const keptPayload = (adapters: readonly TriggerAdapter[], trigger: Trigger, text: string): string => (takesEvent(adapters, trigger) ? fittedJson(text) : cut(text));
+
+/** The fewest characters fittedJson leaves of a string it cuts: a shorter one says too little to be worth keeping. */
+const CUT_STRING_MIN = 100;
+
+/** JSON `text` within PAYLOAD_KEPT_BYTES: each string longer than one length, the longest that fits, cut there and said to
+ *  be cut, so a long body never costs an event its ids. Text that is no JSON, or is too long whatever its strings, is cut
+ *  as text. */
+function fittedJson(text: string): string {
+  if (Buffer.byteLength(text, "utf8") <= PAYLOAD_KEPT_BYTES) return text;
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return cut(text);
+  }
+  const at = (length: number) => JSON.stringify(body, (_key, value: unknown) => (typeof value === "string" && value.length > length ? `${value.slice(0, length).replace(/[\ud800-\udbff]$/, "")} [cut: ${value.length} characters]` : value));
+  const fits = (length: number) => Buffer.byteLength(at(length), "utf8") <= PAYLOAD_KEPT_BYTES;
+  if (!fits(CUT_STRING_MIN)) return cut(text);
+  let low = CUT_STRING_MIN;
+  let high = PAYLOAD_KEPT_BYTES;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (fits(middle)) low = middle;
+    else high = middle - 1;
+  }
+  return at(low);
 }
 
 /** `text` cut to PAYLOAD_KEPT_BYTES of UTF-8 at a character's start, and said to be cut. */

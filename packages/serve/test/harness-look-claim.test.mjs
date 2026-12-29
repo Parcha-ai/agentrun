@@ -12,7 +12,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, lstatSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, cpSync, utimesSync, lstatSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +32,7 @@ const KEY = "not-a-secret-gateway";
 /** A gateway address no request reaches: the claim is built, never run. */
 const GATEWAY = "http://127.0.0.1:9";
 const SEALED = "its files are not the ones its seal names";
-const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
+const MODE_CHANGED = "Permissions changed after the image build sealed the install. The group or others can now write to 1 file or directory. A volume permission rewrite may have followed a link into the image.";
 
 /** claude-agent's install as an image's build lays and seals it, under `<top>/g/h`, its SDK's import and its CLI's start
  *  each marked in `marks`; a store holding one queued claude-agent run; the environment both the runner and the run's
@@ -68,11 +68,8 @@ async function fixture(t) {
   const entry = install.HARNESS_INSTALLS["claude-agent"];
   assert.equal(entry.lacking(at, pins), undefined, "the bake is whole at the pin");
   await install.sealArchiveBake("claude-agent", at, [`node_modules/${platform}/claude`], createHash("sha256").update(readFileSync(entry.lock)).digest("hex"));
-  // The data's install: the link to the image's, as the server lays it (linkBaked) before any claim.
   const data = join(top, "data");
-  const dir = install.installDirOf(data, "claude-agent");
-  mkdirSync(dirname(dir), { recursive: true });
-  symlinkSync(at, dir, "dir");
+  mkdirSync(data);
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR ?? tmpdir(), [BAKED]: root, AGENTRUN_SERVE_DATA: data, AGENT_MODEL_BASE_URL: GATEWAY, LOOK_CLAIM_KEY: KEY, AGENTRUN_TELEMETRY: "0" };
   const server = await openSqliteStore({ dataDir: data, role: "server" });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer briefly.", harness: "claude-agent", tools: [] } });
@@ -104,7 +101,7 @@ const deps = { env, data: env.AGENTRUN_SERVE_DATA, store, journal: (claim) => st
 const run = { redact: heldRedactor((text) => text), harness: { root: async () => {} }, phase: () => {}, signal: new AbortController().signal };
 let outcome;
 try {
-  const spec = await cliRunSpecFromLaunch(readLaunchBody((await store.runs.launch(${JSON.stringify(RUN)})).body), run, deps, JSON.parse(claimText));
+  const spec = await cliRunSpecFromLaunch(readLaunchBody((await store.runs.launch(JSON.parse(claimText).runId)).body), run, deps, JSON.parse(claimText));
   outcome = { built: true };
   await spec.release?.().catch(() => {});
 } catch (error) {
@@ -161,7 +158,7 @@ test("a file made group-writable since the runner's look: the claim fails in the
   const look = await runnerLook(fx);
   assert.ok(look.baked?.at, "the runner's look holds");
   chmodSync(fx.file, 0o664);
-  refusedIn(fx, claimIn(fx, look), NOT_HELD);
+  refusedIn(fx, claimIn(fx, look), MODE_CHANGED);
 });
 
 test("a run's process handed no look: the claim fails saying so, never installs, never makes its adapter", { skip }, async (t) => {
@@ -180,9 +177,111 @@ test("a run's process whose runner found no install baked: the adapter loads the
   const fx = await fixture(t);
   const { baked, vouch, ...none } = await runnerLook(fx);
   assert.ok(baked?.at && none.claim, "the runner's look, its install left out");
+  const dir = install.installDirOf(fx.data, "claude-agent");
+  mkdirSync(dirname(dir));
+  cpSync(fx.at, dir, { recursive: true });
   const outcome = claimIn(fx, none);
   assert.deepEqual(outcome.installs, [], `the data's install is whole: no install asked: ${JSON.stringify(outcome)}`);
   assert.equal(outcome.walks, 0, `no walk of the image's install in the run's process: ${JSON.stringify(outcome)}`);
   assert.equal(outcome.hashed, 0, "no file of it read");
   assert.ok(fx.marks().includes("sdk loaded"), `the adapter loaded the SDK from the data's install: ${JSON.stringify(outcome)}`);
+});
+
+test("the look a runner begins as the run's process starts is that process's first answer alone, asked again it looks again; what changed since is refused by the process's own walk", { skip }, async (t) => {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const fx = await fixture(t);
+  // heldFor's look reads the runner's own environment.
+  const own = process.env[BAKED];
+  process.env[BAKED] = fx.env[BAKED];
+  t.after(() => own === undefined ? delete process.env[BAKED] : (process.env[BAKED] = own));
+  const side = heldFor({ store: {}, sealKey: Buffer.alloc(32), env: fx.env, data: fx.data }, { claim: CLAIM, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness: "claude-agent" }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {});
+  const unbegun = await side.held.harnessLook();
+  assert.equal(unbegun.baked?.at, fx.at, "with none begun, a look of its own");
+  const walksOf = async (work) => { const before = install.treeProbe.walks; await work(); return install.treeProbe.walks - before; };
+  let begun;
+  assert.ok(await walksOf(async () => {
+    side.lookAhead();
+    begun = await side.held.harnessLook();
+  }) > 0, "begun, it walked the install");
+  assert.equal(begun.baked?.at, fx.at);
+  assert.deepEqual(begun.claim, { runId: CLAIM.runId, epoch: CLAIM.epoch }, "taken for this claim");
+  assert.ok(await walksOf(() => side.held.harnessLook()) > 0, "asked again, it walks again");
+  // The change comes after the look began and before the process walks: the early look never counts in the walk's place.
+  side.lookAhead();
+  const early = await side.held.harnessLook();
+  chmodSync(fx.file, 0o664);
+  refusedIn(fx, claimIn(fx, early), MODE_CHANGED);
+  assert.ok("why" in (await side.held.harnessLook()).baked, "and a look taken now refuses it too");
+});
+
+/** The fixture with an opencode run in place of its claude-agent one, and OpenCode's packages (its binary a stub, so its
+ *  check's refusal says which binary was checked) sealed in the image; `baked` false: the image holds none. */
+async function openCodeFixture(t, baked = true) {
+  const fx = await fixture(t);
+  const { openCodePackages } = await import("../dist/harness-opencode/binary.js");
+  const pins = await adapters.openCodeInstallPins();
+  const entry = install.IMAGE_INSTALLS.opencode;
+  const at = install.bakedDirOf(fx.env[BAKED], "opencode", pins);
+  const [pkg] = openCodePackages();
+  if (baked) {
+    for (const name of [entry.package, pkg]) {
+      mkdirSync(join(at, "node_modules", name, "bin"), { recursive: true, mode: 0o755 });
+      writeFileSync(join(at, "node_modules", name, "package.json"), JSON.stringify({ name, version: pins.version }), { mode: 0o644 });
+    }
+    writeFileSync(join(at, "node_modules", pkg, "bin", "opencode"), "#!/bin/sh\necho 0.0.1\n", { mode: 0o755 });
+    await install.sealArchiveBake("opencode", at, [`node_modules/${pkg}/bin/opencode`], createHash("sha256").update(readFileSync(entry.lock)).digest("hex"));
+  }
+  const server = await openSqliteStore({ dataDir: fx.data, role: "server" });
+  await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness: "opencode", tools: [] } });
+  await server.runs.create({ id: "run-opencode", agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "opencode", model: { provider: "agent-model", modelId: "gpt-test" } } });
+  await server.flush?.();
+  await server.close();
+  const claim = { ...CLAIM, runId: "run-opencode" };
+  const env = { ...fx.env, OPENCODE_BIN: join(fx.top, "beside-the-server") };
+  return { ...fx, env, at, claim, look: () => runnerHarnessLook(harnessOf(env, "opencode"), claim, env) };
+}
+
+test("an opencode claim runs the image's binary by its runner's look alone, walked once; where that look found none, the one beside the server", { skip: skip || (!["x64", "arm64"].includes(process.arch) && "OpenCode ships no build here") }, async (t) => {
+  const fx = await openCodeFixture(t);
+  const look = await fx.look();
+  assert.equal(look.baked?.at, fx.at, JSON.stringify(look));
+  const held = claimIn(fx, look, fx.claim);
+  assert.match(held.message, /its image's install of it for .* can't be used \(its binary is not the pinned build: /, "the image's stub is the binary checked");
+  assert.deepEqual([held.walks, held.installs], [1, []]);
+  for (const [handed, why] of [[undefined, NO_LOOK], [{ ...look, claim: { runId: "run-other", epoch: 1 } }, OTHER_CLAIM]]) {
+    const refused = claimIn(fx, handed, fx.claim);
+    assert.deepEqual([refused.error, refused.message.includes(why), refused.installs], ["HarnessUnavailable", true, []], refused.message);
+  }
+  const none = await openCodeFixture(t, false);
+  const nothing = await none.look();
+  assert.deepEqual(nothing, { claim: { runId: "run-opencode", epoch: CLAIM.epoch } });
+  // Its image names a root its process could not check: handed "none", it never looks there itself.
+  const beside = claimIn({ ...none, env: { ...none.env, [BAKED]: fx.env[BAKED] } }, nothing, none.claim);
+  assert.match(beside.message, /OpenCode [\d.]+ is not installed \(no file at .*beside-the-server\)/);
+  assert.equal(beside.walks, 0);
+  // On an API-only server there is no other to run: as this runner's environment says it, or as the store does (below).
+  const only = claimIn({ ...none, env: { ...none.env, AGENTRUN_API_ONLY: "1", AGENTRUN_SERVE_HARNESSES: "opencode" } }, nothing, none.claim);
+  assert.match(only.message, /this server is API-only .* its image holds no install of it for/);
+  const listed = { ...none, env: { ...none.env, AGENTRUN_SERVE_HARNESSES: "opencode" } };
+  assert.equal(claimIn(listed, { ...nothing, apiOnly: true }, none.claim).message, only.message);
+  assert.match(claimIn(listed, nothing, none.claim).message, /beside-the-server/, "its server not API-only, that runner runs the one beside it");
+});
+
+test("a runner apart from its server tells an opencode claim that the server is API-only, by the store alone; a store it can't read counts as that", { skip }, async () => {
+  const { heldFor } = await import("../dist/runner/run-child-host.js");
+  const { heldRedactor } = await import("../dist/runner/redact.js");
+  const { API_ONLY_MCP_ORIGINS_KEY, holdApiOnlyMcpOrigins } = await import("../dist/mcp-api-only-origins.js");
+  assert.equal(process.env.AGENTRUN_API_ONLY, undefined);
+  const lookOf = (settings, harness = "opencode") => heldFor({ store: { settings }, sealKey: Buffer.alloc(32), env: {}, data: tmpdir() }, { claim: CLAIM, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {}).held.harnessLook();
+  // What a server writes at its start (server.ts), API-only and not.
+  const rows = new Map();
+  const settings = { get: async (key) => rows.get(key), put: async (key, value) => void rows.set(key, value), remove: async (key) => void rows.delete(key) };
+  await holdApiOnlyMcpOrigins({ settings }, true, []);
+  assert.ok(rows.has(API_ONLY_MCP_ORIGINS_KEY));
+  assert.equal((await lookOf(settings)).apiOnly, true);
+  assert.equal((await lookOf(settings, "codex")).apiOnly, undefined, "said of OpenCode alone");
+  await holdApiOnlyMcpOrigins({ settings }, false, []);
+  assert.equal((await lookOf(settings)).apiOnly, undefined);
+  assert.equal((await lookOf({ get: async () => { throw new Error("no store"); } })).apiOnly, true);
 });

@@ -59,3 +59,12 @@ test("a learning launch gets the end-of-run step the dispatch wires; a non-learn
   assert.equal(typeof learningEndOfRun(learning, { store: deps.store, data: deps.data, env: {} }), "function", "a learning launch has the end-of-run step");
   assert.equal(learningEndOfRun(LAUNCH, { store: deps.store, data: deps.data, env: {} }), undefined, "a non-learning launch has none");
 });
+
+test("operator dispatch refuses an absent claim or another run's claim", async t => {
+  const { deps } = await depsOn(t);
+  const { bindJev } = await import("../dist/jev-operator.js");
+  bindJev(deps.env, { route: "run_gateway", guard: async () => assert.fail("unexpected guard call") });
+  for (const claim of [undefined, { runId: "another" }]) {
+    await assert.rejects(resolveRunnerLoop(deps)("pi", LAUNCH, "this-run", claim), { name: "ClaimRefused", message: /live run claim/ });
+  }
+});

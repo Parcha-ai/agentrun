@@ -12,6 +12,9 @@ import { GRADES_KEPT, promotionsOf, recordPromotion } from "../dist/learn/promot
 import { putLearning } from "./learn-support.mjs";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
+import { join } from "node:path";
+import { raw } from "./store-target.mjs";
+import { until } from "./trigger-support.mjs";
 import { agent, call, cookieOf, follow, serve, withEnv } from "./support.mjs";
 
 const SIGN_IN_PHRASE = "the owner signs in with this phrase";
@@ -124,6 +127,35 @@ test("an owner replays a held revision on the inputs its hold was decided on: 20
     assert.ok(["completed", "failed", "escalated"].includes(run.status), JSON.stringify(run));
   }
   assert.equal((await api("GET", `${path.slice(0, path.lastIndexOf("/"))}/not-a-replay`)).status, 404, "an unknown replay is 404");
+});
+
+// Open egress is a server token's grant alone (run-egress.ts), which the owner's session cannot ask for: so neither can
+// it get it by replaying an open run. Each owner replay run takes no egress and runs on its own run's list (box_allow as
+// that run's start stamped it), never the server's list now. A claim's replay keeps the run's egress
+// (runner-promote-replay.test.mjs).
+test("an owner's replay of runs whose computers had open egress runs without it, on each run's own list", { timeout: 240_000 }, async (t) => {
+  const { api, store, runs, main, replay, data } = await world(t, { graded: 6 });
+  const held = runs.slice(0, 5);
+  // The held runs' launches as a server token's open start under its list keeps them (their agent has no computer here,
+  // so the start itself takes no egress: written as it would be kept).
+  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  for (const id of held) {
+    const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open", box_allow: ["source.example"], box_allow_set: true }), id);
+  }
+  await db.close();
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "hold", reason: "checked on 5 of the agent's inputs: held",
+    check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 4, alone: 5, of: held, cost_usd: 0.01, outcomes: { answered: 5, handed_back: 0, failed: 0, skipped_write: 0 } }, inputs: held, commit: main }]);
+  const started = await replay();
+  assert.equal(started.status, 202, started.text);
+  const reserved = (await api("GET", "/agents/source/learning/promotions")).body.promotions.find((one) => one.replay_id === started.json.replay && one.decided === "replaying");
+  assert.equal(reserved?.runs?.length, 5, JSON.stringify(reserved));
+  for (const id of reserved.runs) {
+    const launch = await until(async () => (await store.runs.launch(id).catch(() => undefined))?.body, 30_000, `replay run ${id} made`);
+    assert.equal(launch.replay?.of !== undefined, true, JSON.stringify(launch));
+    assert.equal("egress" in launch, false, `an owner's replay takes no open egress: ${JSON.stringify(launch)}`);
+    assert.deepEqual([launch.box_allow, launch.box_allow_set], [["source.example"], true], "its run's own list");
+  }
 });
 
 // Review on #3914 (tenancy): a held replay's inputs are read by bare id off the hold's `check.of`, so a record naming

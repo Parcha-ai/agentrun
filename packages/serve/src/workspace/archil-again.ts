@@ -14,11 +14,17 @@
 // - archilAgain: whether a write is worth another try. That is a call that got no answer (no HTTP status; a network code
 //   on it or its cause, or undici's "fetch failed"), or a 429 or 5xx after the SDK's own short retries. A 4xx is never
 //   tried again: Archil refused that write and would again.
-// - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs), and a write made
-//   again on those pauses until it lands, fails otherwise, or the next try would start past its deadline.
-import { isWorkspaceError } from "./workspace.js";
+// - markPassing / archilPassing: a disk failure in serve's words that may pass on its own (archilAgain's, but a 501, which
+//   no wait mends: the file API does not do that call), so a request that met it answers 503, never 500 (agents.ts).
+// - againAfter / writeAgain: the pause before try n (backoff from baseMs, doubling, at most capMs, its lower half drawn
+//   at random when the backoff has a jitter), and a write made again on those pauses until it lands, fails otherwise, or
+//   the next try would start past its deadline.
+// - firstWriteAgain: a claim's first writes to its run's folder, made again while the disk's failure may pass.
+import { setTimeout as sleep } from "node:timers/promises";
+import { isWorkspaceError, WorkspaceError } from "./workspace.js";
 import { type ProviderAt, type ProviderSaid, providerErrorWords } from "./provider-error-words.js";
-import { ArchilDiskMissing } from "./archil-disk.js";
+import { ArchilDiskMissing, ReadBroke } from "./archil-disk.js";
+import { redactSecrets } from "../redact/secrets.js";
 
 /** The most characters of an error body archilAnswer keeps. */
 export const ANSWER_BODY_MAX = 300;
@@ -26,8 +32,10 @@ export const ANSWER_BODY_MAX = 300;
  *  stream's or session's. */
 const NETWORK_CODE = /^(?:E[A-Z]+|UND_ERR_[A-Z_]+|ERR_HTTP2_[A-Z_]+)$/;
 const field = (value: unknown, name: string): unknown => (value !== null && typeof value === "object" ? (value as Record<string, unknown>)[name] : undefined);
-const oneLine = (text: string, max: number): string => {
-  const flat = text.replace(/\s+/g, " ").trim();
+/** `text` on one line, cut of `secrets` and every secret shape FIRST, then shortened to `max`: shortening first could cut
+ *  a key across the boundary and leave most of it where redaction no longer matches it. */
+const oneLine = (text: string, max: number, secrets: readonly string[] = []): string => {
+  const flat = redactSecrets(text, secrets, Number.POSITIVE_INFINITY).replace(/\s+/g, " ").trim();
   return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 };
 
@@ -38,31 +46,31 @@ function* layers(error: unknown): Generator<unknown> {
 }
 
 /** One layer of a failure, said: its name and message, then what else it carries (status, code, request id, body). */
-function layerWords(layer: unknown): string {
-  if (typeof layer !== "object" || layer === null) return oneLine(String(layer), 300);
+function layerWords(layer: unknown, secrets: readonly string[] = []): string {
+  if (typeof layer !== "object" || layer === null) return oneLine(String(layer), 300, secrets);
   const name = typeof field(layer, "name") === "string" ? (field(layer, "name") as string) : "Error";
-  const message = typeof field(layer, "message") === "string" ? oneLine(field(layer, "message") as string, 300) : "";
+  const message = typeof field(layer, "message") === "string" ? oneLine(field(layer, "message") as string, 300, secrets) : "";
   const parts = [`${name}${message ? `: ${message}` : ""}`];
   const status = field(layer, "status") ?? field(layer, "statusCode");
   if (typeof status === "number") parts.push(`status ${status}`);
   const code = field(layer, "code");
   if (typeof code === "string" || typeof code === "number") parts.push(`code ${code}`);
   const requestId = field(layer, "requestId");
-  if (typeof requestId === "string" && requestId) parts.push(`request id ${oneLine(requestId, 120)}`);
+  if (typeof requestId === "string" && requestId) parts.push(`request id ${oneLine(requestId, 120, secrets)}`);
   const retryAfter = field(layer, "retryAfterMs");
   if (typeof retryAfter === "number") parts.push(`retry-after ${retryAfter} ms`);
   const body = field(layer, "raw") ?? field(layer, "body");
-  if (typeof body === "string" && body.trim()) parts.push(`body ${oneLine(body, ANSWER_BODY_MAX)}`);
+  if (typeof body === "string" && body.trim()) parts.push(`body ${oneLine(body, ANSWER_BODY_MAX, secrets)}`);
   const ms = field(layer, "archilMs");
   if (typeof ms === "number") parts.push(`after ${ms} ms`);
   return parts.join(" | ");
 }
 
 /** A failed Archil call as one line: every layer of it, a WorkspaceError's own words left out (they are serve's, and
- *  the caller says them). */
-export function archilAnswer(error: unknown): string {
-  const said = [...layers(error)].filter((layer) => !isWorkspaceError(layer)).map(layerWords);
-  return said.length ? said.join(" <- ") : layerWords(error);
+ *  the caller says them). Each part is cut of `secrets` (the account key) before it is shortened. */
+export function archilAnswer(error: unknown, secrets: readonly string[] = []): string {
+  const said = [...layers(error)].filter((layer) => !isWorkspaceError(layer)).map((layer) => layerWords(layer, secrets));
+  return said.length ? said.join(" <- ") : layerWords(error, secrets);
 }
 
 /** The HTTP status Archil answered a call with: the first one in the error or a cause under it. Undefined for a call it
@@ -113,15 +121,33 @@ export function archilAgain(error: unknown): boolean {
   return false;
 }
 
-/** The pauses between tries: from `baseMs`, doubling, at most `capMs`. */
-export type Backoff = { readonly baseMs: number; readonly capMs: number };
+/** The WorkspaceErrors made of an Archil failure that may pass on its own (markPassing). */
+const passing = new WeakSet<WorkspaceError>();
+
+/** `why`, the WorkspaceError archil.ts made of Archil's `error`, marked when the same call may succeed later: Archil
+ *  throttled it (a 429, a 503 SlowDown), failed (any other 5xx but 501, a call its file API does not do) or never
+ *  answered, a call this server gave up on at its time (archil-disk.ts's TimeoutError, which has no code) among them. A WorkspaceError another site makes of it (an append that may have landed) carries no mark. */
+export function markPassing(why: WorkspaceError, error: unknown): WorkspaceError {
+  const timedOut = [...layers(error)].some((layer) => field(layer, "name") === "TimeoutError");
+  if ((timedOut || archilAgain(error)) && answeredStatus(error) !== 501) passing.add(why);
+  return why;
+}
+
+/** Whether `error` is a disk failure that may pass on its own (markPassing): its request may be sent again. */
+export const archilPassing = (error: unknown): error is WorkspaceError => error instanceof WorkspaceError && passing.has(error);
+
+/** The pauses between tries: from `baseMs`, doubling, at most `capMs`. With `jitter` (a draw in [0, 1): Math.random),
+ *  each pause is half its step and a random part of the other half, so writers that failed together do not come back
+ *  together, and each pause is still at least the one before it until the cap. */
+export type Backoff = { readonly baseMs: number; readonly capMs: number; readonly jitter?: () => number };
 
 /** How long to wait before try `tries + 1` after `error` failed try `tries`, or undefined when it is not tried again: the
  *  backoff's pause, or longer where Archil's answer had a Retry-After (only a call of this module family's own keeps
  *  one: the SDK's errors keep no headers, and a call with no answer has none). */
-export function againAfter(error: unknown, tries: number, { baseMs, capMs }: Backoff): number | undefined {
+export function againAfter(error: unknown, tries: number, { baseMs, capMs, jitter }: Backoff): number | undefined {
   if (!archilAgain(error)) return undefined;
-  const pause = Math.min(capMs, baseMs * 2 ** Math.max(0, tries - 1));
+  const step = Math.min(capMs, baseMs * 2 ** Math.max(0, tries - 1));
+  const pause = jitter === undefined ? step : Math.round(step / 2 + (step / 2) * Math.min(1, Math.max(0, jitter())));
   const asked = [...layers(error)].map((layer) => field(layer, "retryAfterMs")).find((ms): ms is number => typeof ms === "number");
   return asked === undefined ? pause : Math.max(pause, asked);
 }
@@ -140,6 +166,51 @@ export async function writeAgain<T>(write: () => Promise<T>, { deadlineAt, ...ba
   }
 }
 
+/** How a claim's first writes are tried again: the pauses, how long in all, and `signal`, which ends the wait (the claim let
+ *  go, or a person's stop). `claim`: the claim's own signal, aborted once its runner holds it no more. A person's stop is
+ *  not in it: that run's process still starts, takes the stop and ends the run. */
+export type FirstWrite = Partial<Backoff> & { readonly budgetMs?: number; readonly signal?: AbortSignal; readonly claim?: AbortSignal };
+/** A claim's first writes (its run's folder, its message) while the disk is out: how long they are tried, and the pauses
+ *  between tries. */
+export const FIRST_WRITE: Backoff & { readonly budgetMs: number } = { baseMs: 1_000, capMs: 8_000, jitter: Math.random, budgetMs: 30_000 };
+
+/** `write`, a claim's first write to its run's folder and safe to make twice, made again while the disk's failure may
+ *  pass (archilPassing), so a disk out for a few seconds does not end the run. Only a failure a Workspace marked is tried
+ *  again: a full local disk has a network-like code too (ENOSPC) and no wait mends it. One still failing at the budget's
+ *  end, or when `signal` lets the claim go, is thrown saying that the run's storage was unavailable, for how long, and
+ *  what Archil did last. With `claim` aborted before the first try, nothing is written, and the error says that the
+ *  claim was let go before this write. */
+export async function firstWriteAgain<T>(write: () => Promise<T>, options: FirstWrite = {}): Promise<T> {
+  const { signal, claim, budgetMs, ...backoff } = { ...FIRST_WRITE, ...options };
+  if (claim?.aborted) {
+    const words = "the run's claim was let go before this write, so nothing was written";
+    throw new WorkspaceError("UNAVAILABLE", words, { cause: claim.reason, words });
+  }
+  const began = Date.now();
+  for (let tries = 1; ; tries++) {
+    try {
+      return await write();
+    } catch (error) {
+      const wait = archilPassing(error) ? againAfter(error, tries, backoff) : undefined;
+      if (wait === undefined) throw error;
+      const past = (ms: number) => Date.now() + ms >= began + budgetMs;
+      const over = past(wait);
+      if (!over) await sleep(wait, undefined, signal ? { signal } : {}).catch(() => undefined);
+      // Read again after the pause: a busy process wakes late, and a try never starts past the budget.
+      if (over || past(0) || signal?.aborted) throw storageUnavailable(error as WorkspaceError, tries, Date.now() - began);
+    }
+  }
+}
+
+/** `error`, a passing disk failure of each of `tries` over `ms`, in words that say whose fault it was. */
+function storageUnavailable(error: WorkspaceError, tries: number, ms: number): WorkspaceError {
+  const silent = noAnswerCode(error);
+  const status = answeredStatus(error);
+  const last = silent !== undefined ? noAnswerWords(silent) : status !== undefined ? answeredWords(status) : error.message;
+  const words = `the storage that holds the run's files was unavailable (${tries} ${tries === 1 ? "try" : "tries"} in ${Math.round(ms / 1_000)} s). ${last}`;
+  return markPassing(new WorkspaceError("UNAVAILABLE", words, { ...(error.path === undefined ? {} : { path: error.path }), cause: error, words }), error);
+}
+
 /** What a call Archil never answered says: the connection failed before any reply, `code` naming how (undici's or the
  *  socket's: UND_ERR_SOCKET, ECONNRESET, UND_ERR_CONNECT_TIMEOUT...). */
 export const noAnswerWords = (code: string): string => `Archil didn't answer: the connection failed before any reply (${code}). Try again in a minute.`;
@@ -147,10 +218,21 @@ export const noAnswerWords = (code: string): string => `Archil didn't answer: th
 /** What an answer Archil gave as an error says: its HTTP status, and for a 5xx to try again. */
 export const answeredWords = (status: number): string => `Archil answered with an error (HTTP ${status}).${status >= 500 ? " Try again in a minute." : ""} The server log has its answer.`;
 
+/** What a read says whose connection broke after Archil's reply began (archil-disk.ts ReadBroke): that it broke part way,
+ *  and why it did not go on. */
+function readBrokeWords({ why, tries, cause }: ReadBroke): string {
+  if (why === "changed") return "the file changed while it was being read, after the connection to Archil broke. Try again in a minute.";
+  const code = noAnswerCode(cause);
+  const broke = `the connection to Archil broke while the file was being read${code === undefined || code === "no code" ? "" : ` (${code})`}`;
+  if (why === "unversioned") return `${broke}, and Archil gave no version of the file to go on from. Try again in a minute.`;
+  return `${broke}, on the last of ${tries} tries. Try again in a minute.`;
+}
+
 /** A failed Archil call sorted and said (provider-error-words.ts), with what Archil did in the words: a call it never
  *  answered says so and how (noAnswerWords), and one it answered with a 5xx or a status no class names carries that
  *  status (answeredWords). A refused key, a quota or a disk gone keep their own words, which say what to do. */
 export function archilSaid(error: unknown, at: Pick<ProviderAt, "provider" | "kind">): ProviderSaid {
+  if (error instanceof ReadBroke) return { class: "down", words: readBrokeWords(error) };
   const silent = noAnswerCode(error);
   if (silent !== undefined) return { class: "down", words: noAnswerWords(silent) };
   const missing = error instanceof ArchilDiskMissing;

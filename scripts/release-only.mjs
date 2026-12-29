@@ -215,15 +215,16 @@ export const REQUIRED = ['plan', 'changes', 'test', 'test-lean'];
  * verify's release-only verdict, `{ pass, say }`: the classification this job ran, the plan's exclusions, and `results`, each
  * needed job's result by name. It passes only when this job classified the diff as release-only, the plan excluded the any
  * pool's shards and nothing else, every job left running succeeded, and each job the plan skips was skipped or succeeded.
+ * On a pull request (`event`) the changes job may have left test-lean to the merge queue, where it is required.
  */
-export function verifyVerdict({ classification, exclude, expected, results }) {
+export function verifyVerdict({ classification, exclude, expected, results, event }) {
   if (!classification?.release) return { pass: false, say: `the plan said release-only, and verify's own classification says not: ${classification?.why ?? 'none ran'}` };
   if (!isDeepStrictEqual(exclude, expected)) return { pass: false, say: `the plan excluded ${JSON.stringify(exclude)} from the test job, not the any pool's shards ${JSON.stringify(expected)}` };
-  const red = REQUIRED.filter((job) => results[job] !== 'success');
+  const red = REQUIRED.filter((job) => results[job] !== 'success' && !(event === 'pull_request' && job === 'test-lean' && results[job] === 'skipped'));
   if (red.length) return { pass: false, say: `release-only, and ${red.map((job) => `${job} is ${results[job] || 'missing'}`).join(', ')}` };
   const off = SKIPPED.filter((job) => !['skipped', 'success'].includes(results[job]));
   if (off.length) return { pass: false, say: `release-only, and ${off.map((job) => `${job} is ${results[job] || 'missing'}`).join(', ')}` };
-  return { pass: true, say: `release-only (${classification.version}), classified here; ${REQUIRED.join(', ')} passed; ${SKIPPED.join(', ')} ${SKIPPED.map((job) => results[job]).join(', ')}` };
+  return { pass: true, say: `release-only (${classification.version}), classified here; ${[...REQUIRED, ...SKIPPED].map((job) => `${job} ${results[job]}`).join(', ')}` };
 }
 
 async function main(argv) {
@@ -245,7 +246,7 @@ async function main(argv) {
   if (values.verify) {
     const results = { plan: process.env.PLAN, changes: process.env.CHANGES, test: process.env.RESULT, 'test-lean': process.env.LEAN_SHARDS, 'serve-postgres': process.env.POSTGRES, console: process.env.CONSOLE, 'import-wasm': process.env.IMPORT_WASM };
     const exclude = jsonOf(process.env.EXCLUDE ?? '');
-    const { pass, say } = verifyVerdict({ classification, exclude, expected: anyShards(), results });
+    const { pass, say } = verifyVerdict({ classification, exclude, expected: anyShards(), results, event: process.env.EVENT });
     console.log(say);
     return pass ? 0 : 1;
   }

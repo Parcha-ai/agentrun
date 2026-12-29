@@ -91,6 +91,16 @@ export function cutHeld(state: HeldState, values: readonly string[]): HeldState 
   return { tools, ...(state.partial ? { partial: { text: redactedLive(state.partial.text, values) } } : {}) };
 }
 
+/** A run's held state as cutHeld shows it; nothing held when the cut fails, so a state that could not be cut is never
+ *  written, and one run's failed cut neither stops the tick's other rows nor every later write behind it. */
+export function cutOrNone(state: HeldState, values: () => readonly string[]): HeldState {
+  try {
+    return cutHeld(state, values());
+  } catch {
+    return { tools: [] };
+  }
+}
+
 /** Wraps `createLoop` so its loops' held states reach run_live, batched per tick, cut by each loop's redactor. */
 export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopFactory, options: LiveTickerOptions = {}): LiveTicker {
   const tickMs = options.tickMs ?? 250;
@@ -112,20 +122,10 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
     }
   };
 
-  /** A run's held state as cutHeld shows it; nothing held when the cut fails, so a state that could not be cut is never
-   *  written, and one run's failed cut neither stops the tick's other rows nor every later write behind it. */
-  const cutOf = (state: HeldState, values: () => readonly string[]): HeldState => {
-    try {
-      return cutHeld(state, values());
-    } catch {
-      return { tools: [] };
-    }
-  };
-
   const tick = (): Promise<unknown> => {
     writing = writing.then(async () => {
       if (stopped) return;
-      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutOf(stateOf(read), values) }));
+      const rows = [...changed.values()].map(({ claim, read, values }) => ({ claim, state: cutOrNone(stateOf(read), values) }));
       changed.clear();
       if (rows.length > 0) await store.live.put(rows).catch(() => undefined);
     }).catch(() => undefined);
@@ -176,6 +176,7 @@ export function withLiveTicker(store: { readonly live: Live }, createLoop: LoopF
         command: (command) => loop.command(command),
         stop: (reason) => loop.stop(reason),
         keepsComputer: (reason) => loop.keepsComputer?.(reason) ?? false,
+        heldForClients: () => loop.heldForClients?.() ?? false,
         closing: () => loop.closing?.(),
         // The close's last kill of what a loop left running (Runner.close) reaches the loop through this one too.
         killNow: () => loop.killNow?.(),

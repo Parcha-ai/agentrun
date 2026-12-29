@@ -78,3 +78,37 @@ test('a call parked before its intent runs once on resume, under its own id, and
   assert.deepEqual(outputs.map((line) => line.payload.output), ['found'], 'its output, once, in the rollout Codex resumed');
   assert.doesNotMatch(JSON.stringify(records), /Not executed/, 'Codex never read that it was not executed');
 });
+
+// A host that lets the session go by closing it (a standalone host's release, its signal never aborted): the call the gate
+// parked is the person's to answer, never a call a stop cut. Approved, it runs once on the reopen; denied, it never runs.
+for (const decision of ['allow', 'deny']) {
+  test(`a call parked for approval, its session closed to release it, then ${decision === 'allow' ? 'approved, runs once' : 'denied, never runs'} on the reopen`, async (t) => {
+    const dir = mkdtempSync(join(ROOT, `park-close-${decision}-`));
+    const file = join(dir, 'script.json');
+    writeFileSync(file, JSON.stringify(['call lookup {"q":"x"}']));
+    const adapter = codexAdapter({
+      model: 'luna-test',
+      provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
+      price: () => 0,
+      sessionsDir: join(dir, 'sessions'),
+      standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_SCRIPT: file } },
+    });
+    const ran = [];
+    const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: async (args) => { ran.push(args); return { text: 'found' }; } };
+    const spec = { key: 's1', label: 'root', system: [], tools: [lookup], context: 'fresh' };
+    const store = memorySessionStore();
+    let parked;
+    const wasParked = new Promise((resolve) => (parked = resolve));
+    const a = await adapter.open(spec, { writer: await store.open('s1'), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, gate: async () => (parked(), { park: true }) });
+    await a.send('go');
+    await wasParked;
+    await a.close();
+    assert.deepEqual(ran, [], 'parked, it did not run');
+    const b = await adapter.open(spec, { writer: await store.open('s1'), models: MODELS, signal: new AbortController().signal, onEvent: () => {}, gate: async () => (decision === 'allow' ? 'allow' : { deny: 'Denied by the person.' }) });
+    t.after(() => b.close());
+    assert.equal(b.state, 'open_turn', 'the parked call is still owed: the turn is open');
+    await b.recover();
+    await b.turnEnd();
+    assert.deepEqual(ran, decision === 'allow' ? [{ q: 'x' }] : [], decision === 'allow' ? 'approved: it ran once' : 'denied: it never ran');
+  });
+}

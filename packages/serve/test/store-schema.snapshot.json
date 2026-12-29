@@ -74,6 +74,37 @@
     "indexes": {},
     "triggers": []
   },
+  "agent_named_panes": {
+    "columns": {
+      "agent_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "name": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "agent_id",
+      "name"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "agent_panes": {
     "columns": {
       "agent_id": {
@@ -589,6 +620,12 @@
         "default": "0",
         "collation": null
       },
+      "connected_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
       "cpus": {
         "type": "float64",
         "nullable": true,
@@ -680,6 +717,83 @@
         ],
         "unique": false,
         "predicate": null
+      }
+    },
+    "triggers": []
+  },
+  "computer_leases": {
+    "columns": {
+      "deadline_ms": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "owner_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "record": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "resource_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "server_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "state": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "subject": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "server_id",
+      "subject",
+      "owner_id",
+      "resource_id"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [
+      "( subject = 'agent' ) = ( resource_id = '' )",
+      "json_valid ( record )",
+      "revision > 0",
+      "subject in ( 'run' , 'agent' , 'mount' )"
+    ],
+    "indexes": {
+      "computer_leases_keeper": {
+        "keys": [
+          "server_id",
+          "owner_id"
+        ],
+        "unique": true,
+        "predicate": "( subject = 'run' and state in ( 'kept' , 'taking' ) )"
       }
     },
     "triggers": []
@@ -1157,7 +1271,9 @@
     "unique": [],
     "foreignKeys": [],
     "checks": [
-      "kind in ( 'note' , 'workflow' , 'label' )"
+      "( writers is null or json_valid ( writers ) )",
+      "kind in ( 'note' , 'workflow' , 'label' )",
+      "version >= 1"
     ],
     "indexes": {
       "learning_items_run": {
@@ -1512,7 +1628,8 @@
     "foreignKeys": [],
     "checks": [
       "json_valid ( change )",
-      "kind in ( 'init' , 'run' , 'person' , 'purged' )"
+      "kind in ( 'init' , 'run' , 'person' , 'purged' )",
+      "version >= 1"
     ],
     "indexes": {
       "learning_saves_id": {
@@ -2898,6 +3015,12 @@
         "nullable": false,
         "default": null,
         "collation": null
+      },
+      "version": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
       }
     },
     "primaryKey": [
@@ -3755,6 +3878,438 @@
     "indexes": {},
     "triggers": []
   },
+  "task_computer_events": {
+    "columns": {
+      "at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "cause": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "computer_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "detail": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "kind": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      }
+    },
+    "primaryKey": [
+      "computer_id",
+      "revision"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
+  "task_computers": {
+    "columns": {
+      "agent_seen_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "base_commit": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "branch": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_holder": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_kind": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "change_until": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "closing_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "computer_count": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "created_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "error": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "label": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "limit_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "limit_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "machine_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "machine_name": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "ran_ms": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "repo": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "revision": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "runner_count": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "running_since": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "state": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "task_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "task_key": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "template": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "updated_at": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "visitor_seen_at": {
+        "type": "int64",
+        "nullable": true,
+        "default": null,
+        "collation": null
+      },
+      "workspace": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "id"
+    ],
+    "unique": [
+      [
+        "label"
+      ],
+      [
+        "task_key"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
+  "tool_decisions": {
+    "columns": {
+      "candidate": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "decision": {
+        "type": "text",
+        "nullable": true,
+        "default": null,
+        "collation": "binary"
+      },
+      "decision_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "generation": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "group_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "state": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "turn_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "run_id",
+      "turn_id",
+      "group_id",
+      "generation"
+    ],
+    "unique": [
+      [
+        "run_id",
+        "turn_id",
+        "decision_id"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
+  "tool_intents": {
+    "columns": {
+      "call_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "group_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "ordinal": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "turn_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "run_id",
+      "turn_id",
+      "call_id"
+    ],
+    "unique": [
+      [
+        "run_id",
+        "turn_id",
+        "group_id",
+        "ordinal"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
+  "tool_outcomes": {
+    "columns": {
+      "acknowledged": {
+        "type": "int64",
+        "nullable": false,
+        "default": "0",
+        "collation": null
+      },
+      "call_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "event": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "record_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "sequence": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "turn_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "run_id",
+      "turn_id",
+      "call_id",
+      "sequence"
+    ],
+    "unique": [
+      [
+        "run_id",
+        "turn_id",
+        "call_id",
+        "record_id"
+      ]
+    ],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "trigger_conversations": {
     "columns": {
       "created_at": {
@@ -4005,6 +4560,51 @@
     },
     "triggers": []
   },
+  "trigger_holds": {
+    "columns": {
+      "held_until": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      },
+      "holder": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "key": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "kind": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "trigger_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      }
+    },
+    "primaryKey": [
+      "trigger_id",
+      "key",
+      "holder",
+      "kind"
+    ],
+    "unique": [],
+    "foreignKeys": [],
+    "checks": [],
+    "indexes": {},
+    "triggers": []
+  },
   "trigger_scopes": {
     "columns": {
       "kind": {
@@ -4235,6 +4835,52 @@
         "predicate": null
       }
     },
+    "triggers": []
+  },
+  "usage_cuts": {
+    "columns": {
+      "body": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "run_id": {
+        "type": "text",
+        "nullable": false,
+        "default": null,
+        "collation": "binary"
+      },
+      "sequence": {
+        "type": "int64",
+        "nullable": false,
+        "default": null,
+        "collation": null
+      }
+    },
+    "primaryKey": [
+      "run_id",
+      "sequence"
+    ],
+    "unique": [],
+    "foreignKeys": [
+      {
+        "columns": [
+          "run_id"
+        ],
+        "table": "runs",
+        "references": [
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE"
+      }
+    ],
+    "checks": [
+      "json_valid ( body )",
+      "sequence >= 0"
+    ],
+    "indexes": {},
     "triggers": []
   }
 }

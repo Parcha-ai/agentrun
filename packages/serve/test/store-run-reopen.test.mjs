@@ -5,11 +5,12 @@
 // unknown one are refused in the store (RunFinal), and nothing is written. A store over another database (Postgres) runs
 // this same case.
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { raw } from "./store-target.mjs";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 
 const { RunFinal, endedReason } = await import("../dist/store/index.js");
+const { AlreadyCommitted } = await import("../dist/store/mutation-receipt.js");
 
 test("runs.reopen puts a completed agentic run back to running, released and claimable, with its follow-up untaken and its spend kept; every other run is refused in the store", async (t) => {
   const { store } = await storeOn(t);
@@ -64,10 +65,10 @@ test("a person's message racing a completed run's end lands on exactly one path:
   // marker the end's ended_at) as main does before it opens the run again (runs.ts reopen: the end's run.ended first). The
   // log is SQLite's (a trigger on the store's file); on Postgres (`file` is pg:<schema>) the rest of the case runs without it.
   const sqlite = !String(file).startsWith("pg:");
-  const db = sqlite ? new DatabaseSync(file) : undefined;
-  db?.exec("CREATE TABLE test_state_log (n INTEGER PRIMARY KEY, run_id TEXT, state TEXT, ended_at INTEGER)");
-  db?.exec("CREATE TRIGGER test_state_log_t AFTER UPDATE OF state ON runs BEGIN INSERT INTO test_state_log (run_id, state, ended_at) VALUES (NEW.id, NEW.state, NEW.ended_at); END");
+  const db = sqlite ? await raw(file) : undefined;
   t.after(() => db?.close());
+  await db?.exec("CREATE TABLE test_state_log (n INTEGER PRIMARY KEY, run_id TEXT, state TEXT, ended_at INTEGER)");
+  await db?.exec("CREATE TRIGGER test_state_log_t AFTER UPDATE OF state ON runs BEGIN INSERT INTO test_state_log (run_id, state, ended_at) VALUES (NEW.id, NEW.state, NEW.ended_at); END");
   // In before the end: the message waits untaken at the end commit, which opens the run again with it (main's: a message
   // that waited for the end opens the completed run again), its other leftovers refused as before.
   await queued(store);
@@ -78,7 +79,7 @@ test("a person's message racing a completed run's end lands on exactly one path:
   const row = await store.runs.get("run-1");
   assert.deepEqual({ state: row.state, runner: row.runner, endedAt: row.endedAt, summary: row.summary }, { state: "running", runner: null, endedAt: null, summary: null }, "opened again in the end's commit");
   if (db) {
-    const writes = db.prepare("SELECT state, ended_at FROM test_state_log WHERE run_id = 'run-1' ORDER BY n").all().map((one) => [one.state, one.ended_at !== null]);
+    const writes = (await db.all("SELECT state, ended_at FROM test_state_log WHERE run_id = 'run-1' ORDER BY n")).map((one) => [one.state, one.ended_at !== null]);
     assert.deepEqual(writes.slice(-2), [["ended", true], ["running", false]], `the end's final write, its ended_at set, then the reopen: ${JSON.stringify(writes)}`);
   }
   assert.ok((await store.runs.claimable()).includes("run-1"), "a runner claims it at once");
@@ -113,4 +114,48 @@ test("a person's message racing a completed run's end lands on exactly one path:
   await store.runs.update(wfClaim, { state: "ended" });
   assert.equal((await store.runs.get("run-wf")).state, "ended", "a completed workflow run stays ended");
   assert.equal((await store.commands("run-wf", 0)).find((one) => one.id === wfLate.id).refused, endedReason("ended"));
+});
+
+/** A follow-up's receipt: the answer a retry of the same key replays. */
+const followUp = (key) => ({ scope: "messages.run-1", key, fingerprint: "v1:run-1", lifetimeMs: 86_400_000, answer: { status: 202, body: { message_id: key, mode: "follow_up" } } });
+
+test("a follow-up aimed at a completed turn reopens only that turn: another epoch or another end is refused, with no receipt kept and no row written, and its key answers once", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  await store.runs.update(await store.claim("run-1", "runner-a", { leaseMs: 30_000 }), { state: "ended", summary: "The first answer." });
+  const ended = await store.runs.get("run-1");
+  assert.equal(ended.state, "ended");
+  assert.equal(typeof ended.endedAt, "number");
+
+  // The same end, another epoch: a follow-up aimed at a turn that is not the one that ended here.
+  const stale = followUp("stale");
+  await assert.rejects(store.runs.reopen("run-1", { kind: "steer", body: { message_id: "stale" } }, { epoch: ended.epoch + 1, endedAt: ended.endedAt, receipt: stale }), (e) => e instanceof RunFinal, "another epoch is refused");
+  assert.deepEqual(await store.runs.get("run-1"), ended, "the row is as it was");
+  assert.equal(await store.mutationReceipt(stale), undefined, "a refused follow-up keeps no receipt");
+  assert.equal((await store.commands("run-1", 0)).length, 0, "and writes no row");
+
+  // The same epoch, another end: a follow-up aimed at an end that is not this run's.
+  const elsewhere = followUp("elsewhere");
+  await assert.rejects(store.runs.reopen("run-1", { kind: "steer", body: { message_id: "elsewhere" } }, { epoch: ended.epoch, endedAt: ended.endedAt + 1, receipt: elsewhere }), (e) => e instanceof RunFinal, "another end is refused");
+  assert.deepEqual(await store.runs.get("run-1"), ended, "the row is as it was");
+  assert.equal(await store.mutationReceipt(elsewhere), undefined, "a refused follow-up keeps no receipt");
+  assert.equal((await store.commands("run-1", 0)).length, 0, "and writes no row");
+
+  // The turn it was aimed at reopens, so the refusal above was the epoch's alone.
+  const meant = followUp("meant");
+  const steer = await store.runs.reopen("run-1", { kind: "steer", body: { message_id: "meant" } }, { epoch: ended.epoch, endedAt: ended.endedAt, receipt: meant });
+  assert.equal((await store.runs.get("run-1")).state, "running");
+  assert.equal((await store.mutationReceipt(meant))?.answer.body.message_id, "meant", "its receipt is kept");
+  assert.deepEqual((await store.commands("run-1", 0)).map((row) => row.id), [steer.id], "one row, the follow-up's");
+
+  // Its key sent again once the run has completed the turn it opened (its claim took the follow-up): the first answer,
+  // never a second reopen.
+  const turn = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await store.take(turn, steer.id);
+  await store.runs.update(turn, { state: "ended", summary: "The second answer." });
+  const next = await store.runs.get("run-1");
+  assert.equal(next.state, "ended");
+  await assert.rejects(store.runs.reopen("run-1", { kind: "steer", body: { message_id: "again" } }, { epoch: next.epoch, endedAt: next.endedAt, receipt: { ...meant, answer: { ...meant.answer, body: { ...meant.answer.body, message_id: "again" } } } }), (e) => e instanceof AlreadyCommitted && e.result.answer.body.message_id === "meant", "the same key replays its first answer");
+  assert.equal((await store.runs.get("run-1")).state, "ended", "the run stays at its end");
+  assert.deepEqual((await store.commands("run-1", 0)).map((row) => row.id), [steer.id], "still one row");
 });

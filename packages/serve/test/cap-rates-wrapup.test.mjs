@@ -14,7 +14,7 @@ import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const WRAPUP = new URL("./fixtures/faux-wrapup.mjs", import.meta.url).pathname;
 const ENDED = ["completed", "failed", "cancelled", "input_required"];
-const ROW = /^AgentRun: About \$(\d+\.\d\d) left of this run's budget: finish now with your answer\.$/;
+const ROW = /^AgentRun: About \$(\d+\.\d\d) left of this run's budget: finish now with your answer\. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add\.$/;
 const journalOf = async (store, runId) => (await journalRecords(store.readJournal(runId), BACKGROUND_CONTEXT)).entries;
 
 test("pi: a $4 cap at a rate of 2 winds down as a $2 cap without rates: the note on the same request, saying twice what is left, the same writes refused, and the model answers there", { timeout: 300_000 }, async (t) => {

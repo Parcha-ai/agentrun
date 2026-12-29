@@ -19,7 +19,10 @@ test("each CLI a pane runs has a driver, and words for its refusals; a CLI no dr
   }
   assert.equal(new Set(ATTACH_CLIS.map((cli) => paneDriverOf(cli).home)).size, ATTACH_CLIS.length, "each CLI's home is its own");
   assert.throws(() => paneDriverOf("nope"), /runs no pane of nope/);
-  assert.equal(paneMessageRefusal("pi"), "A pane takes its messages in its pi session: attach with `agentrun pi --run <run id>`.");
+  for (const retired of ["pi", "claude", "agy"]) {
+    assert.match(paneMessageRefusal(retired), /no longer supported/);
+    assert.match(paneCliRefusal(retired, "r1", "codex"), /agentrun runs stop r1/);
+    assert.doesNotMatch(paneCliRefusal(retired, "r1", "codex"), /joins it/);
+  }
   assert.equal(paneMessageRefusal("codex"), "A pane takes its messages in Codex: attach with `agentrun codex --run <run id>`.");
-  assert.equal(paneCliRefusal("codex", "r1", "pi"), "This agent's live pane is a Codex session (run r1): `agentrun codex` joins it. To start a pi pane instead, stop it first: `agentrun runs stop r1`.");
 });

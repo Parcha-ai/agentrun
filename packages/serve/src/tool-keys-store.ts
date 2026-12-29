@@ -5,10 +5,12 @@
 // process opens a value, with the server's seal key (seal-key.ts bootSealKey: the server never starts without one).
 //
 // save/remove return a promise the handler awaits (durable before the 204). The reads are served from an in-memory
-// snapshot the server (the one writer of these rows) loads once at start (load()) and keeps in step with every write, so a
-// read answers without a round trip.
+// snapshot the server loads once at start (load()), keeps in step with every write and reads again (reload()) once another
+// server on the store wrote a key, so a read answers without a round trip.
+import { isDeepStrictEqual } from "node:util";
 import { decisionsOf } from "./decisions.js";
 import { ApiError, invalid } from "./errors.js";
+import { turns } from "./in-turn.js";
 import { checkKey, type CheckOutcome, type KeyCheck } from "./key-check.js";
 import { checkVaultToken } from "./onepassword/check.js";
 import { type KeptRefusal, keyVersion } from "./key-refusals.js";
@@ -64,6 +66,8 @@ class ToolKeysOverStore {
   /** When this server began: a refusal of the key it was started with is of this start's key once heard since (view's
    *  run_refusal). */
   private readonly startedAt = Date.now();
+  /** A save, a removal and a reload, one at a time: a reload that read the rows before a save never lands over it. */
+  private readonly inTurn = turns();
 
   constructor(private readonly store: ToolKeysStore, private readonly env: NodeJS.ProcessEnv, private readonly say: (fields: Record<string, string>) => void) {
     // There is always a seal key (seal-key.ts bootSealKey): no tool key is ever kept, or read, without one.
@@ -74,7 +78,20 @@ class ToolKeysOverStore {
 
   /** Reads the store once into the snapshot: each sealed field opened now, the checks and the fingerprints beside them.
    *  Awaited once at start, before the first read. */
-  async load(): Promise<void> {
+  load(): Promise<void> {
+    return this.inTurn(() => this.read());
+  }
+
+  /** Reads the store again, another server on it having written: whether a key's value, or when it was saved, changed. */
+  reload(): Promise<boolean> {
+    return this.inTurn(async () => {
+      const { fields, changed } = this.snapshot;
+      await this.read();
+      return !isDeepStrictEqual([fields, changed], [this.snapshot.fields, this.snapshot.changed]);
+    });
+  }
+
+  private async read(): Promise<void> {
     const { checks, seals } = this.readChecks(await this.store.settings.get(TOOL_KEY_CHECKS_KEY));
     const fields = new Map<string, Opened>();
     const changed = new Map<string, number>();
@@ -205,6 +222,12 @@ class ToolKeysOverStore {
    *  other fields stay as they are. Durable before it resolves (as writeDurableSync was), so a 204 never outruns the disk. */
   async save(id: string, body: Record<string, unknown>, check?: KeyCheck): Promise<void> {
     const { row, values } = this.admit(id, body);
+    return this.inTurn(() => this.write(row, values, check));
+  }
+
+  private async write(row: (typeof TOOL_KEYS)[number], values: Record<string, unknown>, check?: KeyCheck): Promise<void> {
+    // The checks and fingerprints are one row, written whole: another server's are read first, so they are kept.
+    await this.read();
     for (const [name, value] of Object.entries(values)) {
       await putSealedKey(this.store, this.key, name, value as string);
       this.snapshot.fields.set(name, { value: value as string });
@@ -222,6 +245,12 @@ class ToolKeysOverStore {
   async remove(id: string): Promise<void> {
     const row = this.row(id);
     if (row.fields.every((name) => this.env[name])) this.notServers(row.fields);
+    return this.inTurn(() => this.erase(row));
+  }
+
+  private async erase(row: (typeof TOOL_KEYS)[number]): Promise<void> {
+    // A key another server on the store saved goes too: this one may not have read it yet.
+    await this.read();
     if (!row.fields.some((name) => this.snapshot.fields.has(name))) return;
     for (const name of row.fields) {
       if (this.snapshot.fields.has(name)) await removeSealedKey(this.store, name);

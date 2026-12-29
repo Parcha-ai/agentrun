@@ -12,7 +12,7 @@ import { toolGates } from "@/lib/toolSettings";
 const ALL = ["allow", "ask", "deny"];
 const GATES = toolGates([{ name: "web_fetch", available: true, permission: "ask", default_permission: "allow", permissions: ALL, harnesses: ["pi"] }]);
 const AGENTIC = "Each of these tools takes this server's setting (its default here) unless it is changed here. A tool on ask makes the run wait for your approval at each call.";
-const WORKFLOW = "Each of these tools takes this server's setting (its default here) unless it is changed here. A call node can't wait for an approval: a tool set to ask stops the run from starting. Set it to allow.";
+const WORKFLOW = "Each of these tools takes this server's setting (its default here) unless it is changed here. A step can't wait for an approval: a tool set to ask stops the run from starting. Set it to allow.";
 // The markup's text: tags dropped, the apostrophe React writes as &#x27; read back.
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
 const agent = (kind: Agent["kind"]): Agent => ({
@@ -30,7 +30,7 @@ describe("the Tool settings line on ask", () => {
     expect(render("agentic")).not.toContain("call node");
   });
 
-  it("a workflow agent: a call node can't wait, so a tool set to ask stops the run from starting", () => {
+  it("a workflow agent: a step can't wait, so a tool set to ask stops the run from starting", () => {
     expect(render("workflow")).toContain(WORKFLOW);
     expect(render("workflow")).not.toContain("makes the run wait for your approval");
   });

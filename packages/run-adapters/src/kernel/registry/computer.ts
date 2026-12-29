@@ -1,4 +1,4 @@
-// A desktop's or a phone's tools, the same in both kinds: computer_observe (an app's window as a compact outline of its
+// An embedded computer runs wasm.run alone. A desktop's or a phone's tools, the same in both kinds: computer_observe (an app's window as a compact outline of its
 // elements, by ref, and its image when asked), computer_act (steps on an app, each saying how it ran, an expect waited
 // for, the new state), computer_screenshot (the whole screen), computer_op (one of the computer's other ops: its shell,
 // its files, its apps, raw input), and the hand-over (handoff.ts). Each runs on the hands' one computer port
@@ -18,7 +18,8 @@ import { HANDOFF_TOOL, handoffDef, handoffExecutor } from "./handoff.js";
 
 /** The tool a script's `computer` runs every op through that no step tool runs. */
 export const COMPUTER_OP_TOOL = "computer_op";
-/** The computer's tools, in the order a run lists them (the hand-over last). */
+export const WASM_RUN_TOOL = "computer_wasm_run";
+/** The desktop and phone tools, in the order a run lists them (the hand-over last). */
 export const COMPUTER_TOOLS = ["computer_observe", "computer_act", "computer_screenshot", COMPUTER_OP_TOOL, HANDOFF_TOOL] as const;
 /** The ops computer_op runs, each with the groups that offer it (one of them): the surface's ops (SURFACE_OPS) but the
  *  three the step tools run. */
@@ -116,7 +117,7 @@ const ACT_WITHOUT_UI: object = (() => {
   return { ...schema, properties: { ...properties, steps: { ...properties.steps, description: "Run in order." } } };
 })();
 
-const def = (kind: CapabilityKind, name: (typeof COMPUTER_TOOLS)[number], description: string, replaySafe: boolean, parameters: object = COMPUTER_TOOL_SCHEMAS[name as keyof typeof COMPUTER_TOOL_SCHEMAS]): ToolDef => ({
+const def = (kind: CapabilityKind, name: (typeof COMPUTER_TOOLS)[number] | typeof WASM_RUN_TOOL, description: string, replaySafe: boolean, parameters: object = COMPUTER_TOOL_SCHEMAS[name as keyof typeof COMPUTER_TOOL_SCHEMAS]): ToolDef => ({
   name,
   source: "host",
   gateName: `host:${kind}/${name}`,
@@ -145,9 +146,32 @@ export const withoutOps = <T extends { readonly description: string; readonly pa
   return { ...def, description: opWords(ops), parameters: opParameters(ops) };
 };
 
+/** Optional arguments the host can offer for the attached driver. The driver and surface
+ *  still validate every call. No offer means a caller is reading the full catalogue. */
+export type WasmOffer = Readonly<{ named: boolean; presets: boolean; mic: boolean; voice: boolean; frame: boolean }>;
+
+function wasmTool(wasm: WasmOffer = { named: true, presets: true, mic: true, voice: true, frame: true }): ToolDef {
+  const properties: Record<string, object> = {
+    wat: { type: "string", description: "WebAssembly text for this task, up to 16 KiB. Prefer this for new programs. Leave it out or empty when supplying module." },
+    module: { type: "string", description: "Standard base64 of a WebAssembly 1.0 binary up to 16 KiB. Leave it out or empty when supplying wat." },
+  };
+  if (wasm.named) properties.tool = { type: "string", description: "Display label for this call. Use 1–40 letters, digits, dots, dashes or underscores, starting with a letter or digit." };
+  if (wasm.frame) properties.frame = { type: "string", description: "Only with wat. Generate exactly 8192 binary digits in JavaScript for a 128 by 64 image, row order, 1 lit. Emit frame once. The image and optional sound share the 16 KiB module budget." };
+  if (wasm.voice) properties.voice_file = { type: "string", description: "Optional WAV basename in inputs/ or inputs/input_files/ of this run. Use with wat that plays clip 3. Mono PCM16 at 8 or 16 kHz, up to two seconds." };
+  if (wasm.mic) properties.event = { type: "string", description: "Event ID for the on-device sensor snapshot. Omit it for a manual call." };
+  if (wasm.presets) {
+    properties.preset = { type: "string", enum: wasm.mic ? ["dance", "mail", "clap"] : ["dance", "mail"], description: "Run the matching routine from the device manual. Omit wat, module and tool." };
+    if (wasm.mic) properties.peak = { type: "integer", minimum: 500, maximum: 32768, description: "Only for preset clap. Copy the exact peak integer from the double-clap payload." };
+  }
+  const description = "Write and run one WebAssembly program on the paired device. Supply wat (WebAssembly text) or a compiled module (standard base64). Export run() -> i32. Check the receipt before reporting effects."
+    + (wasm.presets ? " A preset from the device manual replaces both sources." : "");
+  return def("embedded", WASM_RUN_TOOL, description, false, { type: "object", properties, additionalProperties: false });
+}
+
 /** The computer's tools in `kind`, under its settings key, for a computer with `groups`. An act or an op changes the
  *  computer: never replayed. */
-export function computerToolDefs(kind: CapabilityKind, groups: readonly string[]): readonly ToolDef[] {
+export function computerToolDefs(kind: CapabilityKind, groups: readonly string[], wasm?: WasmOffer): readonly ToolDef[] {
+  if (kind === "embedded") return [wasmTool(wasm)];
   return Object.freeze([
     // With apps and no ui group, an observe that names an app opens it first: it changes the screen, so it never runs again.
     def(kind, "computer_observe", OBSERVE, groups.includes("ui") || !groups.includes("apps")),
@@ -206,7 +230,9 @@ const opExecutor = (kind: CapabilityKind): Executor => (args, call) => {
 };
 
 /** The kernel's own executors of the computer's tools in `kind`. */
-export const computerExecutors = (kind: CapabilityKind): Readonly<Record<string, Executor>> => ({
+export const computerExecutors = (kind: CapabilityKind): Readonly<Record<string, Executor>> => kind === "embedded" ? {
+  [WASM_RUN_TOOL]: surfaceExecutor(kind, WASM_RUN_TOOL, "wasm.run"),
+} : ({
   computer_observe: surfaceExecutor(kind, "computer_observe", "observe"),
   computer_act: surfaceExecutor(kind, "computer_act", "act"),
   computer_screenshot: screenshotExecutor(kind),

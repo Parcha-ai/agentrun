@@ -6,6 +6,9 @@
 # for containerd snapshotters "instead of the classic storage drivers"; a feature set both there and by --feature is an
 # error. The containerd store reads `[[driver-type io.containerd.snapshotter.v1]]` in `docker info`'s DriverStatus.
 # The daemon's other settings are kept. Prints the store before and after, and fails unless the switch took.
+# In the same edit and restart, Docker Hub images through mirror.gcr.io, as scripts/ci-docker-hub-mirror.sh sets it for
+# the jobs that keep the containerd store: one restart, since a fresh runner's dockerd has just started and a second
+# restart within the minute can hit systemd's start limit ("start of the service was attempted too often").
 set -eu
 f=/etc/docker/daemon.json
 store() { docker info -f 'driver={{.Driver}} status={{.DriverStatus}}'; }
@@ -15,11 +18,20 @@ if systemctl cat docker.service 2>/dev/null | grep -q -- '--feature'; then
   systemctl cat docker.service | grep -- '--feature' >&2
   exit 1
 fi
-{ sudo cat "$f" 2>/dev/null || echo '{}'; } | jq '.features["containerd-snapshotter"] = false' >"${RUNNER_TEMP:-/tmp}/daemon.json"
+mirror=https://mirror.gcr.io
+{ sudo cat "$f" 2>/dev/null || echo '{}'; } |
+  jq --arg m "$mirror" '.features["containerd-snapshotter"] = false | .["registry-mirrors"] = ([$m] + ((.["registry-mirrors"] // []) - [$m]))' \
+  >"${RUNNER_TEMP:-/tmp}/daemon.json"
 sudo install -m 0644 "${RUNNER_TEMP:-/tmp}/daemon.json" "$f"
 sudo systemctl restart docker
 after=$(store)
 echo "after: $after"
 case $after in
   *io.containerd.snapshotter*) echo "still the containerd image store after the restart" >&2; exit 1 ;;
+esac
+mirrors=$(docker info -f '{{json .RegistryConfig.Mirrors}}')
+echo "mirrors: $mirrors"
+case $mirrors in
+  *"$mirror/"*|*"$mirror\""*) ;;
+  *) echo "the daemon does not list $mirror after the restart" >&2; exit 1 ;;
 esac

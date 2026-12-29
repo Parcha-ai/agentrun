@@ -1,5 +1,5 @@
 {
-  "version": "0.172.0",
+  "version": "0.180.0",
   "requests": {
     "account/bedrock/checkGovCloudRequirements": [],
     "account/bedrock/discover": [],
@@ -17,6 +17,10 @@
     ],
     "account/login/start": [],
     "account/logout": [],
+    "account/organizationMessages/dismiss": [
+      "messageId",
+      "scopeId"
+    ],
     "account/rateLimitResetCredit/consume": [
       "creditId",
       "idempotencyKey"
@@ -30,7 +34,14 @@
       "creditType"
     ],
     "account/usage/read": [],
+    "account/voiceSettings/read": [],
+    "account/voiceSettings/write": [
+      "voice"
+    ],
     "account/workspaceMessages/read": [],
+    "accountSession/add": [
+      "switchToAddedAccount"
+    ],
     "accountSession/list": [
       "refreshWorkspaceMetadata"
     ],
@@ -92,6 +103,7 @@
     "config/mcpServer/reload": [],
     "config/read": [
       "cwd",
+      "excludeOrigins",
       "includeLayers"
     ],
     "config/value/write": [
@@ -120,8 +132,10 @@
       "enablement"
     ],
     "experimentalFeature/list": [
+      "compact",
       "cursor",
       "limit",
+      "names",
       "threadId"
     ],
     "externalAgentConfig/detect": [
@@ -156,6 +170,7 @@
       "classification",
       "extraLogFiles",
       "includeLogs",
+      "modelRequestShare",
       "reason",
       "tags",
       "threadId"
@@ -168,6 +183,11 @@
     "fs/createDirectory": [
       "path",
       "recursive"
+    ],
+    "fs/createUniqueDirectory": [
+      "path",
+      "resolveSymlinksThrough",
+      "subdirectories"
     ],
     "fs/getMetadata": [
       "path"
@@ -267,6 +287,7 @@
       "tool"
     ],
     "mcpServerStatus/list": [
+      "connectorId",
       "cursor",
       "detail",
       "environmentId",
@@ -503,7 +524,14 @@
       "threadId"
     ],
     "thread/delete": [
+      "savedSideChatIds",
       "threadId"
+    ],
+    "thread/environment/attach": [
+      "cwd",
+      "environmentId",
+      "threadId",
+      "turnId"
     ],
     "thread/fork": [
       "approvalPolicy",
@@ -528,7 +556,8 @@
       "sandbox",
       "serviceTier",
       "threadId",
-      "threadSource"
+      "threadSource",
+      "useSearchMcp"
     ],
     "thread/goal/clear": [
       "origin",
@@ -545,7 +574,16 @@
       "tokenBudget"
     ],
     "thread/guardianReview": [
-      "threadId"
+      "rootEvidence",
+      "threadId",
+      "toolCall"
+    ],
+    "thread/images/read": [
+      "index",
+      "itemId",
+      "sourceKey",
+      "threadId",
+      "turnId"
     ],
     "thread/increment_elicitation": [
       "threadId"
@@ -556,6 +594,7 @@
     ],
     "thread/items/list": [
       "cursor",
+      "deferImages",
       "deferOutput",
       "limit",
       "sortDirection",
@@ -563,6 +602,8 @@
       "turnId"
     ],
     "thread/items/read": [
+      "deferImages",
+      "deferOutput",
       "itemIds",
       "threadId",
       "turnId"
@@ -599,6 +640,12 @@
     "thread/memoryMode/set": [
       "mode",
       "threadId"
+    ],
+    "thread/metadata/list": [
+      "cursor",
+      "limit",
+      "threadId",
+      "turnId"
     ],
     "thread/metadata/update": [
       "daybreakEnabled",
@@ -704,7 +751,6 @@
       "threadId",
       "transport",
       "version",
-      "voice",
       "voiceSessionId"
     ],
     "thread/realtime/stop": [
@@ -728,7 +774,8 @@
       "runtimeWorkspaceRoots",
       "sandbox",
       "serviceTier",
-      "threadId"
+      "threadId",
+      "useSearchMcp"
     ],
     "thread/revert": [
       "beforeTurnId",
@@ -743,6 +790,7 @@
       "model",
       "prompt",
       "responsesapiClientMetadata",
+      "stream",
       "threadId",
       "threadSource",
       "turnTrigger"
@@ -826,6 +874,7 @@
       "ephemeral",
       "experimentalRawEvents",
       "historyMode",
+      "isolatedDynamicTools",
       "mockExperimentalField",
       "model",
       "modelProvider",
@@ -839,7 +888,8 @@
       "serviceName",
       "serviceTier",
       "sessionStartSource",
-      "threadSource"
+      "threadSource",
+      "useSearchMcp"
     ],
     "thread/timeline/list": [
       "cursor",
@@ -848,6 +898,7 @@
     ],
     "thread/turns/list": [
       "cursor",
+      "deferImages",
       "itemsView",
       "limit",
       "sortDirection",

@@ -4,7 +4,7 @@
 //     written after the release, and no claim-lost is emitted. The row itself is settled by the end's commit, in the
 //     end's words: no final run keeps an untaken row (the store refuses the leftovers in the write that makes it final),
 //     and holding every loop's end for its in-flight commands would move endWaitMs into every loop;
-// (b) a renew in flight when the run ends and answered after the release: no claim-lost is emitted;
+// (b) a renew in flight when the run ends and answered before or after the release: no claim-lost is emitted;
 // (c) a command() that answers only after finish's wait ran out and the release: no store call and no event follow it;
 // (d) a person's message that reopens the run after its end commit (the store's release) and before the runner's own
 //     release: the runner claims it once and holds that claim, starts its loop only once the first claim settled, and
@@ -17,11 +17,12 @@
 //     the first delivery answer at once with the row still on its way), so deps.delivered resolves with the row there.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startRunner } from "../dist/runner/runner.js";
 import { endedReason, sendCommand } from "../dist/runner/commands.js";
-import { commandRow, nextOrder, observed, queue, recorder, sleep, stores, until } from "./runner-support.mjs";
+import { commandRow, fakeClock, fauxLoops, nextOrder, observed, queue, recorder, sleep, stores, until, within } from "./runner-support.mjs";
 
 const TIMING = { leaseMs: 2_000, renewEveryMs: 500, stopMarginMs: 500, pollMs: 20, commandPollMs: 20 };
 
@@ -95,18 +96,110 @@ test("(a) a command still with the loop when the run ends: settled by the end in
   assert.deepEqual(events.filter((event) => event.type === "claim-lost"), []);
 });
 
-test("(b) a renew in flight when the run ends, answered after the release: no claim-lost", async (t) => {
-  const { record, events, control } = await running(t, { renewEveryMs: 100 });
-  // The next renew waits until it is let go: it is in flight while the run ends.
-  let letRenewGo;
-  record.holdRenew = new Promise((resolve) => (letRenewGo = resolve));
-  await until(() => record.renewsHeld > 0, "a renew in flight");
-  control.end();
-  await until(() => releasedAt(record) !== undefined, "the release");
-  letRenewGo();
-  await sleep(200);
-  assert.deepEqual(events.filter((event) => event.type === "claim-lost"), [], `events: ${JSON.stringify(events)}`);
-});
+// Send the renewal under a live claim, but let it reach the store only once the end has moved the epoch.
+// In the first case the loop is still tearing down when the answer arrives. In the second the runner has
+// already announced release. Neither answer is evidence that another runner took this claim.
+for (const when of ["before", "after"]) {
+  test(`(b) a renewal fenced by the end itself, answered ${when} release, leaves the attempt intact`, async (t) => {
+    const clock = fakeClock(1_000_000);
+    const { server, runners: [raw] } = await stores({ time: clock.now });
+    await queue(server, "run-1");
+    const record = recorder();
+    const base = observed(raw, record);
+    const trace = [];
+    const started = Promise.withResolvers();
+    const commit = Promise.withResolvers();
+    const landed = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const renew = Promise.withResolvers();
+    const reply = Promise.withResolvers();
+    const released = Promise.withResolvers();
+    const store = {
+      ...base,
+      runAttempts: {
+        ...raw.runAttempts,
+        async lapsed(...args) {
+          trace.push("lapsed");
+          return raw.runAttempts.lapsed(...args);
+        },
+      },
+      async renewMany(claims, options) {
+        trace.push("renew");
+        await renew.promise;
+        const result = await base.renewMany(claims, options);
+        trace.push(result[0].kind);
+        reply.resolve(result);
+        return result;
+      },
+      async release(claim, options) {
+        trace.push("release");
+        await base.release(claim, options);
+      },
+    };
+    const { createLoop, loops } = fauxLoops({ turns: 0 });
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    const runner = startRunner({
+      ...TIMING, clock, store, name: "runner-a",
+      createLoop(deps) {
+        const loop = createLoop(deps);
+        return {
+          ...loop,
+          async start(claim) {
+            started.resolve(claim);
+            await commit.promise;
+            const end = await loop.start(claim);
+            trace.push("ended");
+            landed.resolve();
+            await finish.promise;
+            return end;
+          },
+        };
+      },
+      onEvent(event) {
+        if (event.type === "claim-lost" || event.type === "error") trace.push(event.type);
+        if (event.type === "released") {
+          trace.push("released");
+          released.resolve(event);
+        }
+      },
+    });
+    try {
+      const claim = await within(started.promise, "loop started");
+      t.mock.timers.tick(TIMING.renewEveryMs);
+      assert.deepEqual(trace, ["renew"]);
+      commit.resolve();
+      await within(landed.promise, "the loop committed its end");
+      const row = await server.runs.get(claim.runId);
+      assert.deepEqual([row.state, row.runner, row.epoch], ["ended", null, claim.epoch + 1]);
+
+      if (when === "after") {
+        finish.resolve();
+        await within(released.promise, "release before the renewal reply");
+      }
+      renew.resolve();
+      const results = await within(reply.promise, "the store answered the outstanding renewal");
+      assert.deepEqual(results.map((result) => result.kind), ["fenced"]);
+      await nextTurn(); // renewAll has consumed the reply and cleared its in-flight flag.
+      t.mock.timers.tick(TIMING.renewEveryMs);
+      finish.resolve();
+      const event = await within(released.promise, "the runner reported release");
+      assert.deepEqual([event.runId, event.epoch, event.end], [claim.runId, claim.epoch, "ended"]);
+      assert.deepEqual(trace, when === "before"
+        ? ["renew", "ended", "fenced", "release", "released"]
+        : ["renew", "ended", "release", "released", "fenced"]);
+      assert.deepEqual(record.ops, ["ended run-1", "flush", "release run-1"]);
+      assert.deepEqual(loops[0].stopCalls, []);
+      assert.equal(loops[0].deps.signal.aborted, false);
+      const attempts = await server.runAttempts.forRun(claim.runId);
+      assert.deepEqual(attempts.map(({ epoch, cause, cut }) => [epoch, cause, cut]), [[claim.epoch, null, null]]);
+    } finally {
+      commit.resolve();
+      renew.resolve();
+      finish.resolve();
+      await runner.close();
+    }
+  });
+}
 
 test("(c) a command() that answers only after finish's wait ran out and the release: no store call and no event follow it", async (t) => {
   const { server, record, events, control } = await running(t, { endWaitMs: 200 });

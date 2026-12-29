@@ -1,8 +1,8 @@
-// A fal job billed in a unit no input counts exactly is held at a bounded maximum read from its input and booked at
-// the cost fal reports for it, up to that maximum, or at the maximum when fal reports none. Seedance 2.0 and 2.5 (per
-// 1,000 tokens of output video) are held at their bound (a duration of "auto" at the longest they take: see
-// fal-auto-duration.test.mjs) and, reporting no usage, booked at it; Nano Banana 3 reports
-// usage.cost in its output and is booked at it. get_pricing is faked; no live fal call.
+// Seedance 2.0 and 2.5 (per 1,000 tokens of output video) are held at their bound: the widest frame at their resolution,
+// for the duration named or the longest they take ("auto": see fal-auto-duration.test.mjs). The tokens fal bills follow
+// the frame it renders, which no input states, so even a named duration's hold is an estimate: charged at it, lowered once
+// to the cost fal states ($0 included). Nano Banana 3 reports usage.cost in its output and is booked at it. get_pricing
+// is faked; no live fal call.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -15,6 +15,58 @@ const pricing = (unitPrice, unit) => async (tool, args) => {
   return { structuredContent: { prices: [{ endpoint_id: args.endpoint_id, unit, unit_price: unitPrice, currency: "USD" }] } };
 };
 const TOKENS = { unit: "1000 tokens" };
+
+// The duration cannot be priced before the send. Only the reported count and
+// the settings that actually left can replace the reservation.
+async function reportedSeconds(endpoint_id, settings, unit = "seconds", base = 0.07) {
+  const { falMeter } = await load();
+  const input = { duration: "abc", ...settings };
+  return falMeter({ lengths: {} }).quote("run_model", { endpoint_id, input }, pricing(base, unit), signal);
+}
+const done = (result, units = 5) => text({ status: "completed", request_id: "req", billable_units: units, result });
+
+test("a bounded rate applies only to reported seconds and never replaces the provider's cost", async () => {
+  const endpoint = "fal-ai/kling-video/v2.6/pro/text-to-video";
+  const q = await reportedSeconds(endpoint, {});
+  assert.equal(q.chargeOf(done({ usage: { cost: 1.125 } })), 1.125);
+  assert.equal(q.chargeOf(done({ usage: { cost: "bad" } })), null);
+  assert.equal(q.chargeOf(done({}, "5")), null);
+  assert.equal(q.chargeOf(done({}, null)), null);
+  assert.equal(q.chargeOf(done({})), 0.7);
+  assert.equal((await reportedSeconds(endpoint, {}, "seconds", 0.14)).chargeOf(done({})), 1.4);
+  assert.equal((await reportedSeconds(endpoint, { generate_audio: false }, "seconds", 0.035)).chargeOf(done({})), 0.35);
+  for (const unit of ["minutes", "units", "5 seconds"]) {
+    assert.equal((await reportedSeconds(endpoint, {}, unit)).chargeOf(done({})), null, unit);
+  }
+  for (const generate_audio of ["true", null, 1]) {
+    assert.equal((await reportedSeconds(endpoint, { generate_audio })).chargeOf(done({})), null);
+  }
+});
+
+test("the reported rate follows every setting and leaves unmeasured reference charges unknown", async () => {
+  const video = (input) => reportedSeconds("pixverse/v6/max/text-to-video", input, "seconds", 0.009);
+  assert.equal((await video({})).chargeOf(done({})), 0.495);
+  assert.equal((await video({ resolution: "1080p", generate_audio_switch: true })).chargeOf(done({})), 1.26);
+  assert.equal((await video({ resolution: "auto" })).chargeOf(done({})), null);
+  const reference = (input) => reportedSeconds("alibaba/happy-wan/reference-to-video", input, "seconds", 0.05);
+  assert.equal((await reference({})).chargeOf(done({})), 1);
+  assert.equal((await reference({ reference_video_urls: ["https://example.com/reference.mp4"] })).chargeOf(done({})), null);
+});
+
+test("billable units alone cannot price an unsafe setting, a composite fee or a different billing unit", async () => {
+  const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
+  for (const table of RATE_TABLES) {
+    if (!(table.fixed_usd || table.per_length || table.extras.length || table.unit !== "seconds" ||
+      table.per !== "second" || table.seconds.field !== "duration" || table.seconds.least ||
+      new Set(Object.values(table.rates)).size < 2)) continue;
+    const q = await reportedSeconds(table.id, {}, table.unit, table.base);
+    assert.equal(q.unitUsd, undefined, table.id);
+  }
+  const endpoint = "fal-ai/kling-video/v2.6/pro/image-to-video";
+  for (const settings of [{ generate_audio: false, voice_ids: ["voice"] }, { voice_ids: "voice" }]) {
+    assert.equal((await reportedSeconds(endpoint, settings)).chargeOf(done({})), null);
+  }
+});
 // The most a Seedance job's frame holds at a resolution: its short side squared times 21/9.
 const frame = (side) => Math.ceil((side * side * 21) / 9);
 const seedance = (side, seconds, rate) => Math.ceil(Math.round((Math.ceil((frame(side) * seconds * 24) / 1024) / 1000) * rate * 1e9) / 1e3) / 1e6;
@@ -37,7 +89,7 @@ const held = [
 ];
 
 for (const [endpoint, input, unitPrice, usd] of held) {
-  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, and booked at it: fal reports no usage`, async () => {
+  test(`${endpoint} ${JSON.stringify(input)} is held at its bound, $${usd}, an estimate: charged at it, lowered to a stated cost`, async () => {
     const { falQuote, falMeter } = await load();
     const quote = await falQuote(endpoint, input, { ...TOKENS, unitPrice });
     assert.ok("usd" in quote, JSON.stringify(quote));
@@ -46,7 +98,13 @@ for (const [endpoint, input, unitPrice, usd] of held) {
     assert.equal(metered.unpriceable, undefined, metered.unpriceable);
     assert.equal(metered.holdUsd, usd);
     const done = text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1 } });
-    assert.equal(metered.chargeOf(done), usd, "booked at its hold");
+    assert.match(quote.words, /^estimated:/);
+    assert.equal(metered.estimatedLengths, 1);
+    assert.equal(metered.chargeOf(done), usd, "no cost stated: charged its estimate");
+    const stated = (cost) => text({ request_id: "00000000-0000-4000-8000-0000000000b1", status: "completed", result: { video: { url: "https://v3.fal.media/files/out.mp4" }, seed: 1, usage: { cost } } });
+    assert.equal(metered.chargeOf(stated(0)), 0, "a stated $0 lowers it");
+    assert.equal(metered.chargeOf(stated(0.01)), 0.01, "a stated cost lowers it");
+    assert.equal(metered.chargeOf(stated(usd + 1)), usd, "a stated cost over it: never raised");
   });
 }
 
@@ -86,22 +144,27 @@ test("a bounded endpoint that get_pricing states in another unit is refused: its
 test("the table names every bounded endpoint in its unit and base, for the daily check", async () => {
   const { falTable, decidedRates } = await load();
   const bounded = falTable().endpoints.filter((entry) => entry.named.includes("BOUNDED"));
-  // The rate tables, 15 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
+  // The rate tables, 17 Seedance endpoints, smart-resize (a hand bound, per image), 10 Ideogram endpoints (fal-ideogram.test.mjs), 4 Vidu endpoints
   // (fal-vidu.test.mjs), 10 talking heads, lip-syncs and subtitles (fal-avatar.test.mjs), 3 LTX 2.5 and H3 Max
   // endpoints billed by their media's length (fal-ltx-minimax.test.mjs), and Gemini Omni Flash's 4, Recast Pro and Happy
   // Horse video-edit (fal-google.test.mjs, fal-video-edit-bounds.test.mjs), H3 Max and H3 Max Turbo reference-to-video
   // (fal-auto-duration.test.mjs), and 50 billed per megapixel or processed megapixel of an output sized from their
   // input image (fal-input-image-size.test.mjs), and 12 billed by the length of an audio they are given
-  // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 9 image models fal states in its
-  // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 2 text-to-image, MAI Image 2.7's 2, Moondream 3 segment, Bria upscale
-  // exact and Kandinsky image-sr (fal-unit-images.test.mjs).
-  assert.equal(bounded.length, 418);
+  // (fal-audio-length.test.mjs), and FramePack's 3 (fal-framepack.test.mjs), and 10 image models fal states in its
+  // generic units: Ideogram v4 tiling's 2, GPT Image 2.5's 2 text-to-image, GPT Image 2.6 Sunburst's text-to-image, MAI
+  // Image 2.7's 2, Moondream 3 segment, Bria upscale exact and Kandinsky image-sr (fal-unit-images.test.mjs).
+  assert.equal(bounded.length, 429);
   assert.deepEqual(new Set(bounded.map((entry) => entry.units.join())), new Set(["1000 tokens", "units", "videos", "video segments", "credits", "seconds", "minutes", "images", "megapixels", "processed megapixels"]));
+  for (const path of ["image-to-video", "reference-to-video"]) {
+    const entry = bounded.find((row) => row.endpoint === `${S25}/${path}`);
+    assert.deepEqual(entry.units, ["1000 tokens"]);
+    assert.equal(entry.base, 0.0214);
+  }
   assert.equal(bounded.find((entry) => entry.endpoint === `${S25}/us/text-to-video`).base, 0.0214);
   assert.equal(bounded.find((entry) => entry.endpoint === "kling/v4/text-to-image").base, 1);
   assert.equal(bounded.find((entry) => entry.endpoint === "fal-ai/recast-pro").base, 0.05);
   assert.equal(bounded.find((entry) => entry.endpoint === "alibaba/happy-horse/video-edit").base, 0.14);
-  assert.equal(decidedRates().bounded.length, 418);
+  assert.equal(decidedRates().bounded.length, 429);
 });
 
 test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, and nothing holds it", async () => {
@@ -109,11 +172,11 @@ test("an endpoint with no bound (NO_BOUND) is in no other table: one refusal, an
   const none = falTable().endpoints.filter((entry) => entry.named.includes("NO_BOUND"));
   // 9 video enhancers (fal-upscale-video.test.mjs), 7 LTX 2.5 and H3 Max endpoints (fal-ltx-minimax.test.mjs), Gemini
   // Omni Flash v1.2 reference-to-video (fal-auto-duration.test.mjs), the 2 OpenRouter video routers
-  // (fal-sessions.test.mjs), FILM, RIFE and DWPose, billed per compute second (fal-framepack.test.mjs), and 22 image
-  // models: GPT Image 2's 2, GPT Image 2.6's 4 and MiniMax H3 Image's 4, billed by tokens no input caps, GPT Image 2.5's
+  // (fal-sessions.test.mjs), FILM, RIFE and DWPose, billed per compute second (fal-framepack.test.mjs), and 21 image
+  // models: GPT Image 2's 2, GPT Image 2.6's 3 and MiniMax H3 Image's 4, billed by tokens no input caps, GPT Image 2.5's
   // 2 edits, by reference-image tokens no page bounds, Topaz's 8 and MAI Image 2.7's 2 edits, billed by an input image's
   // size (fal-unit-images.test.mjs).
-  assert.equal(none.length, 44);
+  assert.equal(none.length, 43);
   for (const entry of none) {
     assert.deepEqual(entry.named, ["NO_BOUND"], entry.endpoint);
     assert.equal(falRateDecided(entry.endpoint), false, entry.endpoint);
@@ -134,7 +197,7 @@ test("every rate-table model is held at its expected price for a typical and for
   const { falQuote, decidedRates } = await load();
   const { RATE_TABLES } = await import("../dist/fal-rate-tables.js");
   assert.equal(expected.length, RATE_TABLES.length);
-  assert.equal(new Set(decidedRates().bounded).size, 15 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 9 + RATE_TABLES.length);
+  assert.equal(new Set(decidedRates().bounded).size, 17 + 1 + 10 + 4 + 10 + 3 + 6 + 2 + 3 + 50 + 12 + 10 + RATE_TABLES.length);
   const wrong = [];
   for (const row of expected) {
     const table = RATE_TABLES.find((one) => one.id === row.id);
@@ -182,6 +245,14 @@ const unitsHeld = [
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2 }, 0.4],
   ["ideogram/vector/text-to-vector", { prompt: "a fox", quality: "high", num_images: 2, image_urls: [A] }, 0.64],
   ["krea/v2/medium/text-to-image", { prompt: "a fox", image_style_references: [A, A, A] }, 0.035],
+  ["krea/v2/medium/turbo/image-to-image", { prompt: "a fox", image_url: A, image_style_references: [A, A] }, 0.0175],
+  // Each song a job asks for is billed, with its own lyrics or from a prompt alone.
+  ["mureka/v9.6/generate/song", { prompt: "a fox", num_outputs: 2 }, 1],
+  ["mureka/v9.6/generate/song", { lyrics: "la la la", num_outputs: 2 }, 0.3],
+  ["mureka/v9.6/generate/song/stream", { prompt: "a fox" }, 0.5],
+  ["mureka/v9.6/generate/instrumental", { prompt: "a fox", num_outputs: 3 }, 0.45],
+  // Its "auto" is medium for an edit; the input image is $0.01.
+  ["xai/grok-imagine-image/v2.0/edit", { prompt: "a fox", image_urls: [A], quality: "auto", resolution: "2k" }, 0.09],
   // A size given as { width, height } is priced by its pixels, at the tier its page states for that area.
   ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 3840, height: 2160 }, num_images: 2 }, 0.237],
   ["bytedance/seedream/v5.5/text-to-image", { prompt: "a fox", image_size: { width: 1600, height: 1600 } }, 0.03],
@@ -218,6 +289,26 @@ test("a HappyWan Prime job is held per second at the resolution it names, and re
   assert.deepEqual(falPricedBy(id), { length: "the most its input lets it cost" });
 });
 
+test("Happy Wan Prime is held at its 4K and 4K HDR rates, and HDR below 4K, which its schema refuses, has no price", async () => {
+  const { falQuote } = await load();
+  for (const kind of ["text", "image", "reference"]) {
+    const at = (input) => falQuote(`alibaba/happy-wan/prime/${kind}-to-video`, { prompt: "a fox", duration: 5, ...(kind === "image" && { image_url: A }), ...input }, { unit: "seconds", unitPrice: 0.05 });
+    assert.equal((await at({ resolution: "4k" })).usd, 2.55);
+    assert.equal((await at({ resolution: "4k", hdr: true })).usd, 2.95);
+    assert.equal((await at({ resolution: "1080p", hdr: false })).usd, 1.4);
+    assert.match((await at({ hdr: true })).unpriceable ?? "", /settings together/);
+    assert.match((await at({ resolution: "4k", hdr: "yes" })).unpriceable ?? "", /hdr "yes"/);
+  }
+});
+
+test("Veo 3.1 Fast from references is held at $0.30 a second at 4K without audio and $0.35 with it", async () => {
+  const { falQuote } = await load();
+  const at = async (input) => usd((await falQuote("fal-ai/veo3.1/fast/reference-to-video", { prompt: "a fox", image_urls: [A], ...input }, { unit: "seconds", unitPrice: 0.15 })).usd);
+  assert.ok(Math.abs(await at({ resolution: "4k", generate_audio: false }) - 2.4) < 1e-5);
+  assert.ok(Math.abs(await at({ resolution: "4k" }) - 2.8) < 1e-5);
+  assert.ok(Math.abs(await at({ resolution: "1080p" }) - 1.2) < 1e-5);
+});
+
 test("Kandinsky 6 Pro with no upscale_factor is held without an upscale, as its schema leaves it", async () => {
   const { falQuote } = await load();
   assert.equal((await falQuote("fal-ai/kandinsky6-pro/text-to-video", { prompt: "a fox" }, UNITS)).usd, 1.35);
@@ -232,6 +323,8 @@ test("a job is held at the resolution it names, not the dearest one", async () =
 });
 
 const unitsRefused = [
+  ["mureka/v9.6/generate/song", { prompt: "a fox", num_outputs: 4 }, /num_outputs 4/],
+  ["mureka/v9.6/generate/instrumental", { prompt: "a fox", num_outputs: 0 }, /num_outputs 0/],
   ["alibaba/qwen-image-3/text-to-image", { prompt: "a fox", num_images: 7 }, /num_images 7/],
   ["fal-ai/motion-to-code/glsl", { video_url: "https://v3.fal.media/files/v.mp4" }, /video_url/],
   ["fal-ai/minimax/hailuo-2.3/standard/text-to-video", { prompt: "a fox", duration: "8" }, /duration "8"/],
@@ -276,12 +369,12 @@ test("a bounded job billed per second is booked at its hold, not its output's le
   assert.equal(quote.chargeOf(done), 1.4, "5 s at 1080p, not 5 s at $0.05");
 });
 
-test("a Nano Banana 3 job whose output reports no cost, or a cost over its hold, is booked at its hold", async () => {
+test("a Nano Banana 3 job keeps its hold only when there is no valid cost", async () => {
   const { falMeter } = await load();
   const quote = await falMeter().quote("run_model", nb3, pricing(1, "units"), signal);
   assert.equal(quote.chargeOf(nb3Done()), quote.holdUsd, "no usage: the hold");
   assert.equal(quote.chargeOf(nb3Done({ cost: "0.01" })), quote.holdUsd, "a cost that is not a number: the hold");
-  assert.equal(quote.chargeOf(nb3Done({ cost: quote.holdUsd + 1 })), quote.holdUsd, "over the hold: the hold, never more");
+  assert.equal(quote.chargeOf(nb3Done({ cost: 2 })), 2, "the full reported amount");
 });
 
 test("a bounded video model is offered in the catalog, priced by the most its input lets it cost", async () => {

@@ -109,6 +109,15 @@ export const selectingImage = (entry: Pick<ProviderEntry, "namedImage">, image: 
 export const startingImage = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, configuration: Pick<KindCapabilities, "image">, kind: ComputerSettingKind): string | undefined =>
 	configuration.image ?? entry.namedImage ?? entry.defaultImage?.[kind];
 
+/** The image a GPU computer of `configuration` whose caller names none starts from, `image` being the one it would
+ *  start from without GPUs (startingImage's): where the provider makes GPU computers from some images alone
+ *  (gpu.images: Daytona's GPU snapshot or its default) and `image` is not among them, the first of them, the provider's
+ *  own GPU image; else `image`. So the operator's box snapshot (AGENTRUN_DAYTONA_SNAPSHOT) is never a GPU computer's. */
+export const gpuStartingImage = (configuration: Pick<KindCapabilities, "gpu">, image: string | undefined): string | undefined => {
+	const images = configuration.gpu?.images;
+	return images === undefined || images.length === 0 || (image !== undefined && images.includes(image)) ? image : images[0];
+};
+
 /**
  * The configuration `image` (a setting's, a held computer's needs) selects among a kind's (`serving`) on `entry`, and
  * the image its computer starts from in place of the configuration's where the caller gives one (`caller`). A name a

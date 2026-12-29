@@ -21,7 +21,7 @@
 // once it answers, priced by the host's `price`: the same hooks every proxy-billed harness's proxy takes, so the run's
 // cap and books hold for Goose as for the others.
 import { randomBytes } from "node:crypto";
-import { peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 
@@ -183,11 +183,26 @@ function eventData(event: string): Record<string, unknown> | undefined {
 
 /** The bytes of a delta's piece in one stream event: of thinking alone (`thinking`), or of text, thinking and tool input. */
 function deltaBytes(event: string, thinkingOnly: boolean): number {
-  const parsed = eventData(event);
+  return deltaBytesOf(eventData(event), thinkingOnly);
+}
+
+/** The text of a delta's piece in an event's data: of thinking alone (`thinkingOnly`), or of text, thinking and tool
+ *  input; "" for every other event. */
+function deltaText(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): string {
   const delta = parsed?.type === "content_block_delta" && isPlain(parsed.delta) ? parsed.delta : undefined;
-  if (!delta) return 0;
+  if (!delta) return "";
   const piece = delta.type === "thinking_delta" ? delta.thinking : thinkingOnly ? undefined : delta.type === "text_delta" ? delta.text : delta.type === "input_json_delta" ? delta.partial_json : undefined;
-  return typeof piece === "string" ? Buffer.byteLength(piece, "utf8") : 0;
+  return typeof piece === "string" ? piece : "";
+}
+
+/** deltaBytes of an event's data, parsed. */
+export function deltaBytesOf(parsed: Record<string, unknown> | undefined, thinkingOnly: boolean): number {
+  return Buffer.byteLength(deltaText(parsed, thinkingOnly), "utf8");
+}
+
+/** The estimated tokens of an event's content (ProviderPolicy.contentTokensOf), its data parsed. */
+export function deltaTokensOf(parsed: Record<string, unknown> | undefined): number {
+  return estimatedTokens(deltaText(parsed, false));
 }
 
 const tokenCount = (value: unknown): number | undefined => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined);
@@ -204,7 +219,8 @@ function bookedUsage(usage: unknown): ProxyUsage | undefined {
 /** The data lines of a stream, parsed; each on its own, one that does not parse skipped (the proxy keeps only the head
  *  and tail of a long answer). Undefined for a whole JSON body. */
 function streamEvents(text: string): Record<string, unknown>[] | undefined {
-  const lines = text.split(/\r?\n/);
+  // A line ends at CRLF, a bare CR or LF, as the format has them and the proxy frames them.
+  const lines = text.split(/\r\n|\r|\n/);
   if (!lines.some((line) => line.startsWith("data:") || line.startsWith("event:"))) return undefined;
   const events: Record<string, unknown>[] = [];
   for (const line of lines) {
@@ -303,6 +319,7 @@ export function goosePolicy(options: GoosePolicyOptions): ProviderPolicy {
     reasoningHidden,
     reasoningBytesOf: (event) => deltaBytes(event, true),
     contentBytesOf: (event) => deltaBytes(event, false),
+    contentTokensOf: (event) => deltaTokensOf(eventData(event)),
     limitOutput: limitGooseOutput,
     addNote,
     usageOf: gooseUsage,
@@ -320,6 +337,8 @@ export interface GooseProvider {
   auth?: "x-api-key" | "bearer";
   /** Headers sent with every model request (a gateway's spend tags): Goose can neither set nor override them. */
   headers?: Readonly<Record<string, string>>;
+  /** The upstream is a LiteLLM gateway, as the host's configuration says (ModelProxyOptions.gateway). */
+  gateway?: "litellm";
 }
 
 export interface GooseProxyOptions {
@@ -349,14 +368,15 @@ export function gooseProxy(options: GooseProxyOptions): AcpProxy {
       credential: async () => (await options.provider.credential()) ?? "",
       ...(options.price ? { price: options.price } : {}),
       ...(options.provider.headers ? { headers: options.provider.headers } : {}),
+      ...(options.provider.gateway ? { gateway: options.provider.gateway } : {}),
       ...(options.log ? { log: options.log } : {}),
       ...(options.fetch ? { fetch: options.fetch } : {}),
       onFiltered: (message) => session.halt(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words.
       onFinal: (message) => session.halt(new Error(message)),
       // The key is in Goose's environment, which every process of its user can read: the proxy checks that it comes from
-      // the Goose process (admit), never from its children. Logged only, unless the host's environment asks to enforce it
-      // (PEER_CHECK_ENV).
+      // the Goose process (admit), never from its children. Enforced, unless the host's environment asks for log only or
+      // off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), ...(session.runId !== undefined ? { session: session.runId } : {}) },
     }, randomBytes(32).toString("base64url"));
     return { env: { ANTHROPIC_HOST: proxy.url, ANTHROPIC_API_KEY: proxy.key }, close: () => proxy.close(), admit: (pid) => proxy.admitProcess(pid) };

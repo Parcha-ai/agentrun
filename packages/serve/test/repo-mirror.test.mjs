@@ -10,9 +10,10 @@ import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ARCHIL_VIEW } from "@parcha/agentrun-computer";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
-const { keepRepoMirror, mirrorKey } = await import("../dist/runner/repo-mirror.js");
+const { generationKey, keepRepoMirror, mirrorKey } = await import("../dist/runner/repo-mirror.js");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 
 async function scratch(t) {
@@ -61,6 +62,13 @@ const has = (bare, sha) => { try { git(bare, "cat-file", "-e", `${sha}^{commit}`
 test("mirrorKey: repos/<owner>/<name>.git for a name GitHub spells, none for any other", () => {
   assert.equal(mirrorKey("acme/private"), "repos/acme/private.git");
   for (const bad of ["acme", "acme/..", "../x/y", "acme/a b", "-acme/x", "a/b/c"]) assert.equal(mirrorKey(bad), undefined, bad);
+});
+
+test("every mirror key, each generation's too, is under repos/, one of the folders a pane reads at /ws: a clone's alternates keep resolving", () => {
+  assert.ok(ARCHIL_VIEW.includes("for name in desk repos; do"), "the view's folders");
+  for (const repo of ["acme/private", "a-b/.github", "Acme/repos"]) {
+    for (const key of [mirrorKey(repo), ...[0, 1, 12].map((gen) => generationKey(repo, gen))]) assert.match(key, /^repos\/[^/]+\/[^/]+\.git(@[1-9][0-9]*)?$/, key);
+  }
 });
 
 test("the mirror is made, then fetched: branches and tags alone, HEAD on the default branch, no object ever lost, auto gc off, a token for the one repository (contents read) revoked after each keep and in no file", { timeout: 120_000 }, async (t) => {

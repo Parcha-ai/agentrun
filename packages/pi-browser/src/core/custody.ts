@@ -46,6 +46,11 @@ export class BrowserFailureError extends Error {
   constructor(readonly failure: BrowserFailure) { super(failure.message); }
 }
 
+/** The reconnect never got a turn, so it tells us nothing about the browser's health. */
+export class QueuedReconnectAbort extends DOMException {
+  constructor() { super("The reconnect was cancelled while queued.", "AbortError"); }
+}
+
 /** A refusal, thrown: nothing was tried, and the same call would be refused again. */
 export const refusedError = (message: string): BrowserFailureError => new BrowserFailureError(browserFailure("refused", message));
 
@@ -104,8 +109,8 @@ export interface CustodyPort<D extends BrowserDriver = BrowserDriver> {
   resume(notice: string | null): Promise<void>;
   /** The provider still runs the session but every reconnect within the budget failed: custody releases it as `lost` (so a
    *  stuck session stops billing) and tells the next call, which opens a fresh one. `kept`: a person holds or drives it, so
-   *  it stays. */
-  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving" }>;
+   *  it stays. `reconnected`: another call restored the connection, so this call leaves it open. */
+  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving"; reconnected?: boolean }>;
   /** Holds the session, asks the host's handoff port for a person, and waits for its answer; a rerun waits on the same
    *  request. */
   handoff(ask: { requestId: string; instruction: string; completionCondition: string }, signal?: AbortSignal): Promise<{ outcome: HandoffOutcome; reason?: string } | { refused: string }>;
@@ -135,21 +140,35 @@ export type FenceMark = { fence: number; failure: BrowserFailure };
 
 /** A fenced driver's refusal: the call was made after the session moved past the driver's fence, so it never reached the page. */
 export class FenceRefusal extends BrowserFailureError {}
-const PASSED = Symbol("calls that passed the fence");
-/** How many calls a fenced driver has let through; null for a driver that is not fenced. */
+
+/** Snapshot invalidation is synchronous. Page operations return promises even when refused. */
+export function refuseDriverCall(key: PropertyKey, failure: BrowserFailure): Promise<never> {
+  const error = new FenceRefusal(failure);
+  if (key === "forgetSnapshots") throw error;
+  return Promise.reject(error);
+}
+
+const PASSED = Symbol("actions that passed the fence");
+/** How many journaled actions reached the driver, excluding validation. Null for an unfenced driver. */
 export const passedThrough = (driver: object): number | null => (driver as { [PASSED]?: number })[PASSED] ?? null;
 
-export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: () => FenceMark | undefined): D {
+export function fenced<D extends BrowserDriver>(driver: D, fence: number, mark: () => FenceMark | undefined, refusal?: () => BrowserFailure | undefined): D {
   let passed = 0;
   return new Proxy(driver, {
     get(target, key) {
       if (key === PASSED) return passed;
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
+      // The last action's local result stays readable. The next action must pass the fence itself.
+      if (key === "movedTab") return value.bind(target);
       return (...args: unknown[]) => {
         const moved = mark();
-        if (moved && moved.fence > fence) return Promise.reject(new FenceRefusal(moved.failure));
-        passed += 1;
+        if (moved && moved.fence > fence) return refuseDriverCall(key, moved.failure);
+        // Dropping local ids after a person's input needs the current session, but no page access.
+        if (key === "forgetSnapshots") return value.apply(target, args);
+        const refused = refusal?.();
+        if (refused) return refuseDriverCall(key, refused);
+        if (key === "run" || key === "setInputFiles") passed += 1;
         return value.apply(target, args);
       };
     },

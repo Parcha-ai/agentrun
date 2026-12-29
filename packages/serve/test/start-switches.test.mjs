@@ -80,3 +80,21 @@ test("AGENTRUN_BOX_ALLOW=none is listed as on, its value none", async (t) => {
   const { on, value } = (await api("GET", "/capabilities")).body.switches.AGENTRUN_BOX_ALLOW;
   assert.deepEqual([on, value], [true, "none"]);
 });
+
+test("the three run features require both the startup switch and readiness, independently", async () => {
+  const { runFeatures, runFeatureSwitches } = await import("../dist/start-switches.js");
+  const names = ["tool_admission_v1", "live_usage_v1", "turn_budget_v1"];
+  const variable = (name) => "AGENTRUN_" + name.toUpperCase();
+  const subset = (mask) => names.filter((_, index) => mask & (1 << index));
+  const flags = (mask) => Object.fromEntries(subset(mask).map(name => [name, true]));
+  for (let mask = 0; mask < 8; mask++) {
+    const env = Object.fromEntries(subset(mask).map(name => [variable(name), "true"]));
+    const enabled = runFeatureSwitches(env);
+    for (let ready = 0; ready < 8; ready++) {
+      assert.deepEqual(runFeatures(enabled, flags(ready)), flags(mask & ready));
+    }
+  }
+  for (const name of names) {
+    assert.throws(() => runFeatureSwitches({ [variable(name)]: "typo" }), new RegExp(variable(name)));
+  }
+});

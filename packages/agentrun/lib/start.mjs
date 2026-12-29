@@ -240,6 +240,7 @@ export function npmExecOf(env, from = process.ppid) {
 export const USAGE = `Usage: npx @parcha/agentrun [--port N] [--data DIR] [--no-open] [--public-url URL]   start the server
        (--public-url: the https address people open it at, through a proxy such as tailscale serve)
        npx @parcha/agentrun import|reset-password|runner|native|learning [--data DIR]   a server command (native: discover/connect an existing project)
+       npx @parcha/agentrun connect [--origin URL]   report selected coding sessions to a workspace
        npx @parcha/agentrun secrets connect 1password [--data DIR] < token-file   connect the server's 1Password on its host (the token on stdin)
        npx @parcha/agentrun <command> [args]   the server's API: agents, runs, triggers, ..., api (npx @parcha/agentrun help)`;
 
@@ -297,7 +298,7 @@ const inCi = (env) => Boolean(env.CI) && env.CI !== "false" && env.CI !== "0";
 
 /** The server's own commands (its CLI's first word), which this command runs on its store: every other first word is
  *  the CLI's, which names a command it has or says it has none. */
-export const SERVER_COMMANDS = ["check-harness", "eval-template", "import", "install-harness", "learning", "native", "recensus", "remote-bridge", "reset-password", "runner", "scrub", "secrets", "sentry-check", "sign-in-harness", "store-schema", "validate-template", "workspace-backfill"];
+export const SERVER_COMMANDS = ["check-harness", "eval-template", "import", "install-harness", "learning", "migrate", "native", "recensus", "remote-bridge", "reset-password", "runner", "scrub", "secrets", "sentry-check", "sign-in-harness", "store-schema", "validate-template", "workspace-backfill"];
 
 /** How many of the server's refusals and ignored deliveries a start says, each route and reason once, before one line
  *  that says the rest are not: under this command the server's log goes nowhere else (its stdout is read here and dropped). */
@@ -450,6 +451,15 @@ export function moveStartChild(state, event) {
 }
 
 export async function main(argv, env = process.env) {
+  if (argv[0] === "connect") {
+    try {
+      const { runConnect } = await import("./connect.mjs");
+      return await runConnect(argv.slice(1), env);
+    } catch (error) {
+      console.error(`agentrun connect: ${error.message}`);
+      return 1;
+    }
+  }
   // The first argument, past --data and its value: a word there names a command (the server's own, or else the CLI's),
   // and a flag starts the server, whose flags with values (--listen ADDR) follow.
   const first = argv.find((arg, i) => arg !== "--data" && !arg.startsWith("--data=") && argv[i - 1] !== "--data");

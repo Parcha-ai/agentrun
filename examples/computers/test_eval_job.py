@@ -90,7 +90,7 @@ class EvalJobTest(unittest.TestCase):
         self.assertFalse((self.out / "answers.jsonl").exists())
 
     def test_a_worker_past_its_time_is_killed_and_its_computer_released(self) -> None:
-        with FakeComputers() as fake, mock.patch.dict(eval_job.ARMS, {"baseline": eval_job.STARTUP + eval_job.DRAIN + 0.2}):
+        with FakeComputers() as fake, mock.patch.dict(eval_job.ARMS, {"baseline": eval_job.STARTUP + eval_job.DRAIN + 1}):
             fake.on(["python3", "eval_worker.py"], lambda call: FakeResult(hang=True))
             with self.assertRaises(TimeoutError):
                 self.launch("baseline")

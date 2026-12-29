@@ -21,7 +21,7 @@ import { test } from "node:test";
 import * as metrics from "../dist/runner/metrics.js";
 import { KEY } from "./fixtures/faux-monid.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { agent, follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SONNET = new URL("./fixtures/faux-sonnet55.mjs", import.meta.url).pathname;
@@ -87,7 +87,7 @@ async function setup(t, { faux = FAUX_CAP_WAIT, monid = false, charge = "0.02" }
   };
   const monidCalls = async () => (await readFile(monidLog, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length;
   const start = async (id, extra, content, maxCostUsd) => {
-    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", ...extra }));
+    const made = await server.api("POST", "/agents", agent(id, { approvals: "never", tool_settings: NO_WEB, ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
     const started = await server.api("POST", `/agents/${id}/runs`, { input: { content }, max_cost_usd: maxCostUsd });
     assert.equal(started.status, 202, JSON.stringify(started.body));

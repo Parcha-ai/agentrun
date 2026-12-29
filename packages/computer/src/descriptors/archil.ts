@@ -1,6 +1,8 @@
 // Archil's descriptor: a sandbox on Archil's persistent sandboxes (microVMs), the run's folder the shared Archil mount
 // (mount kind archil): the image's root helper mounts it with the run's own minted token, never Archil's native mount. Every computer starts
-// from our box image, the public tag its prepareImage() answers (box-image.ts boxImageRef).
+// from our box image, the public tag its prepareImage() answers (box-image.ts boxImageRef), or, where the agent's setting
+// names image "dev", from the dev box image built FROM it (boxDevImageRef: compilers, Go, bun, uv, pnpm, PostgreSQL and
+// Valkey, box/dev/Dockerfile).
 import { defineProvider } from "../descriptor.js";
 import { SANDBOX } from "./shared.js";
 
@@ -23,8 +25,16 @@ export const ARCHIL = defineProvider({
 	// mount is made with Archil's egress deny as a second layer. Open and a list: Archil's default egress, and its programs' one way out is
 	// init's egress proxy, which reaches the public internet alone, and with a list its hosts alone (hosted/network.ts).
 	network: ["none", "open", "allow"],
-	capabilities: [{ ...SANDBOX, isolation: "microvm" }],
-	// No default image: every computer starts from the box image its prepareImage() answers.
+	// The box image's sandbox, which a setting that names no image gets; and the dev box image's, which `image: "dev"`
+	// selects: the same sandbox made with the create() option box "dev", so its prepareImage() answers the dev image. The
+	// name is box-image.ts BOX_DEV_IMAGE, written out: a descriptor is data, and box-image.ts reads files.
+	capabilities: [
+		{ ...SANDBOX, isolation: "microvm", persistence: { keepsState: true, resume: true } },
+		{ ...SANDBOX, isolation: "microvm", persistence: { keepsState: true, resume: true }, image: "dev", options: { box: "dev" } },
+	],
+	// A sandbox's labels are fixed at create. The server keeps the claim that holds it now.
+	ledger: { option: "ledger" },
+	// No default image: every computer starts from the box image its prepareImage() answers (the dev one for box "dev").
 	prepareImage: true,
 	load: () => import("../archil.js"),
 });

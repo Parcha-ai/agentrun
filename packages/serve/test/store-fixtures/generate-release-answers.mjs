@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isMainThread, Worker, workerData } from "node:worker_threads";
+import { withChanges } from "../fixtures/timeline-changes.mjs";
 import { fixtureTime } from "./seed-release-store.mjs";
 
 const fixtures = dirname(fileURLToPath(import.meta.url));
@@ -26,21 +27,28 @@ async function record(version, data, backup) {
   let rows;
   try {
     if (!backup) await db.exec(await readFile(join(fixtures, `store-v${version}.sql`), "utf8"));
-    rows = await db.all("SELECT id, purged_at FROM runs ORDER BY id");
+    rows = await db.all("SELECT runs.id, runs.purged_at, agents.name AS agent_name FROM runs LEFT JOIN agents ON agents.id = runs.agent_id ORDER BY runs.id");
   } finally {
     await db.close();
   }
   assert.ok(rows.length > 0, `${version}: seeded runs`);
 
   const { startServe } = await import("../../dist/index.js");
-  // Fix the server clock and its public links at the source. Keep the response text as served.
+  // Fix the server clock and its public links at the source. Keep the response text as served,
+  // but for a timeline's cursor: it carries a mark each server draws, so it is kept as the change it names.
   const server = await startServe({ data, port: 0, host: "127.0.0.1", publicUrl: "https://runs.example.test",
     accounts: false, runnerApart: true, learning: "off", probeContainer: { where: "host" } });
   try {
     const list = await get(server, "/runs?limit=100");
     assert.equal(list.status, 200, list.body);
     const page = JSON.parse(list.body);
-    const items = new Map(page.runs.map((row) => [row.run_id, JSON.stringify(row)]));
+    // A row names its agent (agent_name) since these answers were recorded. That one field is held to the agent's name here
+    // and left out, so every other byte is still compared with what the release answered.
+    const names = new Map(rows.map((row) => [row.id, row.agent_name]));
+    const items = new Map(page.runs.map(({ agent_name: name, ...row }) => {
+      assert.equal(name, names.get(row.run_id), `${version}: ${row.run_id} names its agent`);
+      return [row.run_id, JSON.stringify(row)];
+    }));
     assert.ok(items.size > 0, `${version}: listed runs`);
     const answers = [];
     for (const { id, purged_at: purgedAt } of rows) {
@@ -51,7 +59,7 @@ async function record(version, data, backup) {
       assert.equal(run.status, purgedAt === null ? 200 : 410, `${path}: ${run.body}`);
       assert.equal(timeline.status, run.status, `${path}/timeline: ${timeline.body}`);
       assert.ok((purgedAt === null ? [200, 404] : [410]).includes(graph.status), `${path}/graph: ${graph.body}`);
-      answers.push({ id, run, listItem: items.get(id) ?? null, graph, timeline });
+      answers.push({ id, run, listItem: items.get(id) ?? null, graph, timeline: { ...timeline, body: withChanges(timeline.body, Number(fixtureTime)) } });
     }
     return `[\n${answers.map((row) => JSON.stringify(row)).join(",\n")}\n]\n`;
   } finally {

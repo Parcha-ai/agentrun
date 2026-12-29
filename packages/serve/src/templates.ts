@@ -18,19 +18,21 @@ import type { GitHubConnectionView } from "./github-connection.js";
 import { HARNESSES } from "./harness.js";
 import { TOOL_KEY_ROWS } from "./key-words.js";
 import { harnessOf } from "./harness-table.js";
-import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier } from "./model.js";
+import { chooseModel, FAUX_ENV, harnessRuns, hostModel, MODEL_KEYS, MODEL_PROVIDER, providerModels, THINKING_LEVELS, type Tier, workflowNodes } from "./model.js";
 import { gatewayLists } from "./model-gateway.js";
 import { harnessModel } from "./runnable.js";
 import { isPinKeys, type PinKeys, type PinScalar, type PinValue } from "./tool-gate.js";
-import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
+import { formatToolName, isMcpName, isMonidName, MCP_SERVER_NAME, MCP_TOOL_NAME, mcpNameOf, mcpToolName, MONID_NAME_WORDS, parseToolName } from "./tool-names.js";
 import { pinIssues, sortedPin } from "./tool-plane.js";
 import { BASH_POLICIES, type BashPolicy } from "./bash-read-only.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { FAL_TOOL, falModelsIssues, falModelsOf } from "./fal-gateway-models.js";
 import { type FileSetting, fileIssues } from "./filed-tool.js";
-import { BOUND_TOOLS, toolOf } from "./tools.js";
+import { BOUND_TOOLS, toolOf, workflowTools } from "./tools.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 import { MOVE_FIELD } from "./trigger-composio.js";
-import { firedInput, sampleFiredInput, triggerBodyIssues } from "./triggers.js";
+import { firedInput, sampleFiredInput, takesEvent, triggerBodyIssues } from "./triggers.js";
+import { awaitedInputIssues, PACKAGE_EVENT_FIX, withEventToCome, workflowAwaitedEventIssues, workflowEventToCome } from "./routes/run-input.js";
 import { budgetProviders } from "./prices.js";
 import { definitionBodyIssues, inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF, MODEL_TIER_NAMES, unknownFields } from "./validate.js";
 import { MAX_FILES_PER_RUN, MESSAGE_FILE, pathProblem } from "./uploads.js";
@@ -62,8 +64,9 @@ export const COMPUTER_ENTRIES = ["shell", "none"] as const;
 export type ComputerEntry = (typeof COMPUTER_ENTRIES)[number];
 const FIELDS = ["name", "display_name", "version", "description", "license", "author", "repository", "category", "tags", "harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "parameters", "inputs", "secrets", "budget", "learning", "approvals", "triggers", "output", "workflow", "samples"];
 /** The manifest fields only an agentic package has: a workflow package's agent is its workflow, whose nodes carry their
- *  own tiers, tools, input and output (a workflow revision keeps none of these: validate.ts definitionIssues). */
-const AGENTIC_FIELDS = ["harness", "model", "effort", "tools", "mcp", "tool_policy", "computer", "needs", "checkout", "inputs", "output", "learning"] as const;
+ *  own tiers, tools, input and output (a workflow revision keeps none of these: validate.ts definitionIssues). `mcp` is no
+ *  such field: a step names its app's tool by the package's own name for it, and only the apply knows the saved server. */
+const AGENTIC_FIELDS = ["harness", "model", "effort", "tools", "tool_policy", "computer", "needs", "checkout", "inputs", "output", "learning"] as const;
 /** What a package is for, shown on a marketplace page and the console's list: display only, never applied. */
 export const CATEGORIES = ["engineering", "security", "sales", "marketing", "research", "finance", "operations", "compliance", "personal"] as const;
 const TAG = /^[a-z0-9-]{1,32}$/;
@@ -144,8 +147,8 @@ const CHOICE_FIELDS = ["id", "label", "model", "harness", "warning", "note", "se
 const CHOICE_WORDS = "{id, label, model, harness, warning?, note?, secrets?}";
 
 /** A manifest's `model.choices`, checked: each problem said through `bad`, in words that say the rule. A choice's harness
- *  is one of the package's `harness` list (`harness`), or any this server knows when the package names none. */
-function modelChoices(given: unknown, harness: readonly string[] | undefined, bad: (message: string) => void): ModelChoice[] {
+ *  is one of the package's `harness` list (`harness`), or any this server knows (`allowedHarnesses`) when the package names none. */
+function modelChoices(given: unknown, harness: readonly string[] | undefined, allowedHarnesses: readonly string[], bad: (message: string) => void): ModelChoice[] {
   if (!Array.isArray(given) || !given.length || given.length > MAX_CHOICES) return bad(`model.choices is a list of 1 to ${MAX_CHOICES} choices, each ${CHOICE_WORDS}: the models an owner may pick one of at install`), [];
   const text = (value: unknown, max: number) => typeof value === "string" && value.trim() !== "" && value.length <= max;
   const ids = new Set<unknown>();
@@ -161,8 +164,8 @@ function modelChoices(given: unknown, harness: readonly string[] | undefined, ba
     ids.add(choice.id);
     if (!text(choice.label, MAX_CHOICE_LABEL)) no(`${at}.label is text of 1 to ${MAX_CHOICE_LABEL} characters, shown beside the choice at install`);
     if (typeof choice.model !== "string" || !MODEL_REF.test(choice.model)) no(`${at}.model is "provider/model-id"`);
-    const harnesses: readonly string[] = harness ?? HARNESSES;
-    if (typeof choice.harness !== "string" || !harnesses.includes(choice.harness)) no(`${at}.harness is one of ${harness ? `the package's harness list (${harness.join(", ")})` : HARNESSES.join(", ")}: the choice runs on it`);
+    const harnesses: readonly string[] = harness ?? allowedHarnesses;
+    if (typeof choice.harness !== "string" || !harnesses.includes(choice.harness)) no(`${at}.harness is one of ${harness ? `the package's harness list (${harness.join(", ")})` : allowedHarnesses.join(", ")}: the choice runs on it`);
     if (choice.warning !== undefined && !text(choice.warning, MAX_CHOICE_TEXT)) no(`${at}.warning is text of 1 to ${MAX_CHOICE_TEXT} characters, shown word for word beside the choice at install`);
     if (choice.note !== undefined && !text(choice.note, MAX_CHOICE_TEXT)) no(`${at}.note is text of 1 to ${MAX_CHOICE_TEXT} characters, a setup line shown beside the choice at install`);
     const secrets = choice.secrets ?? [];
@@ -189,6 +192,10 @@ const SCHEDULE_FIELDS = ["cron", "timezone"];
  *  reads again), the full commit SHA that ref was at when it was read, which is what was imported, and the GitHub account
  *  that publishes it. An upload's source is its id, its sha the package's sha256, its publisher empty. */
 export type PackageOrigin = { source: string; sha: string; publisher: string };
+/** The tools every agent gets by default (default-tools.ts BY_DEFAULT), as a package's `tool_policy` names them. */
+type DefaultTool = "web_fetch" | "web_search" | "browser";
+type ToolPolicy = { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } & { [name in DefaultTool]?: "deny" };
+
 export type Package = {
   /** Its identity here, the one apply and delete take: a bundled package's name (`kyb`); an imported one's source without
    *  its ref (`github:<owner>/<repo>[/<path>]`), so the bundled kyb and an imported kyb are two packages; an upload's
@@ -227,11 +234,12 @@ export type Package = {
    *  the sandbox it picks as the agent's `computer.needs`, which each run checks in its box before any model request
    *  (computer-needs.ts); it names no image, which stays the server's (AGENTRUN_DOCKER_IMAGE). */
   needs?: string[];
-  /** A policy by tool, which apply writes into the agent's tool settings: bash's (`read-only`, bash-read-only.ts) as the
+  /** A policy by tool, which apply writes into the agent's tool settings: `deny` for a tool every agent gets by default
+   *  (default-tools.ts) as the tool's permission, which its owner can take away again; bash's (`read-only`, bash-read-only.ts) as the
    *  tool's `policy`, so the gate holds its runs to it whatever the tool's permission; fal's models and the price of one
    *  job of each (fal-gateway.ts) as fal's `models`, the models its fal tool lists (on the gateway it also runs any other
    *  model fal's catalog has that the server can price; on a server's own fal key, only these). */
-  toolPolicy?: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } };
+  toolPolicy?: ToolPolicy;
   /** What the server checks out in each run's folder before its first turn (the definition's `checkout`,
    *  runner/pr-checkout.ts): the pull request the run's GitHub event names, or the default branch of the repository the
    *  run names. */
@@ -685,8 +693,9 @@ export function badTriggerCaps(triggers: readonly unknown[]): { index: number; n
 }
 
 /** Reads the package at `from` (its folder, or its files: PackageFiles) checked whole: a valid package, or PackageError
- *  with every problem found. */
-export function readPackage(from: string | PackageFiles, { evalFixtures = true }: { evalFixtures?: boolean } = {}): Package {
+ *  with every problem found. `harnesses`: the ids `harness` and `model.choices[].harness` may name, the server's
+ *  table's (harness-table.ts tableIds); the built-in ones by default. */
+export function readPackage(from: string | PackageFiles, { evalFixtures = true, harnesses = HARNESSES as readonly string[] }: { evalFixtures?: boolean; harnesses?: readonly string[] } = {}): Package {
   const src = typeof from === "string" ? folderFiles(from) : from;
   const dir = src.where;
   const problems: string[] = [];
@@ -797,12 +806,17 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // Display only: what a marketplace page and the console's list file it under, and its tags.
   if (f.category !== undefined && !(CATEGORIES as readonly unknown[]).includes(f.category)) bad(MANIFEST, `category is one of ${CATEGORIES.join(", ")}, not ${JSON.stringify(f.category)}`);
   const tags = f.tags === undefined ? [] : Array.isArray(f.tags) && f.tags.length <= MAX_TAGS && f.tags.every((tag) => typeof tag === "string" && TAG.test(tag)) && new Set(f.tags).size === f.tags.length ? (f.tags as string[]) : (bad(MANIFEST, `tags is a list of at most ${MAX_TAGS} tags, each once, each lowercase letters, digits and dashes (${TAG.source})`), []);
-  const harness = f.harness === undefined ? undefined : list(f.harness, "harness", (id) => (HARNESSES as readonly string[]).includes(id));
-  if (harness && !harness.length) bad(MANIFEST, `harness is a non-empty preference list of ${HARNESSES.join(", ")}; leave it out for any`);
+  let harness: string[] | undefined;
+  if (f.harness !== undefined) {
+    const given = f.harness;
+    if (!Array.isArray(given) || !given.length || !given.every((id) => typeof id === "string" && harnesses.includes(id))) bad(MANIFEST, `harness is a non-empty preference list of ${harnesses.join(", ")}; leave it out for any`);
+    else if (new Set(given).size !== given.length) bad(MANIFEST, "harness names one item twice");
+    else harness = given as string[];
+  }
   const ref = (value: unknown) => value === undefined || (typeof value === "string" && MODEL_REF.test(value));
   if (f.model !== undefined && !(isObject(f.model) && !unknownFields(f.model, ["tier", "prefer", ...MODEL_TIER_NAMES, "choices"]).length && typeof f.model.tier === "string" && Object.hasOwn(MODEL_TIERS, f.model.tier) && ref(f.model.prefer) && MODEL_TIER_NAMES.every((tier) => ref((f.model as Record<string, unknown>)[tier])))) bad(MANIFEST, `model is {tier: ${Object.keys(MODEL_TIERS).join(" | ")}, prefer?: "provider/model-id", ${MODEL_TIER_NAMES.map((tier) => `${tier}?: "provider/model-id"`).join(", ")}, choices?: [${CHOICE_WORDS}]}`);
   // The named models an owner may pick one of at install; the package's own tier and preference stay the default.
-  const choices = isObject(f.model) && f.model.choices !== undefined ? modelChoices(f.model.choices, harness, (message) => bad(MANIFEST, message)) : undefined;
+  const choices = isObject(f.model) && f.model.choices !== undefined ? modelChoices(f.model.choices, harness, harnesses, (message) => bad(MANIFEST, message)) : undefined;
   if (f.effort !== undefined && !(THINKING_LEVELS as readonly unknown[]).includes(f.effort)) bad(MANIFEST, `effort is one of ${THINKING_LEVELS.join(", ")}`);
   const tools = f.tools === undefined ? undefined : list(f.tools, "tools");
   if (tools?.some(isMcpName)) bad(MANIFEST, "tools grants no MCP tool: mcp lists them, by server");
@@ -826,22 +840,26 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
     if (isObject(need) && need.toolkit !== undefined && (typeof need.toolkit !== "string" || !MCP_SERVER_NAME.test(need.toolkit))) bad(MANIFEST, `mcp[${i}].toolkit ${JSON.stringify(need.toolkit)} is not a toolkit name: ${MCP_SERVER_NAME.source}, the MCP server name rule, since the package names its tools mcp:<toolkit>/<tool>`);
     else if (!ok) bad(MANIFEST, `mcp[${i}] is {source: ${MCP_SOURCES.join(" | ")}, toolkit: the toolkit its tools come from, the name the package calls them by (mcp:<toolkit>/<tool>, ${MCP_SERVER_NAME.source}), tools: its tool names (${MCP_TOOL_NAME.source}), none twice, required?: true or false, reason?: one line of at most ${MAX_REASON} characters on why the agent needs them, allow?: the tools of its tools it asks the owner to allow, pin?: {<tool>: {<argument>: <value>}}, file?: {<tool>: {folder, show}}}`);
     else if (need.source === "github" && need.toolkit !== "github") bad(MANIFEST, `mcp[${i}]: a github source's toolkit is github (GitHub's MCP server), not ${need.toolkit as string}`);
+    // A step names its tool for good, so a workflow has no step to go on without: each app is needed, and its answer whole.
+    else if (flowPackage && need.required === false) bad(MANIFEST, `mcp[${i}]: a workflow package needs every toolkit it lists, since a step names its tool for good. Leave required out`);
+    else if (flowPackage && file !== undefined) bad(MANIFEST, `mcp[${i}]: a workflow package files no answer: the next step reads it whole. Leave file out`);
     else if (mcp.some((m) => m.toolkit === need.toolkit)) bad(MANIFEST, `mcp[${i}]: the toolkit ${need.toolkit as string} is listed twice: its tools are all mcp:${need.toolkit as string}/<tool>, so they are one entry`);
     else {
       const pinned = pinOf(pin, need.toolkit as string, names as string[], `mcp[${i}].pin`, (message) => bad(MANIFEST, message));
       const filed = file === undefined ? undefined : fileOf(file, names as string[], `mcp[${i}].file`, (message) => bad(MANIFEST, message));
-      mcp.push({ source: need.source as McpSource, toolkit: need.toolkit as string, tools: names as string[], required: need.required === true, ...(typeof reason === "string" ? { reason } : {}), allow: allow as string[], pin: pinned, ...(filed && Object.keys(filed).length ? { file: filed } : {}) });
+      mcp.push({ source: need.source as McpSource, toolkit: need.toolkit as string, tools: names as string[], required: flowPackage || need.required === true, ...(typeof reason === "string" ? { reason } : {}), allow: allow as string[], pin: pinned, ...(filed && Object.keys(filed).length ? { file: filed } : {}) });
     }
   }
   // A policy by tool: bash's (bash-read-only.ts), on a package that grants bash or names no tools (a new agent's tools,
-  // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal.
-  let toolPolicy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } | undefined;
+  // the box's shell among them where there is one); fal's models (fal-gateway.ts), on a package that grants fal; and
+  // `deny` for a tool every agent gets by default (default-tools.ts), on a package that does not grant it.
+  let toolPolicy: ToolPolicy | undefined;
   if (f.tool_policy !== undefined) {
     const given = f.tool_policy;
-    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}}, at least one`;
-    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL]).length) bad(MANIFEST, shape);
+    const shape = `tool_policy is {bash?: ${BASH_POLICIES.join(" | ")}, fal?: {models: [<fal model id>, ...], only_listed?: true}, ${BY_DEFAULT.map((name) => `${name}?: deny`).join(", ")}}, at least one`;
+    if (!isObject(given) || !Object.keys(given).length || unknownFields(given, ["bash", FAL_TOOL, ...BY_DEFAULT]).length) bad(MANIFEST, shape);
     else {
-      const policy: { bash?: BashPolicy; fal?: { models: string[]; only_listed?: true } } = {};
+      const policy: ToolPolicy = {};
       const refusals: string[] = [];
       if (given.bash !== undefined) {
         if (!(BASH_POLICIES as readonly unknown[]).includes(given.bash)) refusals.push(`tool_policy.bash is ${BASH_POLICIES.join(" | ")}: read-only refuses, before it runs, any command that could write, run code or read outside the run's folder`);
@@ -859,6 +877,12 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
         else if (onlyListed !== undefined && onlyListed !== true) refusals.push("tool_policy.fal.only_listed is true: the fal tool makes jobs on these models alone, on the model gateway too; leave it out for any model fal's catalog has that the server can price there");
         else if (!tools?.includes(FAL_TOOL)) refusals.push("tool_policy.fal: the package's tools grant no fal, so its models would hold nothing: add fal to tools, or leave tool_policy.fal out");
         else policy.fal = { models: [...falModelsOf((fal as { models: unknown }).models)!], ...(onlyListed === true ? { only_listed: true as const } : {}) };
+      }
+      for (const name of BY_DEFAULT) {
+        if (given[name] === undefined) continue;
+        if (given[name] !== "deny") refusals.push(`tool_policy.${name} is deny: every agent gets ${name} by default, and deny makes this one without it; leave it out to keep it`);
+        else if (tools?.includes(name)) refusals.push(`tool_policy.${name}: the package's tools grant ${name}, which this denies: take it out of one of them`);
+        else policy[name as DefaultTool] = "deny";
       }
       for (const refusal of refusals) bad(MANIFEST, refusal);
       if (!refusals.length) toolPolicy = policy;
@@ -1172,7 +1196,7 @@ export function readPackage(from: string | PackageFiles, { evalFixtures = true }
   // package lists is checked as a grant.
   const every = mcp.flatMap(({ toolkit, tools: listed }) => listed.map((tool) => mcpToolName(toolkit, tool)));
   const made = compiled(p, samples, { ...(harness ? { harness: harness[0]! } : {}), ...(p.model?.prefer ? { model: p.model.prefer } : {}), ...(Object.keys(declared).length ? { modelTiers: declared } : {}), mcp: mcp.map((need) => ({ ...need, server: need.toolkit })), defaultTools: [], grants: every });
-  for (const issue of definitionBodyIssues(made.agent)) bad(issue.field.startsWith("skills.") ? `skills/${issue.field.slice("skills.".length)}` : MANIFEST, `${issue.field.startsWith("skills.") ? "" : `the agent it makes: ${issue.field}: `}${issue.message}`);
+  for (const issue of definitionBodyIssues(made.agent, { harnesses })) bad(issue.field.startsWith("skills.") ? `skills/${issue.field.slice("skills.".length)}` : MANIFEST, `${issue.field.startsWith("skills.") ? "" : `the agent it makes: ${issue.field}: `}${issue.message}`);
   // A sample stands in for a value apply is given: at a target.input field a parameter with no default fills whole, what
   // hangs on the value (a pattern, a bound, a choice) is the apply's, on the value given. Its type, and whether the
   // inputs name the field at all, are checked here.
@@ -1220,7 +1244,8 @@ export function madeTriggerIssues(made: Json[], now: number, inputSchema?: Json,
     // A target's allowance names a provider as this process prices it; the apply's POST /triggers checks it again.
     const issues = triggerBodyIssues(TRIGGER_ADAPTERS, { ...trigger, target: { ...(trigger.target as Json), agent_id: SAMPLE_AGENT } }, now, () => budgetProviders(process.env));
     const input = isObject(trigger.target) ? trigger.target.input : undefined;
-    if (isObject(input) && !workflow) issues.push(...inputIssues(input, schema, "target.input"));
+    const awaits = isObject(input) && input.event === undefined && isObject(trigger.source) && typeof trigger.source.kind === "string" && takesEvent(TRIGGER_ADAPTERS, trigger as never);
+    if (isObject(input) && !workflow) issues.push(...(awaits ? awaitedInputIssues(input, schema, "target.input", PACKAGE_EVENT_FIX) : inputIssues(input, schema, "target.input")));
     return issues.map((issue) => ({ ...issue, field: `triggers.${i}.${issue.field}` }));
   });
 }
@@ -1236,9 +1261,15 @@ export async function workflowTriggerInputIssues(workflow: Json, made: readonly 
   const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   return made.flatMap((trigger, i) => {
     if (!isObject(trigger.target) || !isObject(trigger.target.input) || !isObject(trigger.source) || typeof trigger.source.kind !== "string") return [];
-    const inputs = [sampleFiredInput(TRIGGER_ADAPTERS, trigger as never), firedInput(TRIGGER_ADAPTERS, trigger as never, { by: "manual", nominalAt: 0, payload: null })];
+    // An event its run is given as an object is no sample's to stand in for: checked as the create checks it, without one.
+    const awaits = takesEvent(TRIGGER_ADAPTERS, trigger as never) && trigger.target.input.event === undefined;
+    const nowhere = awaits ? workflowAwaitedEventIssues(workflow) : undefined;
+    if (nowhere) return nowhere.map((issue) => ({ ...issue, field: `triggers.${i}.target.${issue.field}` }));
+    const byHand = firedInput(TRIGGER_ADAPTERS, trigger as never, { by: "manual", nominalAt: 0, payload: null });
+    const inputs = takesEvent(TRIGGER_ADAPTERS, trigger as never) ? [byHand] : [sampleFiredInput(TRIGGER_ADAPTERS, trigger as never), byHand];
+    const checkedOn = awaits ? workflowEventToCome(workflow) : workflow;
     const why = [...new Set(inputs.flatMap((input) => {
-      const checked = validateWorkflow(workflow as never, { executeCode: false, input });
+      const checked = validateWorkflow(checkedOn as never, { executeCode: false, input: awaits ? withEventToCome(input as Json) : input });
       return checked.ok ? [] : checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`);
     }))];
     return why.length ? [{ field: `triggers.${i}.target.input`, reason: "invalid" as const, message: `the workflow does not take it: ${why.join("; ")}` }] : [];
@@ -1249,7 +1280,8 @@ export async function workflowTriggerInputIssues(workflow: Json, made: readonly 
  *  (readPackage) but asynchronously, since the DSL loads on use: its workflow compiled with each parameter's default or a
  *  sample, checked as a save checks a workflow revision (workflow-run.ts workflowIssues: the DSL's checks and the durable
  *  runner's refusal), each at its path in the workflow's file, and again with other samples, so that what only the
- *  samples make is the apply's; then each trigger's input against the workflow's input. None for an agentic package. */
+ *  samples make is the apply's; then the MCP tools its steps name against the ones its `mcp` lists, and each trigger's
+ *  input against the workflow's input. None for an agentic package. */
 export async function workflowPackageProblems(p: Package): Promise<string[]> {
   if (!p.workflow) return [];
   const fields = fieldsOf(p.parameters);
@@ -1267,6 +1299,19 @@ export async function workflowPackageProblems(p: Package): Promise<string[]> {
   const again = unset && issues.length ? new Set((await workflowIssues(workflowOf(compiled(p, otherSamplesOf(fields), { mcp: [], defaultTools: [], grants: [] })))).issues.map(key)) : undefined;
   const own = again ? issues.filter((issue) => again.has(key(issue))) : issues;
   if (own.length) return own.map(({ path, message }) => `${p.workflowFile}${path}: ${message}`);
+  // What the apply asks the owner to allow is what `mcp` lists, so it is the tools the steps name: none missing, which would
+  // name a server no apply maps, and none beside them, which would ask for a tool nothing uses. A toolkit a trigger listens
+  // to is listed for its server, whether a step uses it or not.
+  const { inspectWorkflow, validateWorkflow } = await import("@parcha/agentrun-dsl");
+  const { nodes, calls } = workflowTools(workflowNodes(workflow, inspectWorkflow(workflow as never)));
+  const named = [...new Set([...nodes, ...calls])].filter(isMcpName);
+  const listed = p.mcp.flatMap(({ toolkit, tools }) => tools.map((tool) => mcpToolName(toolkit, tool)));
+  const heard = p.triggers.flatMap(({ source }) => (isObject(source) && source.kind === "composio" ? [source.server] : []));
+  const apart = [
+    ...named.filter((tool) => !listed.includes(tool)).map((tool) => `${p.workflowFile}: a step names ${tool}, which ${MANIFEST}'s mcp does not list: add it to its toolkit's tools`),
+    ...listed.filter((tool) => !named.includes(tool) && !heard.includes(mcpNameOf(tool)?.server)).map((tool) => `${MANIFEST}: mcp lists ${tool}, which no step of ${p.workflowFile} names: take it out`),
+  ];
+  if (apart.length) return apart;
   // A trigger whose input takes a parameter with no default holds a sample here, never the owner's value: what hangs on
   // the value (a length, a pattern, a choice) is the apply's, which checks the input again with the value given. So only
   // a trigger whose input this check knows whole is refused here.
@@ -1274,7 +1319,6 @@ export async function workflowPackageProblems(p: Package): Promise<string[]> {
     const target = p.triggers[i]?.target;
     return strings(isObject(target) ? target.input : undefined).some((text) => [...text.matchAll(PLACEHOLDER)].some((m) => Object.hasOwn(fields, m[1]!) && fields[m[1]!]!.default === undefined));
   };
-  const { validateWorkflow } = await import("@parcha/agentrun-dsl");
   const samples = (p.samples ?? []).flatMap((sample, i) => {
     const checked = validateWorkflow(workflow as never, { executeCode: false, input: sample.input });
     return checked.ok ? [] : [`${MANIFEST}: samples[${i}].input: the workflow does not take it: ${checked.issues.map((issue) => `${issue.message}${issue.path ? ` (at ${issue.path})` : ""}`).join("; ")}`];
@@ -1292,8 +1336,8 @@ export async function checkWorkflowPackage(p: Package, where: string): Promise<P
   return p;
 }
 
-export function readPackages(dir: string = TEMPLATES_DIR): Package[] {
-  return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => readPackage(join(dir, entry.name))).sort((a, b) => a.name.localeCompare(b.name));
+export function readPackages(dir: string = TEMPLATES_DIR, { harnesses }: { harnesses?: readonly string[] } = {}): Package[] {
+  return readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => readPackage(join(dir, entry.name), harnesses ? { harnesses } : undefined)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /** A package as GET /v2/templates lists it: what an apply asks for and makes. */
@@ -1542,6 +1586,32 @@ export type ComputerPick = { entry: ComputerEntry; computer: PickedSetting; shel
 /** What to do where a package's computer list has no shell to take: in the apply's refusal and its fallback warning. */
 /** An apply's warning reason for MCP tools of its package that it leaves ungranted (server.ts prepareApply). */
 export const NOT_GRANTED = "not_granted";
+
+/** A word as a shell reads it: as it is when it holds nothing a shell treats specially, else in single quotes. */
+const shellWord = (word: string): string => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`);
+
+/** What an apply's body chose beyond the apply itself (its grants, agent_id, dry_run, revision and sha), by name: the
+ *  parameters it gave (each named, never its value: one may be a token), its server picks, its overrides. An update is
+ *  its body whole, so one sent again without them does not keep them. */
+export function appliedChoices(body: Json): string[] {
+  return Object.entries(body).flatMap(([key, value]): string[] => {
+    if (["grants", "agent_id", "dry_run", "revision", "sha"].includes(key) || value === undefined || value === null) return [];
+    if (key !== "parameters" || !isObject(value)) return [key];
+    return Object.keys(value).length ? [`parameters (${Object.keys(value).join(", ")})`] : [];
+  });
+}
+
+/** The fix of an apply's NOT_GRANTED warning: the CLI line that applies the template `templateId` again with its MCP
+ *  tools granted, every one (--grant-all) or each by name (`tools`, the ones of a saved server here: an apply's grants
+ *  are the agent's whole list, so a tool granted before is named again). Onto the agent `agentId` names, the one the
+ *  apply made or updated, since an apply again without it makes a second agent; none in a fresh apply's plan, which
+ *  makes it. What the apply chose (`choices`, appliedChoices) is named, to send again. */
+export function grantFix(templateId: string, agentId: string | undefined, tools: readonly string[], choices: readonly string[]): string {
+  const apply = `agentrun template apply ${shellWord(templateId)}${agentId === undefined ? "" : ` --agent-id ${shellWord(agentId)}`}`;
+  const what = agentId === undefined ? "Apply with the tools the agent should have granted" : `Apply again onto the agent ${agentId} with the tools it should have granted (without --agent-id, an apply makes a second agent)`;
+  const sent = choices.length ? ` Send this apply's ${choices.join(", ")} with it again, in the body: an apply without them does not keep them (a parameter goes back to its default, a server or model pick to the template's).` : "";
+  return `${what}: \`${apply} --grant-all\` grants every MCP tool the template lists, or \`${apply} ${tools.map((tool) => `--grant ${shellWord(tool)}`).join(" ")}\` names each (leave out any it should not have).${sent}`;
+}
 export const COMPUTER_FIX = "Turn on Archil in Settings → Workspace, or run AgentRun where Docker answers, then apply again to give it a shell.";
 /** What to do where a package that needs programs (`needs`) has no sandbox to take: a Docker box whose image has them. */
 export const NEEDS_FIX = `Run AgentRun where Docker answers, with Archil off in Settings → Workspace. ${DOCKER_IMAGE_FIX} Then apply again.`;
@@ -1639,6 +1709,8 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   // fal's models, where the agent's tools hold fal: the models its fal tool lists (on the gateway, beside any other model
   // fal's catalog has that the server can price, unless only_listed holds it to them; on a server's own fal key, the only ones).
   if (p.toolPolicy?.fal && tools?.includes(FAL_TOOL)) settings[FAL_TOOL] = { ...settings[FAL_TOOL], models: [...p.toolPolicy.fal.models], ...(p.toolPolicy.fal.only_listed ? { only_listed: true as const } : {}) };
+  // A tool every agent gets by default that the package denies: the deny an owner would set, theirs to take away again.
+  for (const name of BY_DEFAULT) if (p.toolPolicy?.[name as DefaultTool]) settings[name] = { ...settings[name], permission: "deny" };
   const unpinned: { tool: string; parameters: string[] }[] = [];
   for (const { tool: name, pin, empty } of filledPins(chosen.mcp, parameters)) {
     if (empty.length) {
@@ -1654,14 +1726,18 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   for (const { server, file } of chosen.mcp) for (const [tool, setting] of Object.entries(file ?? {})) settings[mcpToolName(server, tool)] = { ...settings[mcpToolName(server, tool)], file: { folder: setting.folder, show: [...setting.show] } };
   // A workflow package's agent is its workflow, each placeholder in its text filled as the instructions' are: a workflow
   // revision keeps no instructions, model, skills or tools of its own (its nodes carry theirs, and its run binds the tools
-  // they name: tools.ts grantedTools), so its definition is the workflow, the budget and the approvals alone.
+  // they name: tools.ts grantedTools), so its definition is the workflow, the settings of the MCP tools its steps name, the
+  // budget and the approvals alone. A step's tool is bound whether the owner ticked it or not, so one left unticked is
+  // denied: its run is refused naming it, under approvals `never` too, until the owner allows it.
   if (p.workflow) {
+    for (const name of chosen.mcp.flatMap(({ server, tools }) => tools.map((tool) => mcpToolName(server, tool)))) if (!granted.includes(name)) settings[name] = { ...settings[name], permission: "deny" };
     const definition = {
       name: p.displayName ? filled(p.displayName, parameters) : p.name, description: p.description, workflow: filled(p.workflow, parameters),
+      ...(Object.keys(settings).length ? { tool_settings: settings } : {}),
       ...(p.budget?.per_run_usd ? { max_cost_usd: p.budget.per_run_usd } : {}), ...(p.budget?.max_requests ? { max_requests: p.budget.max_requests } : {}),
       ...(chosen.approvals === "never" ? { approvals: "never" } : {}),
     };
-    return { agent: { definition, skills: {} }, triggers: p.triggers.map((trigger) => triggerFilled(trigger, parameters)), unpinned: [] };
+    return { agent: { definition, skills: {} }, triggers: p.triggers.map((trigger) => triggerFilled(trigger, parameters)), unpinned };
   }
   const definition = {
     name: p.displayName ? filled(p.displayName, parameters) : p.name, description: p.description, instructions: filled(p.instructions, parameters),
@@ -1748,9 +1824,12 @@ export function onServerNames(text: string, servers: Readonly<Record<string, str
 
 /** `p` as the agent an apply makes on `servers` sees it: its instructions and each skill file with the package's tool
  *  names on the saved servers' (onServerNames), and each composio trigger's server, its need's toolkit, the saved server
- *  that need resolved to (onServerTrigger). Nothing else of it names a server: its pins and allow are by tool. */
+ *  that need resolved to (onServerTrigger). A workflow package's workflow is read so too, the tools its steps name and what
+ *  its texts say of them alike. Nothing else of it names a server: its pins and allow are by tool. */
 export function onServers(p: Package, servers: Readonly<Record<string, string>>): Package {
-  return { ...p, instructions: onServerNames(p.instructions, servers), skills: Object.fromEntries(Object.entries(p.skills).map(([path, text]) => [path, onServerNames(text, servers)])), triggers: p.triggers.map((trigger) => onServerTrigger(trigger, servers)) };
+  const onThem = (value: unknown): unknown => (typeof value === "string" ? onServerNames(value, servers) : Array.isArray(value) ? value.map(onThem)
+    : isObject(value) ? Object.fromEntries(Object.entries(value).map(([key, one]) => [key, onThem(one)])) : value);
+  return { ...p, ...(p.workflow ? { workflow: onThem(p.workflow) as Json } : {}), instructions: onServerNames(p.instructions, servers), skills: Object.fromEntries(Object.entries(p.skills).map(([path, text]) => [path, onServerNames(text, servers)])), triggers: p.triggers.map((trigger) => onServerTrigger(trigger, servers)) };
 }
 
 /** Trigger `trigger` on the saved servers of `servers` ({toolkit: saved name}): a composio one's `source.server`, the

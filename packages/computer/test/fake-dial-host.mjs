@@ -139,6 +139,7 @@ export function fakeDialHost({ daemon, dials = true, starts, helloMs = 1_000, ..
 		const [server, machine] = socketPair();
 		serveDaemon(machine, (request) => fake.answer(m, request));
 		fake.dialed.push({ machine: m.id, url: m.boot.AGENTRUN_ATTACH_URL });
+		fake.sockets.set(m.id, machine);
 		attach(m.boot.AGENTRUN_ATTACH_TOKEN, server);
 	};
 	/** The start of agentrun-dial m is on (m.starts), as starts gives it. */
@@ -160,6 +161,8 @@ export function fakeDialHost({ daemon, dials = true, starts, helloMs = 1_000, ..
 		},
 	});
 	fake.dialed = [];
+	/** Each machine's own end of the socket it dialed last, by its id. */
+	fake.sockets = new Map();
 	fake.redials = [];
 	if (starts !== undefined) {
 		const started = (id) => {

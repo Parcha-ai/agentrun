@@ -147,6 +147,7 @@ if [ "$shape" = runner-beside ]; then
   dk exec -d $secrets "$name" "$launcher" -- node "$root/dist/cli.js" runner --data /data --faux "$faux"
 fi
 say "$image, $shape"
+dk exec -i "$name" node --input-type=module - <"$here/pane-account-check.mjs"
 rc=0
 # The check holds a run's turn and prints HELD <its pid>; then the scan reads every process for a canary, as root with
 # CAP_SYS_PTRACE (the server's user reads none of them), and the check lets the turn go.

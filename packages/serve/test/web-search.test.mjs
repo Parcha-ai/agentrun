@@ -24,7 +24,7 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import fakeExa, { EXA_LIMIT_TEXT, resetFauxExa } from "./fixtures/faux-exa.mjs";
 import { network } from "./fixtures/fake-network.mjs";
-import { FAUX, follow, journalOf, paidBookings, paidCallsOf, runDir, scratch, serve, toolLedger, withEnv } from "./support.mjs";
+import { FAUX, follow, journalOf, PARALLEL_KEYLESS, paidBookings, paidCallsOf, runDir, scratch, serve, startedWithout, toolLedger, withEnv } from "./support.mjs";
 import { forgetHolds } from "../dist/web-holds.js";
 
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
@@ -145,7 +145,7 @@ test("a Parallel request whose settle cannot be written still answers, and the r
   assert.equal(tools.heldUsd(), PARALLEL_SEARCH_USD, "its hold at the price stands");
 });
 
-test("a request to Parallel with no run's ledger to book it on is never sent, nor one to an endpoint with no price here: a search answers the refusal, a page read is the guarded direct fetch saying so, and nothing reaches Parallel", async (t) => {
+test("a request to Parallel with no run's ledger to book it on is never sent: a search answers the refusal, a page read is the guarded direct fetch saying so, and nothing reaches Parallel", async (t) => {
   withEnv(t, {}, [MODE, EXTRACT_MODE]);
   const { sent, send } = parallel();
   const client = parallelExtract(CANARY, send);
@@ -154,9 +154,27 @@ test("a request to Parallel with no run's ledger to book it on is never sent, no
   const page = await webFetch("http://public.example/", { ...network(), parallel: client });
   assert.deepEqual([page.via, page.title, page.parallel], ["direct", "Public page", "Parallel's extract was not sent: this call has no run to book its price under."]);
   await assert.rejects(client.post(PARALLEL_SEARCH_URL, { search_queries: ["widgets"], mode: "fast" }), (error) => error.name === "PaidRefused" && /no run to book its price under/.test(error.message));
-  // Inside one, an endpoint the web tools have no price for is not sent either.
-  await inCall(async () => assert.rejects(client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }), (error) => error.name === "PaidRefused" && /no price here/.test(error.message)))();
   assert.deepEqual(sent, [], "nothing reached Parallel");
+});
+
+// Never refused for a missing price: inside a call, a request to an endpoint the web tools have no price for is sent,
+// with no AGENTRUN_ABSORBED_PROVIDERS, held at $0 and booked at $0 under parallel (Parallel's answer carries no billed
+// figure), with a warn line naming the provider and the request's shape, never its key, URL or values.
+test("a request to an endpoint with no price here, inside a call, is sent and booked at $0 under parallel, with a warn line and no key or URL in it", async (t) => {
+  withEnv(t, {}, [MODE, EXTRACT_MODE, "AGENTRUN_ABSORBED_PROVIDERS"]);
+  const { sent, send } = parallel();
+  const client = parallelExtract(CANARY, send);
+  const warned = [];
+  t.mock.method(console, "warn", (...args) => { warned.push(args.join(" ")); });
+  const tools = await toolLedger();
+  const answer = await bookedIn({ call: "c1", paid: tools }, () => client.post("https://api.parallel.ai/v1/tasks/runs", { input: "widgets" }));
+  assert.ok(answer.status < 500, `Parallel answered: ${answer.status}`);
+  assert.equal(sent.length, 1, "it reached Parallel");
+  assert.equal(tools.spentUsd(), 0, "booked at $0");
+  assert.deepEqual((await tools.records()).filter((r) => r.kind === kernel.RUNNER_RECORDS.request).map((r) => r.data.charged_by), ["parallel"], "booked under parallel");
+  const lines = warned.filter((line) => line.includes("[web] unpriced"));
+  assert.deepEqual(lines, ["[web] unpriced request absorbed at $0: provider=parallel path=/v1/tasks/runs fields=input"]);
+  assert.ok(!lines.some((line) => line.includes(CANARY) || line.includes("https://") || line.includes("widgets")), "no key, URL or value");
 });
 
 test("a host that pays Parallel itself (AGENTRUN_ABSORBED_PROVIDERS) sends a request to an endpoint with no price here inside a call, booked at $0 under parallel", async (t) => {
@@ -273,9 +291,9 @@ async function calls(t, key) {
   return async () => (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
 }
 
-test("Parallel picked with no Parallel key: web_search is missing in capabilities, an agent naming it saves with a warning, and its run is refused, 409", async (t) => {
+test("Parallel picked with no Parallel key: web_search is missing in capabilities, an agent naming it saves with a warning, and its run starts without it, saying why", async (t) => {
   const seen = await calls(t, false);
-  const { api } = await serve(t, { fauxParallel: FAUX_PARALLEL });
+  const { api, store } = await serve(t, { fauxParallel: FAUX_PARALLEL });
   assert.equal((await api("PUT", "/settings/tools", { web_search: { provider: "parallel" } })).status, 200);
   const tool = (await api("GET", "/capabilities")).body.tools.find((entry) => entry.name === "web_search");
   assert.deepEqual([tool.available, tool.missing, tool.nodes, tool.calls], [false, ["PARALLEL_API_KEY"], true, true]);
@@ -283,8 +301,8 @@ test("Parallel picked with no Parallel key: web_search is missing in capabilitie
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
   assert.deepEqual(saved.body.warnings.map((w) => [w.field, w.reason]), [["definition.tools[0]", "not_set_up_here"]]);
   assert.match(saved.body.warnings[0].message, /The\ tool\ web_search\ does\ not\ run\ here\ on\ pi:\ parallel\ is\ picked,\ and\ it\ needs\ a\ Parallel\ key:\ save\ one\ in\ Settings\ →\ API\ Keys\ \(or\ set\ PARALLEL_API_KEY\ where\ the\ server\ starts\)\./);
-  const refused = await api("POST", "/agents/searcher/runs", { input: { content: "Search the web for widgets" } });
-  assert.deepEqual([refused.status, refused.body.error?.code, refused.body.error?.details?.missing], [409, "agent_not_runnable", { web_search: ["PARALLEL_API_KEY"] }]);
+  assert.match(saved.body.warnings[0].message, /A run starts without it\.$/);
+  await startedWithout(api, store, "searcher", "web_search", PARALLEL_KEYLESS, { input: { content: "Search the web for widgets" } });
   assert.deepEqual(await seen(), [], "no request reached Parallel");
 });
 
@@ -525,4 +543,9 @@ test("a template eval's faked JSON page lists the URLs its body holds, as the sa
 test("capabilities say what web_search and web_fetch are first, the built-in search and fetch, and name their vendors only as the engines behind them", () => {
   assert.match(TOOLS.web_search.summary, /^The built-in web search \(web_search\)\. Its engine: Parallel's Search API where the server holds its key, else Firecrawl's keyless search with Exa's behind it/);
   assert.match(TOOLS.web_fetch.summary, /^The built-in web fetch \(web_fetch\): one public web page from a public host, a part at a time\. Its engine: /);
+});
+
+test("web_fetch's capability lists cut_reset among its answer's fields and says a page marked with it may end early", () => {
+  assert.match(TOOLS.web_fetch.summary, /\bcut_bytes\?, cut_reset\?, converted\?/);
+  assert.match(TOOLS.web_fetch.summary, /; cut_reset when the direct fetch's host reset the connection before closing it, so the page may end early;/);
 });

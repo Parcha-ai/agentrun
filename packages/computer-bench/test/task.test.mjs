@@ -299,6 +299,15 @@ test("exec deny: the oracle drives the path the agent must, so a call outside ui
 	assert.equal(problemsOf({ ...GOOD, oracle: [{ method: "exec.run", params: { argv: ["true"] } }] }), "", "exec allow (the default) lets the oracle use exec");
 });
 
+test("a Wasm call requires the wasm group and stays outside an exec-deny oracle", () => {
+	const call = { method: "wasm.run", params: { module: "AGFzbQEAAAABBQFgAAF/AwIBAAcHAQNydW4AAAoGAQQAQSoL" } };
+	const task = loadTask(writeTask({ ...GOOD, oracle: [call] }));
+	assert.deepEqual(task.oracleGroups, ["wasm"]);
+	const hello = { protocol: "0.3", os: "macos", kind: "desktop", arch: "arm64", groups: ["exec"] };
+	assert.match(helloMismatch(hello, task, ["exec"], "oracle"), /oracle needs wasm/);
+	assert.match(problemsOf({ ...GOOD, exec: "deny", oracle: [call] }), /exec deny: .*wasm\.run, is the wasm group's/);
+});
+
 test("a call names a protocol method: the wire's processes are process.*, and a name it doesn't have is refused at load", () => {
 	assert.equal(groupOf("process.start"), "processes");
 	assert.equal(groupOf("process.wait"), "processes");
@@ -345,4 +354,15 @@ test("an object pick fills its fields, and a file placeholder is inlined with it
 	assert.equal(resolved.instruction, `Set dark: turn it on for guests (${resolved.nonce})`);
 	assert.deepEqual(resolved.checks[0].argv, ["get", "dark"]);
 	assert.equal(resolved.checks[0].stdout.equals, "on");
+});
+
+test("an embedded task matches a board with Wasm and refuses a missing group", () => {
+	const needs = { os: "esp-idf", kind: "embedded", groups: ["wasm"] };
+	const task = loadTask(writeTask({ ...GOOD, needs,
+		checks: [{ id: "answer", kind: "answer", why: "guest result", text: { equals: "42" } }],
+		oracle: [{ method: "wasm.run", params: { module: "AGFzbQEAAAABBQFgAAF/AwIBAAcHAQNydW4AAAoGAQQAQSoL" } }],
+	}));
+	const board = { ...needs, protocol: "0.3", arch: "xtensa" };
+	assert.equal(helloMismatch(board, task, ["wasm"], "oracle"), undefined);
+	assert.match(helloMismatch({ ...board, groups: [] }, task, []), /without wasm/);
 });

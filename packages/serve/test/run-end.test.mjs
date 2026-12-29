@@ -3,8 +3,10 @@
 // run that answered stays completed. Before that write the run is live (its runner still hands on a message as its next
 // turn, or a cancel as its end), so a cancel there is taken and the run ends cancelled, as its answer says.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { agent, follow, serve } from "./support.mjs";
+import { agent, follow, scratch, serve } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
@@ -58,3 +60,24 @@ for (const harness of ["pi", "claude-agent", "codex"]) {
     assert.deepEqual(rows.map((r) => r.id), first.map((r) => r.id));
   });
 }
+
+test("codex: a cancel taken after the answer's row, while the turn still works, ends the run cancelled, and no read says it completed first", { timeout: 120_000 }, async (t) => {
+  const { api } = await server(t);
+  const signal = join(await scratch(t), "holding");
+  assert.equal((await api("POST", "/agents", agent("held", { harness: "codex", instructions: `Answer, then hold the turn (signal ${signal}).` }))).status, 201);
+  const run = await api("POST", "/agents/held/runs", { input: { content: "What is six times seven?" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const runId = run.body.run_id;
+  const answered = async () => existsSync(signal) && (await timeline(api, runId)).some((row) => row.text === "Done.");
+  for (let i = 0; !(await answered()); i++) {
+    assert.ok(i < 600, "the answer's row is in and the turn holds");
+    await sleep(50);
+  }
+  assert.equal((await api("GET", `/runs/${runId}`)).body.status, "working", "answered, and still at work");
+  const cancel = await api("POST", `/runs/${runId}/cancel`, {});
+  assert.deepEqual([cancel.body.cancel_requested, cancel.body.already_terminal], [true, false], JSON.stringify(cancel.body));
+  const { pages } = await follow(api, runId, TERMINAL, { deadlineMs: 60_000 });
+  const view = (await api("GET", `/runs/${runId}`)).body;
+  assert.equal(view.status, "cancelled", JSON.stringify(view));
+  assert.deepEqual(pages.map((page) => page.status).filter((status) => TERMINAL.includes(status) && status !== "cancelled"), [], "no page says another end first");
+});

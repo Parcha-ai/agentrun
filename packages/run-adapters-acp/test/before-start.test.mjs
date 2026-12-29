@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { Server } from 'node:net';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
@@ -38,6 +39,31 @@ test('beforeStart runs with the command before each start of an agent process; a
   assert.match(end.error ?? '', /the check refused this binary/);
   assert.deepEqual(seen, [recipe.command, recipe.command], 'checked again before the second start');
   assert.equal(fakeEvents(recipe).length, started, 'the refused start never ran the agent');
+});
+
+test('a run stopped while its tool server starts leaves no rejection behind when beforeStart then refuses', async (t) => {
+  const seen = [];
+  const loose = [];
+  const heard = (reason) => loose.push(reason);
+  process.on('unhandledRejection', heard);
+  t.after(() => process.off('unhandledRejection', heard));
+  const beforeStart = async (command, { signal }) => {
+    seen.push(signal.aborted);
+    await null;
+    signal.throwIfAborted();
+  };
+  const recipe = fakeRecipe(scratch(), {});
+  const { session, stop } = await openSession(t, recipe, { options: { beforeStart } });
+  const listen = Server.prototype.listen;
+  t.mock.method(Server.prototype, 'listen', function (...args) {
+    stop(new Error('stopped by its person'));
+    return listen.apply(this, args);
+  });
+  await turn(session, 'SAY hello').catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(seen, [true], 'the check ran after the stop');
+  assert.deepEqual(loose, [], 'no rejection was left unheard');
+  assert.equal(fakeEvents(recipe).length, 0, 'the agent never ran');
 });
 
 test('Goose: a binary replaced after its adapter was made is refused by its pin (ACP_BINARY_MISMATCH) before it runs', async (t) => {

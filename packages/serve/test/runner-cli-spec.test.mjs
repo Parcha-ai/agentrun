@@ -6,13 +6,15 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { tmpdir } from "node:os";
+import { WebSocket } from "ws";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -22,10 +24,10 @@ import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
+const { readAgentAttach } = await import("../dist/agent-attach.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, startCodexStateSeed } = await import("../dist/adapters.js");
@@ -36,7 +38,7 @@ const { DATA_ENV } = await import("../dist/server-fs.js");
 const { runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
-const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { sealColumn, sealedAt, sealRunLaunch } = await import("../dist/store/seal.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { archilControlFetch } = await import("./archil-control-fake.mjs");
 const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } = await import("./cli-process-start.mjs");
@@ -44,6 +46,7 @@ const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, record
 const ARCHIL_SETTINGS = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing");
 const { linkHarnesses } = await import("./support.mjs");
+const { sandboxForClaim } = await import("./workspace-fake-processes.mjs");
 const spec = await import("../dist/runner/cli-run-spec.js").catch(() => ({}));
 
 process.env.AGENTRUN_OPENCODE_STANDIN = "1";
@@ -130,7 +133,6 @@ async function runOn(t, { harness, model, env: envOf, prepare, launch: more = {}
   runner = startRunner({
     store,
     name: "runner-a",
-    ...CONFORMANCE_TIMING,
     leaseMs: 30_000,
     stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
@@ -155,7 +157,7 @@ const OWN_MACHINE = () => ({});
  *  over that disk fake, Archil's control plane the fake as a fetch function (`control`: no port, every request recorded). `env`: more of the
  *  runner's environment; `model`: the launch's model; `crashed`: a first claim died with its folder in place (deadClaim);
  *  `body`: more of the revision's body. `ownProcess`: build through the runner-held seam, as a per-run process does. */
-async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, skills, ownProcess = false } = {}) {
+async function specOn(t, harness, { archil, env: more = {}, model = { provider: "openai", modelId: "gpt-6.1-sol" }, prepare, configure, deps: given = {}, crashed = false, body = {}, launch: moreLaunch = {}, sealed, skills, ownProcess = false } = {}) {
   const control = archil ? archilControlFetch() : undefined;
   // A second net: in Mode 2, any fetch to a host other than this machine's loopback is refused and recorded (`outbound`).
   const outbound = [];
@@ -190,7 +192,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   await configure?.({ server, store, dir });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness, tools: ["read", "write", "bash"], ...body }, ...(skills ? { skills } : {}) });
   const launch = { input: { content: "Write a file." }, title: "t", place: { mode: "runner" }, harness, model, ...moreLaunch };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch, ...(sealed ? { sealed } : {}) });
   // Mode 2: the server's Archil settings row, and its account key sealed under the runner's seal key, as the server saves
   // them. No disk token is kept: a computer's mount credential is minted per run from the account key.
   if (archil) {
@@ -206,7 +208,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
   let models = createModels();
   harnessRun = await Harness.open(store.journal(claim), { models: () => models, registry, onReport: () => {} }, ctx);
   const env = { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }), ...more };
-  const heldCalls = { codexStateSeed: 0 };
+  const heldCalls = { codexStateSeed: 0, codexAttachPut: 0 };
   if (ownProcess) {
     childHeld = heldFor(
       { env, data: dir, journal: (c) => store.journal(c), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, serverFacts: OWN_MACHINE, ...given },
@@ -217,6 +219,7 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
     const held = childHeld.held;
     setHeld(new Proxy(held, {
       get(target, name) {
+        if (name === "codexAttachPut") return async (...args) => ((heldCalls.codexAttachPut += 1), target.codexAttachPut(...args));
         if (name !== "codexStateSeed") return Reflect.get(target, name);
         return async () => {
           heldCalls.codexStateSeed += 1;
@@ -228,8 +231,14 @@ async function specOn(t, harness, { archil, env: more = {}, model = { provider: 
     }));
   }
   const deps = { env, data: dir, journal: (c) => store.journal(c), store, sealKey: ownProcess ? undefined : SEAL_KEY, routeOf: async () => assert.fail("no pi route"), computerForClaim: noComputer().forClaim, ...(archil ? { makeArchilDisk: () => archil, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } } : {}), serverFacts: OWN_MACHINE, ...given };
-  built = await spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
-  return { spec: built, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store, heldCalls };
+  const build = () => spec.cliRunSpecFromLaunch(launch, { redact: heldRedactor((text) => text), harness: harnessRun, registry, setModels: (given) => (models = given) }, deps, claim);
+  built = await build();
+  /** The spec built again for the same claim, as a pass run again builds it: the last one released first. */
+  const rebuild = async () => {
+    await built.release?.();
+    return (built = await build());
+  };
+  return { spec: built, rebuild, dir, cwd: scratchFolder(dir, "agent-1", RUN), control, outbound, claim, dead, server, store, heldCalls };
 }
 
 /** The shared computerForClaim(launch, store, deps), stood in for a runner place: no computer, and its release counted.
@@ -245,6 +254,22 @@ function noComputer() {
       return { release: async () => void (released += 1) };
     },
   };
+}
+
+/** For test `t`, the Claude CLI's `auth status` stays on this machine: its proxy is a loopback port where nothing
+ *  listens, so its answer comes from the login's file alone, whatever network the test runs on. Every other process
+ *  starts as it is. Returns how many status calls were held so. */
+function loginCheckStaysHere(t) {
+  const { spawn } = childProcess;
+  let held = 0;
+  const spy = t.mock.method(childProcess, "spawn", (command, args, options, ...rest) => {
+    if (!Array.isArray(args) || args[0] !== "auth" || args[1] !== "status") return spawn(command, args, options, ...rest);
+    held += 1;
+    return spawn(command, args, { ...options, env: { ...options.env, HTTPS_PROXY: "http://127.0.0.1:9" } }, ...rest);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spy.mock.restore(); syncBuiltinESMExports(); });
+  return () => held;
 }
 
 /** Open one production claim spec just through its adapter, capture the child start, then close it without a turn. */
@@ -378,6 +403,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     const fake = await fakeAnthropic({ reply: () => ({ text: "unused" }) });
     t.after(() => fake.close());
     const key = `not-a-secret-${"claude-login-matrix"}`;
+    const checksHeld = loginCheckStaysHere(t);
     const made = await specOn(t, "claude-agent", {
       model: { provider: "anthropic", modelId: "claude-haiku-5-5" },
       env: { ANTHROPIC_API_KEY: undefined, ANTHROPIC_BASE_URL: fake.url },
@@ -390,6 +416,7 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
         writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: key, refreshToken: `${key}-refresh`, expiresAt: Date.now() + 3_600_000, scopes: ["user:inference"], subscriptionType: null, rateLimitTier: null } }), { mode: 0o600 });
       },
     });
+    assert.ok(checksHeld() > 0, "the login was checked before the run, and that check stayed on this machine");
     await captureStart(t, made, {
       row: "claude-agent/login-clock-zone",
       pidOf: () => descendantPid((argv) => argv.some((arg) => /claude-agent-sdk-[a-z0-9-]+\/claude$/.test(arg))),
@@ -413,11 +440,17 @@ test("the remaining production CLI process-start matrix is stable and secret-fre
     t.after(() => seeding?.stop());
     assert.equal(made.heldCalls.codexStateSeed, 1, "the production claim asks its runner for the seed once");
     let startedPid;
-    await captureStart(t, made, {
+    // No listening socket handed to this process (none in its environment): the session runs all the same, with no front,
+    // so nothing is handed over and the attach route finds no session to attach to.
+    const failed = await captureStart(t, made, {
       row: "codex/state-seed-path",
       pidOf: async () => (startedPid ??= await descendantPid(async (argv, pid) => argv.includes("app-server") && /(?:^|\/)codex$/.test(await readlink(`/proc/${pid}/exe`).catch(() => "")))),
       secrets: [key], replacements: [[gateway.origin, "<provider>"]],
-    });
+    }).then(() => undefined, (error) => error);
+    assert.equal(failed?.message, undefined, "the session runs with no front");
+    assert.equal(made.heldCalls.codexAttachPut, 0, "no hand-over asked of the runner");
+    assert.deepEqual(await made.store.agentAttaches.of(made.claim.runId), [], "no hand-over row");
+    assert.equal(await readAgentAttach(made.store, SEAL_KEY, made.claim.runId, "codex"), undefined, "the attach route finds no session");
     await until(async () => startedPid && !(await readFile(`/proc/${startedPid}/stat`).then(() => true, () => false)), "the captured state-seed CLI to exit before fixture teardown", 2_000);
   });
 });
@@ -433,6 +466,24 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.equal(built.session.system[0], environmentLine(), "the date line first");
     assert.match(built.session.system[0], /^Today is [A-Z][a-z]+ \d{1,2} [A-Z][a-z]+ \d{4} \([A-Za-z_\/]+\)\./);
     assert.equal(built.session.system[1], "Answer.", "then the revision's instructions");
+  });
+}
+
+// A run that carries its own 1Password token is told once, after its instructions, how to use it without showing a value: the
+// runner cuts the token itself from what a run writes, never a value the 1Password CLI fetched with it.
+for (const harness of ["claude-agent", "codex"]) {
+  test(`the ${harness} session of a run with its own 1Password token is told to keep secret values out of what it writes; one whose commands get no token is not`, async (t) => {
+    const { RUN_TOKEN_NOTE } = await import("../dist/onepassword/run-token.js");
+    const onepassword = `not-a-secret-${"onepassword-run"}`;
+    const model = harness === "claude-agent" ? { model: { provider: "anthropic", modelId: "claude-haiku-5-5" }, env: { ANTHROPIC_API_KEY: `not-a-secret-${"anthropic"}` } } : {};
+    const of = async (more) => (await specOn(t, harness, { prepare: (data) => linkHarnesses(data), ...model, ...more })).spec.session.system;
+    const sealed = sealRunLaunch(SEAL_KEY, RUN, { onepassword });
+    const [told, none, policy] = [await of({ sealed }), await of({}), await of({ sealed, body: { toolSettings: { bash: { policy: "read-only" } } } })];
+    assert.equal(told[1], `Answer.\n\n${RUN_TOKEN_NOTE}`);
+    assert.equal(told.join("\n").split(RUN_TOKEN_NOTE).length, 2, "told once");
+    assert.ok(!told.join("\n").includes(onepassword), "the prompt holds no token");
+    assert.ok(!none.join("\n").includes(RUN_TOKEN_NOTE), "a run with no token");
+    assert.ok(!policy.join("\n").includes(RUN_TOKEN_NOTE), "a bash policy's commands get no token");
   });
 }
 
@@ -483,6 +534,47 @@ for (const harness of ["claude-agent", "codex", "opencode"]) {
     assert.deepEqual(built.outputSchema, OK_SCHEMA);
   });
 }
+
+// The operator's list of harnesses that may run their own sub-agents (subagents-setting.ts SUBAGENTS_HARNESSES_ENV) starts
+// empty: a claim then hands the adapter none, though a run asks for them. The entry here records what its adapter is handed.
+for (const [listed, launch, handed] of [
+  [undefined, {}, undefined],
+  ["", { subagents: { enabled: true } }, undefined],
+  ["other", { subagents: { enabled: true } }, undefined],
+  ["codex", { subagents: { enabled: false } }, undefined],
+  ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
+  ["codex", { subagentsDefault: { enabled: false } }, undefined],
+]) {
+  test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
+    const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
+    t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+    writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
+    await assert.rejects(
+      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch, prepare: (data) => linkHarnesses(data) }),
+      (error) => error.message === `handed ${JSON.stringify(handed ?? null)}` || assert.fail(error),
+    );
+  });
+}
+
+// A sub-agent never sees the session's prompt on every harness, so on a computer that mounts the run's folder the adapter is
+// handed the words that name it, and, on one that replaced an earlier claim's, the note the main conversation gets.
+for (const replaced of [undefined, { kind: "sandbox", folderKept: true }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
+  const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
+  t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+  writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
+  const box = sandboxForClaim();
+  let data;
+  const failed = await specOn(t, "codex", {
+    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
+    deps: { computerForClaim: async (...args) => ({ ...(await box.forClaim(...args)), ...(replaced ? { replaced } : {}) }) },
+  }).then(() => assert.fail("handed nothing"), (error) => error.message);
+  assert.match(failed, /^handed /);
+  const { startNote, resumeNote, ...limits } = JSON.parse(failed.slice("handed ".length));
+  assert.deepEqual(limits, { maxThreads: 4, maxDepth: 1 });
+  const alias = scratchFolder(data, "agent-1", RUN);
+  assert.equal(startNote, `AgentRun server note: you work in /workspace, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with /workspace: only files under it are the run's files.`);
+  assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.");
+});
 
 // web_search's default, auto, on codex: the session codex is handed lists agentrun's own web_search, on the plane the
 // server resolves for the run (tool-plane.ts planeFor), keyless Firecrawl with no Parallel key. Codex's own search is
@@ -634,6 +726,8 @@ for (const crashed of [false, true]) test(`a CLI run's Timeline names the runner
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   const named = rows.filter((r) => /^Run by runner /.test(r.summary ?? ""));
   assert.deepEqual(named.map((r) => r.summary), [`Run by runner runner-a (agentrun ${version})`], `one row names the claim's runner and build: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r), named, "it alone says a runner took the run up");
+  assert.equal(named[0].phase, "runner_claimed");
   if (crashed) {
     const resumed = rows.findIndex((r) => /runner-dead/.test(r.summary ?? ""));
     assert.ok(resumed > rows.indexOf(named[0]), `the new runner's row, said before its spec is built, then the takeover row: ${JSON.stringify(rows.map((r) => r.summary))}`);
@@ -650,6 +744,7 @@ test("a CLI run whose spec fails at its claim still names the runner that claime
   assert.equal(row.state, "failed", `the run failed: ${JSON.stringify(row)}`);
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
   assert.ok(rows.some((r) => /^Run by runner runner-a \(agentrun [^)]+\)$/.test(r.summary ?? "")), `the runner's row is there: ${JSON.stringify(rows.map((r) => [r.kind, r.summary]))}`);
+  assert.deepEqual(rows.filter((r) => "phase" in r).map((r) => [r.phase, /^Run by runner runner-a /.test(r.summary)]), [["runner_claimed", true]], "and says what it is, once");
 });
 
 // A claim's start sweeps what earlier claims of its run left (a killed runner's): its own folder and another run's stay.
@@ -757,15 +852,16 @@ test("a CLI claim whose scratch hold stays taken past its wait is refused: the r
   assert.equal(gateway.seen.length, 0, "no model request: the harness never started");
 });
 
-// A run whose effort is above its harness's highest level (a revision's or the host's "max"; OpenCode's and Codex's
-// reasoning stops at xhigh) thinks at that highest, and its metrics name the level it ran at, never the one it asked for.
-test("a CLI run's effort above its harness's highest runs at that highest, and its metrics name the level it ran at", async (t) => {
-  const gateway = await responsesGateway(t, "Done.");
-  const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
-  const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, launch: { effort: "max" } });
-  assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
-  assert.equal(row.metrics?.effort, "xhigh", `the metrics name the level it ran at: ${JSON.stringify(row.metrics)}`);
-});
+// A launch saved before unsupported overrides were rejected may still carry a level the CLI cannot use.
+for (const [effort, expected] of [["max", undefined], ["xhigh", "xhigh"]]) {
+  test(`a CLI launch with ${effort} records only an effort that the harness used`, async (t) => {
+    const gateway = await responsesGateway(t, "Done.");
+    const env = { AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, [OPENCODE_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [STAND_IN] }) };
+    const { row } = await runOn(t, { harness: "opencode", model: { provider: "openai", modelId: "gpt-6.1-sol" }, env, launch: { effort } });
+    assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
+    assert.equal(row.metrics.effort, expected, `the metrics name the level it ran at: ${JSON.stringify(row.metrics)}`);
+  });
+}
 
 // A run a trigger started: its launch names the trigger and the first input's origin (run-launch.ts, as the server writes
 // it at the firing), a schedule's with owner true (its owner wrote the words) and a webhook's with owner false. The CLI's
@@ -1111,4 +1207,53 @@ test("a moved claim without its private completion receipt refuses before writin
   const binding = { id: "a".repeat(64), snapshot: "b".repeat(64), project: "b".repeat(64), configuration: "c".repeat(64) };
   await assert.rejects(specOn(t, "codex", { body: { sourceSync: binding }, prepare: async dir => { data = dir; await linkHarnesses(dir); } }), /project.*placement|completion.*receipt/i);
   assert.equal(existsSync(join(runFolder(data, "agent-1", RUN), "inputs", "message.md")), false);
+});
+
+test("a CLI run receives the launch's operator section before its environment and definition", async (t) => {
+  const { environmentLine } = await import("../dist/environment.js");
+  const { spec } = await specOn(t, "codex", { prepare: (data) => linkHarnesses(data), launch: { operatorSystem: "Use headings." } });
+  assert.deepEqual(spec.session.system.slice(0, 3), ["Use headings.", environmentLine(), "Answer."]);
+});
+
+// A pass run again after a fault builds the claim's spec again (adapter-loop.ts passes): the computer's notice is the
+// claim's, so a client of the front that build opens is not told a second time.
+test("a claim's spec built again tells a Codex client nothing it was told of the run's computer before", { timeout: 60_000 }, async (t) => {
+  const gateway = await responsesGateway(t, "unused");
+  const forClaim = async (_launch, _store, computer) => {
+    computer.onConnected?.({ provider: "E2B", kind: "sandbox", hello: { os: "linux", arch: "amd64" }, kept: true });
+    return { release: async () => {} };
+  };
+  const made = await specOn(t, "codex", {
+    deps: { computerForClaim: forClaim },
+    env: { AGENT_MODEL_BASE_URL: gateway.origin, [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [CODEX_STAND_IN], env: { FAKE_CODEX_MODEL: "remote" } }) },
+  });
+  /** `built`'s session opened, one client's thread started on its front, and the warnings that client got. */
+  const warned = async (built) => {
+    const sessions = memorySessionStore();
+    const stopped = new AbortController();
+    const session = await built.adapter.open(built.session, { store: sessions, writer: await sessions.open(built.session.key), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: stopped.signal, onEvent: () => {} });
+    const at = await readAgentAttach(made.store, SEAL_KEY, made.claim.runId, "codex");
+    const ws = new WebSocket(`ws://127.0.0.1:${at.port}`, { headers: { authorization: `Bearer ${at.token}` } });
+    const got = [];
+    try {
+      ws.on("message", (raw) => got.push(JSON.parse(String(raw))));
+      await new Promise((resolve, reject) => (ws.once("open", resolve), ws.once("error", reject)));
+      const ask = async (id, method, params) => {
+        ws.send(JSON.stringify({ id, method, params }));
+        await until(() => got.some((one) => one.id === id), () => `${method} answered: ${JSON.stringify(got)}`);
+      };
+      await ask(1, "initialize", { clientInfo: { name: "test", version: "0" } });
+      await ask(2, "thread/resume", {});
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      return got.filter((one) => one.method === "warning").map((one) => one.params.message);
+    } finally {
+      ws.terminate();
+      stopped.abort();
+      await session.close().catch(() => {});
+    }
+  };
+  const first = await warned(made.spec);
+  assert.equal(first.length, 1, JSON.stringify(first));
+  assert.match(first[0], /same sandbox/);
+  assert.deepEqual(await warned(await made.rebuild()), [], "told once in the claim");
 });

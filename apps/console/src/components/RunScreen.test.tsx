@@ -519,9 +519,9 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     await settle(60);
     expect(p.panel()!.textContent).toContain(`Waiting for you to raise the spend cap. The desktop is kept until ${at}.`);
     // Its time passed: not kept, and a new one starts when the run goes on.
-    read = { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: UNTIL, why: "The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on." } };
+    read = { state: "none", kind: "desktop", hold: "agent", session: "closed", ended: { at: UNTIL, why: "The time to keep the desktop has expired. A new one starts when the run goes on." } };
     await settle(100);
-    expect(p.panel()!.textContent).toContain("The desktop wasn't kept: 10 minutes passed. A new one starts when the run goes on.");
+    expect(p.panel()!.textContent).toContain("The time to keep the desktop has expired. A new one starts when the run goes on.");
     expect(p.panel()!.textContent).not.toContain("released");
   });
 
@@ -575,6 +575,10 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     expect(keptUntilOf([kept, phase(3, "The phone is ready: Android. It's the same phone, as the wait left it.")], "phone")).toBeUndefined();
     expect(keptUntilOf([kept], "desktop")).toBeUndefined();
     expect(keptUntilOf([], "desktop")).toBeUndefined();
+    const upTo = phase(2, "The phone is kept for up to 10 minutes while the run waits.");
+    expect(keptUntilOf([upTo], "phone")).toBe("2026-11-05T09:20:00.000Z");
+    expect(keptUntilOf([phase(2, "The phone is kept for 10 minutes while the run waits.")], "phone")).toBeUndefined();
+    expect(keptUntilOf([phase(2, "The phone is kept for up to 10 minutes while you decide.")], "phone")).toBeUndefined();
   });
 
   it("a stopped run's desktop never reads as waited for; the follow-up's new desktop, booting while the run is queued, is waited for", async () => {
@@ -670,6 +674,14 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
   it("a desktop the live view has no answer for yet (off) still has its tab, from the run read, and waits for its screen", async () => {
     const p = await screen(async () => ({ state: "off", hold: "agent", why: "no viewer" }), { ...desktop, computer: { kind: "desktop", provider: "e2b", state: "starting" } } as Run, { tab: "screen" });
     expect(p.panel()!.textContent).toContain("Waiting for the desktop. Its screen shows here once it is up.");
+    expect(p.button("Take over")).toBeUndefined();
+  });
+
+  it("an embedded run points to its receipt without offering screen control", async () => {
+    const board = { ...working, computer: { kind: "embedded", provider: "cmp-board", state: "ready" } } as Run;
+    const p = await screen(async () => ({ state: "off", hold: "agent", why: "no viewer" }), board, { tab: "screen" });
+    expect(p.panel()!.textContent).toContain("device receipts on the Timeline");
+    expect(p.panel()!.querySelector("iframe")).toBeNull();
     expect(p.button("Take over")).toBeUndefined();
   });
 

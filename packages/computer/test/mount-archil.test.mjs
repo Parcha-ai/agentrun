@@ -597,6 +597,37 @@ test("syncingClient: a caller whose signal fires stops waiting for the sync, in 
 	assert.ok(calls.includes("mount.sync"));
 });
 
+test("syncingClient: once the run is stopping, a call that ends a program or sees it ended answers without the sync, one already waiting too; the sync goes on, and a write still waits for it", async () => {
+	let finish;
+	const held = new Promise((resolve) => {
+		finish = resolve;
+	});
+	let syncs = 0;
+	const client = {
+		async call(method) {
+			if (method !== "mount.sync") return ok(method === "process.read" ? { exited: true } : {});
+			syncs += 1;
+			return held;
+		},
+		close() {},
+	};
+	const stopping = new AbortController();
+	const syncing = syncingClient(client, archilSync(client), stopping.signal);
+	const answered = [];
+	const asked = (name, method) => syncing.call(method, { id: "p1", path: "/workspace/a", data: "" }).then((result) => (answered.push(name), result));
+	const before = ["process.signal", "process.wait", "process.read"].map((method) => asked(`${method} before`, method));
+	const write = asked("files.write", "files.write");
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(answered, [], "each waits for the sync while the run works");
+	stopping.abort();
+	assert.ok((await Promise.all(before)).every((result) => result.ok), "each answers its own answer");
+	for (const method of ["process.signal", "process.wait", "process.read"]) assert.equal((await asked(method, method)).ok, true);
+	assert.ok(!answered.includes("files.write"));
+	assert.equal(syncs, 1, "the sync is still the one under way");
+	finish(ok({ exitCode: 0 }));
+	assert.equal((await write).ok, true);
+});
+
 test("archilReadBack: fuse.archil at /workspace with the asked source, under the epoch, exclusive once serve answers; anything else is in words", () => {
 	const line = `${MOUNT.disk}:/${MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
 	const proc = "proc /proc proc rw,hidepid=invisible 0 0";
@@ -644,7 +675,7 @@ test("helperSha256 is the shipped helper's", () => {
 	assert.equal(helperSha256(), HELPER_SHA);
 });
 
-// EXPERIMENTAL: an agent's workspace on its workspace's disk, with the whole disk read-only at /ws (`view`).
+// EXPERIMENTAL: an agent's workspace on its workspace's disk, with its shared folders read-only at /ws (`view`).
 const PANE_MOUNT = { ...MOUNT, folder: "agents/a1/workspace", view: true, viewToken: VIEW_TOKEN };
 const HELD_PANE = { exitCode: 1, output: `mount failed: ${MOUNT.disk}:/${PANE_MOUNT.folder} has an outstanding delegation` };
 const isView = (call) => call.argv[0] === "sh" && call.argv[2] === computer.ARCHIL_VIEW;
@@ -689,7 +720,7 @@ test("the workspace view mounts with a read-only disk user of its own: a view wi
 	noToken(archilLabels(PANE_MOUNT), "the pane's label");
 });
 
-test("archilLabels and recordedMount round-trip an agent's workspace with its view; the table reads /ws back only as a read-only archil mount of the same disk", () => {
+test("archilLabels and recordedMount round-trip an agent's workspace with its view; the table reads /ws back only as the finished view of the same disk's shared folders", () => {
 	const labels = archilLabels(PANE_MOUNT);
 	assert.equal(labels[MOUNT_LABEL], JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", place: "workspace", view: true }));
 	noToken(labels, "the pane's label");
@@ -700,14 +731,22 @@ test("archilLabels and recordedMount round-trip an agent's workspace with its vi
 	assert.equal(recordedMount({ ...LABELS, [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: MOUNT.disk, region: MOUNT.region, agent: "a1", view: true }) }), undefined, "a view goes with an agent's workspace alone");
 
 	const own = `${MOUNT.disk}:/${PANE_MOUNT.folder}[${MOUNT.region}] /workspace fuse.archil rw,nosuid,nodev 0 0`;
-	const viewAt = (source, options = "ro,relatime") => `${source} /mnt/agentrun-view/disk fuse.archil rw 0 0\n${source} /ws fuse.archil ${options} 0 0`;
+	const client = (source) => `${source} /mnt/agentrun-view/disk fuse.archil rw 0 0`;
+	const bound = (source, name, options = "ro,relatime") => `${source} /ws/${name} fuse.archil ${options} 0 0`;
+	const root = (options = "ro,relatime") => `agentrun-view /ws tmpfs ${options} 0 0`;
+	const viewAt = (source, options) => [client(source), root(), bound(source, "desk", options), bound(source, "repos", options)].join("\n");
 	const read = (lines) => archilReadBack({ mounts: `${own}\n${lines}\n`, epoch: 3, served: true, recorded });
-	assert.deepEqual(read(viewAt(`${MOUNT.disk}[${MOUNT.region}]`)), computer.readBackOf(PANE_MOUNT, 3), "the view, as the client shows a whole disk");
+	const whole = `${MOUNT.disk}[${MOUNT.region}]`;
+	assert.deepEqual(read(viewAt(whole)), computer.readBackOf(PANE_MOUNT, 3), "the view, as the client shows a whole disk");
 	assert.deepEqual(read(viewAt(`${MOUNT.disk}:/`)), computer.readBackOf(PANE_MOUNT, 3));
-	assert.equal(read(viewAt(MOUNT.disk, "rw,relatime")).view, undefined, "a writable /ws is no view");
+	assert.deepEqual(read(`${client(whole)}\n${root()}`), computer.readBackOf(PANE_MOUNT, 3), "a disk with neither folder yet");
+	assert.equal(read(viewAt(MOUNT.disk, "rw,relatime")).view, undefined, "a writable folder is no view");
+	assert.equal(read(`${client(whole)}\n${root("rw,relatime")}`).view, undefined, "an unfinished /ws is no view");
 	assert.equal(read(viewAt("dsk-0000000000000bad")).view, undefined, "another disk's is no view");
+	assert.equal(read(`${viewAt(whole)}\n${bound(whole, "agents")}`).view, undefined, "another folder under /ws is no view");
+	assert.equal(read(`${client(whole)}\n${whole} /ws fuse.archil ro,relatime 0 0`).view, undefined, "the whole disk at /ws, an earlier build's view, is no view");
 	assert.equal(read("").view, undefined, "nothing at /ws");
-	assert.deepEqual(computer.mountDrift(computer.readBackOf(PANE_MOUNT, 3), read("")), [`mount: declared archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, the whole disk read-only at /ws, epoch 3, read back archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, epoch 3`]);
+	assert.deepEqual(computer.mountDrift(computer.readBackOf(PANE_MOUNT, 3), read("")), [`mount: declared archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, the shared folders read-only at /ws, epoch 3, read back archil ${MOUNT.disk}:/${PANE_MOUNT.folder} in ${MOUNT.region}, exclusive, epoch 3`]);
 });
 
 test("archilMount with view: the helper's mount, then the package's view script as root (the token on its stdin alone, never in an argv or a word), then serve; never a revoke, even after a release of lower epochs", async () => {
@@ -719,9 +758,10 @@ test("archilMount with view: the helper's mount, then the package's view script 
 	assert.equal(root.calls[1].stdin, `${TOKEN}\n`, "the helper's mount: the folder's token");
 	for (const call of root.calls) noToken(call.argv, "an argv");
 	assert.ok(!computer.ARCHIL_VIEW.includes(TOKEN));
-	// The script hands the token to the client in its exec's environment alone, mounts --read-only, and binds /ws read-only.
+	// The script hands the token to the client in its exec's environment alone, mounts --read-only, and binds its folders read-only.
 	assert.match(computer.ARCHIL_VIEW, /ARCHIL_MOUNT_TOKEN=\$token "\$archil" mount --read-only "\$disk" "\$at" --region "\$region"/);
-	assert.match(computer.ARCHIL_VIEW, /mount --bind "\$at" "\$view" && mount -o remount,bind,ro "\$view"/);
+	assert.match(computer.ARCHIL_VIEW, /mount --bind "\$at\/\$name" "\$view\/\$name" && mount -o remount,bind,ro "\$view\/\$name"/);
+	assert.doesNotMatch(computer.ARCHIL_VIEW, /mount --bind "\$at" /, "never the whole disk");
 	assert.ok(!/echo .*\$token|printf .*\$token/.test(computer.ARCHIL_VIEW), "the token is never printed");
 	// No view asked: none mounted.
 	const plain = paneRoot();
@@ -758,13 +798,13 @@ test("archilMount with view, its folder held: the server's takeover runs with bo
 		return ok(undefined);
 	};
 	const self = { id: "new", name: "new" };
-	const holders = async () => ok([self]);
+	const holders = async () => ok([{ ref: self, state: "running" }]);
 	assert.deepEqual(await archilMount({ root, mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, takeOver, holders }), ok(undefined));
 	assert.deepEqual(asked, [{ disk: MOUNT.disk, folder: PANE_MOUNT.folder, gone: true }], "only this computer records the folder: the holder's box is gone");
 	assert.deepEqual(verbsOf(root), ["preflight", "mount", "mount", "view", "serve"], "never a revoke");
 
 	// Another computer recording the folder (a paused box, or a live pane), or a listing that fails: not gone.
-	for (const [what, listed] of [["another box", ok([self, { id: "paused", name: "paused" }])], ["a failed listing", fail("vendor", "list failed")]]) {
+	for (const [what, listed] of [["another box", ok([{ ref: self, state: "running" }, { ref: { id: "paused", name: "paused" }, state: "paused" }])], ["a failed listing", fail("vendor", "list failed")]]) {
 		const seen = [];
 		await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, holders: async () => listed, takeOver: async ({ boxGone }) => (seen.push(await boxGone()), fail("refused", "not taken")) });
 		assert.deepEqual(seen, [false], what);
@@ -786,4 +826,81 @@ test("archilMount with view, its folder held: the server's takeover runs with bo
 	const twin = await archilMount({ root: paneRoot({ mount: HELD_PANE }), mount: PANE_MOUNT, self, releaseOlder: async () => ok({ released: [], kept: [self, { id: "twin", name: "twin" }], unproven: [] }), timeoutMs: 1000, holders, takeOver: async () => ((tookOver = true), ok(undefined)) });
 	assert.match(twin.error.message, /held, and the run has twin at this claim's same epoch/);
 	assert.equal(tookOver, false);
+});
+
+test("boxGone asks for every state: one being deleted is waited for, one that ended is deleted first and read again, and a refusal names what still stands", async () => {
+	const self = { id: "new", name: "new" };
+	const other = (state, over) => ({ ref: { id: "m-old", name: "old" }, state, ...(over ? { over } : {}) });
+	const ask = async (reads, { deleteHolder, goneWaitMs = 60 } = {}) => {
+		let read = 0;
+		const deleted = [];
+		const seen = [];
+		let mounts = 0;
+		const result = await archilMount({
+			root: paneRoot({ mount: () => ok(mounts++ === 0 ? HELD_PANE : { exitCode: 0, output: "" }) }), mount: PANE_MOUNT, self, releaseOlder: released(), timeoutMs: 1000, goneWaitMs,
+			holders: async () => {
+				const now = reads[Math.min(read++, reads.length - 1)];
+				return Array.isArray(now) ? ok([{ ref: self, state: "running" }, ...now]) : now;
+			},
+			...(deleteHolder ? { deleteHolder: async (ref) => (deleted.push(ref.id), deleteHolder()) } : {}),
+			takeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? ok(undefined) : fail("refused", "not taken")),
+		});
+		return { result, gone: seen[0], deleted, reads: read };
+	};
+	const done = async () => ok(undefined);
+
+	for (const state of ["running", "starting", "stopped", "paused"]) {
+		const { result, gone, deleted } = await ask([[other(state)]], { deleteHolder: done });
+		assert.equal(gone, false, state);
+		assert.deepEqual(deleted, [], `${state}: never deleted`);
+		assert.match(result.error.message, new RegExp(`not taken; old \\(m-old\\) reads ${state}$`));
+	}
+
+	const leaves = await ask([[other("being deleted", "deleting")], []], { deleteHolder: done });
+	assert.deepEqual([leaves.gone, leaves.result.ok, leaves.deleted, leaves.reads], [true, true, [], 2]);
+	const stays = await ask([[other("being deleted", "deleting")]], { deleteHolder: done });
+	assert.deepEqual([stays.gone, stays.deleted], [false, []]);
+	assert.match(stays.result.error.message, /old \(m-old\) reads being deleted$/);
+
+	const ended = await ask([[other("ended or failed", "ended")], []], { deleteHolder: done });
+	assert.deepEqual([ended.gone, ended.result.ok, ended.deleted], [true, true, ["m-old"]], "deleted, asked again, mounted");
+	const going = await ask([[other("ended or failed", "ended")], [other("being deleted", "deleting")], []], { deleteHolder: async () => fail("timeout", "still there") });
+	assert.deepEqual([going.gone, going.deleted], [true, ["m-old"]], "a delete under way is waited for");
+	const kept = await ask([[other("ended or failed", "ended")]], { deleteHolder: async () => fail("vendor", "delete refused") });
+	assert.deepEqual([kept.gone, kept.deleted], [false, ["m-old"]], "asked once");
+	assert.match(kept.result.error.message, /old \(m-old\) reads ended or failed, and its delete failed: delete refused$/);
+
+	// Beside one that may still run, nothing is deleted.
+	const beside = await ask([[other("ended or failed", "ended"), { ref: { id: "m-2", name: "two" }, state: "paused" }]], { deleteHolder: done });
+	assert.deepEqual([beside.gone, beside.deleted], [false, []]);
+	const unread = await ask([fail("vendor", "read failed")], { deleteHolder: done });
+	assert.equal(unread.gone, false);
+	assert.match(unread.result.error.message, /could not be read: read failed$/);
+});
+
+test("syncingClient: with a file of the folder not saved, a program's answer stays its own with one note; a write fails only at that file, or, where a link hides which file it wrote, in the sync that refused one", async () => {
+	const words = "big is not saved; files deleted since are kept in the saved copy until it is";
+	const saying = (more = {}) => async () => ({ ok: false, error: { code: "refused", message: words, unsaved: { paths: ["big", "d/x"], ...more } } });
+	const client = () => fakeClient({ answer: (method) => ok(method === "process.read" ? { data: "", exited: true } : method === "process.signal" ? { note: "own" } : method === "exec.run" ? { exitCode: 3, stdout: "b3V0", stderr: "" } : {}) });
+	for (const more of [{}, { found: true }]) {
+		const syncing = syncingClient(client(), saying(more));
+		assert.deepEqual(await syncing.call("exec.run", { argv: ["x"], timeoutMs: 1 }), ok({ exitCode: 3, stdout: "b3V0", stderr: "", note: words }));
+		assert.deepEqual(await syncing.call("process.signal", { id: "p", signal: "TERM" }), ok({ note: `own; ${words}` }));
+		for (const [method, params] of [["process.start", { argv: ["x"] }], ["process.write", { id: "p" }], ["process.wait", { id: "p" }], ["process.read", { id: "p" }]]) assert.equal((await syncing.call(method, params)).value.note, words, method);
+		for (const path of ["/workspace/big", "/workspace/d/../big", "/workspace//big"]) {
+			const wrote = await syncing.call("files.write", { path, data: "" });
+			assert.equal(wrote.ok, false, path);
+			assert.equal(wrote.error.message, `files.write ran, but the run's folder could not be made durable: ${words}`);
+		}
+		assert.equal((await syncing.call("files.move", { from: "/workspace/t", to: "/workspace/d" })).ok, false, "a folder moved that holds it");
+		assert.equal((await syncing.call("files.write", { path: "/workspace/bigger", data: "" })).ok, true, "another path landed");
+		assert.equal((await syncing.call("files.move", { from: "/workspace/big", to: "/workspace/other" })).ok, true);
+	}
+	// Which file a path outside the folder, one in a folder with links, or a pushed archive wrote can't be told.
+	for (const [more, path] of [[{ links: true }, "/workspace/other"], [{}, "/tmp/other"]]) {
+		assert.equal((await syncingClient(client(), saying({ ...more, found: true })).call("files.write", { path, data: "" })).ok, false, path);
+		assert.equal((await syncingClient(client(), saying(more)).call("files.write", { path, data: "" })).ok, true, path);
+	}
+	assert.equal((await syncingClient(client(), saying({ found: true })).call("tar.push.end", { id: "t" })).ok, false);
+	assert.equal((await syncingClient(client(), saying()).call("tar.push.end", { id: "t" })).ok, true);
 });

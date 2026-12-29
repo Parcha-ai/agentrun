@@ -6,7 +6,8 @@
 // (PROVIDER_REFUSAL_CODES, the kernel's one list) reads the same on pi, where pi-ai ends the run in `<code>: <the
 // provider's words>`. A run so ended fails `moderated` (the contract's own run error code) in words a person can act on;
 // the Timeline's error row keeps the harness's words for the stop. A refusal whose provider gave its own explanation and
-// no code (pi on the Messages API) has no fixed words and stays run_failed.
+// no code (pi on the Messages API) has no fixed words: its turn ends in CONTENT_FILTERED, read from pi's refusal stop
+// (runner/adapter-loop.ts piRefused), and reads so here.
 import { CONTENT_FILTERED, PROVIDER_REFUSAL_CODES } from "@parcha/agentrun-kernel";
 
 /** The run error code (agentrun-v2's RunErrorCode). */

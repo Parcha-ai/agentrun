@@ -24,6 +24,24 @@ describe("RunDetail, a run waiting on a question", () => {
     expect(shown).toContain("Asked you the question above.");
   });
 
+  it("shows every question of one answer in the banner, not the last alone", () => {
+    const both = `Which year?\n\n${question}`;
+    const shown = page({ ...f.run, pending: { kind: "question", question: both, asked_at: "2026-11-04T20:08:05.127Z" } }, f.page.rows);
+    expect(times(shown, "Which year?")).toBe(1);
+    expect(times(shown, question)).toBe(1);
+  });
+
+  it("says each question of one answer once: the timeline points to the banner for all of them, not for an earlier round's", () => {
+    const last = f.page.rows.findLast((r) => r.kind === "waiting")!;
+    const waits = (id: string, text: string, round: number) => ({ ...last, id, text, summary: `Waiting for you: ${text}`, round, conversation_id: 1 });
+    const rows = [...f.page.rows.filter((r) => r !== last), waits("w0", "Which region?", 3), waits("w1", "Which year?", 7), waits(last.id, question, 7)];
+    const shown = page({ ...f.run, pending: { kind: "question", question: `Which year?\n\n${question}`, asked_at: "2026-11-04T20:08:05.127Z" } }, rows);
+    expect(times(shown, "Which year?")).toBe(1);
+    expect(times(shown, question)).toBe(1);
+    expect(times(shown, "Asked you the question above.")).toBe(2);
+    expect(times(shown, "Which region?")).toBe(1);
+  });
+
   it("once it's answered, the timeline says the question again: the banner is gone", () => {
     const shown = page({ ...f.run, status: "working", state: "working" }, f.page.rows);
     expect(times(shown, question)).toBe(1);

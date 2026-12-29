@@ -1,50 +1,26 @@
 /** Resolve source requirements against this server's ordinary model, tool and execution registries. */
+import { BY_DEFAULT } from "../default-tools.js";
 import { ApiError } from "../errors.js";
 import { factsOf, harnessForSourceProtocol } from "../harness-table.js";
 import { NATIVE_RUNTIME_FACTS } from "../native/runtimes.js";
 import { chooseModel } from "../model.js";
 import { formOf, pickerCandidates } from "../model-form.js";
 import type { SourceSnapshot, SourceSnapshotTool } from "../native/source-snapshot-types.js";
-import { missingMcpTools, selectedMcpTool, sourceMcpSelection } from "../native/source-mcp-selection.js";
-import { resourceToolOperation } from "../mcp-resources.js";
 import { BOX_IDS, type BoxOffer } from "../place-offers.js";
 import { NEW_AGENT_TOOLS, type Place } from "../place.js";
 import { isHostTool } from "../tool-list.js";
 import { wireOf } from "../wires.js";
 import { canonical, isObject } from "../store/agent-body.js";
-import type { McpServerRow, Store } from "../store/store.js";
+import type { Store } from "../store/store.js";
 import type { SourcePreparationDeps } from "./prepare.js";
-import { readToolBinding, toolBindingGuard, toolDigest, toolStamp, writeToolBinding } from "./store.js";
+import { needsSignIn, readToolBinding, selectedTools, toolBindingGuard, toolDigest, toolStamp, transitionToolBinding } from "./store.js";
 
 const refused = (code: string, message: string, path?: string) => ({ blockers: [{ code, message, ...(path ? { path } : {}) }] });
-function selectedTools(source: SourceSnapshotTool, row: McpServerRow): string[] {
-  if (!sourceMcpSelection(source.selection) || !Array.isArray(source.resources)
-    || source.resources.some(op => !["list", "templates", "read"].includes(op)))
-    throw new ApiError("input_invalid", "Sync this source's complete MCP tool and resource selection before choosing its destination.");
-  if (!Array.isArray(row.tools)) throw new ApiError("input_invalid", "Refresh the destination MCP catalog first.");
-  const selected: string[] = [], ordinary: string[] = [];
-  for (const tool of row.tools) {
-    if (!isObject(tool) || typeof tool.name !== "string" || !isObject(tool.input_schema)) throw new ApiError("input_invalid", "The destination MCP catalog is incomplete.");
-    const resource = resourceToolOperation(tool);
-    if (tool.resource !== undefined && !resource) throw new ApiError("input_invalid", "The destination resource capability is invalid; refresh its catalog.");
-    if (resource) {
-      if (source.resources.includes(resource)) selected.push(`mcp:${row.name}/${tool.name}`);
-    } else {
-      ordinary.push(tool.name);
-      if (selectedMcpTool(source.selection, source.name, tool.name)) selected.push(`mcp:${row.name}/${tool.name}`);
-    }
-  }
-  if (missingMcpTools(source.selection, source.name, ordinary).length) throw new ApiError("input_invalid", "A required source tool is missing from the destination MCP catalog.");
-  // Empty is meaningful: an explicit zero-tool source may point at a tools-only server whose
-  // native resource listing is empty. Preserve zero grants; never replace them with all tools.
-  return selected;
-}
-const needsSignIn = (source: SourceSnapshotTool, row: McpServerRow): boolean => source.credentials.length > 0 && row.auth === "none"
-  || row.auth !== "none" && (!row.sealed || row.tokenLeftMs !== null && row.tokenLeftMs <= 0);
 export async function sourceToolConnections(store: Store, agentId: string, snapshot: SourceSnapshot) {
   const rows = await store.mcp.servers();
   return Promise.all(snapshot.configuration.tools.map(async source => {
-    const binding = await readToolBinding(store.settings, agentId, source.name);
+    const stored = await readToolBinding(store.settings, agentId, source.name);
+    const binding = stored.status === "valid" ? stored.row : undefined;
     const selected = binding && rows.find(row => row.name === binding.server);
     const ready = !!(binding && selected && binding.requirement === toolDigest(source) && canonical(toolStamp(selected)) === canonical(binding.stamp));
     return { name: source.name, ready, ...(ready ? { selected: binding!.server } : {}),
@@ -56,11 +32,7 @@ export async function sourceToolConnections(store: Store, agentId: string, snaps
  * cross the source boundary. The binding expires when the source requirement or the saved account changes. */
 export async function bindSourceTool(store: Store, agentId: string, source: SourceSnapshotTool, server: string): Promise<void> {
   const row = await store.mcp.server(server);
-  if (!row) throw new ApiError("input_invalid", "Connect and verify the destination tool server first.");
-  if (needsSignIn(source, row)) throw new ApiError("auth_required", "Sign in to this destination tool server first.");
-  if (source.transport !== "http" || source.url !== row.url) throw new ApiError("input_invalid", "This source tool needs a verified destination equivalent before it can move.");
-  selectedTools(source, row);
-  await writeToolBinding(store.settings, agentId, source.name, { requirement: toolDigest(source), server, stamp: toolStamp(row) });
+  await transitionToolBinding(store.settings, agentId, source, server, row);
 }
 
 /** Only explicitly represented native policies are mapped. Unknown constraints never disappear into a permissive
@@ -124,7 +96,10 @@ export function sourcePolicy(snapshot: SourceSnapshot, boxes: readonly BoxOffer[
   if (!box) return refused("execution_environment", "Set up an AgentRun sandbox with the network access this source requires.");
   const names = [...tools].sort();
   return { source: policy, tools: names, approvals: "ask" as const, place: { mode: "sandbox", box: box.id } as Place,
-    toolSettings: Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) };
+    // A tool every agentic run gets by default (default-tools.ts) that the source does not have is denied: the move
+    // never widens what the source could do through a host default.
+    toolSettings: { ...Object.fromEntries(BY_DEFAULT.filter(name => !tools.has(name)).map(name => [name, { permission: "deny" as const }])),
+      ...Object.fromEntries([...names, ...external].map(name => [NEW_AGENT_TOOLS.includes(name) ? "bash" : name, { permission: external.includes(name) ? externalPermission : NEW_AGENT_TOOLS.includes(name) ? shellPermission : "allow" }])) } };
 }
 
 export function destinationPreparation(store: Store, agentId: string, options: {
@@ -152,8 +127,11 @@ export function destinationPreparation(store: Store, agentId: string, options: {
       return { sourceModel: source, model, harness };
     },
     tool: async source => {
-      const binding = await readToolBinding(store.settings, agentId, source.name);
-      const row = binding && await store.mcp.server(binding.server);
+      const stored = await readToolBinding(store.settings, agentId, source.name);
+      const binding = stored.status === "valid" ? stored.row : undefined;
+      // Preserve the destination lookup for a row that still names a server. Only a valid binding can authorize it.
+      const server = binding?.server ?? (stored.status === "invalid" && isObject(stored.raw) && typeof stored.raw.server === "string" ? stored.raw.server : undefined);
+      const row = server === undefined ? undefined : await store.mcp.server(server);
       if (!binding || binding.requirement !== toolDigest(source) || !row || canonical(toolStamp(row)) !== canonical(binding.stamp)) return refused("tool_connection", `Connect ${JSON.stringify(source.name)} on AgentRun and choose the account this agent should use.`, `configuration.tools.${source.name}`);
       if (needsSignIn(source, row)) return refused("tool_authentication", `Sign in to the destination connection for ${JSON.stringify(source.name)}.`);
       let names: string[];

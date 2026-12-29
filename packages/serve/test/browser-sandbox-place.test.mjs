@@ -13,6 +13,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { dockerHost } from "./docker-host-fake.mjs";
+import { answerOffMachine } from "./fixtures/off-machine.mjs";
 import { follow, journalOf, linkHarnesses, scratch, serve, withEnv } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -20,12 +21,14 @@ const { putSealedKey } = await import("../dist/server-keys.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { FAUX_BROWSER_ENV } = await import("../dist/tools.js");
 const { FAUX_ENV } = await import("../dist/model.js");
 after(closeOpenSessions);
+/** The claim's sweep of older sessions asks Browserbase's API on the test keys, and a harness's model proxy asks its
+ *  vendor's: each answered here as unreachable, never sent. */
+const offMachine = answerOffMachine(["api.browserbase.com", "api.openai.com", "api.anthropic.com"]);
 
 const PROBE = new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname;
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
@@ -136,7 +139,7 @@ async function specTools(t, harness, place) {
     installSettled: async () => "installed" };
   const build = (given, run, claim) => harness === "pi" ? adapterRunSpecFromLaunch(given, run, deps, claim) : cliRunSpecFromLaunch(given, run, deps, claim).then((spec) => (got(spec.session.tools.map((tool) => tool.name)), spec), (error) => (got(Promise.reject(error)), Promise.reject(error)));
   const runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === harness ? createAdapterLoop((claim, run) => build(given, run, claim)) : undefined) }),
   });
   t.after(async () => {
@@ -194,4 +197,10 @@ test("a sandbox run with the browser that is cancelled while it holds a session 
   const settled = Date.now() + 30_000;
   while (vendor.open().length > 0 && Date.now() < settled) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.deepEqual(vendor.open(), [], "no session left open on the vendor");
+});
+
+// Last: every fetch above to a vendor's API was answered here (answerOffMachine), so the rows ran with no network and
+// no real key, and none went anywhere else.
+test("no test here leaves this machine", () => {
+  assert.deepEqual(offMachine.refused, [], "every fetch off this machine is one answered here");
 });

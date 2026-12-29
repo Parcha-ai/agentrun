@@ -1,0 +1,85 @@
+{
+  "description": "A prose path leaves the report in state when output selects a different field.",
+  "workflow": {
+    "v": 2,
+    "name": "artifact",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      },
+      "V": {
+        "type": "object",
+        "properties": {
+          "v": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "output": {
+      "schemaId": "V",
+      "path": "draft"
+    },
+    "root": {
+      "node": "chain",
+      "steps": [
+        {
+          "node": "agent",
+          "label": "draft",
+          "instructions": "Do it.",
+          "out": "V",
+          "as": "draft"
+        },
+        {
+          "node": "artifact",
+          "label": "deliver",
+          "type": "markdown",
+          "path": "result.md",
+          "instructions": "Write it.",
+          "requires": [
+            "draft"
+          ]
+        }
+      ]
+    }
+  },
+  "input": {
+    "q": 1
+  },
+  "script": {
+    "gen": {
+      "/root/steps/0": {
+        "submission": {
+          "v": "d"
+        }
+      },
+      "/root/steps/1": {
+        "markdown": "An artifact long enough to satisfy the forty-character floor."
+      }
+    }
+  },
+  "expected": {
+    "valid": true,
+    "outcome": "complete",
+    "state": {
+      "q": 1,
+      "draft": {
+        "v": "d"
+      },
+      "report_markdown": "An artifact long enough to satisfy the forty-character floor."
+    },
+    "output": {
+      "v": "d"
+    },
+    "events": {
+      "/root/steps/0": [
+        "node.start:draft",
+        "node.end:draft:ok"
+      ],
+      "/root/steps/1": [
+        "node.start:deliver",
+        "node.end:deliver:ok"
+      ]
+    }
+  }
+}

@@ -1,6 +1,6 @@
 // A run's own tool keys: `keys` on a run's start (POST /agents/{id}/runs, POST /runs) or on a message, by name, for the tool
 // keys its revision declares (declaredKeys). They are taken out of the body before anything reads it, as model_key is
-// (server.ts handedLaunchSecrets), sealed with the run's launch secrets (store/seal.ts sealRunLaunch), opened by its
+// (routes/run-launch-secrets.ts handedLaunchSecrets), sealed with the run's launch secrets (store/seal.ts sealRunLaunch), opened by its
 // claim for its tools alone (runner/claim-secrets.ts), and erased with the rest when the run's turn ends. Stored only
 // sealed with the run's launch, until its turn ends; never logged or answered: only their names are read before the seal,
 // for the checks a start makes.

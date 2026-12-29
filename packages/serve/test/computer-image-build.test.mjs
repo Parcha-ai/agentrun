@@ -21,7 +21,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve } from "./support.mjs";
 import { readBackOf } from "./fixtures/archil-readback.mjs";
 import { memoryWalks } from "./computers-held-fixture.mjs";
-import { storeOn } from "./store-helpers.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const SPEC = { from: "python:3.12-slim", build: ["pip install requests"], env: { APP_MODE: "eval" } };
@@ -71,11 +71,13 @@ async function claimer(t, sdk, Provider = ModalProvider, extra = {}) {
   await putSealedKey(store, sealKey, "MODAL_TOKEN_ID", "fake-test-modal-token-id-0001");
   await putSealedKey(store, sealKey, "MODAL_TOKEN_SECRET", "fake-test-modal-token-secret-0001");
   const lines = [];
-  const claim = async (runId) => {
+  const claim = async (runId, image = SPEC) => {
+    // A held claim looks up its owner on the queued run before it can prepare an image.
+    if (extra.noFolder) await queued(store, runId);
     const workspace = archilWorkspace(new FakeArchilDisk(), `agents/a/runs/${runId}/work`, { region: "aws-us-east-1", mountToken: async () => `tok-${randomBytes(16).toString("hex")}` });
     try {
       // A computer held with no agent (`extra.noFolder`) starts at the claim; an agent's sandbox at its first use.
-      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", image: SPEC } }, store, {
+      const answer = await computerForClaim({ runId, epoch: 1, server: "0123456789ab", startedAt: 1_764_547_200_000, computer: { kind: "sandbox", provider: "modal", ...(image === null ? {} : { image }) } }, store, {
         mode: 2, kinds: KINDS, sealKey,
         providers: { modal: async ({ app }) => new Provider({ sdk: sdk.sdk, app, daemonPath: DAEMON_PATH }) },
         spec: computerSpecOf({}), workspace, check: { readBackOf, epoch: 1 }, log: (line) => lines.push(line), ...extra,
@@ -122,6 +124,38 @@ test("a stale pin heals: a start whose pinned image the vendor no longer has dro
   // The provider list's last start (provider-last-start.ts) keeps the rebuild's failure, the provider's, in serve's words.
   const kept = await store.settings.get("computer.last_start.modal");
   assert.deepEqual({ ...kept, at: typeof kept?.at }, { at: "number", ok: false, words: "Modal answered with an error. The server log has the details.", class: "other" }, JSON.stringify(kept));
+});
+
+test("a start whose refused create left a machine it could not delete (left) never heals: no rebuild and no create from a new image beside it", async (t) => {
+  class Left extends ModalProvider {
+    async create(spec, context) {
+      const created = await super.create(spec, context);
+      return created.ok ? created : { ok: false, error: { ...created.error, left: true } };
+    }
+  }
+  const sdk = recorder();
+  const { claim, lines } = await claimer(t, sdk, Left);
+  await claim("01a1d0b9-3e8b-7352-9497-a407e2909f21");
+  assert.deepEqual([sdk.builds.length, sdk.opened], [1, ["im-built1"]]);
+  // The vendor lost the pinned image, and the refused create says a machine of it may still run: nothing built again.
+  sdk.gone.add("im-built1");
+  const opened = sdk.opened.length;
+  const refused = await claim("01a1d0b9-3e8b-7352-9497-a407e2909f22");
+  assert.equal(sdk.builds.length, 1, `no rebuild past a machine left: ${lines.join("\n")}`);
+  assert.deepEqual(sdk.opened.slice(opened).filter((id) => id !== "im-built1"), [], "no create from another image");
+  assert.match(refused, /Modal could not start a sandbox computer/, refused);
+});
+
+test("a held claim with no image asked keeps the provider's prepared image for the run", async (t) => {
+  class Prepared extends ModalProvider {
+    async prepareImage() { return { ok: true, value: "im-prepared" }; }
+  }
+  const sdk = recorder();
+  const held = await claimer(t, sdk, Prepared, { noFolder: true });
+  const runId = "01a1d0b9-3e8b-7352-9497-a407e2909f35";
+  await held.claim(runId, null);
+  assert.equal(sdk.opened[0], "im-prepared", held.lines.join("\n"));
+  assert.equal(await startedImage(held.store.settings, runId), "im-prepared");
 });
 
 test("a held computer's claim (noFolder) keeps the image its run started from, by run, as the held read says it: the build's, then the pin's, then a heal's rebuild; an agent's run keeps none", async (t) => {

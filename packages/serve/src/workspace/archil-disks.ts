@@ -124,15 +124,20 @@ async function removeStrayTokens(options: ArchilControlOptions, diskId: string, 
 /** Makes the disk `name` (Archil-managed storage, the control plane's region), or finds it when it is there already: its
  *  id, and whether this call made it. A disk this call made has its default token user removed before it is answered; a
  *  disk found there already has every token user that is not a run's removed (an earlier call's default token, when its
- *  removal failed). The plan's limit is an ArchilDiskLimit. */
-export async function ensureDisk(options: ArchilControlOptions, name: string, context: Context = {}): Promise<{ readonly id: string; readonly made: boolean }> {
+ *  removal failed). A previous create can have lost its reply, so a disk recovered by name can also lose placement.
+ *  The plan's limit is an ArchilDiskLimit. */
+export async function ensureDisk(options: ArchilControlOptions, name: string, context: Context = {}): Promise<{
+  readonly id: string; readonly made: boolean; readonly discard: () => Promise<void>;
+}> {
+  // Cleanup has its own bound in case the request was cancelled after creation.
+  const result = (id: string, made: boolean) => ({ id, made, discard: () => deleteDisk(options, id, { signal: AbortSignal.timeout(10_000) }) });
   const { response, key } = await call(options, "POST", "/api/disks", `make the disk ${name}`, context, { name });
   if (response.status === 409) {
     await response.body?.cancel().catch(() => undefined);
     const there = await diskNamed(options, name, context);
     if (there === undefined) throw new ArchilDiskError(`Archil said a disk named ${name} is there with another configuration, and no disk of that name is listed`, 409);
     await removeStrayTokens(options, there.id, name, context);
-    return { id: there.id, made: false };
+    return result(there.id, false);
   }
   if (response.status === 403) {
     const { words, code } = await errorOf(response, [key]);
@@ -142,18 +147,18 @@ export async function ensureDisk(options: ArchilControlOptions, name: string, co
   if (!response.ok) throw await refused(response, key, `make the disk ${name}`);
   const data = ((await response.json().catch(() => undefined)) as { data?: { diskId?: unknown; authorizedUsers?: unknown } } | undefined)?.data;
   if (typeof data?.diskId !== "string" || data.diskId === "") throw new ArchilDiskError(`Archil answered the making of the disk ${name} with no disk id`);
-  const made = response.status === 201;
-  if (made) {
-    // The default token user Archil makes with a disk: no one holds it, and none is kept standing.
-    const users = Array.isArray(data.authorizedUsers) ? (data.authorizedUsers as { type?: unknown; identifier?: unknown }[]) : [];
-    for (const user of users) {
-      if (user?.type !== "token" || typeof user.identifier !== "string") continue;
-      await removeToken(options, data.diskId, user.identifier, `remove the new disk ${name}'s default token`, context);
-    }
-  } else {
-    await removeStrayTokens(options, data.diskId, name, context);
+  const id = data.diskId;
+  if (response.status !== 201) {
+    await removeStrayTokens(options, id, name, context);
+    return result(id, false);
   }
-  return { id: data.diskId, made };
+  // The default token user Archil makes with a disk: no one holds it, and none is kept standing.
+  const users = Array.isArray(data.authorizedUsers) ? (data.authorizedUsers as { type?: unknown; identifier?: unknown }[]) : [];
+  for (const user of users) {
+    if (user?.type !== "token" || typeof user.identifier !== "string") continue;
+    await removeToken(options, id, user.identifier, `remove the new disk ${name}'s default token`, context);
+  }
+  return result(id, true);
 }
 
 /** Waits until disk `id` reads `available` (a disk just made reads `creating` for a while), up to `timeoutMs`. */

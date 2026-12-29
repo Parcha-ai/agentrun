@@ -2,10 +2,10 @@
 // The `computer` object a script drives. A member marked @group exists only on a computer that declares that group.
 
 /** What a computer is (its machine kind): the shape its tools take. Kind sets which groups are Core. */
-type ComputerKind = "linux" | "desktop" | "android" | "ios" | "browser";
+type ComputerKind = "linux" | "desktop" | "android" | "ios" | "browser" | "embedded";
 
 /** The platform a computer runs, which the key table and exec need. */
-type ComputerOs = "linux" | "windows" | "macos" | "android" | "ios";
+type ComputerOs = "linux" | "windows" | "macos" | "android" | "ios" | "esp-idf";
 
 /** A screen's size in points, and how many pixels a point holds (2 on a Retina Mac, 2.625 on many phones, 1 on Xvfb). */
 interface ScreenSize {

@@ -166,13 +166,18 @@ const number = (name) => {
   if (typeof value !== 'number') throw new Error(`protocol.${name} is not a number`);
   return value;
 };
+// Preserve the base driver's feature table. Only devices using the embedded extension see its extra names.
+const features = Object.entries(protocol.FEATURES);
+const embedded = ([name]) => name.startsWith('wasm.') || name.startsWith('events.');
 const constants = {
   $comment: 'Generated from packages/computer/src/protocol.ts by node scripts/generate-computer-spec.mjs.',
   protocolVersion: version,
+  extensions: { wasm: protocol.EMBEDDED_PROTOCOL_VERSION },
   methods: Object.keys(methods.properties).sort(),
   jsonrpc: { version: '2.0', cancelMethod: protocol.CANCEL_METHOD, codes: { ...protocol.JSONRPC_CODES } },
   limits: {
     maxLineBytes: number('MAX_LINE_BYTES'),
+    maxWasmModuleBytes: number('MAX_WASM_MODULE_BYTES'),
     maxOutputBytes: number('MAX_OUTPUT_BYTES'),
     maxChunkBytes: number('MAX_CHUNK_BYTES'),
     maxListDepth: number('MAX_LIST_DEPTH'),
@@ -199,7 +204,8 @@ const constants = {
   errorKinds: [...(definitions.DaemonErrorKind?.enum ?? [])].sort(),
   groups: [...protocol.GROUPS],
   providerGroups: [...protocol.PROVIDER_GROUPS],
-  features: { ...protocol.FEATURES },
+  features: Object.fromEntries(features.filter((entry) => !embedded(entry))),
+  embeddedFeatures: Object.fromEntries(features.filter(embedded)),
   keys: [...protocol.KEYS],
   uiRoles: [...protocol.UI_ROLES],
   uiFlags: [...protocol.UI_FLAGS],

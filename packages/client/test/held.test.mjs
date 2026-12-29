@@ -163,12 +163,12 @@ test("a start whose read finds its computer already ended (its cap between reads
   const released = [];
   const backend = {
     start: async () => ({ id: "walk-1", kind: "sandbox", state: "starting", provider: "modal", tried: [] }),
-    get: async (id) => ({ id, provider: "modal", kind: "sandbox", state: "ended", ended_by: "cap", until: null, run_status: "cancelled", processes: [] }),
+    get: async (id) => ({ id, provider: "modal", kind: "sandbox", state: "ended", ended_by: "expired", until: null, run_status: "cancelled", processes: [] }),
     release: async (id) => (released.push(id), { id, released: true }),
   };
   await assert.rejects(new Computers(backend, { pollMs: 5 }).start({ maxSeconds: 30 }), (error) => {
     assert.ok(error instanceof ComputerEnded, String(error));
-    assert.deepEqual([error.id, error.endedBy], ["walk-1", "cap"]);
+    assert.deepEqual([error.id, error.endedBy], ["walk-1", "expired"]);
     return true;
   });
 });
@@ -182,7 +182,7 @@ test("the fake says a let-go computer as the server does, state ended with ended
   // The cap passes between the start and its first read.
   const starting = f.start({ maxSeconds: 5 });
   f.advance(10);
-  await assert.rejects(starting, (error) => error instanceof ComputerEnded && error.endedBy === "cap" && error.id === "fake-2");
+  await assert.rejects(starting, (error) => error instanceof ComputerEnded && error.endedBy === "expired" && error.id === "fake-2");
   assert.deepEqual(f.left(), []);
 });
 
@@ -194,12 +194,14 @@ test("the fake lists a computer let go for a day after it ended, as the server d
   await released.release();
   f.advance(20);
   const listed = (await f.list()).map((one) => [one.id, one.info.state, one.info.ended_by ?? null]);
-  assert.deepEqual(listed, [[released.id, "ended", "release"], [capped.id, "ended", "cap"], [live.id, "started", null]], JSON.stringify(listed));
+  assert.deepEqual(listed, [[released.id, "ended", "release"], [capped.id, "ended", "expired"], [live.id, "started", null]], JSON.stringify(listed));
   assert.deepEqual((await f.list({ name: "job" })).map((one) => one.id), [released.id, live.id]);
   assert.deepEqual(f.left(), [live.id]);
   // A day after each ended, it is listed no more.
   f.advance(24 * 3600);
   assert.deepEqual((await f.list()).map((one) => one.id), [live.id]);
+  assert.equal((await live.refresh()).ended_by, "expired");
+  assert.ok(Number.isFinite(Date.parse(live.info.expires_at)));
   await live.release();
 });
 
@@ -212,7 +214,7 @@ test("maxSeconds ends the computer, its commands with it", async (t) => {
   assert.equal((await c.refresh()).gpu_seconds, 80);
   f.advance(70);
   const info = await c.refresh();
-  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["ended", "cap", 200]);
+  assert.deepEqual([info.state, info.ended_by, info.gpu_seconds], ["ended", "expired", 200]);
   assert.deepEqual(f.left(), []);
   await assert.rejects(p.wait({ timeoutMs: 1_000 }), (error) => error instanceof AgentRunRefused && error.status === 410);
   await c.release();

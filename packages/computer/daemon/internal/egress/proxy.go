@@ -11,8 +11,11 @@ package egress
 //   - a refusal is an answer, sent before any socket opens: 403 (or SOCKS reply 2) with the class in its reason;
 //   - plain HTTP goes to the request URI's host, the request line in origin form, its Host header that host;
 //   - SOCKS5 BIND and UDP ASSOCIATE are refused by name, and so is an HTTP upgrade;
-//   - connections open at once have a cap and connections in all a budget, each refused by name; the clients answered at
-//     once have a cap too, one past it closed unread, and a request's head a size, past which it is refused 431;
+//   - connections open at once have a cap and connections in all a budget (larger when open: MaxOpenConnections), each
+//     refused by name; the clients answered at once have a cap too, one past it closed unread, and a request's head a
+//     size, past which it is refused 431;
+//   - mail submission and relay (SMTPPorts: 25, 465, 587 and 2525) is refused before any lookup, open or a list, so an open
+//     computer sends no mail of its own;
 //   - an upload that waits for 100 Continue is told to go on, and the upstream's interim replies are dropped, so the
 //     client gets the final reply (Node's server does both for Docker's proxy);
 //   - a log line holds the host, the port, the address and the class, never a path, a query, a header or a body;
@@ -51,11 +54,17 @@ import (
 // ListedPorts are the ports a host list opens: plain HTTP and HTTPS.
 var ListedPorts = []int{80, 443}
 
+// SMTPPorts are mail's ports, relay (25), submission over TLS (465), submission (587) and the alternate submission port
+// mail services offer (2525): refused under every form, so a computer whose network is open sends no mail. A list opens
+// none of them anyway.
+var SMTPPorts = []int{25, 465, 587, 2525}
+
 // Options are a proxy's policy and its seams.
 type Options struct {
 	// Allow is the host list; nil is every public host (open).
 	Allow *Allow
 	// MaxTunnels bounds the connections open at once; MaxConnections the connections in all, for the proxy's life.
+	// Default MaxConnections under a list, MaxOpenConnections when open.
 	MaxTunnels     int
 	MaxConnections int
 	// MaxClients bounds the connections answered at once, a handler and its buffers each, tunnels and requests still
@@ -77,11 +86,23 @@ type Options struct {
 // PublicEgressPort is the one port a public egress carries: HTTPS, whose ClientHello names the host for the gate.
 const PublicEgressPort = 443
 
-// MaxTunnels and MaxConnections are a computer's bounds: Docker's proxy's.
+// MaxTunnels and MaxConnections are a computer's bounds: Docker's proxy's. MaxOpenConnections is the budget when the
+// network is open: a long session that installs packages from many hosts (npm, PyPI, Go modules) opens far more
+// connections than one held to a list does.
 const (
-	MaxTunnels     = 64
-	MaxConnections = 20_000
+	MaxTunnels         = 64
+	MaxConnections     = 20_000
+	MaxOpenConnections = 100_000
 )
+
+// ConnectionBudget is the connections in all a proxy serving allow takes by default: MaxOpenConnections when open (nil),
+// MaxConnections with a list.
+func ConnectionBudget(allow *Allow) int {
+	if allow == nil {
+		return MaxOpenConnections
+	}
+	return MaxConnections
+}
 
 // greetFor bounds the first request of a connection; resolveFor a lookup; dialFor a dial.
 const (
@@ -117,7 +138,7 @@ func Serve(l net.Listener, options Options) error {
 		p.MaxTunnels = MaxTunnels
 	}
 	if p.MaxConnections <= 0 {
-		p.MaxConnections = MaxConnections
+		p.MaxConnections = ConnectionBudget(p.Allow)
 	}
 	if p.Log == nil {
 		p.Log = func(string) {}
@@ -224,6 +245,20 @@ func (p *proxy) offList(host string, port int) *refusal {
 	return &refusal{status: 403, reason: "not-listed", socks: 2, words: words}
 }
 
+// mail is the refusal of a target on a mail port (SMTPPorts), or nil: checked before any lookup.
+func mail(host string, port int) *refusal {
+	for _, smtp := range SMTPPorts {
+		if port == smtp {
+			shown := host
+			if !plainHost.MatchString(host) {
+				shown = "the host"
+			}
+			return &refusal{status: 403, reason: "smtp", socks: 2, words: fmt.Sprintf("%s:%d is mail (SMTP), which this computer's network does not carry", shown, port)}
+		}
+	}
+	return nil
+}
+
 var plainHost = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
 var nameHost = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
@@ -285,6 +320,11 @@ func (p *proxy) logLine(kind, host string, port int, address string, class strin
 
 // reach resolves, checks, admits and dials: the upstream connection (whose close gives its slot back), or the refusal.
 func (p *proxy) reach(kind, host string, port int) (net.Conn, *refusal) {
+	// Mail first: a mail port is class smtp whether its host is listed or not.
+	if smtp := mail(host, port); smtp != nil {
+		p.logLine(kind, host, port, "-", smtp.reason)
+		return nil, smtp
+	}
 	if unlisted := p.offList(host, port); unlisted != nil {
 		p.logLine(kind, host, port, "-", unlisted.reason)
 		return nil, unlisted

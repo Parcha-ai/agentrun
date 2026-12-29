@@ -15,8 +15,12 @@ const number = { type: "number" };
 const text = { type: "string" };
 const object = (properties) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const answer = (value) => ({ content: [{ type: "text", text: String(value) }] });
+/** A validator that takes every call: for a tool listed as it is given (`listedAsIs`). */
+const AS_IS = { getValidator: () => (input) => ({ valid: true, data: input, errorMessage: undefined }) };
 
-/** The tools every fake serves, by name; a test may add, change or drop one, and the next list shows it. */
+/** The tools every fake serves, by name; a test may add, change or drop one, and the next list shows it. A tool with
+ *  `listedAsIs: true` lists its `input` as given and checks no call against it: a schema the SDK cannot compile (a remote
+ *  $ref) is still served, as a server that lists one does. */
 export const baseTools = () => ({
   add: { title: "Add", description: "Add two numbers.", input: object({ a: number, b: number }), annotations: { readOnlyHint: true }, run: ({ a, b }) => answer(a + b) },
   // Its wait never holds the test's process open (unref'd) and ends with the call (the SDK's signal): a cut call's timer
@@ -31,12 +35,12 @@ export const baseTools = () => ({
  *  URL as sent, and its JSON-RPC message), for a server that refuses some: `{ status, body, headers? }` answers it so
  *  (with those response headers beside its content-type), nothing served; `{ toolError }` answers a tools/call with that text as an isError result, the tool never run; undefined serves
  *  it as usual. */
-export async function startFakeMcp({ era = "modern", token, oauth = false, port = 0, name = "fake-mcp", path = "/mcp", inspect, hold, gate } = {}) {
+export async function startFakeMcp({ era = "modern", token, oauth = false, port = 0, name = "fake-mcp", path = "/mcp", inspect, hold, gate, instructions } = {}) {
   const tools = baseTools();
   const log = [];
   const factory = () => {
-    const server = new McpServer({ name, version: "1.0.0" });
-    for (const [tool, { run, input, ...config }] of Object.entries(tools)) server.registerTool(tool, { ...config, inputSchema: fromJsonSchema(input) }, run);
+    const server = new McpServer({ name, version: "1.0.0" }, instructions ? { instructions } : {});
+    for (const [tool, { run, input, listedAsIs, ...config }] of Object.entries(tools)) server.registerTool(tool, { ...config, inputSchema: fromJsonSchema(input, listedAsIs ? AS_IS : undefined) }, run);
     return server;
   };
   const handle = era === "legacy" ? legacyStatelessFallback(factory) : createMcpHandler(factory).fetch;
@@ -88,6 +92,8 @@ export async function startFakeMcp({ era = "modern", token, oauth = false, port 
   });
   await new Promise((resolve) => http.listen(port, "127.0.0.1", resolve));
   const url = `http://127.0.0.1:${http.address().port}${typeof path === "function" ? "/mcp" : path}`;
-  return { url, log, tools, close: () => new Promise((resolve) => (http.close(resolve), http.closeAllConnections())) };
+  /** `drop`: every open connection cut, its requests never answered: a server that went away mid-call. */
+  const drop = () => http.closeAllConnections();
+  return { url, log, tools, drop, close: () => new Promise((resolve) => (http.close(resolve), http.closeAllConnections())) };
 }
 

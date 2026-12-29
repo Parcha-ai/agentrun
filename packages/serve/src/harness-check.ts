@@ -27,6 +27,7 @@ import type { AdapterNeeds } from "./adapters.js";
 import { archivePlatform } from "./harness-archive.js";
 import { egressProxy, egressVars } from "./harness-egress.js";
 import { AGENT_VARS, installHolds, loadRecipe, recipeInstall, RecipeRefused, recipeSaid, writeChecked } from "./harness-recipe.js";
+import { CLI_UNCONFINED, strictProcesses } from "./process-confinement.js";
 import { recipeEntryOf } from "./harness-recipe-entry.js";
 import { providerModels } from "./model.js";
 import { capModelOf } from "./runner/cli-run-spec.js";
@@ -183,6 +184,7 @@ const cutEvery = <T>(value: T, cut: (text: string) => string): T =>
  *  of that form, not only this run's: the proxy's policy already refused a request that offered a tool under another. */
 export const checkToolOf = (name: string): string | undefined => /^(?:agentrun|ar[0-9a-f]{6})__(.+)$/s.exec(name)?.[1];
 export async function harnessCheck(options: HarnessCheckOptions): Promise<HarnessCheckReport> {
+  if (strictProcesses(options.env)) return { ok: false, recipe: { file: options.recipe }, refused: { code: "process_confinement", message: CLI_UNCONFINED }, checkedAt: new Date().toISOString(), failures: [CLI_UNCONFINED] };
   // The values cut: the server's secrets, then the recipe's keys' values once it is loaded (checkRun adds them).
   const held = [...hostSecrets(options.env), ...keyValues(options.env)];
   const cut = () => secretRedactor(held);

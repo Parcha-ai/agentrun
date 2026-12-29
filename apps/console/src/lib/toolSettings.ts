@@ -1,3 +1,4 @@
+import { workflowMcpTools } from "@/workflow-ui/lib/mcpTool";
 import { grantOf } from "./mcp";
 import type { AgentTool, Permission, ToolPin, ToolSetting, ToolSettings } from "./v2";
 
@@ -9,7 +10,7 @@ export const HARNESS_ORDER = ["pi", "claude-agent", "codex", "opencode"] as cons
  *  settings; and whether it runs here at all, with the server's reason when not (a provider of `off`, say). */
 export type ToolChoice = { name: string; providers: string[]; provider: string; default_provider: string; resolves: Record<string, string>; available: boolean; reason?: string };
 
-/** The tools a workflow's call nodes call (`node: "call"` with a `tool`, wherever it sits), once, sorted. A call node runs only the server's built-in call tools, never a catalog one. */
+/** The tools a workflow's call nodes call (`node: "call"` with a `tool`, wherever it sits), once, sorted. A call node runs the server's built-in call tools and a saved MCP server's, never a catalog one. */
 export function callNodeTools(workflow: unknown): string[] {
   const found = new Set<string>();
   const walk = (v: unknown): void => {
@@ -22,6 +23,10 @@ export function callNodeTools(workflow: unknown): string[] {
   walk(workflow);
   return [...found].sort();
 }
+
+/** Every tool of a workflow whose permission decides whether a run may start, once, sorted: those its call nodes call, and
+ *  the MCP tools its agent nodes are given. */
+export const stepTools = (workflow: unknown): string[] => [...new Set([...callNodeTools(workflow), ...workflowMcpTools(workflow)])].sort();
 
 /** The tools a 409 `agent_not_runnable` names as stopping a workflow's call nodes (approvals/1): `denied`, set to
  *  deny; `asks`, set to ask, which a call node can't wait for. Each is an array of settings keys, present only when not

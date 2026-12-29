@@ -248,6 +248,8 @@ export const composio: TriggerAdapter = {
     const read = fieldsOf(source, () => {});
     return read !== undefined && typeof read.instance_id === "string" && typeof read.hook === "string";
   },
+  // Composio's envelope (its id, type and metadata) stays on the firing's attrs: a run is given the event's own fields.
+  eventData: (body) => (isObject(body) && Object.hasOwn(body, "data") ? body.data : body),
   // Each delivery is its own work (an issue each); max_active_runs bounds it.
   concurrent: () => true,
   hookOf: (source) => `composio/${String(source.hook)}`,

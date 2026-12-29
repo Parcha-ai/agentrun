@@ -4,6 +4,8 @@
 // is journaled as a tool call with every secret redacted. Git's HTTP server on loopback and a fake REST API stand in for
 // GitHub.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -11,11 +13,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "smol-toml";
+import { IMAGE_ENV_FILE } from "@parcha/agentrun-computer";
 import { git, gitHttp, pullRepo } from "./fixtures/git-http.mjs";
 
 const { startPaneMcp, PANE_MCP_NAME, PANE_MCP_TOKEN_ENV } = await import("../dist/runner/pane-mcp.js");
 const { cloneAgentRepo } = await import("../dist/runner/agent-repo.js");
-const { sessionConfig } = await import("../dist/runner/codex-attach.js");
+const { bridgeConnection, DROP_REASONS, IMAGE_ENV_MAX_BYTES, imageEnvNames, PANE_COMMAND_ENV, PANE_MODEL_KEY_ENV, sessionConfig, withImageNames } = await import("../dist/runner/codex-attach.js");
+const { activityClock } = await import("../dist/runner/activity-clock.js");
+const { excludedName, SHELL_ENVIRONMENT_POLICY } = await import("@parcha/agentrun-harness-codex/facts");
 const { localWorkspace } = await import("../dist/workspace/local.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
@@ -32,6 +37,208 @@ test("the session's config gives Codex the agentrun MCP server by URL, its beare
   assert.equal(plain.developer_instructions, undefined);
   assert.equal(PANE_MCP_NAME, "agentrun");
   assert.equal(PANE_MCP_TOKEN_ENV, "AGENTRUN_PANE_MCP_TOKEN");
+});
+
+// app-server holds both credentials in its own environment (its provider's env_key, its MCP client's
+// bearer_token_env_var): the policy keeps them out of the environment Codex builds for a command, never out of its own.
+test("the session's config cuts a model command's environment to a list of 18 names, the headless harness's patterns and the model proxy's key excluded as a second guard", () => {
+  assert.equal(PANE_MODEL_KEY_ENV, "AGENTRUN_SESSION_MODEL_KEY");
+  // A name matches a pattern as Codex matches it: `*` any run of characters, case-insensitive.
+  const excluded = (name, patterns) => patterns.some((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`, "i").test(name));
+  for (const mcp of [undefined, { name: PANE_MCP_NAME, url: "http://loopback.test:4321/mcp", tokenEnv: PANE_MCP_TOKEN_ENV }]) {
+    const config = JSON.parse(JSON.stringify(parse(sessionConfig({ model: "gpt-6-luna", proxyUrl: "http://proxy.test", keyEnv: PANE_MODEL_KEY_ENV, ...(mcp ? { mcp } : {}) }))));
+    // The harness's own policy, its patterns first, then the one credential name they miss: the key (no TOKEN in it).
+    assert.deepEqual(config.shell_environment_policy, { inherit: "all", include_only: [...PANE_COMMAND_ENV], exclude: [...SHELL_ENVIRONMENT_POLICY.exclude, PANE_MODEL_KEY_ENV] }, `the pane's policy${mcp ? " with its MCP server" : ""}`);
+    assert.equal(SHELL_ENVIRONMENT_POLICY.inherit, "core", "the headless harness's own stays core");
+    for (const name of [PANE_MODEL_KEY_ENV, PANE_MCP_TOKEN_ENV]) assert.ok(excluded(name, config.shell_environment_policy.exclude), `${name} is excluded`);
+    assert.equal(config.model_providers.agentrun.env_key, PANE_MODEL_KEY_ENV, "app-server's provider still reads the key from its own environment");
+    if (mcp) assert.equal(config.mcp_servers.agentrun.bearer_token_env_var, PANE_MCP_TOKEN_ENV, "and its MCP client the token");
+  }
+  assert.equal(excludedName(PANE_MODEL_KEY_ENV), false, "the harness's patterns miss the key, so the pane names it");
+  assert.equal(excludedName(PANE_MCP_TOKEN_ENV), true, "*TOKEN* covers the token");
+  // A credential name the patterns cover is not named twice.
+  const covered = parse(sessionConfig({ model: "m", proxyUrl: "http://x", keyEnv: "HARNESS_KEY", mcp: { name: "agentrun", url: "http://x/mcp", tokenEnv: "X_TOKEN" } }));
+  assert.deepEqual(covered.shell_environment_policy.exclude, [...SHELL_ENVIRONMENT_POLICY.exclude]);
+});
+
+test("the list is 18 exact names: Codex's 11 core names and computerd's 7 egress proxy variables, no pattern among them", () => {
+  assert.deepEqual([...PANE_COMMAND_ENV], ["PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "USER", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"]);
+  assert.ok(Object.isFrozen(PANE_COMMAND_ENV));
+});
+
+test("an image's declared names are taken only when plain, not a credential's, and held in the box with the value declared; each drop told by name, never with a value", () => {
+  const drops = [];
+  // Each line its own value, so a reason that carries any of them is caught.
+  const lines = [["APP_MODE", "dv01"], ["*", "dv02"], ["*TOKEN*", "dv03"], ["A?B", "dv04"], ["X[1]", "dv05"], ["1BAD", "dv06"], ["FOO_TOKEN", `ghs_${"T".repeat(36)}`], ["harness_x", "dv08"], [PANE_MODEL_KEY_ENV, "dv09"], ["agentrun_session_model_key", "dv10"], ["ZZ_PLATFORM_SECRET", "dv11"], ["HOME", "dv12"], ["", "dv13"], ["WITH_EQ", "dv14=b"]];
+  const values = lines.map(([, value]) => value);
+  assert.equal(new Set(values).size, values.length, "every value distinct");
+  const declared = [...lines.map(([name, value]) => `${name}=${value}`), "NOEQUALS", "APP_MODE=dv01", ""].join("\n");
+  const box = { APP_MODE: "dv01", "*": "dv02", "*TOKEN*": "dv03", FOO_TOKEN: values[6], harness_x: "dv08", [PANE_MODEL_KEY_ENV]: "dv09", ZZ_PLATFORM_SECRET: "platval", HOME: "/home/box", WITH_EQ: "dv14=b" };
+  assert.deepEqual(imageEnvNames(declared, box, (name, why) => drops.push([name, why])), ["APP_MODE", "WITH_EQ"]);
+  assert.deepEqual(drops.map(([name]) => name), ["*", "*TOKEN*", "A?B", "X[1]", "1BAD", "FOO_TOKEN", "harness_x", PANE_MODEL_KEY_ENV, "agentrun_session_model_key", "ZZ_PLATFORM_SECRET", "HOME"]);
+  for (const [name, why] of drops) for (const value of [...values, "platval", "/home/box"]) assert.ok(!why.includes(value), `${name}'s reason carries no value`);
+  assert.ok(IMAGE_ENV_MAX_BYTES <= 512 * 1024, "one read of the computer's (MAX_CHUNK_BYTES)");
+});
+
+test("an image's name is dropped when the box holds another case of it the image does not declare with the box's value: Codex matches include_only case-insensitively", () => {
+  const drops = [];
+  // The image's lower-case name would let the platform's upper-case one through.
+  assert.deepEqual(imageEnvNames("zz_platform_secret=imgval\n", { zz_platform_secret: "imgval", ZZ_PLATFORM_SECRET: "platval" }, (name, why) => drops.push([name, why])), []);
+  assert.deepEqual(drops.map(([name]) => name), ["zz_platform_secret"]);
+  assert.ok(drops.every(([, why]) => !/imgval|platval/.test(why)), "no value in a reason");
+  // Both cases declared, each with the box's value: both are the image's.
+  assert.deepEqual(imageEnvNames("Mixed_Name=a1\nMIXED_NAME=b2\n", { Mixed_Name: "a1", MIXED_NAME: "b2" }), ["Mixed_Name", "MIXED_NAME"]);
+  // Declared in the other case, but with another value than the box's: still dropped.
+  assert.deepEqual(imageEnvNames("Mixed_Name=a1\nMIXED_NAME=b2\n", { Mixed_Name: "a1", MIXED_NAME: "other" }), []);
+});
+
+test("an image's upper-case name is dropped when the box holds a lower or mixed case of it: both sides of the match are folded", () => {
+  for (const other of ["zz_x", "Zz_x"]) assert.deepEqual(imageEnvNames("ZZ_X=a1\n", { ZZ_X: "a1", [other]: "platval" }), [], other);
+});
+
+// The texts a box's user could put in image.env and the box's environment, each a secret-like text with a random part:
+// a name for each reason a name is dropped (and HARNESS_, the second excluded), a name kept, a name only the box holds, and
+// every value. A text shows in a sink when any 8 characters of its random part do, in any case.
+function imageEnvTexts() {
+  const parts = [];
+  const make = (label, prefix) => {
+    const part = randomBytes(12).toString("hex");
+    parts.push({ label, part });
+    return `${prefix}${part}`;
+  };
+  const s = {
+    plain: make("not-a-plain-name", "sk-live-"),
+    token: make("excluded *TOKEN*", "ghs_TOKEN"),
+    harness: make("excluded HARNESS_", "HARNESS_"),
+    differs: make("box-value-differs", "ghs_"),
+    cased: make("other-case-in-box", "ghs_"),
+    kept: make("kept name", "ghk_"),
+    boxOnly: make("box-only name", "BOXONLY_"),
+    vPlain: make("declared value, not-a-plain-name", ""),
+    vToken: make("declared value, excluded", ""),
+    vDiffers: make("declared value, box-value-differs", ""),
+    vBoxDiffers: make("box value, box-value-differs", ""),
+    vCased: make("declared value, other-case-in-box", ""),
+    vBoxCased: make("box value of the other case", ""),
+    vKept: make("kept value", ""),
+    vBoxOnly: make("box-only value", ""),
+  };
+  const declared = [[s.plain, s.vPlain], [s.token, s.vToken], [s.harness, s.vToken], [s.differs, s.vDiffers], [s.cased, s.vCased], [s.kept, s.vKept]].map(([name, value]) => `${name}=${value}\n`).join("");
+  const names = [s.plain, s.token, s.harness, s.differs, s.cased, s.kept, s.boxOnly];
+  // The box holds each name as a granted key's value too: a name in image.env may be a value a command was given.
+  const box = { PATH: "/usr/bin:/bin", ...Object.fromEntries(names.map((name, i) => [`GRANTED_${i}`, name])), [s.plain]: s.vPlain, [s.token]: s.vToken, [s.harness]: s.vToken, [s.differs]: s.vBoxDiffers, [s.cased]: s.vCased, [s.cased.toUpperCase()]: s.vBoxCased, [s.kept]: s.vKept, [s.boxOnly]: s.vBoxOnly };
+  return { s, parts, declared, box };
+}
+
+function shown(text, parts) {
+  const low = text.toLowerCase();
+  return parts.filter(({ part }) => {
+    for (let i = 0; i + 8 <= part.length; i++) if (low.includes(part.slice(i, i + 8).toLowerCase())) return true;
+    return false;
+  }).map(({ label }) => label);
+}
+
+const b64 = (text) => Buffer.from(text).toString("base64");
+const envOutput = (box) => b64(Object.entries(box).map(([name, value]) => `${name}=${value}\0`).join(""));
+const readAnswer = (declared) => ({ ok: true, value: { data: b64(declared), eof: true, size: Buffer.byteLength(declared) } });
+const envAnswer = (box, more = {}) => ({ ok: true, value: { exitCode: 0, stdout: envOutput(box), truncated: false, ...more } });
+// A call the computer never answers until it is given up.
+const unanswered = (options) => new Promise((resolve) => options?.signal?.addEventListener("abort", () => resolve({ ok: false, error: { message: "aborted" } })));
+
+/** One relay connection over a fake computer (`answer(method, params, options)` answers a call, or leaves it to the
+ *  default), Codex's initialize and one process/start sent. Returns how it went ("start": exec-server started; "closed":
+ *  the connection closed first), the relay's log, what reached console and the process's stdout and stderr meanwhile, and
+ *  what was written to exec-server. */
+async function relayImageEnv(t, answer, { closeAfter } = {}) {
+  const lines = [];
+  const printed = [];
+  const own = { log: console.log, warn: console.warn, error: console.error, info: console.info, debug: console.debug, out: process.stdout.write, err: process.stderr.write };
+  const consoles = ["log", "warn", "error", "info", "debug"];
+  for (const k of consoles) console[k] = (...args) => void printed.push(args.map(String).join(" "));
+  process.stdout.write = function (chunk, ...rest) { printed.push(String(chunk)); return own.out.call(this, chunk, ...rest); };
+  process.stderr.write = function (chunk, ...rest) { printed.push(String(chunk)); return own.err.call(this, chunk, ...rest); };
+  const restore = () => { for (const k of consoles) console[k] = own[k]; process.stdout.write = own.out; process.stderr.write = own.err; };
+  t.after(restore);
+  const written = [];
+  const started = Promise.withResolvers();
+  const closed = Promise.withResolvers();
+  const client = {
+    async call(method, params, options) {
+      const answered = await answer(method, params, options);
+      if (answered !== undefined) return answered;
+      if (method === "process.start") return started.resolve("start"), { ok: true, value: { id: "p1" } };
+      if (method === "process.write") return written.push(Buffer.from(params.data, "base64").toString()), { ok: true, value: {} };
+      if (method === "process.read") return unanswered(options);
+      return { ok: true, value: {} };
+    },
+  };
+  const ws = Object.assign(new EventEmitter(), { readyState: 1, OPEN: 1, CONNECTING: 0, send() {}, close() { if (this.readyState === 3) return; this.readyState = 3; this.emit("close"); closed.resolve("closed"); } });
+  t.after(() => ws.close());
+  bridgeConnection(ws, { get: async () => ({ client, codex: "/fake/codex" }) }, new Set(), { underClaim: (operation) => operation(), clock: activityClock(), log: (line) => lines.push(line) });
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 1, method: "initialize" })));
+  ws.emit("message", Buffer.from(JSON.stringify({ id: 2, method: "process/start", params: { processId: "x", argv: ["true"], env: {}, envPolicy: { inherit: "all", exclude: [], includeOnly: ["PATH"] } } })));
+  if (closeAfter) setTimeout(() => ws.close(), closeAfter);
+  const how = await Promise.race([started.promise, closed.promise, new Promise((resolve) => setTimeout(() => resolve("neither"), 5_000))]);
+  // Let the queued write, or the end, go out.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  restore();
+  return { how, lines, printed, written: written.join("") };
+}
+
+function noneShown(r, parts) {
+  assert.deepEqual(shown(r.lines.join("\n"), parts), [], `a name or value reached the relay's log:\n${r.lines.join("\n")}`);
+  assert.deepEqual(shown(r.printed.join("\n"), parts), [], "a name or value reached console, stdout or stderr");
+}
+
+test("the relay logs the image names it drops as a count for each reason, never by name: no name dropped or kept, and no value, reaches its log or the process's output, in any case or any part", async (t) => {
+  const { s, parts, declared, box } = imageEnvTexts();
+  const r = await relayImageEnv(t, async (method) => {
+    if (method === "files.read") return readAnswer(declared);
+    if (method === "exec.run") return envAnswer(box);
+  });
+  assert.equal(r.how, "start", r.lines.join("\n"));
+  assert.ok(r.written.includes(`"${s.kept}"`), "the kept name did go to exec-server, in the process/start's include_only");
+  for (const name of [s.plain, s.token, s.harness, s.differs, s.cased, s.boxOnly]) assert.equal(r.written.includes(name), false, "a name not kept went nowhere");
+  noneShown(r, parts);
+  assert.deepEqual(r.lines, ["codex-attach: dropped 5 image env names: 1 not-a-plain-name, 2 excluded, 1 box-value-differs, 1 other-case-in-box", "codex-attach: the sandbox's exec-server p1 started"], "the count line, reason keys and integers alone, and nothing else");
+  assert.deepEqual(DROP_REASONS, ["not-a-plain-name", "excluded", "box-value-differs", "other-case-in-box"]);
+});
+
+// Each way the read can fail after the box's user wrote names into image.env: none is taken, and neither a name nor a value
+// reaches a sink on the way out.
+const NOT_READ = "codex-attach: model commands get none of the image's env: the box's environment could not be read";
+const failedReads = [
+  { why: "exec.run refused", exec: () => ({ ok: false, error: { kind: "internal", message: "refused" } }) },
+  { why: "env exits 1, its output on stdout", exec: (box) => envAnswer(box, { exitCode: 1 }) },
+  { why: "env's output truncated", exec: (box) => envAnswer(box, { truncated: true }) },
+  { why: "env never answers, given up at the read's deadline", exec: (_box, options) => unanswered(options) },
+  { why: "exec.run throws", exec: () => { throw new Error("socket gone"); } },
+  { why: "the connection closes during the read", exec: (_box, options) => unanswered(options), closeAfter: 300, lines: ["codex-attach: the sandbox's exec-server - ends (connection closed)", NOT_READ] },
+  { why: "image.env longer than one read, its first bytes holding the names", read: (declared) => ({ ok: true, value: { data: b64(declared), eof: false, size: 400 * 1024 } }), lines: [`codex-attach: model commands get none of the image's env: ${IMAGE_ENV_FILE} is longer than ${IMAGE_ENV_MAX_BYTES} bytes`, "codex-attach: the sandbox's exec-server p1 started"] },
+];
+test("when the image's env cannot be read, the relay takes none of its names and logs a fixed line: no name or value reaches its log or the process's output, on any way the read fails", { timeout: 60_000 }, async (t) => {
+  for (const { why, read, exec, closeAfter, lines = [NOT_READ, "codex-attach: the sandbox's exec-server p1 started"] } of failedReads) {
+    await t.test(why, async (t) => {
+      const { s, parts, declared, box } = imageEnvTexts();
+      const r = await relayImageEnv(t, async (method, _params, options) => {
+        if (method === "files.read") return read ? read(declared) : readAnswer(declared);
+        if (method === "exec.run") return exec ? exec(box, options) : envAnswer(box);
+      }, { closeAfter });
+      assert.equal(r.how, closeAfter ? "closed" : "start", r.lines.join("\n"));
+      assert.equal(r.written.includes(s.kept), false, "no image name taken");
+      noneShown(r, parts);
+      assert.deepEqual(r.lines.toSorted(), lines.toSorted(), "fixed lines alone");
+    });
+  }
+});
+
+test("the relay adds the image's names to a process/start's include_only, and touches no other frame or a policy with no list", () => {
+  const start = (includeOnly) => JSON.stringify({ id: 1, method: "process/start", params: { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly } } });
+  assert.deepEqual(JSON.parse(withImageNames(start(["PATH"]), ["APP_MODE", "PATH"])).params, { argv: ["true"], env: { TERM: "dumb" }, envPolicy: { inherit: "all", exclude: [], includeOnly: ["PATH", "APP_MODE"] } });
+  assert.equal(withImageNames(start([]), ["APP_MODE"]), start([]), "no list: as it came");
+  assert.equal(withImageNames(start(["PATH"]), []), start(["PATH"]));
+  const other = JSON.stringify({ id: 2, method: "process/read", params: { processId: "process/start" } });
+  assert.equal(withImageNames(other, ["APP_MODE"]), other);
 });
 
 async function scratch(t) {

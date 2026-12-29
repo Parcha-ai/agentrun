@@ -7,7 +7,7 @@ import { ARCHIVE_CODES, ARCHIVE_FORMATS, type ArchiveFormat, type ArchiveInstall
 import { BUILTIN_HARNESS_IDS } from "./harness-table.js";
 import { commandData } from "./harness-owned.js";
 import { harnessesOf, installDirOf, shellWord } from "./harness-install.js";
-import { ENV_NAME, KEY_NAME, launchEnv } from "@parcha/agentrun-kernel";
+import { ENV_NAME, KEY_NAME, launchEnv, shellEnv } from "@parcha/agentrun-kernel";
 import { ACP_PACKAGE, acpPackage } from "./acp-package.js";
 import { keyShaped, SECRET_SEGMENTS } from "./secret-name.js";
 import { SECRET_NAMES } from "./secrets.js";
@@ -257,6 +257,7 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
       // adapter's, the proxy's, or the server's own (AGENTRUN_, AGENT_MODEL_).
       if (!KEY_NAME.test(env)) say(RECIPE_CODES.keys, `the key ${name}'s env ${JSON.stringify(env)} is not a key's name (capitals, digits and _, at most 64)`);
       else if (SET_BY_ADAPTER.has(env) || env.startsWith("AGENTRUN_") || env.startsWith("AGENT_MODEL_")) say(RECIPE_CODES.env, `the key ${name} is handed as ${env}, which the adapter, the proxy or the server sets`);
+      else if (shellEnv(env)) say(RECIPE_CODES.env, `the key ${name} is handed as ${env}, which the shell that starts the agent drops or rewrites`);
       else if (launchEnv(env)) say(RECIPE_CODES.env, `the key ${name} is handed as ${env}, which changes what the agent's process loads or runs`);
       if (handed.has(env)) say(RECIPE_CODES.keys, `two keys are handed as ${env}`);
       handed.add(env);
@@ -274,6 +275,7 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
     if (!ENV_NAME.test(name)) say(RECIPE_CODES.env, `the env name ${JSON.stringify(name)} is not a variable name`);
     else if (serverKey(name) || keyShaped(name) || keys.has(name)) say(RECIPE_CODES.keys, `env names ${name}, a key: a key is never written in a recipe; name it in keys, and only a key of this harness's own`);
     else if (SET_BY_ADAPTER.has(name)) say(RECIPE_CODES.env, `env names ${name}, which the adapter or the proxy sets`);
+    else if (shellEnv(name)) say(RECIPE_CODES.env, `env names ${name}, which the shell that starts the agent drops or rewrites`);
     else if (launchEnv(name)) say(RECIPE_CODES.env, `env names ${name}, which changes what the agent's process loads or runs`);
     if (typeof value !== "string") say(RECIPE_CODES.env, `env.${name} must be a string`);
     else if (EXPANDS.test(value)) say(RECIPE_CODES.env, `env.${name} reads the host's environment ($NAME); write the value out, as nothing of the host's environment reaches the agent`);
@@ -286,6 +288,7 @@ export function recipeProblems(parsed: unknown): { code: RecipeCode; words: stri
     if (model.wire !== "anthropic-messages") say(RECIPE_CODES.invalid, 'a proxy-billed agent speaks Anthropic\'s Messages API: model.wire is "anthropic-messages"');
     if (typeof model.env !== "string" || !ENV_NAME.test(model.env)) say(RECIPE_CODES.invalid, "model.env names the variable the agent reads its model from");
     else if (SET_BY_ADAPTER.has(model.env) || serverKey(model.env) || keyShaped(model.env)) say(RECIPE_CODES.env, `model.env names ${model.env}, which is the adapter's, the proxy's or a key`);
+    else if (shellEnv(model.env)) say(RECIPE_CODES.env, `model.env names ${model.env}, which the shell that starts the agent drops or rewrites`);
     else if (launchEnv(model.env)) say(RECIPE_CODES.env, `model.env names ${model.env}, which changes what the agent's process loads or runs`);
     else if (isPlain(r.env) && model.env in r.env) say(RECIPE_CODES.env, `env names ${model.env}, which the run's model sets`);
     if (model.hostEnv !== undefined && !PROXY_HOST_ENVS.includes(model.hostEnv as string)) say(RECIPE_CODES.env, `model.hostEnv is the variable the agent reads the proxy's address from: ${PROXY_HOST_ENVS.join(" or ")}`);

@@ -4,15 +4,16 @@
 // a Unix socket, which both networks see:
 //   - port-in, one of the computer's programs (its user, in its network, started through process.start): listens on the
 //     socket, the user's alone, and carries each connection to the port on the programs' own loopback.
-//   - port-out, root in the machine's network, from the vendor's exec: listens on the port on every address and carries
+//   - port-out, root in the machine's network, from the vendor's exec: listens on the port (loopback alone for an SSH tunnel) and carries
 //     each connection to the socket, once that socket's listener is the computer's user (SO_PEERCRED). A program that
 //     put another socket in port-in's place (root's own, the egress proxy's) is handed nothing.
 //
 // The relays carry bytes and decide nothing: who may reach the port is the vendor tunnel's guard. A connection either
-// relay cannot pass on is closed at once, and logged.
+// relay cannot pass on is closed and logged. On an inner refusal an HTTP caller also gets the port number.
 package portrelay
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -21,8 +22,11 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/probe"
 )
 
 // LockDir is where port-out keeps each port's lock, its relay's mark and its log: root's alone (0700).
@@ -80,11 +84,60 @@ func ListenIn(socket string) (net.Listener, error) {
 	return l, nil
 }
 
+// Listening checks only the requested port in the programs' network. The relay can reach a listener bound
+// to either of its loopbacks or to all interfaces. A bound UDP socket or an established connection is no listener.
+func Listening(proc string, port uint16) (bool, error) {
+	found := probe.PortListeners(proc, int(port))
+	for _, socket := range found.Listeners {
+		if socket.Protocol != "tcp" && socket.Protocol != "tcp6" {
+			continue
+		}
+		if net.ParseIP(socket.Address).IsUnspecified() || socket.Address == loopbacks[0] || socket.Address == loopbacks[1] {
+			return true, nil
+		}
+	}
+	if len(found.Incomplete) != 0 {
+		return false, fmt.Errorf("cannot verify listeners on port %d: %s", port, strings.Join(found.Incomplete, ", "))
+	}
+	return false, nil
+}
+
+// httpRefusal handles a server that stopped after the port opened. Look at a bounded request line only on
+// refusal. A live stream, a silent relay check, TLS and other protocols get no synthetic HTTP bytes.
+func httpRefusal(conn net.Conn, port uint16) {
+	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
+		return
+	}
+	line, err := bufio.NewReaderSize(conn, 8192).ReadSlice('\n')
+	if err != nil || !strings.HasSuffix(string(line), "\r\n") {
+		return
+	}
+	method, rest, ok := strings.Cut(string(line[:len(line)-2]), " ")
+	target, version, valid := strings.Cut(rest, " ")
+	if !ok || !valid || target == "" || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+		return
+	}
+	switch method {
+	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE":
+	default:
+		return
+	}
+	body := fmt.Sprintf("Nothing is listening on port %d. Start the server first.\n", port)
+	length := len(body)
+	if method == "HEAD" {
+		body = ""
+	}
+	_, _ = fmt.Fprintf(conn, "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", length, body)
+}
+
 // ServeIn carries each connection on l to port on the programs' loopback, until l is closed.
 func ServeIn(l net.Listener, port uint16, logger *log.Logger) error {
 	return serve(l, logger, func(conn net.Conn) {
 		upstream, err := dialLoopback(port)
 		if err != nil {
+			if errors.Is(err, syscall.ECONNREFUSED) {
+				httpRefusal(conn, port)
+			}
 			logger.Printf("port-in: nothing answers on port %d, so the connection is closed: %v", port, err)
 			_ = conn.Close()
 			return
@@ -101,7 +154,10 @@ func dialLoopback(port uint16) (net.Conn, error) {
 		if err == nil {
 			return conn, nil
 		}
-		last = err
+		// A kernel without IPv6 can report the missing address family after IPv4 already refused.
+		if !errors.Is(last, syscall.ECONNREFUSED) {
+			last = err
+		}
 	}
 	return nil, last
 }
@@ -225,11 +281,16 @@ func lock(dir string, port uint16) (*os.File, error) {
 	return file, nil
 }
 
-// ListenOut listens on port on every address of the machine. A port something else listens on is refused in words:
+// ListenOut binds the same IPv4 loopback address that SSH forwards to for a tunnel ending inside the
+// machine. External tunnels still need every address. A port something else listens on is refused in words:
 // only a claim's mark says a relay of ours serves a port (Claim), so a vendor's own service there is never handed a
 // tunnel.
-func ListenOut(port uint16) (net.Listener, error) {
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(int(port)))
+func ListenOut(port uint16, loopback bool) (net.Listener, error) {
+	host := ""
+	if loopback {
+		host = loopbacks[0]
+	}
+	l, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err == nil {
 		return l, nil
 	}

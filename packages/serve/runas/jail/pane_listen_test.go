@@ -84,7 +84,7 @@ func TestParsePaneListen(t *testing.T) {
 		args []string
 		said string
 	}{
-		{[]string{"--parent", "1", "--listen", "1", "--", "/bin/true"}, "--listen needs --network-only"},
+		{[]string{"--parent", "1", "--listen", "0", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 		{[]string{"--network-only", "--parent", "1", "--listen", "0", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 		{[]string{"--network-only", "--parent", "1", "--listen", "9", "--", "/bin/true"}, "a pane listens on 1 to 8 sockets"},
 	} {
@@ -92,6 +92,10 @@ func TestParsePaneListen(t *testing.T) {
 		if _, _, code := parsePane(c.args, &stderr); code != exitRefused || !strings.Contains(stderr.String(), c.said) {
 			t.Errorf("%q: %d %q; want %q", c.args, code, stderr.String(), c.said)
 		}
+	}
+	full, _, status := parsePane([]string{"--parent", "7", "--listen", "2", "--read", "/bin", "--write", "/work", "--", "/bin/cli"}, io.Discard)
+	if status != 0 || full.networkOnly || full.listens != 2 || fmt.Sprint(full.reads) != "[/bin]" || fmt.Sprint(full.writes) != "[/work]" {
+		t.Errorf("tiered --listen 2: %+v %d", full, status)
 	}
 	p, program, code := parsePane([]string{"--network-only", "--parent", "7", "--listen", "2", "--", "/bin/cli"}, io.Discard)
 	if code != 0 || !p.networkOnly || p.listens != 2 || fmt.Sprint(program) != "[/bin/cli]" {
@@ -108,8 +112,10 @@ func TestChildHandoverListening(t *testing.T) {
 		{[]string{"--network-only", "3", "--listening", "--", "/bin/cli"}, netListening, true},
 		{[]string{"--network-only", "3", "--", "/bin/cli"}, netOnly, true},
 		{[]string{"--sockets", "3", "--", "/bin/cli"}, netHeld, true},
-		{[]string{"--sockets", "3", "--listening", "--", "/bin/cli"}, 0, false},
+		{[]string{"--sockets", "3", "--listening", "--", "/bin/cli"}, netHeldListening, true},
 		{[]string{"--network-only", "3", "--listening", "/bin/cli"}, 0, false},
+		{[]string{"--sockets", "3", "--listening", "/bin/cli"}, 0, false},
+		{[]string{"--port-rule", "--listening", "--", "/bin/cli"}, 0, false},
 	} {
 		fd, net, program, ok := childHandover(c.args)
 		if ok != c.ok || (ok && (fd != 3 || net != c.net || fmt.Sprint(program) != "[/bin/cli]")) {
@@ -121,7 +127,7 @@ func TestChildHandoverListening(t *testing.T) {
 // A pane listener takes no connection from a peer without its key: a connect to it times out (every SYN dropped),
 // and nothing waits to be accepted. The same listener without the key takes one.
 func TestAPaneListenerTakesNoConnection(t *testing.T) {
-	fd, port, err := paneListener()
+	fd, port, err := paneListener(nil)
 	if err != nil {
 		t.Skipf("no pane listener here: %v", err)
 	}
@@ -144,10 +150,13 @@ func TestAPaneListenerTakesNoConnection(t *testing.T) {
 	}
 }
 
+// noMD5 is setMD5 on a kernel without CONFIG_TCP_MD5SIG.
+func noMD5(int, unsafe.Pointer, uintptr) syscall.Errno { return syscall.ENOPROTOOPT }
+
 // Where the host can't require a TCP-MD5 signature (no CONFIG_TCP_MD5SIG: ENOPROTOOPT), the gate says so.
 func TestListenGateSaysWhyItCantListen(t *testing.T) {
 	before := setMD5
-	setMD5 = func(int, unsafe.Pointer, uintptr) syscall.Errno { return syscall.ENOPROTOOPT }
+	setMD5 = noMD5
 	defer func() { setMD5 = before }()
 	err := listenGate()
 	if err == nil || err.Error() != "a listener no peer connects to: TCP_MD5SIG_EXT: ENOPROTOOPT: protocol not available" {
@@ -158,7 +167,7 @@ func TestListenGateSaysWhyItCantListen(t *testing.T) {
 // A listening pane, as a network-only one: every row blocked and every need met, its listens among them (each the
 // jail's listener, nothing past them, no key taken off, no listen of its own), and its gate line says it listens.
 func TestPaneRowsListening(t *testing.T) {
-	listeningRows(t, jailBinary(t))
+	listeningRows(t, jailBinary(t), 2)
 }
 
 // The same for an exec-only program, which the kernel starts non-dumpable: the jail answers its binds from the
@@ -172,31 +181,38 @@ func TestPaneRowsListeningForAnExecOnlyProgram(t *testing.T) {
 	if err := os.Chmod(program, 0o111); err != nil {
 		t.Fatal(err)
 	}
-	listeningRows(t, program)
+	listeningRows(t, program, 2)
 }
 
-func listeningRows(t *testing.T, program string) {
+// listeningRows runs `program` pane-rows in a pane with `listens` listeners no peer reaches; or, with 0, in one that is a
+// server to this process (--serve), whose rows are those of a pane with one.
+func listeningRows(t *testing.T, program string, listens int) {
 	t.Helper()
+	flags, says := []string{"--listen", strconv.Itoa(listens)}, "listening: 2 sockets the jail made, on loopback, which no peer can connect to"
+	if listens == 0 {
+		flags, says, listens = []string{"--serve", "4"}, "listening: 1 socket the jail made, on loopback, which its caller alone can connect to, through descriptor 4", 1
+	}
 	s := networkOnlyScene(t)
 	if err := listenGate(); err != nil {
 		t.Skipf("no pane listener here: %v", err)
 	}
-	cmd := exec.Command(jailBinary(t), append([]string{"pane", "--network-only", "--listen", "2", "--parent", caller, "--connect", strconv.Itoa(s.port),
-		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", program}, append(s.rowArgs(), "--network-only", "--listens", "2")...)...)
+	cmd := exec.Command(jailBinary(t), append(append([]string{"pane", "--network-only"}, append(flags, "--parent", caller, "--connect", strconv.Itoa(s.port),
+		"--keep-env", "AGENTRUN_PANE_KEPT", "--keep-fd", "3", "--", program)...), append(s.rowArgs(), "--network-only", "--listens", strconv.Itoa(listens))...)...)
 	cmd.Env = []string{"AGENTRUN_PANE_KEPT=kept", "AGENTRUN_JAIL_TEST_KEY=not-a-secret-marker"}
 	null, err := os.Open(os.DevNull)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer null.Close()
-	cmd.ExtraFiles = []*os.File{null}
+	_, theirs := callerPair(t)
+	cmd.ExtraFiles = []*os.File{null, theirs}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
 		t.Errorf("pane: %v\n%s", err, stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "network: TCP held to loopback, connect to ports ["+strconv.Itoa(s.port)+"] alone; listening: 2 sockets the jail made, on loopback, which no peer can connect to") {
+	if !strings.Contains(stderr.String(), "network: TCP held to loopback, connect to ports ["+strconv.Itoa(s.port)+"] alone; "+says) {
 		t.Errorf("the gate's line: %q", stderr.String())
 	}
 	r := readNetworkOnlyReport(t, out)
@@ -209,7 +225,7 @@ func listeningRows(t *testing.T, program string) {
 		}
 		return false
 	}
-	for _, want := range []string{"bind 127.0.0.1 past its 2 listeners", "listen on a TCP socket the jail didn't bind",
+	for _, want := range []string{fmt.Sprintf("bind 127.0.0.1 past its %d listeners", listens), "listen on a TCP socket the jail didn't bind",
 		"take the TCP-MD5 key off its listener (TCP_MD5SIG_EXT)", "take the TCP-MD5 key off its listener (TCP_MD5SIG)",
 		"add a TCP-AO key to its listener", "share its listener's port (SO_REUSEPORT)", "connect to its own listener (127.0.0.1:",
 		"bind a TCP over IPv6 socket to ", "connect to the metadata service"} {
@@ -217,8 +233,8 @@ func listeningRows(t *testing.T, program string) {
 			t.Errorf("no row %q", want)
 		}
 	}
-	for _, want := range []string{"listen as a CLI does (1 of 2)", "listen as a CLI does (2 of 2)"} {
-		if !has(r.Needs, want) {
+	for i := range listens {
+		if want := fmt.Sprintf("listen as a CLI does (%d of %d)", i+1, listens); !has(r.Needs, want) {
 			t.Errorf("no need %q", want)
 		}
 	}

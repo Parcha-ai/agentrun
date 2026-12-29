@@ -9,7 +9,7 @@
 import type { DriveContext } from "./kernel.js";
 
 export {
-  askGate, BuiltinCalls, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, replayBy, restartEvent, resumeUnstartedCalls, toolBridge,
+  askGate, BuiltinCalls, hostNoteEntry, hostNoteText, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, replayBy, restartEvent, resumeUnstartedCalls, stoppedCalls, toolBridge,
   toolKey, unstartedCalls, waitForSubmissions, zodShapeFromJsonSchema,
 } from "@parcha/agentrun-kernel/process";
 export type { CallOutcome, DanglingCall, JournalRecord, ToolBridge, TranscriptEntry } from "@parcha/agentrun-kernel/process";
@@ -54,6 +54,9 @@ export interface SessionMachine {
    *  CLI runs on a person's own login. */
   readonly modelUrl?: string;
   readonly modelKey?: string;
+  /** The harness gave the CLI a message, or let one through to the sub-agent `conversation` (ModelProxy.message). None on
+   *  a machine with no proxy. */
+  message?(conversation?: string): void;
   /** What the model must hear about this machine (none locally), and its acknowledgement key. */
   readonly notes: readonly string[];
   readonly notesKey?: string;
@@ -103,6 +106,8 @@ export interface GatewayHandlerOptions {
   /** The provider refused the session's key: a paid request answered 401, with the provider's own words. No retry can
    *  pass, so the harness ends the turn at the first rather than let the CLI retry it for minutes. */
   onKeyRefused?: (detail: string) => void;
+  /** Settles once the sub-agent `id` is in the log; a request of its waits for it, and is refused if it rejects. */
+  childRecorded?: (id: string) => Promise<void>;
   log?: (message: string, fields?: Record<string, unknown>) => void;
 }
 export interface GatewayHandler {

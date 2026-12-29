@@ -1,8 +1,9 @@
 // A harness its owner installs from a pinned archive (`agentrun harness install <id>`, harness-archive.ts): Goose,
-// Cursor and agy, from the ACP package's pins. One shape for each: where it is installed, the command that installs it,
-// why it is not listed or cannot run, and its install. Nothing here downloads: a run, a save and the start's probe only
-// look at what is installed, and say the command where it is not. An image's build may bake one pinned by its binary
-// (bake, from scripts/bake-harnesses.mjs); a server whose image holds that install uses it alone, never its data's.
+// Cursor, agy and Grok Build (whose binary lays its own runtime: `laid`), from the ACP package's pins. One shape for
+// each: where it is installed, the command that installs it, why it is not listed or cannot run, and its install.
+// Nothing here downloads: a run, a save and the start's probe only look at what is installed, and say the command where
+// it is not. An image's build may bake one pinned by its binary (bake, from scripts/bake-harnesses.mjs); a server whose
+// image holds that install uses it alone, never its data's.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -29,7 +30,15 @@ export interface OwnerInstalledSpec {
   readonly installLine: (acp: AcpPackage) => string;
   readonly notInstalled: (acp: AcpPackage) => string;
   readonly tree?: boolean;
+  /** A release laid by a step of its own from its downloaded binary, never unpacked (Grok Build's, which unpacks the
+   *  runtime it carries), for `platform`; none where it has no such step there. */
+  readonly laid?: (acp: AcpPackage, platform: string) => OwnedLaying | undefined;
 }
+
+/** How an owner-installed release is laid from its download (OwnerInstalledSpec.laid): the step (ArchiveHarness.lay), the
+ *  digest of what it lays beside the binary (pinned as its release's treeSha256), the check of that at each run, and the
+ *  programs it holds, which an image's seal leaves readable (sealArchiveBake's `readable`). */
+export type OwnedLaying = { lay(download: string, into: string): Promise<void>; tree(root: string): Promise<string>; check(root: string): Promise<void>; readonly programs: readonly string[] };
 
 /** An owner-installed harness on this server. */
 export interface OwnerInstalled {
@@ -67,6 +76,9 @@ export interface OwnerInstalled {
    *  only other entry its seal beside it; none where it bakes none (no package, no platform, no release for it, or a
    *  release pinned by its tree). */
   bakedName(): string | undefined;
+  /** Why an image's build for this host's platform lays none of it, its pin holding no release there that is baked;
+   *  undefined where one is. scripts/bake-harnesses.mjs says it and goes on. */
+  unbaked(): string | undefined;
 }
 
 /** The data directory `env` names (the server's own, else the default one). */
@@ -103,7 +115,9 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
     const notInstalled = spec.notInstalled(acp);
     const platform = acp.acpPlatform();
     const release = acp.pinnedRelease(spec.pin(acp), platform, tree);
-    if (!release) return { missing: { code: "ACP_BINARY_UNPINNED", message: `ACP_BINARY_UNPINNED: ${label} ${version} has no release pinned for ${platform ?? `${process.platform}-${process.arch}`}, so it does not run here` } };
+    // Where it does run, as its pin says: a server on one of those runs it.
+    const on = Object.keys(spec.pin(acp).archives).filter((each) => acp.pinnedRelease(spec.pin(acp), each, tree));
+    if (!release) return { missing: { code: "ACP_BINARY_UNPINNED", message: `ACP_BINARY_UNPINNED: ${label} ${version} has no release pinned for ${platform ?? `${process.platform}-${process.arch}`}, so it does not run here${on.length ? `; it runs on ${on.join(", ")}` : ""}` } };
     // The image's own install at the pin, where it holds one, is the only one: the data's is never looked at.
     const baked = platform && !tree ? archiveBakeAt(env, id, version, platform, release.sha256) : undefined;
     if (baked && "why" in baked) return { missing: bakeRefused(notInstalled, version, platform!, baked.why) };
@@ -138,6 +152,8 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
       // A tree's digest covers its launcher: its own check is the binary's alone.
       if (found.treeSha256) await found.acp.verifyPinnedTree(found.root, found.treeSha256);
       else await found.acp.verifyPinnedBinaryAsync(found.binary, found.sha256);
+      // What its own step laid beside the binary (Grok Build's runtime), as its adapter checks it before each start.
+      await spec.laid?.(found.acp, found.acp.acpPlatform()!)?.check(found.root);
     } catch (error) {
       return { missing: found.refused(error) };
     }
@@ -146,7 +162,7 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
 
   return {
     id, label, dirOf, installLine, missing,
-    verified: tree ? "its launcher's sha256 and every file's tree digest match the pin" : "the binary's sha256 matches the pin",
+    verified: spec.laid ? "the binary's sha256 and the digest of what it laid match the pin" : tree ? "its launcher's sha256 and every file's tree digest match the pin" : "the binary's sha256 matches the pin",
     hidden: (env) => {
       const found = lookup(env);
       let missing: OwnerMissing | undefined;
@@ -164,8 +180,9 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
       const acp = acpPackage();
       if (!acp) throw new Error(`${label}'s adapter (@parcha/agentrun-harness-acp) is not installed beside this server, so it has no pin to install from`);
       const { version, archives } = spec.pin(acp);
-      const platform = acp.acpPlatform();
-      return { version, ...(await installArchive({ id, label, retry: installLine(acp, data, env), pin: { version, archives }, ...(tree ? { tree: (root: string) => acp.treeDigest(root) } : {}) }, dirOf(data), { ...(platform ? { platform } : {}), ...options })) };
+      const platform = options.platform ?? acp.acpPlatform();
+      const laying = platform ? spec.laid?.(acp, platform) : undefined;
+      return { version, ...(await installArchive({ id, label, retry: installLine(acp, data, env), pin: { version, archives }, ...(laying ? { tree: laying.tree, lay: laying.lay } : tree ? { tree: (root: string) => acp.treeDigest(root) } : {}) }, dirOf(data), { ...(platform ? { platform } : {}), ...options })) };
     },
     bake: async (root, options = {}) => {
       const acp = acpPackage();
@@ -176,10 +193,17 @@ export function ownerInstalled(spec: OwnerInstalledSpec): OwnerInstalled {
       const release = platform ? acp.pinnedRelease(spec.pin(acp), platform) : undefined;
       if (!platform || !release) throw new Error(`${label} ${version} has no release pinned by its binary for ${platform ?? `${process.platform}-${process.arch}`}, so it is not baked`);
       const at = bakedDirOf(root, id, { version, platform });
-      await installArchive({ id, label, retry: `node scripts/bake-harnesses.mjs ${shellWord(root)} ${id}`, pin: { version, archives } }, at, { ...options, platform });
-      // Its one program, by its path inside the install: the pin's command.
-      await sealArchiveBake(id, at, [posix.normalize(release.cmd.split("\\").join("/"))], release.sha256);
+      const laying = spec.laid?.(acp, platform);
+      await installArchive({ id, label, retry: `node scripts/bake-harnesses.mjs ${shellWord(root)} ${id}`, pin: { version, archives }, ...(laying ? { tree: laying.tree, lay: laying.lay } : {}) }, at, { ...options, platform });
+      // Its one program, by its path inside the install: the pin's command. A laid release's programs stay readable.
+      await sealArchiveBake(id, at, laying ? [] : [posix.normalize(release.cmd.split("\\").join("/"))], release.sha256, laying?.programs);
       return { version, platform, at };
+    },
+    unbaked: () => {
+      const acp = acpPackage();
+      const platform = acp?.acpPlatform();
+      if (!acp || (platform && !tree && acp.pinnedRelease(spec.pin(acp), platform))) return undefined;
+      return `${label} ${spec.pin(acp).version} has no release pinned by its binary for ${platform ?? `${process.platform}-${process.arch}`}`;
     },
     bakedName: () => {
       const acp = acpPackage();

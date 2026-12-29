@@ -214,6 +214,20 @@ test("a park's close tells the viewer what the run waits for and that the comput
   }
 });
 
+test("a delivery's park names no fixed length: kept until the delivery's wait ends, counted down from what is left, and lapsed in those words", async (t) => {
+  const store = fakeLiveViewersStore();
+  const one = await opened(t, { store, tag: "cmp-delivery" });
+  const ws = await viewerOf(one.row);
+  await one.view.close({ parked: "delivery", until: Date.now() + 2_000 });
+  const said = await next(ws, "ended");
+  assert.deepEqual({ ...said, keptMs: undefined }, {
+    type: "ended", reason: "parked", message: "Collecting fal output. The desktop is kept until the delivery's wait ends.", keptMs: undefined,
+    lapsed: "The desktop wasn't kept: the delivery's wait ended. A new one starts when the run goes on.",
+  });
+  assert.ok(said.keptMs >= 0 && said.keptMs <= 2_000, `counted down from the 2 s left: ${said.keptMs}`);
+  assert.doesNotMatch(`${said.message} ${said.lapsed}`, /minutes/);
+});
+
 /** Resolves once the run has no viewer row (the view closed): each look waits a turn of the event loop, never a clock. */
 async function rowGone(store) {
   for (let turn = 0; turn < 1_000; turn += 1) {

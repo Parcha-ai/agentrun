@@ -140,7 +140,7 @@ export class RunRecord {
 }
 
 /** Fields that carry bytes as base64, by where they are. Their values are kept as {bytes, sha256}, never as data. */
-const BYTE_FIELDS = new Set(["data", "stdout", "stderr", "png", "bytes"]);
+const BYTE_FIELDS = new Set(["data", "stdout", "stderr", "png", "bytes", "module"]);
 
 /** A params or result object with its bytes taken out: each base64 field becomes its size and hash. */
 export function withoutBytes(value: unknown): Json {

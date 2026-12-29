@@ -107,8 +107,11 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.ok(!verifies(secret, { ...ended, headers: stale }));
 
     await settled(data);
-    now += 3_250;
-    loopWatch.tick();
+    // The loop behind: holds one after another (six of 600 ms), so the next read is shed once.
+    for (let i = 0; i < 6; i++) {
+      now += 250 + 600;
+      loopWatch.tick();
+    }
     const waits = [];
     const log = await webhookDeliveryLog(api, async (ms) => {
       waits.push(ms);
@@ -266,11 +269,11 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
   test("settings: an http or https URL with no user or password, and nothing else; handed no seal key, the server seals under the one it made; DELETE removes it", async (t) => {
     // A server never runs without a seal key (seal-key.ts): handed none, it makes one, so a webhook's secret is sealed.
     const bare = await serve(t, PRIVATE_OK);
-    assert.deepEqual((await bare.api("GET", "/capabilities")).body.features.webhooks, { routes: true, events: ["run.needs_input", "run.ended", "trigger.failed"], signing: "standard-webhooks/v1", at_rest: "sealed", env: false });
+    assert.deepEqual((await bare.api("GET", "/capabilities")).body.features.webhooks, { routes: true, events: ["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited"], signing: "standard-webhooks/v1", at_rest: "sealed", env: false });
 
     const hook = await receiver(t);
     const { api, data } = await serve(t, PRIVATE_OK);
-    assert.deepEqual((await api("GET", "/capabilities")).body.features.webhooks, { routes: true, events: ["run.needs_input", "run.ended", "trigger.failed"], signing: "standard-webhooks/v1", at_rest: "sealed", env: false });
+    assert.deepEqual((await api("GET", "/capabilities")).body.features.webhooks, { routes: true, events: ["run.needs_input", "run.ended", "trigger.failed", "computer.released", "computer.process_exited"], signing: "standard-webhooks/v1", at_rest: "sealed", env: false });
     const withUser = Object.assign(new URL("https://example.com/hook"), { username: "user", password: "pass" }).href;
     for (const [body, field] of [
       [{ url: "ftp://example.com/hook" }, "url"], [{ url: "file:///etc/passwd" }, "url"], [{ url: "not a url" }, "url"], [{ url: withUser }, "url"],
@@ -365,7 +368,7 @@ describe("the outbound webhook: signature, idempotency and custody", { concurren
     assert.throws(() => new Webhook(set.signing_secret).verify(sent.body, sent.headers), /verif|signature/i, "the old secret signs nothing for the new receiver");
   });
 
-  test("a run stopped, then asked a question on its next turn, gives two needs_input notices: different webhook-ids, `stopped` then `question`", { skip: "stop->message resume (switch line, not ask_person): POST /runs/{id}/messages to a stopped agentic run 409s not_continuable because over the store the stopped run reads terminal in statusOf (stopped()/outcome), not input_required/idle; E2v/E2c to carry the stop marker into the store view" }, async (t) => {
+  test("a run stopped, then asked a question on its next turn, gives two needs_input notices: different webhook-ids, `stopped` then `question`", async (t) => {
     const hook = await receiver(t);
     const { api } = await serve(t, PRIVATE_OK);
     assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);

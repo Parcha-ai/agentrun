@@ -1,0 +1,6 @@
+---
+packages: @parcha/agentrun-serve
+kind: fix
+---
+A run whose fal job is still running when its turn ends keeps the desktop, phone or sandbox it already holds while it parks to collect the output, as a park for a person's approval does. Every wake takes the same machine back instead of starting a new one each time. The run still reads "Collecting fal output". The charge is unchanged: each claim books the time it holds the computer, as before, and the time it is kept between wakes is booked by no claim, as at every park. The machine is kept no later than the end of the delivery's 600 s wait, counted from the first pending answer, even when a wake comes late or never comes. A wake after that end starts a new machine. The last poll still comes 1 s before that end, so output ready by then is collected; a job still pending at that poll expires there, under the same claim, instead of at a wake at the end itself. A sandbox the run has not started yet stays unstarted. A failed park, a lost claim, a stop or the run's end lets the machine go as before.
+ Once the time to keep a parked desktop or phone passes, the run's computer view says "The time to keep the desktop has expired.", with no length, since a delivery's keep can be far shorter than 10 minutes.

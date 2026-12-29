@@ -275,6 +275,40 @@ export async function previousRelease(root, version) {
   return releaseAtTag(root, tag);
 }
 
+/**
+ * The newest release tag (`v*`, in version order, a release after its betas) that `sha` carries: its commit is `sha` or under it, or
+ * it is a tag main does not hold whose commit's first parent is (release-cut.yml tags a commit off main whose parent is the main commit
+ * it cut). A tag main holds counts only by its own commit: a release pull request squash-merged on `sha` has `sha` as its parent, but
+ * `sha` does not carry it. Main is `refs/heads/main` and `refs/remotes/origin/main`, whichever exist; with neither, it throws. Null when
+ * no tag is carried.
+ */
+export async function releaseTagUnder(root, sha) {
+  const run = args => git(root, args);
+  const ancestor = async (commit, of) => { try { await run(['merge-base', '--is-ancestor', commit, of]); return true; } catch { return false; } };
+  const mains = [];
+  for (const ref of ['refs/heads/main', 'refs/remotes/origin/main']) {
+    try { mains.push((await run(['rev-parse', '--verify', '--quiet', ref])).trim()); } catch { /* absent */ }
+  }
+  if (!mains.length) throw new Error('this checkout has no main (refs/heads/main or refs/remotes/origin/main): fetch it, so a tag cut off main is told from a release on main');
+  const onMain = async commit => { for (const head of mains) if (await ancestor(commit, head)) return true; return false; };
+  const tags = (await run(['-c', 'versionsort.suffix=-', 'tag', '--list', 'v*', '--sort=-v:refname'])).split('\n').filter(Boolean);
+  for (const tag of tags) {
+    const commit = (await run(['rev-parse', `${tag}^{commit}`])).trim();
+    if (await ancestor(commit, sha)) return { tag, offMain: false };
+    if (await onMain(commit)) continue;
+    let parent;
+    try { parent = (await run(['rev-parse', '--verify', '--quiet', `${commit}^1`])).trim(); } catch { continue; }
+    if (await ancestor(parent, sha)) return { tag, offMain: true, parent };
+  }
+  return null;
+}
+
+// An off-main cut consumes its parent's fragments by filename, even if main edits them later.
+export async function shippedOffMain(root, under) {
+  if (!under?.offMain) return new Set();
+  return new Set((await git(root, ['ls-tree', '--name-only', under.parent, 'changes/'])).split('\n').filter(Boolean));
+}
+
 /** The release `tag` in `previousRelease`'s shape: its version, what changes/ held at it, and the package directories held at it. */
 export async function releaseAtTag(root, tag) {
   const carried = new Map();
@@ -629,25 +663,77 @@ export async function movedPython(root, base, dir = 'python') {
   return { was: before, now: after };
 }
 
-async function checkPostgresUpgradeAdvice(root, base, fragments) {
+// The fold deletes the fragments. Only marked entries in the new serve version can replace them.
+async function foldedServeNotes(root, mergeBase) {
+  const path = 'packages/serve/CHANGELOG.md';
+  const { version } = JSON.parse(await readFile(join(root, 'packages/serve/package.json'), 'utf8'));
+  if (!version || hasVersionSection(await gitShow(root, mergeBase, path) ?? '', version)) return [];
+  const lines = (await readOptional(join(root, path)) ?? '').split(/\r?\n/);
+  const heading = lines.findIndex(line => isVersionHeading(line, version));
+  if (heading < 0) return [];
+  const entries = [];
+  let kind = 'change';
+  let entry;
+  for (const line of lines.slice(heading + 1, sectionEnd(lines, heading))) {
+    if (blockLabel.test(line)) {
+      kind = isBreakingLabel(line) ? 'breaking' : 'change';
+      entry = undefined;
+    } else if (/^[-*+]\s/.test(line)) {
+      entry = { kind, body: line.replace(/^[-*+]\s+/, '') };
+      entries.push(entry);
+    } else if (entry) entry.body += '\n' + line;
+  }
+  return entries.filter(({ body }) => markersIn(body).length)
+    .map(({ kind, body }) => ({ kind, body: withoutMarkers(body) }));
+}
+
+async function checkPostgresUpgradeAdvice(root, base, fragments, bumped) {
   const directory = 'packages/serve/src/store/postgres/migrations';
   const mergeBase = (await git(root, ['merge-base', base, 'HEAD'])).trim();
   const added = (await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', mergeBase, '--', directory])).split('\0');
-  const advice = [];
+  const owed = [];
   for (const path of added) {
     const file = path.slice(directory.length + 1);
     if (!/^\d{4}_[a-z0-9_]+\.sql$/.test(file)) continue;
+    // 0045 was the last file shipped before release notes named each step.
+    const step = Number(file.slice(0, 4)) > 45;
     const sql = await readFile(join(root, path), 'utf8');
-    if (Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql)) {
-      advice.push(`Back up your Postgres store before upgrading: this release applies ${file}.`);
+    const backup = Number(file.slice(0, 4)) <= 22 || hasRunnerBreakingHeader(sql);
+    if (step || backup) owed.push({ path, file, step, backup });
+  }
+  if (!owed.length) return;
+  // A release under HEAD shipped what it carried, by the same rule as its fragments below: a migration main added after this
+  // pull request's base and a release cut since then is that release's, not this pull request's, and its step went out with it.
+  // The release commit checked at its own tag is the one shipping its migrations, and still owes their steps.
+  const under = await releaseTagUnder(root, 'HEAD');
+  const previous = under && !under.offMain ? await releaseAtTag(root, under.tag) : null;
+  const shippedAt = under?.offMain ? under.parent : previous && !previous.held.has('serve') ? under.tag : null;
+  const head = (await git(root, ['rev-parse', 'HEAD'])).trim();
+  const shipped = new Set(shippedAt && (await git(root, ['rev-parse', `${shippedAt}^{commit}`])).trim() !== head
+    ? (await git(root, ['ls-tree', '--name-only', '-z', shippedAt, `${directory}/`])).split('\0')
+    : []);
+  const own = owed.filter(({ path }) => !shipped.has(path));
+  const steps = own.filter(({ step }) => step).map(({ file }) => file);
+  const advice = own.filter(({ backup }) => backup).map(({ file }) => `Back up your Postgres store before upgrading: this release applies ${file}.`);
+  if (!advice.length && !steps.length) return;
+  const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
+  for (const path of await shippedOffMain(root, under)) changed.delete(path);
+  if (previous && !previous.held.has('serve')) for (const file of previous.carried.keys()) changed.delete(`changes/${file}`);
+  const serve = fragments.filter(({ file, packages }) => changed.has(`changes/${file}`) && packages.includes('@parcha/agentrun-serve'));
+  if (bumped.includes('serve')) serve.push(...await foldedServeNotes(root, mergeBase));
+  const notes = serve.flatMap(({ body }) => body.split(/\r?\n/).map(line => line.trim()));
+  const errors = [];
+  for (const file of steps) {
+    const expand = `Migration \`${file}\` (expand).`;
+    const contract = `Migration \`${file}\` (contract).`;
+    if (notes.filter(line => line === expand || line === contract).length !== 1) {
+      errors.push(`Include exactly one of these lines in an unreleased @parcha/agentrun-serve fragment in changes/: ${expand} or ${contract}`);
     }
   }
-  if (!advice.length) return;
-  const changed = new Set((await git(root, ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=AM', mergeBase, '--', 'changes'])).split('\0'));
-  const lines = new Set(fragments.filter(({ file, kind, packages }) => changed.has(`changes/${file}`)
-    && kind === 'breaking' && packages.includes('@parcha/agentrun-serve')).flatMap(({ body }) => openingParagraphLines(body)));
+  const lines = new Set(serve.filter(({ kind }) => kind === 'breaking').flatMap(({ body }) => openingParagraphLines(body)));
   const missing = advice.filter(line => !lines.has(line));
-  if (missing.length) throw new Error(missing.map(line => `Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`).join('\n'));
+  for (const line of missing) errors.push(`Add this line to the first paragraph of a changed breaking fragment for @parcha/agentrun-serve in changes/: ${line}`);
+  if (errors.length) throw new Error(errors.join('\n'));
 }
 
 // The release notes summarize the first paragraph of each breaking entry.
@@ -680,10 +766,10 @@ async function main() {
     const given = option('--base');
     if (!given || /^0+$/.test(given)) { console.log(`Changes: ${fragments.length} fragment(s) valid. No base commit given, so the Unreleased sections were not compared.`); return; }
     const base = await checkBase(root, given);
-    await checkPostgresUpgradeAdvice(root, base, fragments);
+    const { release, bumped } = await releaseCommit(root, base);
+    await checkPostgresUpgradeAdvice(root, base, fragments, bumped);
     const { fold: isFold, edited } = await unreleasedEdits(root, base);
     assert.deepEqual(edited, [], `An Unreleased section is edited in ${edited.join(', ')}. Add a fragment in changes/ instead (see CONTRIBUTING.md); only the release fold edits it.`);
-    const { release } = await releaseCommit(root, base);
     if (!release) {
       const moved = await movedOwnVersions(root, base);
       if (moved.length) throw new Error(moved.map(({ directory, was, now }) => `packages/${directory} moved its version from ${was} to ${now}; the release sets it (docs/releasing.md), so a pull request leaves it at ${was}`).join('\n'));

@@ -34,11 +34,11 @@ const isHeld = directory => JSON.parse(readFileSync(join(here, '..', 'packages',
 export const heldPackages = listedPackages.filter(isHeld);
 /** What a release publishes, in order: the listed packages that are not held. */
 export const releasePackages = listedPackages.filter(directory => !heldPackages.includes(directory));
-// Uploaded alone, before the other release packages (release.yml's publish job). npm listed serve last in each release measured
-// (beta.101, beta.102 and beta.104: 323 to 734 s after the upload, the last package uploaded), and the launcher waits for it. Uploaded
-// first, its time in npm's packument (time[version], when npm committed it) says whether npm works through a batch in order, or
-// whether serve's own processing takes that time.
-export const firstUploads = ['serve'];
+// Uploaded after the other release packages, and only once npm accepted every one of them (release.yml's publish job): serve pins them
+// exactly and goes out as latest, so uploaded first it was latest with pins npm never got when the others were refused (beta.589, a
+// Sigstore error). npm listed serve last in each release measured (beta.101, beta.102 and beta.104: 323 to 734 s after the upload),
+// and the launcher waits for it; uploading it after the others adds their upload's seconds to that.
+export const lastUploads = ['serve'];
 /**
  * The packages whose NOTICE may carry third-party notices after the repository's, each with what it ships that they cover. A notice
  * belongs to the package that ships what it covers; every other package's NOTICE is the root NOTICE exactly. A new appendix is a
@@ -106,6 +106,9 @@ export async function checkPublished(names, view = npmView) {
   if (problems.length) throw new Error(problems.join('\n'));
 }
 
+/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
+export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
+
 /** What `npx @parcha/agentrun` pins beside the server: each @earendil-works peer the server takes by a range rather than
  *  an exact version (pi-ai's is `*`, as Pi's package guidance asks: a package takes pi as a peer, the application chooses
  *  its version), at the version this repository's lockfile installs (`lock`: pnpm-lock.yaml's tree in npm's layout,
@@ -113,9 +116,6 @@ export async function checkPublished(names, view = npmView) {
  *  application. Unpinned, npm installs the newest release for the peer while the pi packages pin the tested one exactly,
  *  and nests a copy of that under each of them: five pi-ai copies, each with its own provider SDKs, and the server on a
  *  pi-ai it was never tested with. */
-/** The pi packages `agentrun pi`'s TUI imports: the launcher depends on each, as a surface reaches no workspace package. */
-export const LAUNCHER_TUI = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-tui'];
-
 export function launcherPins(serve, lock) {
   const pins = {};
   for (const [name, range] of Object.entries(serve.peerDependencies ?? {})) {

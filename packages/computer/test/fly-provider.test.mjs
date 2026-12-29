@@ -72,6 +72,23 @@ test("create posts the machine's name, the box image, the boot env as config.env
 	});
 });
 
+for (const [name, ask, spec] of [
+	["memory only", { memoryGb: 1 }, { memoryMb: 1024 }],
+	["CPUs only", { cpus: 4 }, { cpus: 4 }],
+	["one CPU", { cpus: 1 }, { cpus: 1 }],
+	["named size", { size: "shared-cpu-1x2" }, { cpus: 1, memoryMb: 2048 }],
+	["larger named size", { size: "shared-cpu-6x12" }, { cpus: 6, memoryMb: 12288 }],
+]) test("Fly capacity checks the guest posted by create with " + name, async () => {
+	const fly = fakeFly((method) => ({ json: method === "GET" ? { Regions: [] } : flyMachine("3d8d9e3a5e4d89", "created") }));
+	const p = provider(fly);
+	const [row] = await p.available({ ...ask, signal: new AbortController().signal, deadline: Date.now() + 5000 });
+	await p.host.create({ name: NAME, image: "img", labels: LABELS, lifetimeMs: 1, backstopAt: "", egress: true, boot: { env: BOOT }, ...spec }, CTX);
+	const [read, posted] = fly.calls;
+	const { guest } = posted.body.config;
+	assert.equal(new URL(read.url).searchParams.get("size"), "shared-cpu-" + guest.cpus + "x");
+	assert.deepEqual([row.cpus, row.memory_gb * 1024], [guest.cpus, guest.memory_mb]);
+});
+
 test("create takes the spec's size, and a request with no boot env makes nothing", async () => {
 	const fly = fakeFly(() => ({ json: flyMachine("3d8d9e3a5e4d89", "created") }));
 	const { host } = provider(fly);

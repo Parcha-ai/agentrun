@@ -28,7 +28,7 @@ test("the words: what a run started from counted as a person counts it, what it 
   assert.equal(said.merged([{ name: "answer-in-tables" }, { name: "paperdepot24-first", pending: true }]), "Learned the workflow answer-in-tables. Waiting for your OK: workflow paperdepot24-first.");
   assert.equal(said.merged([{ name: "a", pending: true }, { name: "b", pending: true }]), "Waiting for your OK: workflow a; workflow b.");
   assert.equal(said.checker([{ rule: "too_large" }, { rule: "secret_value" }, { rule: "too_large" }]), "Not kept: it held something that must not be stored (one of this server's secrets).");
-  assert.equal(said.checker([{ rule: "too_large" }, { rule: "workflow" }]), "Not kept: it didn't pass the checks (a workflow over 16 KB; a workflow that can't run here).");
+  assert.equal(said.checker([{ rule: "too_large" }, { rule: "workflow" }]), "Not kept: it didn't pass the checks (a workflow over 48 KB; a workflow that can't run here).");
   assert.equal(said.checker([{ rule: "a_rule_added_later" }]), "Not kept: it didn't pass the checks (a_rule_added_later).");
   // What the checks refused beside what was kept.
   assert.equal(said.merged([], 1, [{ rule: "secret_shape" }]), "Kept your correction. Not kept: it held something that must not be stored (text that looks like a key or a password).");

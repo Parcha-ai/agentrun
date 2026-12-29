@@ -1,6 +1,7 @@
 // What the adapter's tests share: the fake ACP agent as a recipe, a session on an in-memory store, and readers of what
 // the fake said it did. No binary, no model, no network beyond loopback.
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after } from 'node:test';
@@ -51,7 +52,8 @@ export const GOOSE_ALLOW_FILE = Object.freeze({ path: '.config/goose/permission.
 export const GOOSE_ANNOUNCES = Object.freeze({ tool: '_meta.goose.toolCall.toolName' });
 export const CURSOR_ANNOUNCES = Object.freeze({ tool: 'rawInput.toolName', server: 'rawInput.providerIdentifier', args: 'rawInput.args' });
 export const AGY_ANNOUNCES = Object.freeze({ tool: 'name', prefix: 'mcp_agentrun_', extras: Object.freeze(['toolSummary']) });
-const shipped = (style) => (style === 'cursor' ? { announces: CURSOR_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'antigravity' ? { announces: AGY_ANNOUNCES, quirks: { permissionTie: 'title' } } : { announces: GOOSE_ANNOUNCES, allowFile: GOOSE_ALLOW_FILE });
+export const MUSE_ANNOUNCES = Object.freeze({ tool: 'name', prefix: 'mcp__agentrun__' });
+const shipped = (style) => (style === 'cursor' ? { announces: CURSOR_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'antigravity' ? { announces: AGY_ANNOUNCES, quirks: { permissionTie: 'title' } } : style === 'muse' ? { announces: MUSE_ANNOUNCES, quirks: { permissionTie: 'toolCallId' } } : { announces: GOOSE_ANNOUNCES, allowFile: GOOSE_ALLOW_FILE });
 
 /** The fake agent as a recipe: its config written to `dir`. `fake`: the fake's config (fake-acp-agent.mjs). */
 export function fakeRecipe(dir, fake, recipe = {}) {
@@ -72,10 +74,12 @@ export function fakeRecipe(dir, fake, recipe = {}) {
   };
 }
 
-/** What the fake said it did, in order (its countFile). */
+/** What the fake said it did, in order (its countFile). Only lines ended by a newline are read: a last line still being
+ *  written is left for the next read. */
 export function fakeEvents(recipe) {
   if (!existsSync(recipe.countFile)) return [];
-  return readFileSync(recipe.countFile, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const text = readFileSync(recipe.countFile, 'utf8');
+  return text.slice(0, text.lastIndexOf('\n') + 1).split('\n').filter(Boolean).map((line) => JSON.parse(line));
 }
 
 /** A host tool for the tests: `run` is what it does. */
@@ -148,4 +152,34 @@ export async function transcript(store, key = 's1') {
 export async function toolEffects(store, name, key = 's1') {
   const state = await stateOf(store, key);
   return state.effectOrder.filter((effect) => effect.name === `tool.${name}`);
+}
+
+/** Replace `name` on node:fs (its named exports too) for the length of `t`. */
+export function patchFs(t, name, wrap) {
+  const original = fs[name];
+  fs[name] = wrap(original);
+  syncBuiltinESMExports();
+  const restore = () => {
+    fs[name] = original;
+    syncBuiltinESMExports();
+  };
+  t.after(restore);
+  return restore;
+}
+
+/** `inner` as an engine leaves it that gave the session's state up at 8 MiB: that word last in its last batch, nothing of
+ *  the run's ceiling in it. What is written after it is kept as it is. */
+export async function givenUp(inner) {
+  const of = (record) => record.data?.input?.streams?.['acp.state'];
+  const last = (await inner.read('s1')).filter(of).at(-1).data.key;
+  const read = async (...asked) => (await inner.read(...asked)).map((record) => {
+    if (!of(record) || record.data.key !== last) return record;
+    const given = structuredClone(record);
+    of(given).entries.push({ data: { dropped: true, bytes: 8_400_000, limit: 8 * 1024 * 1024 } });
+    return given;
+  });
+  return { ...inner, read, open: async (...asked) => {
+    const opened = await inner.open(...asked);
+    return { ...opened, read: () => read(asked[0]), append: (records) => opened.append(records) };
+  } };
 }

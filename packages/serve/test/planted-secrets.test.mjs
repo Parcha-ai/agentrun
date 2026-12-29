@@ -10,8 +10,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { agent, call, cookieOf, follow, serve, storeBytes, withEnv } from "./support.mjs";
+import { archilControlFake } from "./archil-control-fake.mjs";
 import { answerSources, filledPaths, findPlanted, formsOf, mergedIds, operationOf, plantedOf, plantedValue, registeredPlants } from "./fixtures/planted-secrets.mjs";
 // Each lane's plants, registered as their fixtures load.
 import "./fixtures/mcp-plants.mjs";
@@ -19,6 +20,20 @@ import "./fixtures/mcp-plants.mjs";
 const json = { "content-type": "application/json" };
 const FAUX_CALL = new URL("./fixtures/faux-call.mjs", import.meta.url).pathname;
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
+
+// Nothing here reaches Archil: the server's Archil control plane is a fake on this machine's loopback, and any request
+// to an Archil host is refused and noted, for the last test to read.
+const archilReads = [];
+const fetchAsGiven = globalThis.fetch;
+globalThis.fetch = (input, init) => {
+  const url = new URL(input instanceof URL ? input.href : typeof input === "string" ? input : input.url);
+  if (url.hostname === "archil.com" || url.hostname.endsWith(".archil.com")) {
+    archilReads.push(`${url.hostname}${url.pathname}`);
+    return Promise.reject(new Error("this test reaches nothing on archil.com"));
+  }
+  return fetchAsGiven(input, init);
+};
+after(() => { globalThis.fetch = fetchAsGiven; });
 
 test("the harness finds a planted value in every form it looks for (a leak it is shown, in the test alone)", () => {
   const value = plantedValue("leak");
@@ -52,7 +67,9 @@ test("no planted secret shows in any GET (by every id a plant made), a plant's a
   const write = process.stderr.write.bind(process.stderr);
   process.stderr.write = (chunk, ...rest) => (stderr.push(String(chunk)), write(chunk, ...rest));
   t.after(() => (process.stderr.write = write));
-  const server = await serve(t, { runner: false, accounts: true, openSetup: true, log: (line) => logs.push(line) });
+  const control = await archilControlFake();
+  t.after(control.close);
+  const server = await serve(t, { runner: false, accounts: true, openSetup: true, log: (line) => logs.push(line), archilControl: { baseUrl: control.baseUrl } });
   const origin = `http://127.0.0.1:${server.port}`;
   const setup = await call(server.port, { method: "POST", path: "/v2/setup", headers: { ...json, origin }, body: { password: `owner-${randomBytes(12).toString("hex")}` } });
   assert.equal(setup.status, 201, setup.text);
@@ -152,4 +169,8 @@ test("a stored tool key a vendor echoes back in an error shows in none of the ru
     { where: "the server's log", text: logs.join("\n") },
   ];
   assert.deepEqual(findPlanted(sources, [planted]), [], "the stored key showed in the run's records");
+});
+
+test("nothing above reached Archil's control plane, or anything else on archil.com", () => {
+  assert.deepEqual(archilReads, []);
 });

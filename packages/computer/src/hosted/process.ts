@@ -7,7 +7,7 @@ import { type HostCall, HostError, type MachineHost, type MachineProcess } from 
 import type { ArchilRoot } from "../mount-archil.js";
 import type { ComputerConnection } from "../provider.js";
 import type { HelloResult } from "../protocol.js";
-import { type ComputerErrorCode, failFor, ok, type Result } from "../result.js";
+import { type ComputerErrorCode, failFor, ok, type Result, withBrought } from "../result.js";
 
 /** The host's exec; a dial host has none, and a call of it throws unsupported, in words. */
 export function execOf(host: MachineHost): NonNullable<MachineHost["exec"]> {
@@ -37,6 +37,20 @@ export const redact = (text: string, secrets: readonly (string | undefined)[]) =
 		.filter((secret): secret is string => !!secret)
 		.sort((a, b) => b.length - a.length)
 		.reduce((said, secret) => said.replaceAll(secret, "[redacted]"), text);
+
+/** Each of items through `each`, at most `most` at once, the answers in the items' order. */
+export async function eachAtMost<T, R>(items: readonly T[], most: number, each: (item: T) => Promise<R>): Promise<R[]> {
+	const answers: R[] = new Array(items.length);
+	let next = 0;
+	const worker = async () => {
+		while (next < items.length) {
+			const at = next++;
+			answers[at] = await each(items[at] as T);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(most, items.length) }, worker));
+	return answers;
+}
 
 /** A pause that ends early when signal aborts; never rejects. */
 export const pause = (ms: number, signal?: AbortSignal) =>
@@ -88,6 +102,25 @@ export async function until<T>(what: string, { end, pollMs, signal }: { end: num
 /** A signal that aborts with the caller's, or once ms pass. */
 export const bounded = (ms: number, signal?: AbortSignal): AbortSignal => (signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms));
 
+/** One deadline across a provider's entire lookup, including a wait on work shared with other callers. */
+export async function readAvailability<T>(
+	{ signal, deadline }: { signal?: AbortSignal; deadline: number },
+	read: (signal: AbortSignal, ms: number) => Promise<T>,
+): Promise<T> {
+	signal?.throwIfAborted();
+	const ms = Math.min(2 ** 31 - 1, Math.ceil(deadline - Date.now()));
+	if (!(ms > 0)) throw new DOMException("Capacity check timed out", "TimeoutError");
+	const stop = bounded(ms, signal);
+	// Abort the fetch and also end this wait if the underlying operation ignores cancellation.
+	const answer = await untilAborted(read(stop, ms).then(
+		(value) => ({ value }),
+		(error: unknown) => ({ error }),
+	), [stop]);
+	if (answer === undefined) throw stop.reason;
+	if ("error" in answer) throw answer.error;
+	return answer.value;
+}
+
 /**
  * A promise that rejects with an AbortError (the caller's signal aborted) or a TimeoutError (ms passed), and clear to
  * stop listening when the work finished first.
@@ -125,7 +158,7 @@ export function codeOfError(host: Pick<MachineHost, "errorCode">, error: unknown
  *  answers Results (hosted/rest.ts). */
 export function orThrow<T>(result: Result<T>): T {
 	if (result.ok) return result.value;
-	throw new HostError(result.error.code, result.error.message, result.error.status);
+	throw new HostError(result.error.code, result.error.message, result.error.status, result.error.rateLimited);
 }
 
 /** The HTTP status a host's thrown error says its vendor answered with: a HostError's own, else an SDK error's integer
@@ -139,10 +172,13 @@ export function statusOfError(error: unknown): number | undefined {
 	return undefined;
 }
 
-/** `failed`, a failure built from what a host threw, with the status that error carries (statusOfError) where it has one. */
+/** `failed`, a failure built from what a host threw, with the status that error carries (statusOfError) where it has one,
+ *  and a HostError's rate limit (ComputerError.rateLimited). */
 export function withStatusOf<T>(failed: Result<T>, error: unknown): Result<T> {
 	const status = statusOfError(error);
-	return status === undefined || failed.ok ? failed : { ok: false, error: { ...failed.error, status } };
+	const rateLimited = error instanceof HostError && error.rateLimited === true;
+	if (failed.ok || (status === undefined && !rateLimited)) return failed;
+	return { ok: false, error: { ...failed.error, ...(status === undefined ? {} : { status }), ...(rateLimited ? { rateLimited: true as const } : {}) } };
 }
 
 /** A host call's thrown error as its failure: its code (codeOfError), its words, and the status it carries. */
@@ -277,8 +313,11 @@ export async function runToExit(host: MachineHost, id: string, argv: readonly st
 		// Bounded, as the bridge's close is: a kill the vendor never answers (a remote call that stalls) must not hold
 		// up the caller, which may be a create on its way to deleting the whole machine.
 		const killing = Promise.resolve().then(() => proc.kill());
-		await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
-		return result.error.code === "timeout" ? fail("timeout", `${what} did not end within ${seconds(ms)}`) : result;
+		const killed = await race(host, killing, `${what}'s kill`, Math.min(ms, CALL_SLACK_MS));
+		const { code, message } = result.error;
+		const reason = code === "timeout" ? `${what} did not end within ${seconds(ms)}` : message;
+		if (proc.killConfirmed && (!killed.ok || !proc.killConfirmed())) return fail(code, `${reason}. The kill was not confirmed. The process may still be running.`);
+		return code === "timeout" ? fail(code, reason) : result;
 	}
 	return result;
 }
@@ -339,7 +378,8 @@ export function rootOf(host: MachineHost, id: string, name: string): ArchilRoot 
 
 /**
  * A connection the bridge opened, with why it could not be: notListening when no daemon listens yet (try again). ended,
- * on a bridge's connection, settles when the bridge's stream ends, for any reason (its close, or the vendor's end).
+ * on a bridge's connection, settles when the bridge's stream ends, for any reason (its close, the vendor's end, or the
+ * client's end of a stream it reads no further).
  */
 export type Opened = Result<ComputerConnection> & { notListening?: true; ended?: Promise<void> };
 
@@ -367,9 +407,14 @@ export async function openBridge(
 	const proc = started.value;
 	const readable = new PassThrough();
 	let stderr = "";
-	const ended = (async () => {
+	// The client ended the stream over lines nobody asked for: what still comes is read no further.
+	let cut = false;
+	const pumped = (async () => {
 		try {
-			for await (const chunk of proc.stdout) if (!readable.destroyed) readable.write(Buffer.from(chunk));
+			for await (const chunk of proc.stdout) {
+				if (cut) break;
+				if (!readable.destroyed) readable.write(Buffer.from(chunk));
+			}
 		} catch {
 			// The bridge's end, for any reason, ends what the client reads.
 		}
@@ -386,10 +431,16 @@ export async function openBridge(
 			// Its words are what came before.
 		}
 	})();
+	// The first write the bridge's stdin refused: the client reads only its words, so a vendor's rate limit there (a
+	// HostError marked rateLimited) is kept here for hello's failure to say.
+	let refused: unknown;
 	const sent = (bytes: Uint8Array, done: (error?: Error | null) => void) =>
 		proc.write(bytes).then(
 			() => done(),
-			(error: unknown) => done(error instanceof Error ? error : new Error(String(error))),
+			(error: unknown) => {
+				refused ??= error;
+				done(error instanceof Error ? error : new Error(String(error)));
+			},
 		);
 	const writable = new Writable({
 		write(chunk: Buffer, _encoding, done) {
@@ -401,6 +452,10 @@ export async function openBridge(
 		},
 	});
 	const client = new DaemonClient({ readable, writable });
+	const ended = Promise.race([pumped, new Promise<void>((done) => readable.once("close", () => {
+		cut = client.unasked;
+		done();
+	}))]);
 	let closed: Promise<void> | undefined;
 	const close = () =>
 		(closed ??= (async () => {
@@ -414,10 +469,13 @@ export async function openBridge(
 		await close();
 		if (signal?.aborted) return fail("aborted", `hello to the daemon in ${name} was aborted`);
 		if (hello.error.code === "aborted") return fail("timeout", `the daemon in ${name} did not answer hello within ${seconds(helloMs)}`);
-		if (hello.error.code !== "gone") return hello;
+		// A write the vendor's rate limit refused past its waits: that limit, its status and flag kept, never a daemon not
+		// listening yet (which would open another bridge, more calls under the same limit).
+		if (refused instanceof HostError && refused.rateLimited === true) return withStatusOf(fail(refused.code, `hello to the daemon in ${name} could not be written: ${refused.message}`), refused);
+		if (hello.error.code !== "gone" || hello.error.unasked) return hello;
 		// Its stderr may come a moment after its stdout ended.
 		await pause(20);
-		return { ...fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), notListening: true };
+		return { ...withBrought(fail("vendor", `cannot reach the daemon in ${name}: ${stderr.trim() || hello.error.message}`), hello.error), notListening: true };
 	}
 	return { ...ok({ client, hello: hello.value as HelloResult, close }), ended };
 }

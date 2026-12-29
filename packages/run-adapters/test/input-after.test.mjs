@@ -134,7 +134,7 @@ test("the wrap-up note is asked for on the billed bound, and the noted request i
   await send(first);
   await send(second);
   const after = 900 + bytes([call, result]);
-  assert.deepEqual(asks[1], { inputTokensMax: after }, 'the note is asked for on the billed bound, not the bytes');
+  assert.deepEqual(asks[1], { inputTokensMax: after, inputSize: asked[1].inputSizeWithoutNote }, 'the note is asked for on the billed bound, not the bytes');
   assert.equal(asked[1].inputTokensMaxWithoutNote, after);
   const withNote = { ...second, messages: [...second.messages, { role: 'user', content: NOTE }] };
   assert.equal(asked[1].inputTokensMax, after + bytes(withNote) - bytes(second), 'the billed bound and the bytes the note adds');

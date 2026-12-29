@@ -10,8 +10,10 @@ export type GuardOptions = {
   /** Asked with each redirect's target after the guard passes it and before it is dialled; a throw ends the fetch. */
   beforeRedirect?: (url: string) => void | Promise<void>;
 };
-/** The answer that ended the redirects; `body` only for a 2xx text answer, `cut` when only its first bytes were read. */
-export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true };
+/** The answer that ended the redirects; `body` only for a 2xx text answer, `cut` when only its first bytes were read,
+ *  `reset` when its host reset the connection before closing it and nothing else said where the body ends (it may end
+ *  early). */
+export type PublicAnswer = { url: string; status: number; contentType: string; body: string | null; cut?: true; reset?: true };
 /** The guarded fetch. With `cut`, a body past `maxBytes` is answered as its first bytes; a guard that predates `cut`
  *  refuses it instead. */
 export type PublicFetch = (url: string, options: GuardOptions & { maxBytes?: number; cut?: boolean }) => Promise<PublicAnswer>;

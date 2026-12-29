@@ -1,30 +1,59 @@
-// The migration lint: the server migrates first, under runners of the earlier release that keep running, so a Postgres
-// migration is additive unless it says otherwise. Each shipped migration past LAST_UNMARKED that drops, renames, changes
-// a column's type, makes a column NOT NULL or adds one NOT NULL with no default carries the `-- runners: breaking` header
-// (migrate.ts RUNNERS_BREAKING), which raises the runner floor when it is applied; one that does not fails here. The
-// SQLite store has no migration files: its schema is built in code (schema.ts) and a SQLite runner opens only its own
-// version (its floor is its version), so there is nothing of it to lint.
+// CI checks shipped files with the startup policy. A breaking statement requires a marker in 0023 through 0044.
+// From 0045 on, both are refused. The SQLite store builds its schema in code and has no migration files to lint.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { LAST_UNMARKED, marksBreaking, migrationsIn, RUNNERS_BREAKING } from "../dist/store/index.js";
-import { breakingStatements } from "../dist/store/postgres/migration-lint.js";
+import { concurrentIndex } from "../dist/store/postgres/concurrent-index.js";
+import { breakingStatements, statements } from "../dist/store/postgres/migration-lint.js";
+import { migrationFindings } from "../dist/store/postgres/migrate.js";
 import { buildSchema } from "../dist/store/store-schema.js";
 import { SCHEMA_VERSION } from "../dist/store/schema.js";
 
 const name = (m) => `${String(m.version).padStart(4, "0")}_${m.name}.sql`;
 
-test("every shipped migration past LAST_UNMARKED that an earlier runner cannot run beside says so in its header", () => {
-  const unmarked = migrationsIn()
-    .filter((m) => m.version > LAST_UNMARKED && !m.breaking)
-    .map((m) => ({ file: name(m), breaking: breakingStatements(m.sql) }))
-    .filter((m) => m.breaking.length > 0);
-  assert.deepEqual(
-    unmarked,
-    [],
-    unmarked
-      .map((m) => `${m.file}: ${m.breaking.map((b) => `${b.why} (${b.statement})`).join("; ")}. Make it additive (the cleanup lands one release later), or put "${RUNNERS_BREAKING}" in its leading comment, which raises the runner floor to its version: every runner of an earlier build stops, hands its runs back and exits when it is applied.`)
-      .join("\n"),
-  );
+test("every shipped migration passes startup policy including the breaking header past LAST_UNMARKED", () => {
+  assert.deepEqual(migrationFindings(migrationsIn()), []);
+});
+
+function checkVersion(m) {
+  // Only an isolated concurrent index is recorded by the runner after catalog verification.
+  if (concurrentIndex(m)) return;
+  const last = statements(m.sql).at(-1);
+  assert.equal(last?.words.join(" ").toLowerCase(), `update store_meta set schema_version = ${m.version} where singleton = 1`, name(m));
+}
+
+test("every PostgreSQL upgrade records its own version in store_meta", () => {
+  for (const m of migrationsIn().slice(1)) checkVersion(m);
+});
+
+test("only the complete concurrent index form can omit the final version update", () => {
+  const version = migrationsIn().length + 1;
+  const check = (sql) => checkVersion({ version, name: "candidate", sql });
+  const index = "-- index: concurrent\nCREATE INDEX CONCURRENTLY IF NOT EXISTS runs_by_epoch ON runs (epoch);";
+  check(index);
+  for (const sql of [
+    "SELECT 1", `UPDATE store_meta SET schema_version = ${version - 1} WHERE singleton = 1`,
+    "-- index: concurrent\nSELECT 1", index.replace("CONCURRENTLY ", ""), index.replace("concurrent", "concurrent extra"),
+    index.replace("INDEX", "UNIQUE INDEX"), index + " SELECT 1",
+  ]) assert.throws(() => check(sql), assert.AssertionError, sql);
+});
+
+// From 0045 on, a migration works with the release before it, server and runner alike: a server of that release opens the
+// schema it leaves (its rollback) and runs the same statements as its runners. So no file after the newest one that may
+// carry the header (LAST_BREAKING) raises the runner floor: a change an earlier release cannot run beside is split across
+// releases, the additive half first. A shipped file is never edited, so 0001-0044 keep theirs.
+const LAST_BREAKING = 44;
+
+/** The files of `migrations` after LAST_BREAKING that carry the header. */
+const markedAfter = (migrations) => migrations.filter((m) => m.version > LAST_BREAKING && (m.breaking || marksBreaking(m.sql))).map(name);
+
+test("no migration after 0044 carries the runners: breaking header: each one works with the release before it", () => {
+  const shipped = migrationsIn();
+  assert.ok(shipped.some((m) => m.version === LAST_BREAKING), "0044 ships");
+  // The check finds such a file: one more, marked, after the shipped ones.
+  assert.deepEqual(markedAfter([...shipped, { version: shipped.length + 1, name: "cleanup", sql: `-- A cleanup.\n${RUNNERS_BREAKING}\nDROP TABLE old_rows;\n` }]), [`${String(shipped.length + 1).padStart(4, "0")}_cleanup.sql`]);
+  const marked = markedAfter(shipped);
+  assert.deepEqual(marked, [], `${marked.join(", ")} carries "${RUNNERS_BREAKING}": from 0045 on every migration works with the release before it (no drop, rename, type change, NOT NULL without a default, or data rewrite), so an earlier server can open the schema it leaves. Make it additive, and leave the cleanup for a later design that says when the earlier release is gone.`);
 });
 
 test("0023, the first migration past LAST_UNMARKED, is additive: a nullable column, and a NOT NULL one with a default and a CHECK", () => {
@@ -56,6 +85,7 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
     "ALTER TABLE runs ALTER COLUMN labels DROP DEFAULT;",
     "ALTER TABLE runs RENAME COLUMN labels TO tags;",
     "ALTER TABLE runs RENAME TO jobs;",
+    "ALTER TABLE runs SET SCHEMA elsewhere;",
     "ALTER TABLE runs ALTER COLUMN cost TYPE NUMERIC;",
     "ALTER TABLE runs ALTER cost SET DATA TYPE NUMERIC USING cost::numeric;",
     "ALTER TABLE runs ALTER COLUMN labels SET NOT NULL;",
@@ -71,6 +101,18 @@ test("the lint finds a drop, a rename, a type change, a column made NOT NULL and
     "DO $fn1$ BEGIN PERFORM 1; END $fn1$; ALTER TABLE runs DROP COLUMN labels;",
   ]) {
     assert.ok(found(sql).length > 0, `found in: ${sql}`);
+  }
+});
+
+test("a required column on a qualified table is breaking even when ADD omits COLUMN", () => {
+  for (const table of ["agentrun.runs", 'IF EXISTS ONLY "my schema" . "runs"', "runs *"]) {
+    const sql = `ALTER TABLE ${table} ADD attempt BIGINT NOT NULL`;
+    const lint = (sql, version = 50) => migrationFindings([{ version, name: "attempt", sql }]);
+    assert.match(lint(sql)[0] ?? "", /0050_attempt.sql statement 1 .*RUNNER_BREAKING/, table);
+    assert.deepEqual(lint(sql + " DEFAULT 0"), []);
+    // The marker admits it up to 0044 only: after, the file works with the previous release.
+    assert.deepEqual(lint(`${RUNNERS_BREAKING}\n${sql}`, 44), []);
+    assert.match(lint(`${RUNNERS_BREAKING}\n${sql}`).join(" "), /RUNNERS_MARKER.*statement 1 .*RUNNER_BREAKING/, table);
   }
 });
 
@@ -142,7 +184,7 @@ function notRunnableTwice(sql) {
   const statements = outside.split(";").map((one) => one.replace(/\s+/g, " ").trim()).filter(Boolean);
   const bad = [];
   for (const statement of statements) {
-    if (/\bCREATE (UNIQUE )?INDEX\b(?! IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
+    if (/\bCREATE (UNIQUE )?INDEX\b(?! (?:CONCURRENTLY )?IF NOT EXISTS)/i.test(statement) || /\bCREATE TABLE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
     if (/\bADD COLUMN\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`a column added with no IF NOT EXISTS: ${statement}`);
     if (/\bDROP (TABLE|INDEX|COLUMN|TRIGGER|FUNCTION|CONSTRAINT)\b(?! IF EXISTS)/i.test(statement)) bad.push(`dropped with no IF EXISTS: ${statement}`);
     if (/\bCREATE SEQUENCE\b(?! IF NOT EXISTS)/i.test(statement)) bad.push(`made with no IF NOT EXISTS: ${statement}`);
@@ -176,11 +218,11 @@ test("the run-again check finds a read of a dropped column outside its guard, ea
   assert.equal(notRunnableTwice(unchecked).length, 1, unchecked);
   const guarded = "DO $$ BEGIN IF EXISTS (SELECT 1 FROM information_schema.columns WHERE column_name = 'epoch') THEN EXECUTE $q$DELETE FROM learning_ledger WHERE epoch <> 0$q$; END IF; END $$;\nALTER TABLE learning_ledger DROP COLUMN IF EXISTS epoch;";
   assert.deepEqual(notRunnableTwice(guarded), [], guarded);
-  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
+  for (const sql of ["ALTER TABLE t DROP COLUMN c;", "CREATE INDEX i ON t (c);", "CREATE INDEX CONCURRENTLY i ON t (c);", "CREATE UNIQUE INDEX i ON t (c);", "CREATE TABLE t (c TEXT);", "ALTER TABLE t ADD COLUMN c TEXT;", "DROP TRIGGER x ON t;", "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;", "CREATE TRIGGER x BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();", "ALTER TABLE t RENAME TO u;",
     "ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> '');", "CREATE TYPE k AS ENUM ('a');", "CREATE SEQUENCE s;", "CREATE VIEW v AS SELECT 1;", "INSERT INTO t (c) VALUES ('a');"]) {
     assert.ok(notRunnableTwice(sql).length > 0, sql);
   }
-  for (const sql of ["INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
+  for (const sql of ["CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (c);", "INSERT INTO t (c) VALUES ('a') ON CONFLICT DO NOTHING;", "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 't_c') THEN ALTER TABLE t ADD CONSTRAINT t_c CHECK (c <> ''); END IF; END $$;",
     "CREATE SEQUENCE IF NOT EXISTS s;", "CREATE OR REPLACE VIEW v AS SELECT 1;", "DROP TRIGGER IF EXISTS x ON t;\nCREATE TRIGGER x BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();"]) {
     assert.deepEqual(notRunnableTwice(sql), [], sql);
   }

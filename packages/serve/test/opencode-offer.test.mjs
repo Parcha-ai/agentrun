@@ -20,13 +20,13 @@ import { findOpenCode } from "../dist/harness-opencode/binary.js";
 import { verifyOpenCodeBinary } from "../dist/harness-opencode/verify.js";
 import { harnessOffers } from "../dist/harness.js";
 import { modelOn } from "../dist/provider.js";
+import { checkedOffer } from "./harness-offer-support.mjs";
 
 const pinned = verifyOpenCodeBinary(findOpenCode());
 const skip = pinned instanceof Error && env.AGENTRUN_OPENCODE_REQUIRE_BINARY !== "1" ? pinned.message : false;
 // Its label and promises are harness-one-table.test.mjs's: each case here reads what the offer says of its run.
 const opencodeOf = async (given) => {
-  const { label: _label, promises: _promises, ...offer } = (await harnessOffers(given)).find((h) => h.id === "opencode");
-  return offer;
+  return checkedOffer((await harnessOffers(given)).find((h) => h.id === "opencode"));
 };
 const INSTALL = "npm install @parcha/agentrun-serve opencode-ai@1.19.5";
 const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));

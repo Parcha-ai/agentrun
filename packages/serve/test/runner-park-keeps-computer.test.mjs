@@ -14,18 +14,21 @@ import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openPostgresStore, openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
+const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { KEEP_MS, keptKeyOf } = await import("../dist/workspace/computer-kept.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
+const { momentOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { lowerCapOf, message } = await import("../dist/runs-over-store.js");
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
@@ -33,9 +36,9 @@ const DESKTOP = { kind: "desktop", provider: "faux-desktop" };
 const FAUX = fauxComputers();
 after(closeOpenSessions);
 
-const HOLD = "The desktop is kept for 10 minutes while you decide.";
+const HOLD = "The desktop is kept for up to 10 minutes while the run waits.";
 const SAME = "It's the same desktop, as the wait left it.";
-const LAPSED = "The desktop wasn't kept: 10 minutes passed.";
+const LAPSED = "The time to keep the desktop has expired.";
 const ROW = "AgentRun: Your computer was replaced. The earlier one is gone, with its screen and refs. Look at the screen again before acting.";
 const NOTES = /AgentRun server note: your computer was replaced[^<]*/g;
 
@@ -101,22 +104,25 @@ function fauxVendor() {
  *  computer-live.ts openComputerView). `turnOff`: once the model's first answer is made, and before the call in it is
  *  decided, the owner sets the desktop to deny, so that call turns the desktop off for the rest of the run, after the
  *  claim's spec was built and its desktop started. */
-async function parkedRun(t, { asks, views, turnOff } = {}) {
+async function parkedRun(t, { asks, views, turnOff, capped, live } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-park-keeps-"));
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
   const now = () => Date.now() + clock.offset;
-  const server = await openSqliteStore({ dataDir: dir, role: "server", now });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const open = (role) => (schema ? openPostgresStore({ url: PG_URL, schema, role, testClock: now }) : openSqliteStore({ dataDir: dir, role, now }));
+  const server = await open("server");
+  const store = await open("runner");
   let runner;
   t.after(async () => {
     await runner?.close().catch(() => {});
     await store.close().catch(() => {});
     await server.close().catch(() => {});
+    if (schema) await dropSchema(schema);
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, ...(asks?.body ?? { tools: ["read"], toolSettings: { desktop: { permission: "ask" } } }) } });
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
+  await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, ...(asks?.body ?? { tools: ["read"], ...(capped ? {} : { toolSettings: { desktop: { permission: "ask" } } }) }) } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", ...(capped ? { max_cost_usd: 0.5 } : {}), ...(live ? { host_scope: { source: "example", kind: "session", id: "opaque", version: "01" }, features: { live_usage_v1: true } } : {}), model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } } });
   // Someone can answer an ask (server-approvers.ts APPROVERS_KEY), so it parks.
   await server.settings.put("approvers", { approvers: true });
   await server.flush?.();
@@ -132,12 +138,12 @@ async function parkedRun(t, { asks, views, turnOff } = {}) {
     }
     return answer;
   };
-  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
+  const route = { model: "faux-1", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch, price: () => (capped ? capped.usd ?? 0.3 : 0), cost: { input: 0, output: capped ? 4000 : 0, cacheRead: 0, cacheWrite: 0 }, outputCeiling: 100 };
   const vendor = fauxVendor();
   const computerDeps = { kinds: FAUX.kinds, keyTable: FAUX.keyTable, providers: { "faux-desktop": () => vendor.provider }, spec: () => ({ image: "faux", lifetimeMs: 600_000, network: "open" }), check: { readBackOf }, now,...(views ? { openComputerView: async () => { const closes = []; views.push(closes); return { ok: true, view: { close: (why) => void closes.push(why) } }; } } : {}) };
-  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
+  const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => (capped?.output === undefined ? route : { ...route, cost: { ...route.cost, output: capped.output } }), computerForClaim: claimComputer, computerDeps };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 30_000, stopMarginMs: 5_000,
+    store, name: "runner-a", runEnded: runEndComputers({ store, computers: computerDeps, env: {}, sealKey: SEAL_KEY, log: () => {} }), leaseMs: 30_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   const row = await until(async () => {
@@ -147,7 +153,7 @@ async function parkedRun(t, { asks, views, turnOff } = {}) {
   assert.equal(row.state, "parked", JSON.stringify(row));
   const records = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   const [ask] = records.entries.filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data);
-  if (!asks) assert.ok(ask, "parked on the screenshot's ask");
+  if (!asks && !capped) assert.ok(ask, "parked on the screenshot's ask");
   return { server, vendor, clock, requests, ask, entries: records.entries };
 }
 
@@ -261,4 +267,60 @@ test("a desktop turned off by a deny after its claim started it, then parked on 
   assert.deepEqual(said.filter((summary) => summary.includes(HOLD)), [], `the park says nothing of keeping it: ${JSON.stringify(said)}`);
   await deleted(one.vendor, ["d1"], "let go at the park, as at the run's end");
   assert.equal(await one.server.settings.get(keptKeyOf(RUN)), undefined, "no keep on the server");
+});
+
+test("a stop of a run parked at its cap keeps its desktop: the follow-up that raises the cap goes on on the same one, and the run's end lets it go", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t, { capped: true });
+  assert.deepEqual(deletes(one.vendor), [], "kept at the park");
+  await one.server.command(RUN, { kind: "stop" });
+  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(deletes(one.vendor), [], "kept through the stop");
+  assert.equal(one.vendor.computers.size, 1);
+  one.clock.offset = 60_000;
+  await one.server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on." } });
+  await one.server.command(RUN, { kind: "raise", body: { capUsd: 100 } });
+  const said = await ends(one);
+  assert.deepEqual(creates(one.vendor), ["d1"], "no second desktop");
+  assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `the resume said it is the same one: ${JSON.stringify(said)}`);
+  assert.ok(JSON.stringify(one.requests.at(-1)).includes("Go on."), "the follow-up reaches the model");
+  assert.deepEqual(notes(one.requests).filter(Boolean), [], "no server note of a new computer");
+  await deleted(one.vendor, ["d1"], "let go at the run's end");
+});
+
+test("a stop of a run with live usage parked at its cap ends its desktop at once, so no open computer holds up its delete", { timeout: 120_000 }, async (t) => {
+  const one = await parkedRun(t, { capped: true, live: true });
+  assert.deepEqual(deletes(one.vendor), [], "kept at the park");
+  await one.server.command(RUN, { kind: "stop" });
+  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
+  await deleted(one.vendor, ["d1"], "let go at the stop");
+  // The interval's end is written after the vendor's delete returns.
+  await until(async () => (await one.server.computerIntervals.forRun(RUN)).every((row) => row.endedAt !== null), "the interval ended");
+  assert.equal((await one.server.computerIntervals.forRun(RUN)).length, 1);
+});
+
+test("a run stopped at its cap takes a message with a lower cap and goes on on the same desktop", { timeout: 120_000 }, async (t) => {
+  const capped = {};
+  const one = await parkedRun(t, { capped });
+  await one.server.command(RUN, { kind: "stop" });
+  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(deletes(one.vendor), [], "kept through the stop");
+  const deps = { origin: "", serverSecrets: () => [], sealKey: SEAL_KEY };
+  const row = await one.server.runs.get(RUN);
+  const view = await viewOverStore(one.server, RUN, deps);
+  const cap = (view.cost.usd + view.cost.cap_usd) / 2;
+  assert.ok(cap < view.cost.cap_usd, JSON.stringify(view.cost));
+  one.clock.offset = 60_000;
+  // The next request costs little enough to fit under the lower cap.
+  Object.assign(capped, { usd: 0.01, output: 10 });
+  const lower = await lowerCapOf(one.server, row, view, cap);
+  await message(one.server, await momentOverStore(one.server, RUN, deps), "Go on.", { lower });
+  const said = await ends(one);
+  assert.deepEqual(creates(one.vendor), ["d1"], "no second desktop");
+  assert.equal(said.filter((summary) => summary.endsWith(SAME)).length, 1, `the resume said it is the same one: ${JSON.stringify(said)}`);
+  assert.equal((await viewOverStore(one.server, RUN, deps)).cost.cap_usd, cap);
+  assert.ok(JSON.stringify(one.requests.at(-1)).includes("Go on."), "the message reaches the model");
+  assert.deepEqual(notes(one.requests).filter(Boolean), [], "no server note of a new computer");
+  await deleted(one.vendor, ["d1"], "let go at the run's end");
 });

@@ -7,10 +7,13 @@
 // holds the memory is not a run's. One at a time: none while the last one's processes are still going, and none within a
 // minute of its end. The run ends failed for good (runner.ts PLATFORM_ENDED), never parked again for a retry.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { queue, stores } from "./runner-support.mjs";
+import { scriptJailPath } from "./script-jail-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { scratch } from "./support.mjs";
 
 const { MEMORY_END_FREED_READS, MEMORY_END_FREED_SHARE, MEMORY_END_PCT, MEMORY_END_PACE_MS, memKbOf, memOf, memoryEnder, memoryEndCause, processesOf, procRows } = await import("../dist/runner/memory-pressure.js");
 const { PlatformEnded } = await import("../dist/runner/loop-contract.js");
@@ -651,10 +654,14 @@ const endableLoop = (root, froms, own = false) => () => {
   };
 };
 
-for (const from of ["queued", "parked"]) {
-  test(`a run ended for memory (claimed ${from}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
+for (const from of ["queued", "parked"]) for (const live of [false, true]) {
+  test(`a run ended for memory (claimed ${from}${live ? ", live usage" : ""}) ends failed in the cause's words, once, never parked again for a retry`, async (t) => {
     const opened = await stores();
-    await queue(opened.server, "run-1");
+    if (live) {
+      await opened.server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {
+        host_scope: { source: "example", kind: "session", id: "one", version: "1" }, features: { live_usage_v1: true },
+      } });
+    } else await queue(opened.server, "run-1");
     if (from === "parked") {
       const earlier = await opened.server.claim("run-1", "runner-earlier", { leaseMs: 60_000 });
       await opened.server.release(earlier, { state: "parked" });
@@ -780,24 +787,31 @@ test("a run whose loop knows none of its processes (a loop in the runner's own p
   assert.deepEqual(runner.endable(), []);
 });
 
-/** A child loop over `argv` (a stand-in for the run's process) on run `runId` of a fresh store. */
+/** A child loop over `argv` (a stand-in for the run's process) on a run of a fresh store, or on the next claim of the run
+ *  of an earlier call's (`on`, its lease gone by). */
 async function childLoopOn(t, argv, options = {}) {
   const { childLoops } = await import("../dist/runner/run-child-host.js");
   const { launchBody } = await import("../dist/run-launch.js");
   const { heldRedactor } = await import("../dist/runner/redact.js");
-  const { store, dir: data } = await storeOn(t);
-  await store.agents.create({ id: "agent", name: "Held" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
-  await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
+  const { store, data, clock } = options.on ?? (await (async () => {
+    const at = { now: Date.now() };
+    const { store, dir } = await storeOn(t, { clock: at });
+    return { store, data: dir, clock: at };
+  })());
+  if (options.on) clock.now += 120_000;
+  else await store.agents.create({ id: "agent", name: "Held" }, { id: "rev", kind: "agentic", body: { instructions: "Work." } });
+  if (!options.on) await store.runs.create({ id: "run", agentId: "agent", revisionId: "rev" }, { body: launchBody({ input: { content: "Work." }, title: "Work", place: { mode: "runner" }, harness: "pi" }) });
   const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
-  const { env = {}, ...rest } = options;
+  const { env = {}, dataIs, depsMore = {}, on: _, ...rest } = options;
+  dataIs?.(data);
   const deps = { store, data, sealKey: Buffer.alloc(32, 7), env, computerForClaim: async () => { throw new Error("no computer here"); } };
   const loop = childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: () => {}, argv, ...rest })({
-    signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text),
+    signal: new AbortController().signal, journal: (c) => store.journal(c), flush: async () => {}, delivered: Promise.resolve(), redact: heldRedactor((text) => text), ...depsMore,
   });
   const started = loop.start(claim);
   started.catch(() => undefined);
   t.after(() => loop.endFor("the test is over").catch(() => undefined));
-  return { loop, started };
+  return { loop, started, on: { store, data, clock } };
 }
 
 /** Polls `get` every 50 ms, up to 10 s, until it gives a truthy value. */
@@ -853,17 +867,19 @@ test("an orphan whose parent and group leader both exited (a daemon's start) is 
   const B = `${spawnOf(holding(150), "T", false)} setTimeout(() => process.exit(0), 700);`;
   const C = `setTimeout(() => { ${spawnOf(B, "B", true)} }, 100); setInterval(() => {}, 60000);`;
   const R = `${spawnOf(C, "C", true)} setInterval(() => {}, 60000);`;
-  const pidsOf = (tag) => procRows().filter((one) => {
+  const isTask = (one) => {
     try {
-      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(`${mark}-${tag}`);
+      return readFileSync(`/proc/${one.pid}/cmdline`, "utf8").split("\0").includes(`${mark}-T`);
     } catch {
       return false;
     }
-  }).map((one) => one.pid);
+  };
   const { loop, started } = await childLoopOn(t, [process.execPath, "-e", R]);
   const orphan = await until(() => {
-    const [pid] = pidsOf("T");
-    return pid !== undefined && pidsOf("B").length === 0 && procRows().find((one) => one.pid === pid && one.memBytes > 140 * MIB) ? pid : undefined;
+    const task = procRows().find(isTask);
+    // B's command line can vanish before T is reparented. T's group ID is B's PID.
+    // Wait for B to be reaped, then check who adopted T independently below.
+    return task && task.memBytes > 140 * MIB && stateOf(task.pgid) === "gone" ? task.pid : undefined;
   });
   assert.ok(orphan, "T up and holding, B gone");
   t.after(() => {
@@ -1044,26 +1060,147 @@ test("an end for memory on a tool that keeps starting processes in sessions of t
   assert.equal(left, "none", `sleepers left after the end for memory: ${marked(mark).length}`);
 });
 
-test("at a run's own end, a tree that never empties gets 4 rounds of kills while the run's process is alive, then a line on the runner's log", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+test("an end for memory stops the run's processes before its kill; a run's own end stops none", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const mark = `stopped-memory-${process.pid}-${Date.now()}`;
+  t.after(() => killMarked(mark));
   const { treeRows } = await import("../dist/runner/memory-pressure.js");
-  const lines = [];
-  let rootPid;
-  const walks = [];
-  // A process under the run's process that no kill ends: pid 4194304, above the kernel's highest pid_max, so no process has it (its kill throws ESRCH, caught).
-  const walk = async () => {
-    const state = rootPid === undefined ? "gone" : stateOf(rootPid);
-    walks.push(state === "gone" || state.startsWith("Z ") ? "exited" : "alive");
-    const rows = await treeRows();
-    return rootPid === undefined ? rows : [...rows, { pid: 4_194_304, ppid: rootPid, pgid: 4_194_304 }];
+  // The run's process has a tool in a session of its own, as a harness CLI's is.
+  const before = `require("node:child_process").spawn("perl", ["-e", "sleep 600", ${JSON.stringify(mark)}], { stdio: "ignore", detached: true }).unref()`;
+  const states = async (ms, over) => {
+    const seen = [];
+    let root;
+    const walk = async () => {
+      const [tool] = marked(mark);
+      // A stop is delivered a moment after it is sent: up to a second for it, the walk (and so the kill) held meanwhile.
+      const now = () => [stateOf(root)[0], stateOf(tool)[0]];
+      for (let i = 0; tool !== undefined && i < 50 && now().join("") !== "TT"; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      if (tool !== undefined) seen.push(now());
+      return treeRows();
+    };
+    const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering(before, ms, { state: "completed" })], { walk });
+    root = await until(() => loop.processes()?.root);
+    assert.ok(root, "the run's process is up");
+    assert.ok(await until(() => marked(mark).length === 1), "its tool is up");
+    await over(loop);
+    await started.catch(() => undefined);
+    assert.ok(await until(() => marked(mark).length === 0), "its tool is killed");
+    assert.match(stateOf(root), /^(gone|Z )/, "the run's process is ended");
+    return seen[0];
   };
-  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering("", 500, { state: "interrupted" })], { walk, log: (line) => lines.push(line) });
+  assert.deepEqual(await states(120_000, (loop) => loop.endFor("the runner's memory")), ["T", "T"]);
+  const own = await states(1_000, async () => {});
+  assert.ok(own !== undefined && !own.includes("T"), `at its own end: ${own}`);
+});
+
+// Processes under the run's process that no kill ends: pids above the kernel's highest pid_max (4194303), so no process
+// has one (its kill throws ESRCH, caught).
+const UNKILLED = 4_194_304;
+
+/** A run whose walks name `under(walk, ms)` as the processes left under its own, `ms` after the first walk. Ended on its
+ *  own terms, or by `over`: the state of its process at each walk, the end's lines about what was left, how long its walks
+ *  went on, and whether its scratch was swept and the run marked as one that left something behind. */
+async function endOver(t, under, over = async () => {}, options = {}) {
+  const { scratchFolder, scratchLeftFolder } = await import("../dist/workspace/paths.js");
+  const lines = [];
+  const walks = [];
+  let [rootPid, first, last, data] = [];
+  const walk = async () => {
+    await until(() => rootPid);
+    const state = stateOf(rootPid);
+    walks.push(state === "gone" || state.startsWith("Z ") ? "exited" : "alive");
+    last = performance.now();
+    first ??= last;
+    return [{ pid: rootPid, ppid: process.pid, pgid: rootPid }, ...under(walks.length, last - first).map((pid) => ({ pid, ppid: rootPid, pgid: pid }))];
+  };
+  const { loop, started } = await childLoopOn(t, [process.execPath, "-e", answering("", options.ms ?? 500, { state: "interrupted" })], { walk, log: (line) => lines.push(line), dataIs: (dir) => (data = dir), depsMore: options.deps });
   rootPid = await until(() => loop.processes()?.root);
   assert.ok(rootPid, "R is up");
-  assert.deepEqual(await started, { state: "interrupted" });
-  assert.deepEqual(walks, ["alive", "alive", "alive", "alive", "exited"]);
+  await over(loop);
+  await started.catch(() => undefined);
   const said = lines.filter((line) => /rounds of kills at its end/.test(line));
-  assert.equal(said.length, 1, JSON.stringify(lines));
-  assert.match(said[0], new RegExp(`the run's process \\(pid ${rootPid}\\) still had 1 process\\(es\\) under it after 4 rounds`));
+  return { rootPid, walks, said, took: last - first, swept: !existsSync(scratchFolder(data, "agent", "run")), marked: existsSync(join(scratchLeftFolder(data), "run")) };
+}
+
+test("at a run's own end, a killed process that is slow to go is waited for: none is said to be left, and the run is not marked", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  const { walks, said, swept, marked, took } = await endOver(t, (_, ms) => (ms < 300 ? [UNKILLED] : []));
+  assert.deepEqual({ said, swept, marked }, { said: [], swept: true, marked: false });
+  assert.ok(walks.length > 4 && took < 1_500, `${walks.length} walks in ${took} ms`);
+});
+
+test("at a run's own end with nothing under its process, one walk is made while it is alive", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  assert.deepEqual((await endOver(t, () => [])).walks, ["alive", "exited"]);
+});
+
+for (const [name, under] of [["one no kill ends", () => [UNKILLED]], ["a new one at every walk", (walk) => [UNKILLED + walk]]])
+  test(`at a run's own end, a tree that never empties (${name}) is killed for two seconds while the run's process is alive, then said on the runner's log and the run marked`, { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+    const { rootPid, walks, said, took, swept, marked } = await endOver(t, under);
+    assert.equal(walks.pop(), "exited");
+    assert.ok(walks.length > 4 && walks.every((state) => state === "alive"), JSON.stringify(walks));
+    assert.ok(took >= 1_900 && took < 6_000, `${took} ms`);
+    assert.equal(said.length, 1);
+    assert.match(said[0], new RegExp(`the run's process \\(pid ${rootPid}\\) still had 1 process\\(es\\) under it after ${walks.length} rounds`));
+    assert.deepEqual({ swept, marked }, { swept: true, marked: true });
+  });
+
+test("a run's own end as its runner closes does not go on killing past the time the runner's releases are cut at", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  const { walks, said, marked } = await endOver(t, () => [UNKILLED], undefined, { deps: { releaseBy: () => Date.now() - 1 } });
+  assert.deepEqual({ walks, said: said.length, marked }, { walks: ["alive", "exited"], said: 1, marked: true });
+});
+
+test("a run's own end that is waiting when its runner begins to close is over by the time the runner's releases are cut at, and what it could not see gone marks the run", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  let waiting;
+  let cutAt;
+  const { walks, said, took, swept, marked } = await endOver(t, (_, ms) => ((waiting = ms > 200), [UNKILLED]), undefined, { deps: { releaseBy: () => (waiting ? (cutAt ??= Date.now() + 200) : undefined) } });
+  t.diagnostic(`${walks.length} walks in ${Math.round(took)} ms`);
+  assert.equal(walks.pop(), "exited");
+  assert.ok(walks.length > 4 && walks.every((state) => state === "alive"), JSON.stringify(walks));
+  assert.ok(took < 1_500, `${took} ms`);
+  assert.deepEqual({ said: said.length, swept, marked }, { said: 1, swept: true, marked: true });
+});
+
+test("an end for memory does not wait between its rounds: four of them, then the run's process is killed", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
+  let took;
+  const { walks, said } = await endOver(t, () => [UNKILLED], async (loop) => {
+    const at = performance.now();
+    await loop.endFor("the runner's memory");
+    took = performance.now() - at;
+  }, { ms: 120_000 });
+  assert.deepEqual(walks.slice(0, 4), ["alive", "alive", "alive", "alive"]);
+  assert.match(said[0], /after 4 rounds/);
+  assert.ok(took < 1_500, `${took} ms`);
+});
+
+test("a run whose first message left an idle script helper keeps its folder: the next message's harness is given the same one", { timeout: 60_000, skip: !LINUX && "a jail is Linux's" }, async (t) => {
+  const { subreaperPrefix } = await import("../dist/runner/subreaper.js");
+  if (subreaperPrefix() === undefined) return t.skip("no perl to make the run's process a subreaper");
+  const { treeRows, treeUnder } = await import("../dist/runner/memory-pressure.js");
+  const jail = await scriptJailPath(t);
+  const at = join(await scratch(t), "folders");
+  const module = new URL("../dist/runner/script-jail.js", import.meta.url).href;
+  const said = `require("node:fs").appendFileSync(${JSON.stringify(at)}, m.a[0].harnessFolder + ";")`;
+  // As a codemode call leaves it: the script's own child ended, and an idle one started for the next script.
+  const script = `import(${JSON.stringify(module)}).then(async (j) => j.scriptChildDone(await j.scriptChild(${JSON.stringify(jail)}, "javascript", 5, AbortSignal.timeout(30_000)), ${JSON.stringify(jail)}, 5))`;
+  const lines = [];
+  const left = [];
+  let on;
+  for (const before of [`${said}; ${script}`, said]) {
+    let root;
+    const walk = async () => {
+      const rows = await treeRows();
+      if (root) left.push(treeUnder(root, rows).filter((row) => row.pid !== root).length);
+      return rows;
+    };
+    const ran = await childLoopOn(t, [process.execPath, "-e", answering(before, 3_000, { state: "interrupted" })], { walk, on, log: (line) => lines.push(line) });
+    root = await until(() => ran.loop.processes()?.root);
+    assert.deepEqual(await ran.started, { state: "interrupted" }, lines.join("\n"));
+    if (!on) assert.ok(left[0] > 0, "the idle helper was there at the first message's end");
+    on = ran.on;
+  }
+  const folders = readFileSync(at, "utf8").split(";").slice(0, -1);
+  assert.equal(folders.length, 2);
+  assert.equal(folders[1], folders[0], lines.join("\n"));
 });
 
 test("at a run's own end, a run's process that dies during the walk still has what the walk read under it killed", { timeout: 60_000, skip: !LINUX && "no procfs off Linux" }, async (t) => {
@@ -1260,10 +1397,6 @@ test("the shim in front of a run's process: prctl by its number on x64 and arm64
 // A burst (several runs' CLIs starting at once) grows on past one end: once the reads after an end saw its memory freed,
 // the next end comes at the next check, not a minute on, when the OOM kill would have come first.
 test("an end whose memory the reads after it saw freed ends the pace: a burst still over 92% gets its next end at the next check", async () => {
-  const { MEMORY_WATCH_PCT, MEMORY_WATCH_EVERY_MS, MEMORY_END_EVERY_MS } = await import("../dist/runner/memory-pressure.js");
-  assert.equal(MEMORY_WATCH_PCT, 75);
-  assert.equal(MEMORY_WATCH_EVERY_MS, 250);
-  assert.equal(MEMORY_END_EVERY_MS, 5_000);
   const ended = [];
   const clock = { now: 0 };
   let used = 990;
@@ -1298,44 +1431,60 @@ test("an end whose memory the reads after it saw freed ends the pace: a burst st
   assert.equal(fieldsOf(lines.at(-1)).why, "not_freed");
 });
 
-test("startMemoryEnder reads every everyMs below 75% of the limit, every watchMs from it, and at once when the kernel changes a memory.events file it watches", async () => {
-  const { startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
-  let pct = 50;
+test("startMemoryEnder reads every 250 ms, and at once when the kernel changes a memory.events file it watches", async (t) => {
+  const { MEMORY_END_EVERY_MS, startMemoryEnder, memoryEventFiles } = await import("../dist/runner/memory-pressure.js");
+  assert.equal(MEMORY_END_EVERY_MS, 250);
   let reads = 0;
   let poke;
   const watched = [];
-  const running = startMemoryEnder({
-    read: () => (reads++, at(pct)),
-    runs: () => [],
-    write: () => {},
-    runner: "runner-1",
-    everyMs: 400,
-    watchMs: 20,
-    events: ["/cg/memory.events"],
-    watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
-  });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  // Moves the mocked clock, then lets the pending promises settle: setImmediate is not mocked, and runs after them.
+  const pass = async (ms) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  let running;
   try {
+    running = startMemoryEnder({
+      read: () => (reads++, at(14)),
+      runs: () => [],
+      write: () => {},
+      runner: "runner-1",
+      events: ["/cg/memory.events"],
+      watcher: (files, changed) => (watched.push(...files), (poke = changed), { close: () => watched.splice(0) }),
+    });
     assert.deepEqual(watched, ["/cg/memory.events"]);
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const slow = reads;
-    assert.ok(slow >= 1 && slow <= 3, `below 75%: about one read each 400 ms, ${slow} in 900`);
-    pct = 80;
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    const fast = reads - slow;
-    assert.ok(fast >= 8, `from 75%: a read each 20 ms once the next 400 ms read saw it, ${fast} in 500`);
-    pct = 50;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const before = reads;
+    for (let n = 1; n <= 8; n++) {
+      await pass(249);
+      assert.equal(reads, n - 1, `no read before ${n * 250} ms`);
+      await pass(1);
+      assert.equal(reads, n, `one read at ${n * 250} ms`);
+    }
     poke();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(reads, before + 1, "a memory.events change reads at once");
+    await pass(0);
+    assert.equal(reads, 9, "a memory.events change reads at once");
     poke();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    assert.equal(reads, before + 1, "a second change within 100 ms reads nothing more");
-  } finally {
+    await pass(0);
+    assert.equal(reads, 9, "a second change at the same time reads nothing more");
+    await pass(99);
+    poke();
+    await pass(0);
+    assert.equal(reads, 9, "nor does a change 99 ms after the first");
+    await pass(1);
+    assert.equal(reads, 9, "the 100 ms passing reads nothing by itself");
+    poke();
+    await pass(0);
+    assert.equal(reads, 10, "a change 100 ms after the first reads at once again");
     running.stop();
+    assert.deepEqual(watched, [], "stopped: the watch is closed");
+    await pass(1_000);
+    poke();
+    await pass(0);
+    assert.equal(reads, 10, "stopped: no read follows, by time or by a change");
+  } finally {
+    running?.stop();
+    t.mock.timers.reset();
   }
-  assert.deepEqual(watched, [], "stopped: the watch is closed");
   // The files watched: the runner's own cgroup's memory.events, and each parent's with a limit; none under cgroup v1.
   const files = { "/cg/a/b/memory.events": "max 0\noom_kill 0\n", "/cg/a/b/memory.max": "max\n", "/cg/a/memory.events": "max 3\n", "/cg/a/memory.max": `${1024 * MIB}\n`, "/cg/memory.events": "max 0\n", "/cg/memory.max": "max\n" };
   const read = (path) => {

@@ -23,7 +23,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { packageSha256 } from "./agent-package.js";
 import { ApiError } from "./errors.js";
-import { sendHostedAsset, sendHostedSharePage } from "./page.js";
+import { sendHostedAsset, sendHostedSharePage } from "./console-files.js";
 import { readCapped } from "./push-handler.js";
 import { type CutScrub, EXPORT_CAPS, SHARE_FORMAT, SHARE_RUN_FIELDS } from "./run-export.js";
 import { RESTORABLE, SCRUB_RULES, scrub } from "./secret-cut.js";
@@ -31,7 +31,7 @@ import { type CommandFacts, commandFacts } from "./secret-rules.js";
 import { type CallContext, effectContext } from "./share-context.js";
 import { isObject, stable } from "./validate.js";
 
-export { SHARE_HOST_CSP } from "./page.js";
+export { SHARE_HOST_CSP } from "./console-files.js";
 
 /** Where everything a share host serves lives. */
 export const SHARE_ROOT = "/r/";

@@ -15,7 +15,7 @@ import { agent, call, clientOwnerSession, follow, retried, runRecordOf, scratch,
 import { NODE_REQUESTS_ENV } from "./fixtures/faux-learned-node.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { learnedApprovedTools, learnedAskShown, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
+import { learnedAskShown, learnedCardCovers, learnedCardTools, LEARNED_WORKFLOW_TOOL } from "../dist/learned-workflow.js";
 import { ARGS_PREVIEW_BYTES } from "../dist/tool-gate.js";
 import { putLearning } from "./learn-support.mjs";
 
@@ -140,7 +140,7 @@ test("a learned call's card leads with its MCP fields and names each ask-gated a
   const few = [{ tool: "mcp:fake/add", args: { a: "{a}", b: "{b}" } }, { tool: "mcp:fake/paid", args: { query: "{q}" } }];
   assert.deepEqual(Object.keys(learnedAskShown(few)), ["mcp_arguments", "mcp_calls"], "the arguments' note first, then the actions");
   assert.deepEqual(learnedAskShown(few).mcp_calls, few);
-  assert.deepEqual([...learnedApprovedTools(learnedAskShown(few))], ["mcp:fake/add", "mcp:fake/paid"], "an allow covers the tools it named");
+  assert.deepEqual([...learnedCardTools(learnedAskShown(few))], ["mcp:fake/add", "mcp:fake/paid"], "the tools it names");
   // Enough actions that their names alone pass the card's preview bound: the card names a whole first part of them, within
   // the bound, and its allow covers those and no other (each other one asks on its own as it runs).
   const many = Array.from({ length: 120 }, (_, i) => ({ tool: `mcp:server-${i}/tool-with-a-long-name-${i}`, args: { id: "{id}" } }));
@@ -148,21 +148,53 @@ test("a learned call's card leads with its MCP fields and names each ask-gated a
   assert.ok(Buffer.byteLength(JSON.stringify(shown)) <= ARGS_PREVIEW_BYTES - 128, "within the card's preview bound");
   assert.ok(shown.mcp_calls.length > 0 && shown.mcp_calls.length < many.length, `a first part: ${shown.mcp_calls.length}`);
   assert.deepEqual(shown.mcp_calls, many.slice(0, shown.mcp_calls.length));
-  assert.ok(!learnedApprovedTools(shown).has(many.at(-1).tool), "one past the bound is never covered");
+  assert.ok(!learnedCardCovers(shown, many.at(-1).tool, { id: "x" }), "one past the bound is never covered");
+  assert.ok(learnedCardCovers(shown, many[0].tool, { id: "x" }), "one shown is");
   // A model-written card field reads as no tool: only `{ tool }` entries count.
-  assert.equal(learnedApprovedTools({ mcp_calls: ["mcp:fake/add"] }).size, 0);
+  assert.equal(learnedCardTools({ mcp_calls: ["mcp:fake/add"] }).size, 0);
+  assert.ok(!learnedCardCovers({ mcp_calls: ["mcp:fake/add"] }, "mcp:fake/add", {}));
 });
 
-test("a tool the card cannot show every action of is not on the card at all: its approval covers by tool, so naming one of its actions would pass the unseen others", () => {
+test("a tool the card cannot show every action of is not on the card at all: an action shown could match one of the same tool that is not", () => {
   const first = { tool: "mcp:fake/add", args: { a: "{a}", b: 1 } };
   const later = { tool: "mcp:fake/add", args: { a: "{a}", b: "{b}" } };
   const filler = Array.from({ length: 120 }, (_, i) => ({ tool: `mcp:server-${i}/tool-with-a-long-name-${i}`, args: { id: "{id}" } }));
   const shown = learnedAskShown([first, ...filler, later]);
   assert.ok(shown.mcp_calls.length > 0, "the card shows a first part of the filler");
-  assert.ok(!learnedApprovedTools(shown).has("mcp:fake/add"), `add's later action is past the cut, so add is not named: ${JSON.stringify(shown.mcp_calls.slice(0, 2))}`);
+  assert.ok(!learnedCardTools(shown).has("mcp:fake/add"), `add's later action is past the cut, so add is not named: ${JSON.stringify(shown.mcp_calls.slice(0, 2))}`);
   assert.ok(shown.mcp_calls.every((action) => action.tool !== "mcp:fake/add"), "nor any action of it");
   // A tool whose every action is shown stays named.
-  assert.ok(learnedApprovedTools(learnedAskShown([first, later])).has("mcp:fake/add"));
+  assert.ok(learnedCardTools(learnedAskShown([first, later])).has("mcp:fake/add"));
+});
+
+test("an approved card covers a call only as it shows the action: the fixed words of its arguments as written, its {name}s any value", () => {
+  const covers = (args, sent, tool = "mcp:fake/send") => learnedCardCovers({ mcp_calls: [{ tool: "mcp:fake/send", args }] }, tool, sent);
+  // A whole {name} is any value, of any type; one marked optional may be null.
+  for (const value of ["x", 3, null, ["a"], { deep: true }]) assert.ok(covers({ v: "{v}" }, { v: value }), JSON.stringify(value));
+  assert.ok(covers({ v: "{draft?}" }, { v: null }));
+  // What is written is fixed: another value, type, key, or list length is another action.
+  const fixed = { to: "team@example.com", copies: 1, loud: false, tags: ["a", "{t}"], body: { text: "{text}" } };
+  const sent = { body: { text: "hello" }, tags: ["a", "b"], loud: false, copies: 1, to: "team@example.com" };
+  assert.ok(covers(fixed, sent), "its keys in any order");
+  for (const [what, other] of [
+    ["another recipient", { ...sent, to: "all@example.com" }], ["another type", { ...sent, copies: "1" }], ["a key more", { ...sent, bcc: "x@example.com" }],
+    ["a key less", (({ loud, ...rest }) => rest)(sent)], ["a longer list", { ...sent, tags: ["a", "b", "c"] }], ["a nested key more", { ...sent, body: { text: "hello", html: "x" } }],
+    ["a list for an object", { ...sent, body: ["hello"] }], ["nothing", undefined],
+  ]) assert.ok(!covers(fixed, other), what);
+  assert.ok(!covers(fixed, sent, "mcp:fake/other"), "another tool");
+  // {name}s among words: the words stay, in order.
+  const url = { url: "https://api.example.com/{team}/items/{id}?full=1" };
+  assert.ok(covers(url, { url: "https://api.example.com/red/items/7?full=1" }));
+  for (const other of ["https://evil.example.com/red/items/7?full=1", "https://api.example.com/red/7?full=1", "https://api.example.com/red/items/7", "https://api.example.com/items/7?full=1", 7]) assert.ok(!covers(url, { url: other }), String(other));
+  // The words before and after a {name} never share characters, and a `{x?}` among words is literal, as the engine fills them.
+  assert.ok(!covers({ s: "aba{x}aba" }, { s: "aba" }));
+  assert.ok(covers({ s: "aba{x}aba" }, { s: "abaaba" }));
+  assert.ok(covers({ s: "{a}{b}" }, { s: "" }));
+  assert.ok(covers({ s: "say {x?} {y}" }, { s: "say {x?} hi" }));
+  assert.ok(!covers({ s: "say {x?} {y}" }, { s: "say yes hi" }));
+  // A key only an object's prototype has is no key of it, and an action with no arguments recorded covers nothing.
+  assert.ok(!covers({ toString: "{v}" }, { other: 1 }));
+  assert.ok(covers({}, undefined) && !covers({}, { a: 1 }) && !covers(undefined, {}));
 });
 
 /** Run `runId`'s pending approval of `tool`, once it waits on one: a call other than `after`'s (an earlier card the run

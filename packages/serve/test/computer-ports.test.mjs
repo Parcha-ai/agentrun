@@ -17,6 +17,7 @@ function tunnel() {
   const asked = [];
   const port = async (port, signal) => {
     asked.push({ port, signal: signal instanceof AbortSignal });
+    if (port === 8080) return { ok: false, error: { code: "refused", message: "Nothing is listening on port 8080. Start the server first." } };
     if (port === 22) return { ok: false, error: { code: "refused", message: "something else listens on port 22 in the machine (the vendor's own service), so it is not opened" } };
     return { ok: true, value: { url: `https://${port}-box.edge.test`, auth: { type: "provider_token", header: "x-fake-token", value: TOKEN } } };
   };
@@ -114,7 +115,15 @@ test("computers_port is the route: the port's URL and guard as structured conten
   const refused = await tool({ id: got.id, port: 22 });
   assert.equal(refused.isError, true);
   assert.equal(refused.structuredContent?.error?.code, "upstream_failed");
+  const empty = await server.api("POST", `/computers/held/${got.id}/ports`, { port: 8080 });
+  assert.deepEqual([empty.status, empty.body.error?.code, empty.body.error?.details?.computer_error?.code], [424, "upstream_failed", "refused"]);
+  assert.match(empty.body.error.message, /Nothing is listening on port 8080\. Start the server first\./);
+  const failed = await tool({ id: got.id, port: 8080 });
+  assert.equal(failed.isError, true);
+  assert.equal(failed.structuredContent.error.code, "upstream_failed");
+  assert.equal(failed.structuredContent.error.message, empty.body.error.message);
   const listed = (await mcp("tools/list", {})).result.tools.find((one) => one.name === "computers_port");
   assert.deepEqual(listed.inputSchema.required, ["id", "port"]);
+  assert.match(listed.description, /Start the server first/);
   assert.ok(listed.description.length < 300, `a short description: ${listed.description.length} chars`);
 });

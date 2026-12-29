@@ -169,7 +169,13 @@ test('expired remote dispatch is never replayed and cancellation reaches the sou
   await first.catch(()=>undefined);
  }
  await assert.rejects(first,/expired|unknown/);
- await assert.rejects(broker.complete(s.id,command.command_id,{lease_token:command.lease_token,result:{}}),e=>e.code==='precondition_failed');
+ const path=`/commands/${command.command_id}`,lease_token=command.lease_token;
+ for(const [suffix,body] of [['events',{lease_token,sequence:0,events:[]}],['complete',{lease_token,result:{}}]]){
+  const refused=await s.call('POST',`${path}/${suffix}`,body);
+  assert.equal(refused.status,412);
+  assert.equal(refused.body.error.code,'precondition_failed');
+  assert.equal(refused.body.error.message,'This remote command lease is no longer valid. Stop the source operation.');
+ }
  const abort=new AbortController();const waiting=broker.request(s.native,'send',{prompt:'Cancelled'},{signal:abort.signal});const stopped=assert.rejects(waiting,/abort/i);
  let next;for(let i=0;i<30&&!next;i++){next=(await broker.poll(s.id,{worker_id:'worker-2'})).commands[0];if(!next)await pause(10);}
  abort.abort();await stopped;

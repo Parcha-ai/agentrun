@@ -3,17 +3,20 @@
 // catalog, and the stand-in, Codex's own process, runs under the run's confinement: setpriv's no_new_privs, as pi's
 // commands do, under the same user.
 import assert from "node:assert/strict";
-import { readdir, readFile, readlink } from "node:fs/promises";
+import { readdir, readFile, readlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fileURLToPath } from "node:url";
-import { agent, follow, scratch, scratchDir, serve, serverLog } from "./support.mjs";
+import { once } from "node:events";
+import { WebSocket } from "ws";
+import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog, startInProcessRunner } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
+import { runOffer } from "./harness-offer-support.mjs";
 
 /** The gateway's key in these tests: no real one. */
 const GATEWAY_KEY = `not-a-secret-${"gateway"}`;
@@ -56,7 +59,7 @@ const field = (status, name) => new RegExp(`^${name}:\\s+(.*)$`, "m").exec(statu
 /** serve with codex on a copy of the stand-in (its process found by that copy's path), its model through `gw`; `standInEnv`
  *  the stand-in's own (fake-app-server.mjs's FAKE_CODEX_* settings); with `childLog`, each run a process of its own (as the
  *  CLI's start runs them), its lines (its step marks among them) on `childLog`. */
-async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog } = {}) {
+async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {}, childLog, idleMs, ownRunners = false } = {}) {
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
   await copyStandIn(standIn);
@@ -67,17 +70,51 @@ async function codexServe(t, gw, model = "gpt-test", more = {}, { standInEnv = {
   });
   Object.assign(process.env, {
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv } }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, ...(idleMs ? { idleMs } : {}) }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: model,
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
     AGENT_MODEL_PRICE: "1,2,0.5",
     ...more,
   });
-  const { api, data } = await serve(t, { faux: undefined, ...(childLog ? { childRuns: { log: childLog } } : {}) });
+  const { api, data, url, token } = await serve(t, { faux: undefined, ...(childLog ? { childRuns: { log: childLog } } : {}), ...(ownRunners ? { runner: false } : {}) });
   assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
-  return { api, standIn, data };
+  return { api, standIn, data, url, token };
 }
+
+test("codex keeps the original model on a follow-up and uses the edited model on a new run", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  gw.release();
+  const { api } = await codexServe(t, gw);
+  const firstModel = "openai/gpt-6.1-sol";
+  const nextModel = "openai/gpt-6-luna";
+  const original = agent("named", { harness: "codex", model: firstModel });
+  const created = await api("POST", "/agents", original);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const models = () => gw.seen.map(({ body }) => body.model);
+  const start = async () => {
+    const run = await api("POST", "/agents/named/runs", { input: { content: "Say hello." } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    const { after } = await follow(api, id, ["completed"], { deadlineMs: 60_000 });
+    return { id, after };
+  };
+
+  const { id, after } = await start();
+  assert.deepEqual(models(), [firstModel]);
+
+  const { version: _, ...definition } = original.definition;
+  const edit = await api("PUT", "/agents/named/definition", { definition: { ...definition, model: nextModel } });
+  assert.equal(edit.status, 200, JSON.stringify(edit.body));
+  const message = await api("POST", `/runs/${id}/messages`, { content: "Say it again." });
+  assert.equal(message.status, 202, JSON.stringify(message.body));
+  await follow(api, id, ["completed"], { after, deadlineMs: 60_000 });
+  assert.deepEqual(models(), [firstModel, firstModel]);
+
+  const fresh = await start();
+  assert.notEqual(fresh.id, id);
+  assert.deepEqual(models(), [firstModel, firstModel, nextModel]);
+});
 
 test("a codex run whose cap can't cover one request's least is refused before anything reaches the gateway: paused at its cap, at $0, in plain words", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
@@ -102,8 +139,8 @@ test("a run on codex goes through the adapter's proxy to serve's gateway, priced
   const gw = await gateway(t);
   const { api, standIn, data } = await codexServe(t, gw);
   // How many fit at once is this host's memory (admission.test.mjs).
-  const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex");
-  assert.deepEqual(offer, { id: "codex", available: true, steer: false, default_model: "agent-model/gpt-test", run_memory_mib: 256 });
+  const offer = runOffer((await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex"));
+  assert.deepEqual(offer, { id: "codex", available: true, steer: true, default_model: "agent-model/gpt-test", run_memory_mib: 256 });
   const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   // Mid-turn, with the gateway holding its answer: Codex's process and its rights.
@@ -145,7 +182,7 @@ test("through a gateway, codex sends the model id the revision names whole, as p
 test("behind a gateway, a codex agent naming no model runs on AGENT_MODEL as the gateway's own string, a namespaced one (team/model) included", { timeout: 90_000 }, async (t) => {
   const gw = await gateway(t);
   const { api } = await codexServe(t, gw, "team/model");
-  const { max_concurrent_runs, models: _models, ready_models: _ready, free_models: _free, label: _label, promises: _promises, ...offer } = (await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex");
+  const offer = runOffer((await api("GET", "/capabilities")).body.harnesses.find((h) => h.id === "codex"));
   assert.equal(offer.available, true, JSON.stringify(offer));
   assert.equal(offer.default_model, "agent-model/team/model");
   const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
@@ -229,7 +266,8 @@ test("a codex run's app-server starts with its session, and the run's first mess
   const run = await api("POST", "/agents/coder/runs", { input: { content: MESSAGE } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
-  const marked = new RegExp(`^at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
+  // Posted by the run's process: written marked as the run's (run-child-host.ts).
+  const marked = new RegExp(`^run ${run.body.run_id} wrote: at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
   assert.ok(marked, `the run's loop.user_message mark is in its log: ${logged.join("\n").slice(-2000)}`);
   const markAt = Date.parse(marked[1]);
   const received = (await readFile(frames, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -239,4 +277,92 @@ test("a codex run's app-server starts with its session, and the run's first mess
   for (const f of received.filter((one) => ["thread/start", "turn/start"].includes(one.frame.method))) assert.ok(f.at >= markAt, `${f.frame.method} came before the loop.user_message mark`);
   assert.equal(received.filter((f) => f.frame.method === "initialize").length, 1, "one app-server start for the run's turn");
   assert.equal(new Set(received.map((f) => f.pid)).size, 1, "one process");
+});
+
+test("a codex run whose Codex goes quiet mid-turn with nothing out fails in words at the harness's bound: its one request held and booked once, nothing left held", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  gw.release();
+  // The stand-in says its first words (one request through the proxy), then sends nothing more and asks nothing: the turn
+  // stays open with nothing out, as a Codex that dropped a message does.
+  const script = join(await scratch(t), "script.json");
+  await writeFile(script, JSON.stringify(["idle"]));
+  const { api, data } = await codexServe(t, gw, "gpt-test", {}, { standInEnv: { FAKE_CODEX_SCRIPT: script }, idleMs: 1_500 });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Do the thing." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const { rows } = await follow(api, run.body.run_id, ["failed"], { deadlineMs: 60_000 });
+  const failed = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error.message, /Codex stopped working: it went \d+ s with no model request, tool call or command out and nothing said, asked or logged \(its last: .+\)\. The turn was stopped; run it again\.$/, failed.error.message);
+  assert.equal(failed.error.details.reason, "harness_error");
+  assert.equal(gw.seen.length, 1, "one request reached the gateway: the first words, nothing after");
+  assert.deepEqual(rows.findLast((r) => r.kind === "usage")?.usage, { usd: failed.cost.usd, requests: 1 }, "the run's cost is that one request's");
+  const records = journalOf(data, run.body.run_id);
+  const requests = records.filter((r) => r.kind === "runner.request");
+  const turns = records.filter((r) => r.kind === "runner.turn");
+  assert.deepEqual(requests.map((r) => r.data.turn), [1], "one request held");
+  assert.deepEqual(turns.map((r) => r.data.turn), [1], "booked once: no second settle of it, no request left held");
+  assert.ok(Math.abs(turns[0].data.usd - failed.cost.usd) < 1e-9, `booked at the run's cost: ${turns[0].data.usd} vs ${failed.cost.usd}`);
+  const end = records.findLast((r) => r.kind === "agentrun.end")?.data;
+  assert.equal(end?.state, "failed");
+  assert.equal(end.cause, "harness_error");
+  assert.match(end.summary, /Codex stopped working/);
+  assert.equal(end.metrics.requests, 1);
+});
+
+test("control: a codex run whose model request runs past the harness's quiet bound is not cut: the request is work out, and the run completes", { timeout: 90_000 }, async (t) => {
+  const gw = await gateway(t);
+  const { api } = await codexServe(t, gw, "gpt-test", {}, { idleMs: 1_500 });
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Do the thing." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  // The gateway holds its answer three times the bound from when it has the request, then lets it go.
+  const end = Date.now() + 30_000;
+  while (gw.seen.length === 0 && Date.now() < end) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(gw.seen.length, 1, "setup: the request reached the gateway");
+  await new Promise((resolve) => setTimeout(resolve, 4_500));
+  assert.equal((await api("GET", `/runs/${run.body.run_id}`)).body.status, "working", "still working while its request is out");
+  gw.release();
+  await follow(api, run.body.run_id, ["completed"], { deadlineMs: 60_000 });
+  const done = (await api("GET", `/runs/${run.body.run_id}`)).body;
+  assert.equal(done.status, "completed", JSON.stringify(done.error));
+  assert.equal(done.error, null);
+});
+
+test("a codex run with its terminal attached, its model request in flight when its runner closes, is handed to the next runner, which resumes the turn and ends it: never failed, answered once", { timeout: 120_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const gw = await gateway(t);
+  const { api, data, url, token } = await codexServe(t, gw, "gpt-test", {}, { ownRunners: true });
+  const events = [];
+  const runner = async () => {
+    const one = await startInProcessRunner(data, { childRuns: { log: () => {} }, runnerTiming: { drainMs: 60_000 }, onEvent: (event) => events.push(event.type) });
+    let closed;
+    const close = () => (closed ??= one());
+    t.after(close);
+    return close;
+  };
+  const a = await runner();
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "Say what you did." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const requested = async (count) => {
+    for (const end = Date.now() + 60_000; gw.seen.length < count; await new Promise((resolve) => setTimeout(resolve, 25))) assert.ok(Date.now() < end, `model request ${count} never came`);
+  };
+  await requested(1);
+  const terminal = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/codex`, token ? { headers: { authorization: `Bearer ${token}` } } : {});
+  t.after(() => terminal.terminate());
+  await once(terminal, "open");
+  // The run's process says it has a client across its channel, which the runner reads at its close.
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  const began = Date.now();
+  await a();
+  assert.ok(Date.now() - began < 50_000, "handed on at once, never drained to its bound");
+  assert.equal(events.includes("drained"), false, "no run was drained: it was handed on as a held one");
+  assert.equal((await api("GET", `/runs/${id}`)).body.status, "working", "handed on still going");
+  await runner();
+  await requested(2);
+  gw.release();
+  await follow(api, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  const ended = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(ended.status, "completed", JSON.stringify(ended));
+  const answers = journalOf(data, id).filter((entry) => entry.kind === "agentrun.message" && entry.data.role === "model");
+  assert.deepEqual(answers.map((entry) => entry.data.text), ["Codex answered."]);
+  assert.equal(gw.seen.length, 2, "the cut request, then the resumed turn's one");
 });

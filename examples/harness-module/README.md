@@ -11,25 +11,25 @@ of its own, `goose-module`, run from a Goose binary its owner names. [HARNESS.md
 
 ## Test it
 
-From the repository root, after `pnpm install --frozen-lockfile` and `pnpm run build`:
+Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through `pnpm run build`. From the repository root, run:
 
 ```sh
-npm run test:harness-module-example
+pnpm run test:harness-module-example
 ```
 
-It typechecks the module and runs the suite with no binary, no model and no key. It passes as
-[HARNESS.md](../../HARNESS.md#what-passing-looks-like) shows. The skipped cases are the ones an ACP agent rules out by
-its facts, and each says why.
+It typechecks the module and runs the suite with no binary, no model and no key. Check for zero failures.
+The skipped cases are the ones an ACP agent rules out by its facts, and each says why.
 
 ## Run it
 
-On the server's machine, with the pinned Goose installed (`agentrun harness install goose` puts it at
-`<data>/harnesses/goose/goose`):
+From the same checkout on the server's machine, install the pinned Goose and the module into the same data directory. Use an absolute path. Leave the checkout in place because npm links the module to it.
 
 ```sh
-npm install --prefix <data>/harnesses ./examples/harness-module
-EXAMPLE_GOOSE_BINARY=<data>/harnesses/goose/goose AGENTRUN_TELEMETRY=0 \
-  agentrun-serve --data <data> --harness-module agentrun-harness-module-example
+data="$HOME/.agentrun"
+pnpm exec agentrun harness install goose --data "$data"
+npm install --prefix "$data/harnesses" ./examples/harness-module
+EXAMPLE_GOOSE_BINARY="$data/harnesses/goose/goose" AGENTRUN_TELEMETRY=0 \
+  pnpm exec agentrun-serve --data "$data" --harness-module agentrun-harness-module-example
 ```
 
 `GET /v2/capabilities` then lists `goose-module` after the built-in harnesses. It runs Anthropic's models, on an

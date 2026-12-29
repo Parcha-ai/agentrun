@@ -10,7 +10,7 @@
 // and on this machine alone:
 //   <data>/scratch/<agent>/<run>                 a run's scratch folder (scratchFolder): never on the disk above, so in
 //                                                no Workspace: a harness's working directory, and its private files
-//                                                in harness/<claim's epoch>, swept at that claim's end
+//                                                in harness/run or harness/<claim's epoch>, swept at that claim's end
 //                                                (runner/cli-run-spec.ts)
 //   <data>/scratch-aside/<run>.<epoch>.<ms>.<hex>
 //                                                a run's scratch folder moved aside whole, in one rename under the
@@ -104,6 +104,10 @@ export const scratchFolder = (dataDir: string, agentId: string, runId: string): 
 /** Where a run's scratch folder goes, whole, in one rename under the scratch's hold, to be removed once the hold is let
  *  go: `<data>/scratch-aside` (0700). Beside `<data>/scratch`, on the same file system, so the move is one rename. */
 export const scratchAsideFolder = (dataDir: string): string => join(dataDir, "scratch-aside");
+
+/** Where a run is marked whose scratch was cleared with no word that an earlier claim's processes had ended
+ *  (runner/cli-run-spec.ts markLeft): `<data>/scratch-left/<run>` (0700), an empty file, outside every run's own folders. */
+export const scratchLeftFolder = (dataDir: string): string => join(dataDir, "scratch-left");
 
 /**
  * The segments of relative path `path`: "" and "." are the root itself (no segments). Anything that could name a place
@@ -202,14 +206,18 @@ export function portPath(given: string, names: readonly string[]): string | unde
   return undefined;
 }
 
-/** The unicode spaces pi's file tools read as a plain space. */
-const UNICODE_SPACES = /[  -   　]/g;
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+/** `path` and the spellings pi looks a macOS name up by: a narrow no-break space before AM/PM, decomposed accents, a curly
+ *  apostrophe, and both of these. */
+const macSpellings = (path: string): string[] => {
+  const decomposed = path.normalize("NFD");
+  return [path, path.replace(/ (AM|PM)\./gi, "\u202F$1."), decomposed, path.replace(/'/g, "\u2019"), decomposed.replace(/'/g, "\u2019")];
+};
 /**
- * `given` as pi's read, write and edit take it before they resolve it: each unicode space a plain space, then one leading
- * `@` dropped (pi-durable's tools/path-utils normalizeToolPath, which its package does not export). So `@stripe/a.json`
- * opens `stripe/a.json`. A test holds this to pi's own, so a pi upgrade that changes it fails there.
+ * Every spelling of `given` pi's file tools may open, each once: as written first, which is the only one write takes, then
+ * those read and edit look for when no file is there (pi-durable's tools/path-utils, which its package does not export).
+ * A leading `@` stays. A `file:` URL is answered as written alone: portPath refuses one in any spelling. A test holds this
+ * to pi's own, so a pi upgrade that changes it fails there.
  */
-export function piToolPath(given: string): string {
-  const spaced = given.replace(UNICODE_SPACES, " ");
-  return spaced.startsWith("@") ? spaced.slice(1) : spaced;
-}
+export const piToolPaths = (given: string): string[] =>
+  given.startsWith("file://") ? [given] : [...new Set([...macSpellings(given), ...macSpellings(given.replace(UNICODE_SPACES, " "))])];

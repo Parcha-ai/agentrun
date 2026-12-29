@@ -116,7 +116,7 @@ makes no run removes only its own key and never hides an older one, whatever the
 asking run that is there stays named, older ones included: a run's purge removes its key (agent-delete.ts purgeRun),
 and the newest left reads again; an agent's purge removes its keys alone (a dotted id's, `a.b` of `a`, are left). A
 follow-up to an asking run brings
-its own `model_key` or is refused `400 learning_needs_cap` inside the write (server.ts messageSeal), and a grade opens no
+its own `model_key` or is refused `400 learning_needs_cap` inside the write (routes/run-launch-secrets.ts messageSeal), and a grade opens no
 feedback round on it (runner/feedback-round.ts). The object on a trigger's start or a workflow revision's start is
 `422` at `learning`, before anything is stored.
 
@@ -342,7 +342,7 @@ after its rows were committed is made at the next claim. The hold rule (`applyHo
 replay promotes again after a hold starts on none): `learning.hold_disagree` (3) disagreements or more hold it (a hold
 record carrying `audit`, keeping the bar, the rows read and each disagreement's served run, shadow run, input, the
 agent's answer and the workflow's, and a grade's right answer (`expected`) where it gave one, each text cut of the host's
-secrets whole before it is shortened to 1,200 characters, `learn/secrets.ts` excerptShown, as a check's are). The agent
+secrets whole before it is shortened to 1,200 characters, `redact/secrets.ts` excerptShown, as a check's are). The agent
 takes the runs, and its next run it fits asks one recompile with those disagreements as data, asking for the known
 answer (a grade's where one was given, else the agent's); S3a's check decides it on its usual inputs plus the
 disagreeing shadows' ones. A second audit hold within `learning.stop_window` (100) served runs of the first stops it
@@ -389,7 +389,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | What | Cap |
 | --- | --- |
 | `corrections.md` | 8192 bytes (a run's correction drops the oldest lines to fit) |
-| A draft's `workflow.json` | 16384 bytes |
+| A draft's `workflow.json` | 49152 bytes |
 | A draft's `README.md` | 1024 bytes |
 | Workflow drafts one turn adds or changes | 1 |
 
@@ -404,7 +404,7 @@ person's whole-file edit past it, are refused, nothing dropped.
 | `file_mode` | a link, a folder or anything else that is not a regular file |
 | `encoding` | not UTF-8, in a file or its name |
 | `deleted` | a draft's file that was there, gone |
-| `too_large` | a draft's JSON over 16384 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
+| `too_large` | a draft's JSON over 49152 bytes, its README over 1024, or `corrections.md` past 8192 (a person's whole-file edit, or one correction's line alone; an appended correction drops the oldest lines instead) |
 | `invisible_unicode` | a character a reader does not see, by code point |
 | `secret_shape` | text shaped like a secret, by kind, in a file or its name |
 | `secret_value` | a value the host holds as secret, in a file or its name |
@@ -498,7 +498,12 @@ person's whole-file edit past it, are refused, nothing dropped.
   its body is one agent, decide or extract step with a `state` map and no tools, before the draft is committed
   (`runner/learning-end.ts` `checkDraftOf`; the mechanism is `repick.ts`'s). Its second pass runs a clone of that
   step, `<label>_pages`, that also reads the check's pages, told they are untrusted data. Any other re-pick, or one
-  whose marker names are taken, is committed as compiled and the runner's log says so. Which shape passes: the compact
+  whose marker names are taken, is committed as compiled and the runner's log says so. The clone copies the answer
+  step, so a draft near the workflow.json cap is past it rewritten: the cap bounds what the compile model wrote, and a
+  workflow.json carrying the exact marker is measured without the marker and its clone (`check.ts` `unmarkedBytes`;
+  never past three times the cap in all, `MARKED_CAP`), so a rewrite is never refused for the host's own copy. A rewrite the checks still refuse is committed as compiled,
+  said in the log and on the compile's record: `compiled.repick` is `rewritten`, `unreached` or `refused` with its
+  `rules`. Which shape passes: the compact
   state rule reads only the exact marker `repick.ts` derives, at that loop, at a cap the setting allows, never in a
   child whose node's `input` hands it `repick_next`; with the setting off, a marker is refused as any page read. What is cut: the clone's request state past `repick_max_chars`
   (150000 by default, 1 to 400000), its longest strings first, each marked where it was cut; a state that cannot fit
@@ -552,7 +557,11 @@ plus one, in the purge's transaction and under the agent's learning lock, as eve
   place, so a file it gives back unchanged from its seed can't be told apart from the purged run's bytes. Purges are
   rare; losing such a run's learning is the safe side. A run seeded after the purge merges as ever, and so does a merge
   that gives no file (an owner's correction alone: its line is the owner's new words, appended to the newest
-  corrections.md, and copies nothing from the seed);
+  corrections.md, and copies nothing from the seed). The run's end asks the same question of the store before its
+  compile turn's first request: a purge already there ends the learning then, in the same words, with no model request
+  and a compile cost of 0. A round with an owner's correction still asks its turn, and so does one whose turn an earlier
+  claim began: the merge decides, as for a purge that lands during the turn. A store that can't answer the early
+  question leaves the turn to run;
 - every promotion and audit record write checks, in its own transaction (under the agent's records lock, which the purge
   takes before it changes a version), that a version of its workflow still holds its digest, and every record write
   that its run is not purged; if not, it writes nothing (`LearningRecordRefused`; a promotion's write is not won). A
@@ -593,6 +602,7 @@ diff goes with its save. The next save starts a new history.
 A run on a disk its launch named learns nothing (`learning-of.ts`): its start reads no seed (`other_disk`), the runner
 drops any seed and workflow from its launch, and with no seed it stops before its compile. So the agent's records are
 its own, and every learning read of its runs reads only runs on no named disk (`runs.disk` null).
+The request's own workspace disk is not such a disk: a start that names it is kept as one on the workspace disk, and learns.
 
 A run learns only from runs of its own caller (`run-caller.ts`: the credential that started it, the person a backend
 named in `AgentRun-Caller`, or its trigger), written into its launch at its start (`RunLaunch.caller`) and read with

@@ -1013,6 +1013,11 @@ test("computer.persistent: a boolean, refused (422 not_allowed) where the select
   const [docker] = computerIssues({ kind: "sandbox", provider: "docker", persistent: true }, "computer");
   assert.deepEqual([docker.field, docker.reason], ["computer.persistent", "not_allowed"]);
   assert.match(docker.message, /keeps no computer for an agent between runs/);
+  // Archil's sandbox can be kept (its provider declares persistence), but no sandbox takes each run's folder in turn yet.
+  const [archil] = computerIssues({ kind: "sandbox", provider: "archil", persistent: true }, "computer");
+  assert.deepEqual([archil.field, archil.reason], ["computer.persistent", "not_allowed"]);
+  assert.match(archil.message, /^Archil's sandbox is not kept for an agent here yet: each run's folder is mounted on a sandbox for that run alone$/);
+  assert.deepEqual(computerIssues({ kind: "sandbox", provider: "archil" }, "computer"), [], "a run's own Archil sandbox is unchanged");
   const [shape] = computerIssues({ ...PERSISTENT, persistent: "yes" }, "computer");
   assert.deepEqual([shape.field, shape.reason], ["computer.persistent", "wrong_type"]);
   assert.deepEqual(computerIssues({ kind: "none", persistent: true }, "computer").map(({ reason }) => reason), ["not_allowed"], "no computer keeps nothing");

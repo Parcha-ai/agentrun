@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { redacted } from "../dist/key-refusal.js";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 
 const PEM_BODY = randomBytes(1190).toString("base64");
 // Spelled from parts: the source export refuses a line that writes a private key's header out.
@@ -67,7 +67,7 @@ test("redaction reads the same with the kept derivation as with a fresh array ea
   for (const text of texts) assert.equal(redactSecrets(text, VALUES, 1 << 20), redactSecrets(text, [...VALUES], 1 << 20));
 });
 
-// A held JSON value's strings are read at any depth (learn/secrets.ts heldFields). One nested 20,000 arrays deep is read
+// A held JSON value's strings are read at any depth (redact/secrets.ts heldFields). One nested 20,000 arrays deep is read
 // with no call per level, so deriving its needles never overflows the stack: a text that holds none of it is served as
 // it came, and its string with a line break, printed alone, is cut.
 test("a held JSON value nested 20,000 arrays deep is derived without overflowing the stack, and its string is held", () => {

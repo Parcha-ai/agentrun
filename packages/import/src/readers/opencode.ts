@@ -6,10 +6,8 @@
 //     them: a session in both is the 2.x one.
 //   storage/, the JSON OpenCode wrote before SQLite: session/<project>/<session>.json, message/<session>/<message>.json,
 //     part/<message>/<part>.json. A session a database also holds is the database's.
-// Schema from anomalyco/opencode: v1.19.5 (packages/core/src/session/sql.ts, packages/schema/src/v1/session.ts,
-// packages/opencode/src/storage/storage.ts) and dev at 23fd3da786 (packages/core/src/session/sql.ts,
-// packages/schema/src/session-message.ts, packages/core/src/database/migration/). A row or file that is not JSON, or
-// not a record known here, is passed over.
+// The database and storage layouts follow anomalyco/opencode v1.19.5 and revision 23fd3da786.
+// The reader skips malformed JSON and unrecognized records.
 //
 // A locator is one session: { file: <database>, id: <session id> }, or a storage session's own JSON file. A locator of a
 // database with no id reads each of its sessions. The cursor is the file's device and inode, whether turns were kept,
@@ -22,7 +20,7 @@
 // the message.
 //
 // A fork: 2.x names its source and how far it copied (fork_session_id, fork_boundary), and its copied rows are passed
-// over by seq. 1.x's Session.fork (packages/opencode/src/session/index.ts at v1.0.0, session/session.ts at v1.18.5)
+// over by sequence. OpenCode 1.x's Session.fork (v1.0.0 and v1.18.5)
 // copies each message and part under new ids, keeping its time, model, tokens and cost, and names no source. So each
 // request and prompt is also keyed by what a copy keeps (fingerprint): one the import has read already (`seen`) is a
 // copy, counted once, in the session read first.

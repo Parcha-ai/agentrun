@@ -54,10 +54,10 @@ export const REPORT = "| Category | Count | Total |\n|---|---|---|\n| Office | 2
 function replyTo(context, faux) {
   const untilExists = (file) => untilExistsOr(file, faux.signal);
   const users = personOf(context).map(textOf);
-  // The run's first message as the person wrote it: the spend cap's note, placed in a request with one user message by
-  // appending it to that message, is the server's, never part of the words a pattern below reads. The last message keeps it
-  // (a reply that quotes the last text shows where the note went: cap-raise.test.mjs).
-  const [first = "", last = ""] = [(users[0] ?? "").replace(/\s*<system-reminder>[\s\S]*?<\/system-reminder>\s*$/, ""), users.at(-1)];
+  // The run's first message as the person wrote it: a note the server puts in the same message, before their words (a
+  // computer's reach) or after them (the spend cap's), is never part of the words a pattern below reads. The last message
+  // keeps it (a reply that quotes the last text shows where the note went: cap-raise.test.mjs).
+  const [first = "", last = ""] = [personText(personOf(context)[0]), users.at(-1)];
   const answered = context.messages.at(-1)?.role === "toolResult";
   // A workflow's model node: it delivers its record through `submit`, slowly when its input says so.
   const results = context.messages.filter((m) => m.role === "toolResult").length;
@@ -65,6 +65,8 @@ function replyTo(context, faux) {
   const browse = first.includes("Browse the example page");
   // Files the page as evidence with browser_read, then delivers the record.
   const read = first.includes("Read the example page");
+  // A model node that searches the web once for what follows "Search the web for " (up to its full stop), then submits.
+  const nodeSearch = /Search the web for ([^.]+)\./.exec(first)?.[1];
   // "Use the learned workflow <name> on <question>.": the run's learned_workflow, then its answer as the tool said it.
   const learned = /Use the learned workflow (\S+) on (.+?)\.$/.exec(first);
   // "Reply with the learned workflow <name>'s output on <question>.": the run's learned_workflow, then its output as the
@@ -136,6 +138,8 @@ function replyTo(context, faux) {
         }), { stopReason: "toolUse" });
       })();
     }
+    if (nodeSearch && results === 0) return faux.message(faux.toolCall("web_search", { objective: nodeSearch, n: 2 }), { stopReason: "toolUse" });
+    if (nodeSearch && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if ((browse || read) && results === 0) return faux.message(faux.toolCall(read ? "browser_read" : "snapshot", {}), { stopReason: "toolUse" });
     if ((browse || read) && results === 1) return faux.message(faux.toolCall("submit", { answer: 42 }), { stopReason: "toolUse" });
     if (answered) return faux.message("Submitted.");
@@ -171,8 +175,9 @@ function replyTo(context, faux) {
     const since = context.messages.length - 1 - context.messages.findLastIndex((m) => m.role === "user" && !isReminder(m));
     return since === 0 ? faux.message(faux.toolCall("web_fetch", { url: "http://public.example/" }), { stopReason: "toolUse" }) : faux.message("Fetched again.");
   }
-  // Runs monid's /slow, which holds until it is stopped; then, or on a follow-up (the run stopped), says so.
-  if (first.includes("Run monid's /slow.")) return results === 0 && users.length === 1 ? faux.message(faux.toolCall("monid__faux__slow", { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
+  // Runs monid's /slow, or /used (which bills what it used), each held until it is stopped; then, or on a follow-up (the run stopped), says so.
+  const untilStopped = /Run monid's \/(slow|used)\./.exec(first)?.[1];
+  if (untilStopped) return results === 0 && users.length === 1 ? faux.message(faux.toolCall(`monid__faux__${untilStopped}`, { body: { name: "Ada" } }), { stopReason: "toolUse" }) : faux.message("Ran.");
   // Searches the web once for what follows "Search the web for ", then answers with the search's answer.
   if (first.includes("Search the web for ")) {
     const query = first.slice(first.indexOf("Search the web for ") + "Search the web for ".length).replace(/\.$/, "");
@@ -403,6 +408,9 @@ function replyTo(context, faux) {
   // "Hold the follow-up until <file>.": the first turn answers at once; a follow-up's turn waits for the file.
   const followHeld = /^Hold the follow-up until (\S+)\.$/.exec(first);
   if (followHeld) return users.length === 1 ? faux.message("First.") : untilExists(followHeld[1]).then(() => faux.message("Followed."));
+  // "Fail in these words: <text>": the provider refuses the request in exactly <text>.
+  const failWords = /^Fail in these words: (.+)$/.exec(first);
+  if (failWords) return faux.message("", { stopReason: "error", errorMessage: failWords[1] });
   // "Fail once <file> exists.": works until the test makes the file, then the provider refuses the request.
   const failOnce = /^Fail once (.+?) exists\.$/.exec(first);
   if (failOnce && users.length === 1) return untilExists(failOnce[1]).then(() => faux.message("", { stopReason: "error", errorMessage: "the provider refused the request" }));
@@ -469,5 +477,11 @@ function replyTo(context, faux) {
   if (gated) return results < 2 ? faux.message(faux.toolCall("web_fetch", { url: `http://public.example/hold?until=${encodeURIComponent(gated[results + 1])}` }), { stopReason: "toolUse" }) : faux.message("Fetched both.");
   if (first.includes("Fail")) return faux.message("", { stopReason: "error", errorMessage: "the faux model failed on purpose" });
   if (first.includes("as JSON")) return faux.message(first.includes("wrongly") ? '{"answer": "forty-two"}' : '```json\n{"answer": 42}\n```');
+  // "Start a watcher of <n> seconds.": a background command, an answer once it started, then one to the word of its end.
+  const watcher = /^Start a watcher of (\d+) seconds\.$/.exec(first)?.[1];
+  if (watcher) {
+    if (last.startsWith("Background process ")) return faux.message("Saw it end.");
+    return results === 0 ? faux.message(faux.toolCall("bash_background", { command: `sleep ${watcher}` }), { stopReason: "toolUse" }) : faux.message("Started.");
+  }
   return faux.message(`On ${last}: done.`);
 }

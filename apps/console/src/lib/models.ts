@@ -9,7 +9,7 @@ import type { RunUsage } from "@/lib/v2";
  *  plan", so a plan model and the same model on a key never read alike. A model on this machine's Ollama (`ollama/<tag>`)
  *  says its tag and where it runs: "qwen3:8b · local (Ollama)". The one wording for a plan or local model, in the Model
  *  picker, on an agent's page and on what a run's node ran on. The workflow views say it with their own copy
- *  (src/workflow-ui/lib/nodeModel.ts, no routing prefix taken off); lib/nodeModel.test.ts holds the two alike for the
+ *  (packages/workflow-ui/src/lib/nodeModel.ts, no routing prefix taken off); lib/nodeModel.test.ts holds the two alike for the
  *  providers both name. A new place here (a provider said with where it runs) goes in the views' PLACES too. */
 export function modelLabel(id: string, routePrefix: string | null | undefined): { text: string; title?: string } {
   // A gateway sends a plan default under its prefix (agent-model/chatgpt/<id>), and serve runs it on the plan (chooseModel
@@ -44,7 +44,7 @@ export function runModel(usage: Pick<RunUsage, "lines"> | undefined): string | u
 /** A harness as capabilities offer it: its default model, and whether this server runs it (`available` false, with
  *  the server's `reason`, when it doesn't). `needs`, on one that runs nothing here for want of a key: what would give it a
  *  model (`key`, a model key; `chatgpt`, the ChatGPT sign-in). */
-export type HarnessInfo = { id: string; default_model?: string | null; models?: readonly string[]; ready_models?: readonly string[]; free_models?: readonly FreeModel[]; available?: boolean; reason?: string; needs?: readonly string[] };
+export type HarnessInfo = { id: string; effort_levels?: readonly string[]; model_effort_levels?: Record<string, readonly string[]>; default_model?: string | null; models?: readonly string[]; ready_models?: readonly string[]; free_models?: readonly FreeModel[]; available?: boolean; reason?: string; needs?: readonly string[] };
 /** A model the server says runs at $0 (`harnesses[].free_models`: its catalog price is all zeros), with its context window
  *  in tokens. */
 export type FreeModel = { id: string; context_window: number };
@@ -98,3 +98,14 @@ const PROVIDERS: Record<string, string> = {
   ollama: "Ollama", particle: "Particle", xai: "xAI", deepseek: "DeepSeek", groq: "Groq", faux: "Test model",
 };
 export const providerLabel = (model: string): string => { const first = model.split("/")[0] ?? model; return PROVIDERS[first] ?? first; };
+
+/** Only older servers use one list for all models. A missing harness in a definition means pi,
+ *  while null means the selected revision's definition isn't available. */
+export function nativeEffortChoices(harnesses: readonly HarnessInfo[] | undefined, harness: string | null | undefined, model: string | null | undefined, legacy: readonly string[] = []): readonly string[] {
+  if (!harnesses?.some(h => h.effort_levels || h.model_effort_levels)) return legacy;
+  if (harness === null) return [];
+  const offer = harnesses.find((row) => row.id === (harness ?? "pi"));
+  if (model && offer?.model_effort_levels && Object.hasOwn(offer.model_effort_levels, model)) return offer.model_effort_levels[model] ?? [];
+  if (model && offer?.model_effort_levels && model !== offer.default_model) return [];
+  return offer?.effort_levels ?? [];
+}

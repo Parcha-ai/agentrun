@@ -1,28 +1,34 @@
 // What the image's build sees: the repository's .dockerignore over a context with a file of every kind, copied by
 // BuildKit as a Dockerfile's COPY copies it. A secret (.env, .env.*, .npmrc) stays out wherever it is, and so do
-// installed dependencies, build output and the packages' and scripts' test files. Skipped where Docker's buildx is
-// missing. And what the image is built from, in stages cut so an edit rebuilds only the stages that read what it changed.
+// installed dependencies, build output and the packages' and scripts' test files. Only this check needs live Docker.
+// The remaining tests read the build stages without calling Docker.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { copyFile, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import ts from "typescript";
 import { scratch } from "./support.mjs";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
-const buildx = spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status === 0;
+const LIVE = process.env.AGENTRUN_COMPUTER_LIVE_DOCKER === "1";
 
-test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", { skip: !buildx && "docker buildx is not installed", timeout: 120_000 }, async (t) => {
+test("the image's build context holds the workspace and the console's sources, and never a .env, an .npmrc, node_modules, dist or a test file of a package's test folder or of the scripts", {
+  skip: LIVE ? false : "set AGENTRUN_COMPUTER_LIVE_DOCKER=1 to run on real Docker",
+  timeout: 120_000,
+}, async (t) => {
+  if (spawnSync("docker", ["buildx", "version"], { stdio: "ignore" }).status !== 0) return t.skip("docker buildx is not installed");
   const dir = await scratch(t);
   const context = join(dir, "context");
-  const kept = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
+  const kept = ["connector/LICENSE", "connector/NOTICE", "connector/PROVENANCE.md", "connector/src/agentrun_connector/remote.py", "connector/src/agentrun_connector/secret_shapes.json", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages/serve/src/server.ts", "packages/serve/docker/Dockerfile", "packages/serve/scripts/dial-conformance.mjs", "packages/serve/docker/build-inputs.mjs", "packages/serve/test/fixtures/run-export/golden.json", "packages/serve/test/support.mjs", "packages/computer/test-fixture-free.ts", "scripts/build-workspaces.mjs", "scripts/test-helpers.mjs", "apps/console/package.json", "apps/console/pnpm-lock.yaml", "apps/console/pnpm-workspace.yaml", "apps/console/index.html", "apps/console/src/main.tsx",
     // The console's own test files: its build type-checks them and Tailwind reads class names from them.
     "apps/console/src/App.test.tsx", "apps/console/src/components/ui/tokens.test.ts", "apps/console/credential-gate.test.mjs",
     // A file named like a test outside a test folder stays, as the published package holds it: only the test folders' go.
     "packages/serve/templates/starter/workflow.test.mjs", "packages/dsl/skills/author/example.test.ts", "packages/serve/src/thing.test.ts", "packages/computer/src/view.test.tsx"];
   const dropped = [
+    "connector/.venv/pyvenv.cfg", "connector/tests/test_remote.py", "connector/src/agentrun_connector/__pycache__/remote.pyc",
     ".env", ".env.local", ".env.production", ".npmrc",
     "packages/serve/.env", "packages/serve/.env.test", "packages/serve/.npmrc", "packages/serve/src/.env",
     "scripts/.env", "examples/.env", "apps/console/.env",
@@ -72,7 +78,7 @@ test("every stage builds on one digest-pinned debian trixie base, its Node the v
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   const install = /apt-get install [^\n]*/.exec(runtime)?.[0] ?? "";
   assert.match(install, /--no-install-recommends/, "without recommends");
-  for (const pkg of ["tini", "git"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
+  for (const pkg of ["tini", "git", "openssh-client"]) assert.match(install, new RegExp(`\\s${pkg}(\\s|$)`), `the runtime installs ${pkg}`);
   // Node 26 links libatomic: the runtime installs Debian's libatomic1 (a dpkg record, so an image scanner reports it),
   // copies no libatomic.so.1 from another stage, and fails the build unless the library Node loads is that package's.
   assert.match(install, /\slibatomic1(\s|$)/, "the runtime installs libatomic1");
@@ -133,8 +139,9 @@ test("the image's Go builds use Go 1.26.11, the version both go.mod files name, 
 test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zlib pinned by sha256 on the build machine, no Debian ffmpeg, and checked by running the recorder on it", async () => {
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stage = /^FROM --platform=\$BUILDPLATFORM \S+ AS ffmpeg\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
-  for (const source of [/https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \/tmp\/ffmpeg\.tar\.xz/, /https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
+  for (const source of [/https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
     assert.match(stage, new RegExp(`^ADD --checksum=sha256:[0-9a-f]{64} ${source.source}$`, "m"), `${source.source}, by sha256`);
+  assert.match(stage, /^ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 [^\n]*\\\n +-o \/tmp\/ffmpeg\.tar\.xz https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \\\n && echo "[0-9a-f]{64}  \/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c - \\$/m, "ffmpeg.org's, tried again when its server drops it, by sha256");
   assert.match(stage, /--disable-everything /, "nothing but what the recorder names");
   for (const part of ["--enable-protocol=pipe,file", "--enable-demuxer=image2pipe", "--enable-parser=png,mjpeg", "--enable-decoder=png,mjpeg", "--enable-filter=scale,pad,format", "--enable-encoder=libx264", "--enable-muxer=mp4"])
     assert.ok(stage.includes(` ${part} `), `the recorder's ${part}`);
@@ -227,7 +234,7 @@ async function consoleAliasImportsOutside(paths) {
   return found;
 }
 
-test("phoned, the daemon and the run helper build in stages of their own, from their own folders and the computer package's version alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
+test("phoned, the daemon and the run helper build in stages of their own, from their own folders and versions alone, phoned with a digest-pinned JDK 17 and the Android SDK's files from zips pinned by sha256", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   const stage = stageOf(dockerfile, "android");
   assert.match(stage, /^COPY --from=eclipse-temurin:17\.\S+@sha256:[0-9a-f]{64} \/opt\/java\/openjdk \/opt\/jdk-17$/m, "Temurin 17, pinned by digest");
@@ -246,15 +253,17 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon], ["runas", stageOf(dockerfile, "runas")]]) {
     const copies = contextCopies(text);
     assert.ok(copies.length > 0, `${name} copies its inputs`);
-    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
+    for (const args of copies) assert.match(args, /^(packages\/computer\/(scripts\/\S+\.mjs|src\/daemon-version\.ts|daemon|daemon-android)\b|packages\/serve\/runas\/)/, `${name} copies only its own inputs: ${args}`);
   }
   for (const [name, text] of [["phoned", phoned], ["computerd", daemon]]) {
-    // Of the package's manifest each reads the version it stamps: the inputs stage cuts the manifest to it, so no other
-    // edit to package.json rebuilds either.
-    assert.match(text, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, `${name} takes the package's version from the inputs stage`);
     // The runtime copies each one's dist as its stage leaves it: readable by all, writable by root alone.
     assert.match(runs(text).at(-1) ?? "", / && chmod -R a\+rX,go-w dist$/, `${name}'s dist ends a+rX,go-w`);
   }
+  // Of the package's manifest phoned reads the version it stamps: the inputs stage cuts the manifest to it, so no other
+  // edit to package.json rebuilds it. The daemon has a version of its own and reads none of the manifest, so a release
+  // that leaves the daemon alone builds the same bytes.
+  assert.match(phoned, /^COPY --from=inputs \/out\/computer\/package\.json \.\/$/m, "phoned takes the package's version from the inputs stage");
+  assert.doesNotMatch(daemon, /package\.json/, "the daemon's build reads no manifest");
   // Neither stage holds pnpm or the manifest's scripts, so each runs its package script's command itself. The two are held
   // equal here, and each stage copies every script its command imports.
   const { scripts } = JSON.parse(await readFile(join(ROOT, "packages/computer/package.json"), "utf8"));
@@ -346,13 +355,63 @@ test("the console builds in a stage of its own, from its own inputs alone, so an
   assert.deepEqual(sources.filter((path) => path.startsWith("scripts/")).sort(), scriptImports, "so the stage copies the scripts the build and console import, and no other");
 });
 
+const CODE_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
+/** The code files at and under a context path, installed dependencies, build output and the console's e2e folder aside
+ *  (the console's build reads none of the three). */
+async function codeFiles(path) {
+  const under = await readdir(join(ROOT, path), { recursive: true, withFileTypes: true }).catch((error) => {
+    if (error.code === "ENOTDIR") return undefined;
+    throw error;
+  });
+  const files = under ? under.filter((entry) => entry.isFile()).map((entry) => relative(ROOT, join(entry.parentPath, entry.name))) : [path];
+  return files.filter((file) => CODE_FILE.test(file) && !/(?:^|\/)(?:node_modules|dist)\/|^apps\/console\/e2e\//.test(file));
+}
+/** The files a relative import reads, as paths from the root: the file it names, or the source TypeScript reads for that
+ *  name, and the declarations beside a script. None when nothing on disk answers to the name. */
+function filesImported(from, spec) {
+  const named = relative(ROOT, resolve(ROOT, dirname(from), spec.replace(/\?.*$/, "")));
+  const isFile = (path) => statSync(join(ROOT, path), { throwIfNoEntry: false })?.isFile() === true;
+  const script = /\.([cm]?)jsx?$/.exec(named);
+  if (script) {
+    const stem = named.slice(0, script.index);
+    const read = [named, `${stem}.d.${script[1]}ts`].filter(isFile);
+    return read.length ? read : [`${stem}.${script[1]}ts`, `${stem}.tsx`].filter(isFile).slice(0, 1);
+  }
+  return ["", ".ts", ".tsx", ".d.ts", ".js", ".mjs", ".json", "/index.ts", "/index.tsx", "/index.js"].map((end) => named + end).filter(isFile).slice(0, 1);
+}
+
+test("every file the console stage's files import by a relative path, types too, followed through, is one the stage copies", async () => {
+  const sources = copiedPaths(stageOf(await readFile(DOCKERFILE, "utf8"), "console")).map((path) => path.replace(/\/$/, ""));
+  const copied = (path) => sources.some((source) => path === source || path.startsWith(`${source}/`));
+  const queue = (await Promise.all(sources.map(codeFiles))).flat();
+  const seen = new Set(queue);
+  assert.ok(seen.has("apps/console/src/main.tsx") && seen.has("packages/serve/src/tool-names.ts"), "the stage's files are read");
+  const missing = [];
+  for (const file of queue) {
+    const { importedFiles, referencedFiles } = ts.preProcessFile(await readFile(join(ROOT, file), "utf8"), true, true);
+    const specs = [...importedFiles.map(({ fileName }) => fileName).filter((spec) => /^\.\.?(?:\/|$)/.test(spec)), ...referencedFiles.map(({ fileName }) => fileName)];
+    for (const spec of specs) {
+      if (file.startsWith("apps/console/") && rawInTest(file.slice("apps/console/".length), spec)) continue;
+      const targets = filesImported(file, spec);
+      if (!targets.length) missing.push(`${file} imports ${spec}, which names no file`);
+      for (const target of targets) {
+        if (!copied(target)) missing.push(`${target}, which ${file} imports`);
+        else if (CODE_FILE.test(target) && !seen.has(target)) {
+          seen.add(target);
+          queue.push(target);
+        }
+      }
+    }
+  }
+  assert.deepEqual(missing, [], `the console stage of packages/serve/docker/Dockerfile copies every file its files import; it lacks:\n${missing.join("\n")}`);
+});
+
 test("the build stage builds the workspace from the checkout without the console, then takes the console its stage built into the server's dist", async () => {
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   assert.match(dockerfile, /^FROM deps AS build$/m, "on the installed workspace");
   const build = stageOf(dockerfile, "build");
-  // The context's allowlist, the console aside. The deps stage holds the three manifests; this stage copies the rest. An
-  // entry added to the allowlist has to be given to a stage here, and to the runtime below.
-  assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts"], "the allowlist, less apps/console");
+  // The deps stage holds the manifests. The build takes the workspace sources, then the pack stage adds the connector.
+  assert.deepEqual(await allowlist(), ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.base.json", "packages", "scripts", "connector/LICENSE", "connector/NOTICE", "connector/PROVENANCE.md", "connector/src/agentrun_connector/*.py", "connector/src/agentrun_connector/secret_shapes.json"], "the allowlist, less apps/console, including the pack stage's connector sources");
   assert.deepEqual(contextCopies(build), ["tsconfig.base.json ./", "scripts scripts", "packages packages"], "the stage copies the allowlist's entries the deps stage does not hold, and not the console");
   // The root's build script, less the console's step: the console's stage ran that.
   assert.equal(JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")).scripts.build, "node scripts/check-node.mjs && node scripts/build-workspaces.mjs --console", "the root's build: when it changes, change the build stage with it");
@@ -375,7 +434,7 @@ test("the image's packages are laid from the archives the release packs: packed 
   assert.match(dockerfile, /^FROM build AS pack$/m);
   const pack = stageOf(dockerfile, "pack");
   assert.deepEqual(runs(pack), ["RUN node scripts/pack-packages.mjs /packed"], "packed as the release packs, by its list");
-  assert.deepEqual(pack.match(/^COPY .*$/gm), ["COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/"], "the computer package packs with the daemon for both architectures, as the release's build:daemon leaves it");
+  assert.deepEqual(pack.match(/^COPY .*$/gm), ["COPY connector connector", "COPY --from=computerd /src/packages/computer/dist/computerd-linux-amd64 /src/packages/computer/dist/computerd-linux-arm64 /src/packages/computer/dist/computerd.json packages/computer/dist/"], "the CLI packs its connector sources and the computer package packs its daemon for both architectures");
   // The stage the release replaces (--build-context packed=...): the archives alone, at its root.
   assert.match(dockerfile, /^FROM scratch AS packed\nCOPY --from=pack \/packed\/ \/\n\n/m, "the archives alone, so a build context of the release's archives stands in for it");
   // The layout: over the runtime's dependencies (each package's own node_modules from the lock), each package laid from
@@ -388,7 +447,7 @@ test("the image's packages are laid from the archives the release packs: packed 
     "packages/serve/docker/lay-packages.mjs /tmp/lay/packages/serve/docker/",
     "scripts/pack-packages.mjs scripts/is-main.mjs scripts/npm-command.mjs /tmp/lay/scripts/",
     "packages/serve/docker packages/serve/docker",
-    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/",
+    "packages/serve/scripts/dial-conformance.mjs packages/serve/scripts/bake-harnesses.mjs packages/serve/scripts/bundle-runner.mjs packages/serve/scripts/compile-runner.mjs packages/serve/scripts/",
     "scripts/is-main.mjs scripts/",
   ], "of the checkout, the layout's tools and the image's own additions alone");
   assert.ok(runs(layout).includes("RUN node packages/serve/scripts/bundle-runner.mjs && test -f packages/serve/dist/runner-bundle/bin.js"), "the runner's bundle, from the laid serve package, which the image's runners start from");

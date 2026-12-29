@@ -12,7 +12,7 @@ import { scratch, serve, whenFree, withEnv } from "./support.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
 
-/** A templates folder of two packages on codex: `pairs` grants tupler /pair, whose input holds a tuple Codex refuses;
+/** A templates folder of two packages on codex: `pairs` grants tupler /pair, whose input holds a tuple (an array `items`) no harness's check takes;
  *  `enriches` grants faux /person/enrich, whose input Codex takes. */
 async function packages(t) {
   const dir = join(await scratch(t), "templates");
@@ -35,7 +35,9 @@ test("a plan refuses a Monid grant the package's harness can't offer with the ap
   const [issue, ...more] = planned.body.error.fields;
   assert.deepEqual(more, [], JSON.stringify(planned.body.error.fields));
   assert.equal(issue.field, "definition.tools[0]", JSON.stringify(issue));
-  assert.match(issue.message, /^The tool monid:tupler\/pair cannot be offered on codex: \/properties\/body\/properties\/a\/items: items \(an array\)/, issue.message);
+  // The tuple's array `items` is no 2020-12 schema, which no harness's check takes: the save says so, in the words Codex's
+  // session check says it, before Codex's own words for the same place (items as an array).
+  assert.equal(issue.message, "The tool monid:tupler/pair cannot be offered on codex: /properties/body/properties/a/items: must be object,boolean (not valid JSON Schema 2020-12).", issue.message);
   const applied = await whenFree(() => api("POST", "/templates/pairs/apply", {}));
   assert.equal(applied.status, 422, JSON.stringify(applied.body));
   assert.deepEqual(refusal(planned.body), refusal(applied.body), "the plan's refusal is the apply's, word for word");

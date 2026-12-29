@@ -10,8 +10,9 @@ import * as cap from "../dist/kernel/cap/index.js";
 const near = (actual, expected, what) => assert.ok(typeof actual === "number" && Math.abs(actual - expected) < 1e-9, `${what}: ${actual}, not ${expected}`);
 const capOf = (store, capUsd) => cap.runCap({ sessions: store, capUsd: () => capUsd, modelOf: () => undefined });
 const job = { id: "c1#1", name: "mcp:fal/submit_job", holdUsd: 0.3, basis: "fal's price for a job: $0.15 per image × 2", call: "c1", chargedBy: "fal", pending: true };
-/** `inner` whose first `failures` writes of a runner.turn the store refuses. */
-const turnFails = (inner, failures = 1) => {
+/** `inner` whose first `failures` writes of a runner.turn the store refuses: by default one settle's, refused on its
+ *  first try and on the two retries the runner makes of it (runner.ts TURN_WRITE_RETRY_MS). */
+const turnFails = (inner, failures = 3) => {
   let left = failures;
   return { key: inner.key, ...(inner.scope === undefined ? {} : { scope: inner.scope }), sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
     if (left > 0 && records.some((r) => r.kind === RUNNER_RECORDS.turn)) {

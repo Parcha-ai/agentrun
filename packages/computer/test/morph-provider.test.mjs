@@ -418,13 +418,13 @@ test("prepareImage builds the box snapshot once: a base of morphvm-minimal, an i
 	assert.deepEqual(snap.body, { digest: BOX, metadata: { "agentrun-box": BOX } });
 	assert.equal(rest.instances.size, 0, "the build's instance is deleted");
 	assert.equal(rest.snapshots.has(baseId), true, "the base is kept");
-	assert.equal(build.commands.length, 4, "mkdir, two uploads, install.sh");
+	assert.equal(build.commands.length, 5, "mkdir, three uploads, install.sh");
 	assert.match(build.commands[0], /mkdir.*\/tmp\/agentrun-box/);
-	assert.match(build.commands[3], /sh \/tmp\/agentrun-box\/install\.sh && rm -rf \/tmp\/agentrun-box/);
+	assert.match(build.commands[4], /sh \/tmp\/agentrun-box\/install\.sh && rm -rf \/tmp\/agentrun-box/);
 	const box = (file) => readFileSync(new URL(`../box/${file}`, import.meta.url));
 	assert.deepEqual(
 		build.uploads.map((text) => Buffer.from(text, "base64")),
-		[box("install.sh"), box("agentrun-archil")],
+		[box("install.sh"), box("agentrun-archil"), box("op")],
 	);
 	assert.ok(fake.logins.length > 0 && fake.logins.every((login) => /^morphvm_\d+$/.test(login.username)), "the build logs in as its instance");
 	// A second call finds it.

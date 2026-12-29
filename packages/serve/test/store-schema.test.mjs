@@ -8,15 +8,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { computerIntervalsOf } from "../dist/run-usage.js";
 import { Fenced, StoreConstraint } from "../dist/store/store.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { raw, sqliteOnly } from "./store-target.mjs";
 
 const TABLES = [
-  "agent_attaches", "agent_panes", "agents", "channel_attempts", "channel_posts", "channel_told", "commands", "computer_intervals", "computer_ledger", "computer_owed", "computer_viewers", "hand_backs", "idempotency", "imported_templates", "learning", "learning_items", "learning_ledger", "learning_proposals", "learning_records", "learning_saves", "learning_spend", "mcp_oauth_pending",
+  "agent_attaches", "agent_named_panes", "agent_panes", "agents", "channel_attempts", "channel_posts", "channel_told", "commands", "computer_intervals", "computer_leases", "computer_ledger", "computer_owed", "computer_viewers", "hand_backs", "idempotency", "imported_templates", "learning", "learning_items", "learning_ledger", "learning_proposals", "learning_records", "learning_saves", "learning_spend", "mcp_oauth_pending",
   "mcp_servers", "minted_tokens", "paired_computers", "pairing_codes", "review_ledger", "revisions", "run_attempts", "run_changes", "run_launch", "run_live", "run_origins", "runners", "runs", "sealed_keys", "settings", "sign_in_tombstones", "sign_ins", "store_meta",
-  "trigger_conversations", "trigger_firings", "trigger_scopes", "trigger_settings", "triggers",
+  "task_computer_events", "task_computers", "tool_decisions", "tool_intents", "tool_outcomes",
+  "trigger_conversations", "trigger_firings", "trigger_holds", "trigger_scopes", "trigger_settings", "triggers", "usage_cuts",
 ];
 
 test("the schema has every table, and every time column is an INTEGER", async (t) => {
@@ -188,8 +190,8 @@ test("a run's computer intervals: opened once, kept, ended once and never moved,
   await store.computerIntervals.ended("e2b", "sbx-b", at(30));
   await store.computerIntervals.ended("e2b", "sbx-none", at(30));
   assert.deepEqual(await store.computerIntervals.forRun("run-1"), [
-    { runId: "run-1", provider: "daytona", providerId: "gpu-1", kind: "sandbox", gpuType: "H100", gpuCount: 1, cpus: 4, memoryMb: 8192, diskGb: 10, startedAt: at(1), kept: false, endedAt: null, bookedMs: 0 },
-    { runId: "run-1", provider: "e2b", providerId: "sbx-b", kind: "sandbox", ...none, startedAt: at(5), kept: true, endedAt: at(20), bookedMs: 0 },
+    { runId: "run-1", provider: "daytona", providerId: "gpu-1", kind: "sandbox", gpuType: "H100", gpuCount: 1, cpus: 4, memoryMb: 8192, diskGb: 10, startedAt: at(1), kept: false, endedAt: null, bookedMs: 0, connectedAt: null },
+    { runId: "run-1", provider: "e2b", providerId: "sbx-b", kind: "sandbox", ...none, startedAt: at(5), kept: true, endedAt: at(20), bookedMs: 0, connectedAt: null },
   ]);
   assert.deepEqual((await store.computerIntervals.forRun("run-2")).map((row) => [row.providerId, row.endedAt]), [["sbx-c", null]], "another run's own");
   assert.deepEqual(await store.computerIntervals.forRun("run-9"), [], "the ignored second opened made no row of its run");
@@ -207,7 +209,30 @@ test("a computer's booked time adds up, by whole ms above 0 alone, and a compute
   assert.deepEqual((await store.computerIntervals.forRun("run-1")).map((row) => row.bookedMs), [345_500]);
 });
 
-test("a computer_intervals an earlier build made, with no disk or booked time, gets both at the server's open: its rows' disk unknown and none booked", sqliteOnly("an earlier build's store file"), async (t) => {
+test("a computer's first connection is kept and never moved; one never reached says so, and a row that did not keep it says nothing", async (t) => {
+  const { store, file } = await storeOn(t);
+  const none = { kind: "phone", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null };
+  for (const [minute, providerId] of ["reached", "never", "earlier"].entries()) await store.computerIntervals.opened({ runId: "run-1", provider: "phone-harness", providerId, ...none, startedAt: T0 + minute });
+  await store.computerIntervals.connected("phone-harness", "reached", T0 + 5_000);
+  await store.computerIntervals.connected("phone-harness", "reached", T0 + 90_000);
+  await store.computerIntervals.connected("phone-harness", "no-row", T0);
+  await store.flush();
+  // The row an earlier build writes: it names its columns, and this one is none of them.
+  const db = await raw(file);
+  try {
+    await db.run("UPDATE computer_intervals SET connected_at = NULL WHERE provider_id = 'earlier'");
+  } finally {
+    await db.close();
+  }
+  // That build's row stays silent whatever a later claim connects to: its first connection is not known.
+  await store.computerIntervals.connected("phone-harness", "earlier", T0 + 90_000);
+  const rows = await store.computerIntervals.forRun("run-1");
+  assert.deepEqual(rows.map((row) => [row.providerId, "connectedAt" in row, row.connectedAt]), [["reached", true, T0 + 5_000], ["never", true, null], ["earlier", false, undefined]]);
+  assert.deepEqual(computerIntervalsOf(rows).map((one) => ["connected_at" in one, one.connected_at]), [[true, new Date(T0 + 5_000).toISOString()], [true, null], [false, undefined]]);
+  assert.deepEqual((await store.computerIntervals.forRuns(["run-1"])).get("run-1"), rows);
+});
+
+test("a computer_intervals an earlier build made, with no disk, booked time or first connection, gets them at the server's open: its rows' disk and connection unknown and none booked", sqliteOnly("an earlier build's store file"), async (t) => {
   const { store, file } = await storeOn(t);
   await store.computerIntervals.opened({ runId: "run-1", provider: "e2b", providerId: "sbx-a", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 2, memoryMb: 512, diskGb: 4, startedAt: T0 });
   await store.flush();
@@ -216,12 +241,13 @@ test("a computer_intervals an earlier build made, with no disk or booked time, g
   try {
     await db.run("ALTER TABLE computer_intervals DROP COLUMN disk_gb");
     await db.run("ALTER TABLE computer_intervals DROP COLUMN booked_ms");
+    await db.run("ALTER TABLE computer_intervals DROP COLUMN connected_at");
   } finally {
     await db.close();
   }
   const again = await storeOn(t, { file });
   await again.store.computerIntervals.booked("e2b", "sbx-a", 1_000);
-  assert.deepEqual((await again.store.computerIntervals.forRun("run-1")).map((row) => [row.diskGb, row.bookedMs]), [[null, 1_000]]);
+  assert.deepEqual((await again.store.computerIntervals.forRun("run-1")).map((row) => [row.diskGb, row.bookedMs, "connectedAt" in row]), [[null, 1_000, false]]);
 });
 
 test("computer_intervals is STRICT (SQLite), keyed by provider and its id, and outlives the store that wrote it", async (t) => {
@@ -290,13 +316,13 @@ test("a store an earlier build left with two answers to one approval opens: the 
     const rows = (await reopened.commands("run-1", 0)).map((c) => [c.kind, c.body.approval, c.refused === null]);
     assert.deepEqual(rows, [["approve", "call-1", true], ["deny", "call-1", false], ["approve", "call-1", false]], "the first stands; the rest refused, none deleted");
     // A refused answer holds no place: once the standing one is refused too, a new answer is written.
-    const db = new DatabaseSync(file);
+    const db = await raw(file);
     try {
-      db.exec("BEGIN IMMEDIATE");
-      db.prepare("UPDATE commands SET taken_at = ?, refused = ? WHERE id = (SELECT MIN(id) FROM commands WHERE run_id = ?)").run(T0, "the run could not resume", "run-1");
-      db.exec("COMMIT");
+      await db.exec("BEGIN IMMEDIATE");
+      await db.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = (SELECT MIN(id) FROM commands WHERE run_id = ?)", T0, "the run could not resume", "run-1");
+      await db.exec("COMMIT");
     } finally {
-      db.close();
+      await db.close();
     }
     await reopened.command("run-1", { kind: "approve", body: { approval: "call-1" } });
     await assert.rejects(reopened.command("run-1", { kind: "deny", body: { approval: "call-1" } }), StoreConstraint, "and then one answer again");

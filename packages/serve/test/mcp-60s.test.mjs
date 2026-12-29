@@ -12,7 +12,7 @@
 // held until the test lets it go, and the endpoint's times shortened (serve's mcpTiming), so nothing is rented.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { claimSeam, tableNow } from "./computers-held-fixture.mjs";
+import { claimSeam, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
 import { agent, scratch, serve } from "./support.mjs";
 
 const { computerTools, EXEC_MS } = await import("../dist/mcp-computers.js");
@@ -78,15 +78,17 @@ test("computers_start not up within its answer time answers starting with the id
   assert.equal(first.isError, undefined, JSON.stringify(starting));
   assert.equal(starting.state, "starting", JSON.stringify(starting));
   assert.equal(typeof starting.id, "string");
+  assert.ok(Number.isFinite(Date.parse(starting.expires_at)));
   assert.match(starting.idempotency_key, MINTED, "a key it made, answered");
   for (const words of ["computers_start", starting.idempotency_key, "computers_list"]) assert.ok(starting.next.includes(words), `its next says ${words}: ${starting.next}`);
 
   const listed = (await tool("computers_list", {})).structuredContent;
-  assert.ok(listed.computers.some((one) => one.id === starting.id && one.state === "starting"), `listed starting: ${JSON.stringify(listed)}`);
+  assert.ok(listed.computers.some((one) => one.id === starting.id && one.state === "starting" && one.expires_at === starting.expires_at), `listed starting: ${JSON.stringify(listed)}`);
 
   open();
   const up = await untilUp(tool, { kind: "desktop", idempotency_key: starting.idempotency_key });
   assert.equal(up.id, starting.id, "the same computer");
+  assert.equal(up.expires_at, starting.expires_at);
   const again = await untilUp(tool, { kind: "desktop", idempotency_key: starting.idempotency_key });
   assert.equal(again.id, starting.id);
   assert.equal(opened(seam), 1, "one computer, however many retries");
@@ -317,7 +319,7 @@ const ago = (ms) => new Date(Date.now() - ms).toISOString();
 /** computers_list over scripted routes: `runs` its walks' runs, w-up.1 held; any step fails the test. */
 /** A start on its way as computers_list says it: its job's fields too (no limits asked, no GPU-seconds yet), and its age
  *  from its first attempt's create, `ago` ms back (to the second, give or take the test's own time). */
-const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, age_s: ago / 1000, gpu_seconds: 0 });
+const starting = (id, provider, ago) => ({ id, provider, state: "starting", name: null, limits: null, expires_at: null, age_s: ago / 1000, gpu: null, size: null, size_text: null, gpu_seconds: 0 });
 /** `computers` with each age_s within a second of what `want` says, read as it. */
 const aged = (computers, want) => computers.map((one, i) => (typeof one.age_s === "number" && typeof want[i]?.age_s === "number" && one.age_s >= want[i].age_s && one.age_s <= want[i].age_s + 1 ? { ...one, age_s: want[i].age_s } : one));
 const listOver = (runs) => scripted((request) => {
@@ -338,6 +340,20 @@ test("computers_list leaves out a start past its deadline (WALK_MS from its firs
   const answer = await listOver(runs).run({});
   const want = [{ id: "w-up.1", provider: "docker", kind: "sandbox", state: "waiting", until: null }, starting("w-fresh", "docker", 30_000)];
   assert.deepEqual(aged(answer.structuredContent.computers, want), want, "only the start within its deadline");
+});
+
+test("computers_list shows a failed attempt alongside its pending fallback under the original start id", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const runs = [walk("w-retry", 0, "failed", ago(30_000)), walk("w-retry", 1, "failed", ago(10_000))];
+  for (const run of runs) run.labels["agentrun.computer.plan"] = "first second third";
+  const ended = runs.map((run, i) => ({ id: run.run_id, provider: i ? "second" : "first", state: "ended", ended_by: "start_failed" }));
+  const list = scripted(({ method, path }) => {
+    if (method === "GET" && path === "/computers/held") return { computers: ended };
+    if (method === "GET" && path === "/runs") return { runs, next_cursor: null };
+    assert.fail(`unexpected step: ${method} ${path}`);
+  }, "computers_list");
+  const answer = await list.run({});
+  assert.deepEqual(answer.structuredContent.computers, [...ended, starting("w-retry", "third", 30_000)]);
 });
 
 test("computers_list counts a run once when GET /runs's offset pages list it twice (a start made between two pages pushes the last row of one onto the next): a failed first attempt with a provider left stays starting, on that provider", async () => {
@@ -363,7 +379,7 @@ test("GET /computers/held lists a computer once when GET /runs's offset pages li
     if (method === "GET" && path === `/runs/${fresh.run_id}`) return reply(fresh);
     return assert.fail(`no step: ${method} ${path}`);
   };
-  const deps = { now: () => new Date(), runnerEnds: async () => ({}), intervals: async () => [] };
+  const deps = { now: () => new Date(), walks: memoryWalks(), runnerEnds: async () => ({}), intervals: async () => [] };
   const got = await heldComputersRoute("listHeldComputers", runs, deps, { query: new URLSearchParams() });
   assert.deepEqual(got.body.computers.map((one) => one.id), ["w-new", "w-up.1"]);
 });

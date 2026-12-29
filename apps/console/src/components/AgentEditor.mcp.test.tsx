@@ -240,3 +240,18 @@ describe("the Tools step's filter box", () => {
     expect(host.textContent).toContain("No tool matches");
   });
 });
+
+describe("a workflow agent's app tools", () => {
+  const ASKS = { permission: "ask", default_permission: "ask", permissions: ["ask", "allow", "deny"] } as const;
+  const MAIL: McpServer = { ...FAKE, name: "mail", tools: [{ ...tool("SEND", "Sends an email."), title: "Send email", effect: "write", ...ASKS, permissions: [...ASKS.permissions] }] };
+  const workflow = { v: 2, name: "mailer", schemas: {}, input: {}, output: {}, root: { node: "chain", steps: [{ node: "agent", label: "write", instructions: "Write.", tools: ["mcp:mail/SEND"], out: "Out", as: "sent" }] } };
+  const mailer: Agent = { ...SERVED_AGENT, agent_id: "mailer", kind: "workflow", revision: "r1", revisions: 1, archived_at: null, definition: { version: 1, name: "Mailer", skills: [], tools: [], workflow } } as Agent;
+
+  it("are named beside its editor, and their permission is in its Tool settings, though its own tools name none", () => {
+    const editor = renderToStaticMarkup(createElement(AgentEditor, { agent: mailer, caps: CAPS, step: "workflow", mcpServers: [MAIL] }));
+    expect(editor).toContain('data-app-tool="mcp:mail/SEND"');
+    expect(editor).toContain('aria-label="Allow Send email to run without asking"');
+    const tools = renderToStaticMarkup(createElement(AgentEditor, { agent: mailer, caps: CAPS, step: "tools", mcpServers: [MAIL] }));
+    expect(tools).toContain('aria-label="mcp:mail/SEND permission"');
+  });
+});

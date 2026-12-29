@@ -25,6 +25,8 @@ export interface Ssh2Channel extends Ssh2Readable {
 	write(data: Uint8Array, callback?: (error?: Error | null) => void): boolean;
 	/** Sends end of file on stdin and keeps the channel open (Channel.js:200-205). */
 	eof(): void;
+	/** A transport without exit-signal can distinguish a requested kill from an ordinary command exit. */
+	killing?(): void;
 	close(): void;
 	/** exit-status, or exit-signal with a null code (client.js:666-678). */
 	on(event: "exit", listener: (code: number | null, signal?: string) => void): unknown;
@@ -37,6 +39,7 @@ export interface Ssh2ConnectConfig {
 	sock: Duplex;
 	username: string;
 	privateKey?: string;
+	certificate?: { host: string; line: string };
 	password?: string;
 	readyTimeout: number;
 	keepaliveInterval: number;
@@ -49,6 +52,7 @@ export interface Ssh2ConnectConfig {
 export interface Ssh2Client {
 	connect(config: Ssh2ConnectConfig): unknown;
 	exec(command: string, callback: (error: Error | undefined, channel: Ssh2Channel) => void): unknown;
+	forwardOut?(from: string, fromPort: number, host: string, port: number, callback: (error: Error | undefined, channel: Duplex) => void): void;
 	end(): unknown;
 	destroy(): unknown;
 	once(event: "ready", listener: () => void): unknown;
@@ -142,6 +146,7 @@ export interface SshLogin {
 	username: string;
 	/** A private key in the PEM armor ssh2 reads (see pemOf). */
 	privateKey?: string;
+	certificate?: { host: string; line: string };
 	password?: string;
 	/** What no error may carry, beside the key and the password, which never do: a key inside the username (Morph's). */
 	secrets?: readonly string[];
@@ -173,9 +178,11 @@ export interface SshExecOptions {
 	deniedUntil?: (id: string) => number;
 	/**
 	 * Every login must carry hostKey of HOST_KEY_PIN's form: one without is refused (vendor) before its tunnel opens, so
-	 * its credential never leaves. For a host whose login is itself a credential (InstaBox's token as the username).
+	 * its credential never leaves. Certificate logins always require a pin, even when this option is absent.
 	 */
 	pinned?: boolean;
+	/** Run the PID wrapper and its cleanup with the same non-interactive sudo login. */
+	sudo?: boolean;
 }
 
 /** The pause between two logins an sshd refused, while deniedUntil says the key may still reach it. */
@@ -183,23 +190,51 @@ const DENIED_RETRY_MS = 2_000;
 
 /** MachineHost.exec over SSH: argv as the host's login, as channels on one connection per machine, shared by its execs. */
 export class SshExec {
+	/** Open one direct-tcpip channel on the pinned SSH session. Only the guest's loopback is reachable. */
+	async forward(id: string, port: number, ctx: HostCall): Promise<Duplex> {
+		const { link, client } = await this.#lease(id, ctx);
+		try {
+			const stream = await new Promise<Duplex>((resolve, reject) => {
+				if (!client.forwardOut) return reject(new HostError("unsupported", "SSH forwarding is unavailable"));
+				const stop = AbortSignal.timeout(ctx.timeoutMs);
+				const signal = ctx.signal ? AbortSignal.any([stop, ctx.signal]) : stop;
+				const abort = () => reject(new HostError("timeout", "SSH port connection ended"));
+				if (signal.aborted) return abort();
+				signal.addEventListener("abort", abort, { once: true });
+				client.forwardOut("127.0.0.1", 0, "127.0.0.1", port, (error, channel) => {
+					signal.removeEventListener("abort", abort);
+					if (error) reject(error);
+					else if (signal.aborted) channel.destroy();
+					else resolve(channel);
+				});
+			});
+			stream.once("close", () => this.#letGo(link));
+			return stream;
+		} catch (error) {
+			this.#letGo(link);
+			throw this.#redacted(id, error);
+		}
+	}
+
 	readonly #ssh2: Ssh2Module;
 	readonly #loginOf: (id: string) => SshLogin;
 	readonly #tunnelOf: SshTunnelOf;
 	readonly #deniedUntil: ((id: string) => number) | undefined;
 	readonly #pinned: boolean;
+	readonly #sudo: boolean;
 	/**
 	 * The SSH connections to each machine, opening, open, or done and still held, until each ends: one, and a second
 	 * past CHANNELS_PER_CONNECTION channels. A done one takes no new channel; closeAll ends them all.
 	 */
 	readonly #links = new Map<string, Link[]>();
 
-	constructor({ ssh2, loginOf, tunnelOf, deniedUntil, pinned = false }: SshExecOptions) {
+	constructor({ ssh2, loginOf, tunnelOf, deniedUntil, pinned = false, sudo = false }: SshExecOptions) {
 		this.#ssh2 = ssh2;
 		this.#loginOf = loginOf;
 		this.#tunnelOf = tunnelOf;
 		this.#deniedUntil = deniedUntil;
 		this.#pinned = pinned;
+		this.#sudo = sudo;
 	}
 
 	/** Ends every connection to machine id, channels and all: the vendor calls it once the machine is deleted. */
@@ -247,8 +282,8 @@ export class SshExec {
 	 * client are dropped.
 	 */
 	async #handshake(id: string, timeoutMs: number, stop: AbortSignal): Promise<Ssh2Client> {
-		const { username, privateKey, password, hostKey } = this.#loginOf(id);
-		if (this.#pinned && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
+		const { username, privateKey, password, hostKey, certificate } = this.#loginOf(id);
+		if ((this.#pinned || certificate !== undefined) && !(typeof hostKey === "string" && HOST_KEY_PIN.test(hostKey))) {
 			throw new HostError("vendor", `the SSH login to ${id} names no host key (SHA256:...) to pin its sshd by, and this host pins every login: no connection was made`);
 		}
 		const { duplex, opened, host } = this.#tunnelOf(id);
@@ -271,7 +306,7 @@ export class SshExec {
 				new Promise<void>((resolve, reject) => {
 					client.once("ready", resolve);
 					client.once("error", reject);
-					client.connect({ sock: duplex, username, privateKey, password, readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX, ...(hostKey === undefined ? {} : { hostVerifier: (key: Buffer) => fingerprintOf(key) === hostKey }) });
+					client.connect({ sock: duplex, username, privateKey, password, ...(certificate ? { certificate } : {}), readyTimeout: timeoutMs, keepaliveInterval: KEEPALIVE_MS, keepaliveCountMax: KEEPALIVE_COUNT_MAX, ...(hostKey === undefined ? {} : { hostVerifier: (key: Buffer) => fingerprintOf(key) === hostKey }) });
 				}),
 				quitted,
 			]);
@@ -476,7 +511,9 @@ export class SshExec {
 	 * connection takes no new channel.
 	 */
 	async exec(id: string, argv: readonly string[], ctx: HostCall): Promise<MachineProcess> {
-		const opened = await this.#start(id, shellLine([...PID_WRAPPER, ...argv]), ctx, `the exec in ${id}`).catch((error: unknown) => {
+		// Elevate before capturing the PID, so it names the command rather than a sudo monitor.
+		const command = (args: string[]) => shellLine(this.#sudo ? ["sudo", "-n", "--", ...args] : args);
+		const opened = await this.#start(id, command([...PID_WRAPPER, ...argv]), ctx, `the exec in ${id}`).catch((error: unknown) => {
 			throw this.#redacted(id, error);
 		});
 		const { link: held, channel } = opened;
@@ -498,7 +535,9 @@ export class SshExec {
 			};
 		});
 		void opened.closed.then(done);
+		let confirmed = false;
 		return {
+			...(this.#sudo ? { killConfirmed: () => confirmed } : {}),
 			stdout,
 			stderr,
 			write: (bytes) =>
@@ -513,18 +552,23 @@ export class SshExec {
 			},
 			wait: () => exited,
 			kill: async () => {
-				if (closed) return;
+				if (closed) {
+					confirmed = true;
+					return;
+				}
 				// The pid is the machine's, so the kill's channel goes on any connection with room, counted like an exec's. No
 				// pid line within the grace (or the process ended meanwhile): closing the channel below is what is left.
 				const target = await pid(KILL_GRACE_MS);
+				confirmed = closed;
 				if (target !== undefined && !closed) try {
-					const killer = await this.#start(id, shellLine(pidKill(target)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
+					channel.killing?.();
+					const killer = await this.#start(id, command(pidKill(target, this.#sudo)), { timeoutMs: KILL_GRACE_MS }, `the kill in ${id}`);
 					killer.channel.resume();
 					killer.channel.stderr.resume();
 					killer.channel.eof();
 					const grace = boundOf(KILL_GRACE_MS, undefined, `the kill in ${id}`);
 					try {
-						await Promise.race([killer.closed, grace.promise]);
+						confirmed = (await Promise.race([killer.closed, grace.promise])) === 0;
 					} catch {
 						try {
 							killer.channel.close();

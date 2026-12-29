@@ -56,12 +56,16 @@ function keyOf(path: string, args: readonly unknown[], idOf: (value: object) => 
   return `${path}(${args.map(tag).join(",")})`;
 }
 
+// The closed journal supplies only the shape of a reader. Look up its calls with the original
+// argument identities, but make a proxy per request so a missing call belongs to its own build.
+type FrozenJournal = { reader: object; answers: ReadonlyMap<string, unknown>; idOf: (value: object) => number };
+
 /** `snapshot` (a store a snapshot hands its callback) read ahead: every method call made through `store` (a namespace's
  *  too: runs, agents, a journal readJournal gives) reads the snapshot once and keeps its answer, the same promise or value,
  *  for every later call with the same arguments. `origin` passes through as the snapshot gives it: what a reader keeps
  *  per store is kept by it. Frozen, it never touches the snapshot's reads again, so it serves a build after the snapshot
  *  committed. */
-export function readAheadOf(snapshot: Store): ReadAhead {
+export function readAheadOf(snapshot: Store, journals?: Map<string, FrozenJournal>): ReadAhead {
   const kept = new Map<string, unknown>();
   const misses: string[] = [];
   const ids = new WeakMap<object, number>();
@@ -76,7 +80,7 @@ export function readAheadOf(snapshot: Store): ReadAhead {
   const origin = snapshot.origin;
   let frozen = false;
   let reads = 0;
-  const wrap = <T extends object>(target: T, path: string): T => {
+  const wrap = <T extends object>(target: T, path: string, borrowed?: FrozenJournal): T => {
     const known = wrappers.get(path);
     if (known) return known as T;
     const proxy = new Proxy(target, {
@@ -89,11 +93,18 @@ export function readAheadOf(snapshot: Store): ReadAhead {
         if (path !== "" && prop === "close" && typeof value === "function") return () => Promise.resolve();
         if (typeof value === "function") {
           return (...args: unknown[]) => {
-            const key = keyOf(at, args, idOf);
-            if (kept.has(key)) return kept.get(key);
-            if (frozen) {
+            const key = keyOf(at, args, borrowed?.idOf ?? idOf);
+            const answers = borrowed?.answers ?? kept;
+            if (answers.has(key)) return answers.get(key);
+            if (frozen || borrowed) {
               misses.push(key);
               throw new ReadAheadMiss(key);
+            }
+            const recorded = at === "readJournal" && journals?.get(key);
+            if (recorded) {
+              const reader = wrap(recorded.reader, key, recorded);
+              kept.set(key, reader);
+              return reader;
             }
             reads += 1;
             const out = (value as (...a: unknown[]) => unknown).apply(of, args);
@@ -102,10 +113,11 @@ export function readAheadOf(snapshot: Store): ReadAhead {
             if (reader && typeof (out as { close?: unknown }).close === "function") readers.push(out as (typeof readers)[number]);
             const answer = reader ? wrap(out as object, key) : out;
             kept.set(key, answer);
+            if (at === "readJournal" && reader) journals?.set(key, { reader: out as object, answers: kept, idOf });
             return answer;
           };
         }
-        if (value !== null && typeof value === "object") return wrap(value as object, at);
+        if (value !== null && typeof value === "object") return wrap(value as object, at, borrowed);
         return value;
       },
     });
@@ -168,6 +180,12 @@ export const readAheadSaid = (reader: "view" | "timeline" | "usage" | "cost" | "
   console.warn(logLine(`read_ahead_${fallback}`, { reader, run: runId, read: why.slice(0, 200) }));
 };
 
+type ViewJournal = { runId: string; keep?: number; since: number };
+type Recorded = { read: ReadAhead; revision?: string; journals?: Map<string, FrozenJournal>; next?: Promise<void> };
+// At capacity, a new run reads independently. No completed journal is cached here.
+const MAX_LOADING = 64;
+const loading = new WeakMap<Store, Map<string, Promise<Recorded>>>();
+
 /** What `build` made over `store` as one snapshot of it, with the build itself outside the snapshot: `ahead` makes the
  *  build's reads in the snapshot (through a ReadAhead), the snapshot commits, and `build` runs over the reads it kept, so
  *  no transaction stays open while the build works (a long one would hold the event loop with it open, and Postgres ends
@@ -178,19 +196,56 @@ export const readAheadSaid = (reader: "view" | "timeline" | "usage" | "cost" | "
  *  - A read `ahead` did not make (ReadAheadMiss, even one the build caught) throws the build away: its list is wrong, so
  *    it is made again with its reads and build in one snapshot.
  *  `missed` is told each, by its method path or the error's kind (readPathOf, errorKindOf). */
-export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => Promise<void>, build: (store: Store) => Promise<T>, missed: (why: string, fallback: ReadAheadFallback) => void): Promise<T> {
+export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => Promise<void>, build: (store: Store) => Promise<T>, missed: (why: string, fallback: ReadAheadFallback) => void, view?: ViewJournal): Promise<T> {
   if (readAheadTest.inside) return store.snapshot(build);
+  // Wait before opening a snapshot. The follower still reads its own row, clock, commands, launch
+  // and live state. Only a matching journal head in that very snapshot permits reuse of the scans.
+  const key = view && JSON.stringify([view.runId, view.keep, view.since]);
+  let pending = loading.get(store);
+  if (key && !pending) loading.set(store, (pending = new Map()));
+  const other = key ? pending?.get(key) : undefined;
+  const lead = key && pending && !other && pending.size < MAX_LOADING ? { pending, key } : undefined;
+  const shared = other && await other.catch(() => undefined);
+  let reuse = shared;
   const readAhead = () =>
     store.snapshot(async (snapshot) => {
-      const one = readAheadOf(snapshot);
+      const activity = view && (lead || shared) ? await snapshot.runs.timelineActivity(view.runId) : undefined;
+      const revision = activity && JSON.stringify(activity);
+      const journals = lead ? new Map<string, FrozenJournal>() : revision && revision === reuse?.revision ? new Map(reuse.journals) : undefined;
+      reuse = undefined; // A retry always reads its own journal.
+      const one = readAheadOf(snapshot, journals);
       try {
         await ahead(one.store);
       } finally {
         await one.release();
       }
-      return one;
+      one.freeze();
+      return { read: one, revision, journals };
     });
-  let read: ReadAhead;
+  const work = record(readAhead, missed);
+  lead?.pending.set(lead.key, work);
+  try {
+    const { read, revision } = await work;
+    if (!shared || !revision || revision !== shared.revision) return await buildFrom(read, store, build, missed);
+    // Fan out in turns after commit. Waking all followers in the same microtask queue would run
+    // every view's remaining passes back to back, even when the rows themselves were rendered once.
+    const turn = shared.next;
+    let release!: () => void;
+    shared.next = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      await turn;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return await buildFrom(read, store, build, missed);
+    } finally {
+      release();
+    }
+  } finally {
+    lead?.pending.delete(lead.key);
+  }
+}
+
+async function record(readAhead: () => Promise<Recorded>, missed: (why: string, fallback: ReadAheadFallback) => void): Promise<Recorded> {
+  let read: Recorded;
   try {
     read = await readAhead();
   } catch (error) {
@@ -205,7 +260,10 @@ export async function outsideSnapshot<T>(store: Store, ahead: (store: Store) => 
     }
     missed(first, "failed");
   }
-  read.freeze();
+  return read;
+}
+
+async function buildFrom<T>(read: ReadAhead, store: Store, build: (store: Store) => Promise<T>, missed: (why: string, fallback: ReadAheadFallback) => void): Promise<T> {
   let built: T;
   try {
     built = await build(read.store);

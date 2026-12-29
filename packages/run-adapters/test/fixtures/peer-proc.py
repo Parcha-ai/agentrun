@@ -13,6 +13,7 @@ PR_SET_DUMPABLE = 4
 libc = ctypes.CDLL(None, use_errno=True)
 sock = None
 kept = []
+FIRST_THREAD_ENDS = "import ctypes, threading, time; threading.Thread(target=time.sleep, args=(120,)).start(); ctypes.CDLL(None).pthread_exit(None)"
 
 
 def say(line):
@@ -126,6 +127,15 @@ for raw in sys.stdin:
                 os.dup2(sock.fileno(), 9)
                 code = "import os, time; os.set_inheritable(9, False); time.sleep(%f); os.close(9); time.sleep(120)"
                 os.execv(sys.executable, ["python3", "-c", code % (120 if args[0] == "keep" else int(args[0]) / 1000)])
+            say("CHILD %d" % pid)
+        elif cmd == "exec-keep-threaded":
+            # exec-keep-threaded: as exec-keep, but the first thread of the program it execs ends, and a second one lives on
+            # with its open files. Linux shows such a process as a zombie.
+            pid = os.fork()
+            if pid == 0:
+                libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+                os.dup2(sock.fileno(), 9)
+                os.execv(sys.executable, ["python3", "-c", FIRST_THREAD_ENDS])
             say("CHILD %d" % pid)
         elif cmd == "give":
             # give <unix path>: hand this socket to whoever connects there, and keep it too.

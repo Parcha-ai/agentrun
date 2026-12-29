@@ -9,6 +9,10 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { applyGoose, GOOSE_BETAS, gooseProxy, goosePolicy, gooseUsage, limitGooseOutput } from '@parcha/agentrun-harness-acp';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 
+// Every request here comes from this test's own process, never Goose's: the peer check (PEER_CHECK_ENV), which enforces
+// by default, is off in this file (goose-proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
+
 const MODEL = 'claude-sonnet-5-5';
 const PROVIDER_KEY = 'provider-key-the-agent-never-holds';
 const BETA = [...GOOSE_BETAS][0];
@@ -36,7 +40,7 @@ const gooseBody = (extra = {}) => ({
 const gooseHeaders = (key, extra = {}) => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-beta': BETA, 'content-type': 'application/json', accept: '*/*', 'agent-session-id': '20261117_1', ...extra });
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake. */
-async function started(t, { cap, usage } = {}) {
+async function started(t, { cap, usage, maxOutputTokens } = {}) {
   const origin = await fakeAnthropic(usage ? { usage } : {});
   t.after(() => origin.close());
   const store = memorySessionStore();
@@ -48,7 +52,7 @@ async function started(t, { cap, usage } = {}) {
     onEvent: (event) => { if (event.type === 'request_end') ends.push(event.usage); },
   });
   const halted = [];
-  const factory = gooseProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price });
+  const factory = gooseProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, ...(maxOutputTokens ? { maxOutputTokens } : {}) });
   const proxy = await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
   t.after(() => proxy.close());
   const url = proxy.env.ANTHROPIC_HOST;
@@ -133,6 +137,12 @@ test('under a cap, a request is admitted with its output limited to what is left
   assert.ok(ends[0].usd > 0.09);
 });
 
+test('the policy estimates the tokens of thinking, text and tool input as they stream', () => {
+  const policy = goosePolicy({ model: MODEL, tools: ['echo'] });
+  const tokens = (delta) => policy.contentTokensOf(`data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta })}\n\n`);
+  assert.deepEqual([tokens({ type: 'thinking_delta', thinking: 'abcd' }), tokens({ type: 'text_delta', text: '漢字' }), tokens({ type: 'input_json_delta', partial_json: '{"a":"b"}' }), tokens({ type: 'signature_delta', signature: 'abcd' })], [1, 1.25, 2.25, 0]);
+});
+
 test('the policy: a body as Goose sends it passes with its max_tokens clamped, and its output limit and usage are read as the API writes them', () => {
   const policy = goosePolicy({ model: MODEL, tools: ['echo'], maxOutputTokens: 64000 });
   assert.deepEqual(policy.routes.map((r) => `${r.method} ${r.path}${r.local ? ` (here, ${r.local})` : ''}`), ['GET /v1/models (here, 200)', 'POST /v1/messages']);
@@ -170,4 +180,10 @@ test("the policy offers our tools under the start's server name: agentrun by def
   assert.doesNotThrow(() => applyGoose(tools('ar3f12ab__echo'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }));
   assert.throws(() => applyGoose(tools('agentrun__echo'), { model: MODEL, tools: ['echo'], server: 'ar3f12ab' }), /a tool this session does not have/);
   assert.throws(() => applyGoose(tools('ar3f12ab__echo'), { model: MODEL, tools: ['echo'] }), /a tool this session does not have/);
+});
+
+test('a host\'s maxOutputTokens is the most a Goose request is sent asking', async (t) => {
+  const { origin, post } = await started(t, { maxOutputTokens: 16_384 });
+  for (const max_tokens of [128000, 512]) assert.equal((await post(gooseBody({ max_tokens }))).status, 200);
+  assert.deepEqual(origin.messages().map((sent) => sent.body.max_tokens), [16_384, 512]);
 });

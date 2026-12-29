@@ -40,6 +40,14 @@ test("a message naming its question is sent only while that question is the one 
   assert.deepEqual([wrongType.status, wrongType.body.error.fields[0].field], [422, "question_asked_at"]);
   const another = await answer(api, runId, "eu", "2020-01-01T00:00:00.000Z");
   assert.deepEqual([another.status, another.body.error.code, another.body.error.details], [412, "precondition_failed", { reason: "question_not_pending", question_asked_at: asked }]);
+  // The server knows its own runner by name and incarnation. An older runner
+  // alongside it can still reopen a run, even if it reports the checkout's version.
+  const other = { runner: "other", incarnation: "another-process", refused: null, slots: 1, version: "0.1.0-beta.83" };
+  await server.store.runners.put(other);
+  const blocked = await answer(api, runId, "eu", asked);
+  assert.equal(blocked.status, 503);
+  assert.match(blocked.body.error.message, /other at 0.1.0-beta.83/);
+  await server.store.runners.remove(other.runner, other.incarnation);
   assert.deepEqual(submits, [], "nothing reached the door");
 
   // Two answers to the question at once: the first is held at its door, the second waits for its turn, then reads the

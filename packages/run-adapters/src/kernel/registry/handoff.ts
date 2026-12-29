@@ -1,8 +1,7 @@
-// The agent's hand-over of a desktop or a phone to the person: computer_request_handoff, one tool in each of the two
-// kinds, under that kind's settings key (desktop.ts and phone.ts list it). It asks the run's hold, through the hands'
-// handoff port, with what the person is to do (instruction), how both will know it is done (completion_condition) and
-// when the ask expires; the person answers in the run's live view (done, or cancelled), or the ask expires. The call
-// waits for that answer, and its words tell the model what happened. A stop or a lost claim ends the wait as an abort.
+// The desktop and phone handoff tool asks a person to take over the computer.
+// The request carries the task, its completion condition and an expiry.
+// The model waits for the person's completion or cancellation, or until the request expires.
+// A stop or a lost claim aborts the wait.
 import type { ToolDef } from "./defs.js";
 import { answerOf, type Executor, needsKindWords } from "./hands.js";
 

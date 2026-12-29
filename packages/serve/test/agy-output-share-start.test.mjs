@@ -7,9 +7,16 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { VERTEX_GEMINI_WRITES_FROM } from "../dist/local-models.js";
+import { launchBody } from "../dist/run-launch.js";
 import { scratch } from "./support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { schemaProblems } from "./schema-support.mjs";
+
+// Vertex bills a cache write on Gemini Helium, 4 Hydrogen and 4 Neon from VERTEX_GEMINI_WRITES_FROM, and a hold
+// prices fresh input at that rate from then. These rows pin the prices before that date (node:test mocks Date);
+// vertex-gemini-cache-writes.test.mjs checks both sides of it.
+const BEFORE_WRITES = VERTEX_GEMINI_WRITES_FROM - 86_400_000;
 
 const [{ shareShortOf }, { startRun }, { DATA_ENV }, { modelKeyUsdOf }] = await Promise.all([import("../dist/cap-short.js"), import("../dist/runs-over-store.js"), import("../dist/files.js"), import("../dist/run-limits.js")]);
 const { openapiDocument } = await import("../dist/openapi.js");
@@ -22,6 +29,7 @@ const AGY = { model: "gemini-4-neon", instructions: "Answer." };
 const envOf = async (t) => ({ [DATA_ENV]: join(await scratch(t), "agents"), AGENT_MODEL_BASE_URL: GATEWAY });
 
 test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request at 17,408 output tokens; $0.30 and $0.50 can", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "agy", AGY, 0.25);
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.25, leastUsd: 0.3 });
@@ -34,6 +42,7 @@ test("agy on Gemini 4 Neon: $0.25 for model requests cannot pay for one request 
 // pinned build, its tool prompt in it), at HIGH whatever the revision says (a pane runs `<model>-high`), with its title
 // request beside it at its own least (AGY_TITLE: 3,072 output tokens at LOW), on the pane's route (agyPricedRoute).
 test("an agy pane run's start counts its first prompt as its pane sends it, agy's own prompt and tools and its title beside it, at the pane's price: $0.30 is refused at $0.37 (it was let start and its first prompt refused), $0.37 starts", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "agy", AGY, 0.3, "", undefined, "agy");
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
@@ -53,6 +62,7 @@ test("an agy pane run's start counts its first prompt as its pane sends it, agy'
 // A pi agent can run in an agy pane: its requests are agy's there, so its start is checked as agy's pane's (it was not
 // checked at all: pi's policy shares no output).
 test("a pi agent's run in an agy pane is checked as the pane sends its first prompt: $0.30 is refused at $0.37, as an agy agent's", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const short = await shareShortOf(env, "pi", AGY, 0.3, "", undefined, "agy");
   assert.deepEqual({ modelUsd: short?.modelUsd, leastUsd: short?.leastUsd }, { modelUsd: 0.3, leastUsd: 0.37 });
@@ -63,6 +73,7 @@ test("a pi agent's run in an agy pane is checked as the pane sends its first pro
 // a pi agent naming no model, whose host's pi default is Gemini 4 Hydrogen, runs Hydrogen there: priced at Hydrogen's
 // least, never at agy's own default's (Neon's $0.37).
 test("an agy pane's start check prices the model its launch runs: a pi agent launched on Gemini 4 Hydrogen starts at $0.20 and is refused at $0.10 for $0.19", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const hydrogen = { provider: "agent-model", modelId: "gemini-4-hydrogen" };
   const bare = { instructions: "Answer." };
@@ -152,6 +163,7 @@ test("a run of agy whose cap pays for one request starts", async (t) => {
 });
 
 test("the run's input counts toward its first request: a long one tips a run the floor alone would let start", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   // 17,408 output tokens on Neon cost $0.29; with a 20,000-byte input the first request needs some $0.37.
   assert.equal(await shareShortOf(env, "agy", AGY, 0.35, "hi"), undefined);
@@ -178,6 +190,7 @@ test("the key's budget holds only while the run holds the key of its launch: a k
 });
 
 test("on a run with rates, the start check prices its first request at its rate, on the server's keys too: $0.10 at 0.1 pays for agy's $0.55", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: BEFORE_WRITES });
   const env = await envOf(t);
   const store = await storeWithAgy(t);
   const asked = [];
@@ -197,32 +210,30 @@ test("on a run with rates, the start check prices its first request at its rate,
   await assert.rejects(startRun(store, deps, entryOf(), rated({ google: 0.1, daytona: 8 })), (error) => error.extra?.details?.reason === "model_budget_short");
 });
 
-test("a pane start of an agent whose pane of the same CLI is live joins it before any check of a new run's: a cap too short for agy's first request is not refused, nothing is priced or made", async (t) => {
+test("a join keeps a live Codex pane's budget even if the agent's current model costs more", async (t) => {
   const env = await envOf(t);
-  // An agy agent on a sandbox, as a pane's agent is.
   const paneBody = { ...revisionOf().body, computer: { kind: "sandbox", provider: "docker" } };
   const { store } = await storeOn(t, { clock: { now: Date.now() } });
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: paneBody });
   const paneEntry = () => ({ ...entryOf(), revision: { ...revisionOf(), body: paneBody } });
   const paneDeps = (asked) => ({ ...startDeps(env, asked), pinnedOf: async () => ({ revision: { ...revisionOf(), body: paneBody }, version: 1 }) });
-  // The agent's live agy pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI).
-  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: { pane: "agy" } });
+  // The agent's live Codex pane, as a pane start made it (Runs.create `pane`, its launch naming the CLI): a launch body as
+  // a start writes it, which a join reads (its egress, run-egress.ts) as well as its CLI.
+  const live = await store.runs.create({ id: "pane-1", agentId: "a1", revisionId: "r1", pane: true }, { body: launchBody({ input: {}, title: "Codex session", place: { mode: "runner" }, pane: "codex" }) });
   const asked = [];
-  const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 });
+  const joined = await startRun(store, paneDeps(asked), paneEntry(), { input: { content: "Codex session" }, pane: "codex", max_cost_usd: 0.25 });
   assert.deepEqual([joined.id, joined.existing], [live.id, true], JSON.stringify(joined));
   assert.deepEqual(asked, [], "a join prices no start: the live run's cap is its own");
   assert.deepEqual((await store.runs.list({})).map((row) => row.id), ["pane-1"], "no run is made");
 
   // A body with a field wrong is refused as it is today, live pane or not: only a start that reads right joins.
   const wrongDeps = { ...paneDeps([]), runBodyIssues: (body) => (body.bogus !== undefined ? [{ field: "bogus", reason: "unknown", message: "bogus is not a field" }] : []) };
-  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "agy session" }, pane: "agy", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
+  await assert.rejects(startRun(store, wrongDeps, paneEntry(), { input: { content: "Codex session" }, pane: "codex", bogus: 1 }), (error) => error.code === "input_invalid" && /bogus/.test(JSON.stringify(error.extra ?? error.message)));
   // A start naming anything a check guards (here a repo; a file, a disk, a revision alike) is not joined early: it goes
   // through every check of a start, the cap's first, as before.
-  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
-  // A pane start of another CLI is no join: it is checked as a start (here its cap refused first), as before.
-  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "pi session" }, pane: "pi", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "Codex session" }, pane: "codex", repo: "acme/widgets", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
   // The pane ended: a start is a new run's again, its cap checked.
   const claim = await store.claim("pane-1", "runner-t");
   await store.runs.update(claim, { state: "stopped", outcome: "cancelled", summary: "stopped by a person" });
-  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "agy session" }, pane: "agy", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
+  await assert.rejects(startRun(store, paneDeps([]), paneEntry(), { input: { content: "Codex session" }, pane: "codex", max_cost_usd: 0.25 }), (error) => error.extra?.details?.reason === "model_budget_short");
 });

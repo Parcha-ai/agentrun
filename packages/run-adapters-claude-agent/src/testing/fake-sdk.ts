@@ -24,12 +24,17 @@ import type { ClaudeAgentSdk } from '../harness.js';
  *   a dangling tool_use with a synthetic "interrupted" result.
  * - `exit-during <tool> <json args>` starts the call and exits at once (the
  *   CLI dying mid-call), leaving the handler running.
+ * - `cancel-during <tool> <json args>` starts the call, cancels it 100ms on (the
+ *   CLI giving up on its answer), and ends the turn.
  * - `parallel <json>` is one answer making several calls at once, `{ usage, calls: [{ name, args }] }`: its stream
  *   events as the CLI streams them (`message_start` with `usage`, a `tool_use` block per call, `message_delta` stopping
  *   for tools, `message_stop`), then every call at once, then one reply naming each result's length.
  * - A message sent at priority `next` while a call runs is folded into that
  *   turn (one result consumes both), as Claude Code does with a steer, and
  *   mirrored as the CLI does: a `queued_command` attachment naming its uuid.
+ * - Messages that wait when a turn starts are that turn's, joined as the CLI
+ *   joins them: one user entry with their words on a line each, under the last
+ *   one's uuid, the others' in `mergedSendUuids`.
  * - With `remoteModel`, what it says is a model request, as the CLI's is: a
  *   streamed Messages API POST, made by the "CLI" child itself (the runner),
  *   so the relay's model port sees the process the attach spawned as its
@@ -48,6 +53,9 @@ import type { ClaudeAgentSdk } from '../harness.js';
  *   call and exits at once (the CLI dying mid-call).
  * - `mirror-error` yields the SDK's `system/mirror_error` (a dropped mirror
  *   batch), then answers as usual.
+ * - `refuse-local <text>` is the CLI refusing the turn's input itself, before
+ *   any request: its own answer saying `text` (model `<synthetic>`), then an
+ *   error result in the same words.
  * - `whole <json>` (`{ thinking?, text }`) is an answer that came whole, as
  *   Claude Code's non-streaming retry of a stalled stream hands it: its
  *   `assistant` messages with no stream deltas.
@@ -96,17 +104,32 @@ export interface FakeSdkOptions {
    * What the "model" says after a `call` returns, in place of `<tool> returned: <result>`: given the tool, its result and
    * the steers folded into the turn. Said as text events too (as with `remoteModel`), so a host's record of what the
    * model said carries it. Also the first reply of a resumed session whose transcript ends on a result the host wrote
-   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does.
+   * there (a call that ran on the resume): the model reads that result on its next turn, as the CLI's does, with the
+   * message the resume was handed as its steer.
    */
   reply?: (call: { name: string; result: string; steers: readonly string[] }) => string;
   /** Each `PreToolUse` decision a built-in got (with the input the hook rewrote, if it did). */
   onDecision?: (call: { id: string; name: string; decision: string; updatedInput?: Record<string, unknown>; reason?: string }) => void;
   /** The wait between a `batch` message's blocks. Default a real timer; a test on a fake clock passes its own. */
   sleep?: (ms: number) => Promise<void>;
-  /** A `batch` call's handler returned: its block's place in the message (from 1), and what the tool server answered. */
+  /** A host call's handler returned (a `batch` block's, or a `call` line's), with what the tool server answered: its
+   *  block's place in the message, from 1 (a `call` line's is 1). */
   onCallEnd?: (call: { id: string; index: number; isError: boolean; text: string }) => void;
   /** A `batch` message's `message_stop` was taken: the consumer asked for what follows it, so it has heard the stop. */
   onMessageEnd?: () => void;
+  /** A `call` line's stream ends at the query's abort, its handler still running, as the SDK's process transport ends it
+   *  when the abort closes the CLI. Default false: the stream waits for the handler's answer first. */
+  endOnAbort?: boolean;
+}
+
+/** `work`'s value, or undefined once `signal` aborts first. */
+function untilAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  if (signal.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve, reject) => {
+    const aborted = () => resolve(undefined);
+    signal.addEventListener('abort', aborted, { once: true });
+    work.then((value) => (signal.removeEventListener('abort', aborted), resolve(value)), (error: unknown) => (signal.removeEventListener('abort', aborted), reject(error)));
+  });
 }
 
 /**
@@ -184,7 +207,7 @@ async function sessionTools(instance: any, listed: FakeSdk['listed']): Promise<M
   const { tools } = await mcp.listTools();
   listed.push(tools);
   return new Map(
-    tools.map((t) => [t.name, { name: t.name, handler: async (args: unknown, extra: any) => (await mcp.callTool({ name: t.name, arguments: args as Record<string, unknown>, _meta: extra?._meta })) as any }]),
+    tools.map((t) => [t.name, { name: t.name, handler: async (args: unknown, extra: any) => (await mcp.callTool({ name: t.name, arguments: args as Record<string, unknown>, _meta: extra?._meta }, undefined, { signal: extra?.signal })) as any }]),
   );
 }
 
@@ -196,7 +219,7 @@ async function sessionTools(instance: any, listed: FakeSdk['listed']): Promise<M
 const recordedPrompts = new Map<string, string>();
 
 /**
- * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.286, in five
+ * The system prompt a launch sends, by the CLI's snapshot rule (measured on the real CLI, Agent SDK 0.3.355, in five
  * cases: a later launch's own append dropped under a record; sent fresh with `snapshot: false`; a first or resumed
  * launch with snapshot on recording its prompt when the session has none; a `false` launch recording nothing): with
  * snapshot on (or omitted), the session's record, made from this launch's prompt if there is none yet; with it off,
@@ -400,13 +423,16 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           }
         }
         for (;;) {
-          const m = await nextMessage();
-          if (!m || signal?.aborted) return;
-          const consumed = [m.uuid];
-          const text = typeof m.message.content === 'string' ? m.message.content : '';
-          fake.onMessage?.({ uuid: m.uuid, text, ...(m.priority ? { priority: m.priority } : {}) });
+          const first = await nextMessage();
+          if (!first || signal?.aborted) return;
+          const waiting = [first, ...inbox.splice(0)];
+          const m = waiting.at(-1);
+          const consumed: string[] = waiting.map((one) => one.uuid);
+          const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : one.message.content.map((block: any) => block?.text ?? '').join('\n\n')));
+          const text = words.join('\n');
+          waiting.forEach((one, i) => fake.onMessage?.({ uuid: one.uuid, text: words[i]!, ...(one.priority ? { priority: one.priority } : {}) }));
           parent = undefined;
-          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: text } };
+          const u = { type: 'user', uuid: m.uuid, parentUuid: null, sessionId, message: { role: 'user', content: waiting.length > 1 ? text : m.message.content }, ...(waiting.length > 1 ? { mergedSendUuids: consumed.slice(0, -1) } : {}) };
           parent = u.uuid;
           await mirror([{ type: 'queue-operation', operation: 'enqueue' }, u]);
           // A note the harness put before the message (the sandbox's: a lost Drive) is not part of the command.
@@ -449,6 +475,22 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             yield { type: 'assistant', parent_tool_use_id: null, session_id: sessionId, message: { content: [{ type: 'tool_use', id, name: `mcp__hands__${dying[1]}` }] } };
             void tools.then((t) => t.get(dying[1]!)?.handler(JSON.parse(dying[2]!), { _meta: { 'claudecode/toolUseId': id } }));
             return;
+          }
+          const cancelling = /^cancel-during (\S+) (.*)$/s.exec(command);
+          if (cancelling) {
+            const id = `toolu_${randomUUID().slice(0, 8)}_${++calls}`;
+            const a = entry('assistant', { message: { role: 'assistant', content: [{ type: 'tool_use', id, name: `mcp__hands__${cancelling[1]}`, input: JSON.parse(cancelling[2]!) }] } });
+            await mirror([a]);
+            yield { type: 'assistant', parent_tool_use_id: null, uuid: a.uuid, session_id: sessionId, message: a.message };
+            const gone = new AbortController();
+            const handled = (await tools).get(cancelling[1]!)?.handler(JSON.parse(cancelling[2]!), { _meta: { 'claudecode/toolUseId': id }, signal: gone.signal }).catch(() => {});
+            await new Promise((r) => setTimeout(r, 100));
+            gone.abort();
+            await handled;
+            await mirror([entry('user', { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Cancelled.' }] } })]);
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: 'end_turn', usage: { output_tokens: 1 }, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            await mirror([{ type: 'last-prompt' }]);
+            continue;
           }
           // `cut <json>`: the model's answers in this turn, in order, each `{ text, cut? }`. A cut answer stops at the output
           // limit (stop_reason max_tokens), and the CLI, as Claude Code does, asks again with its recovery note, up to
@@ -504,6 +546,19 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
             yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            await mirror([{ type: 'last-prompt' }]);
+            continue;
+          }
+          // `refuse-local <text>`: the CLI refusing the turn's input itself, before any request ("Prompt is too long"): its
+          // own answer saying `text` (model `<synthetic>`, no stream), then an error result in the same words.
+          const refuse = /^refuse-local (.*)$/s.exec(command);
+          if (refuse) {
+            const id = `msg_${uuid().slice(0, 8)}`;
+            const block = { type: 'text', text: refuse[1]! };
+            const b = entry('assistant', { message: { id, model: '<synthetic>', role: 'assistant', content: [block], stop_reason: 'stop_sequence' } });
+            await mirror([b]);
+            yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: { id, model: '<synthetic>', role: 'assistant', content: [block] } };
+            yield { type: 'result', subtype: 'success', is_error: true, result: refuse[1]!, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -598,7 +653,12 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             yield { type: 'assistant', parent_tool_use_id: null, uuid: a.uuid, session_id: sessionId, message: a.message };
             const mirrored = mirror([a], lag);
             const tool = (await tools).get(name);
-            const result = tool ? await tool.handler(args, { _meta: { 'claudecode/toolUseId': id } }) : { content: [{ type: 'text', text: `no tool ${name}` }], isError: true };
+            const handled = tool ? tool.handler(args, { _meta: { 'claudecode/toolUseId': id } }) : Promise.resolve({ content: [{ type: 'text', text: `no tool ${name}` }], isError: true });
+            const answered = handled.then((result: { content: Array<{ text?: unknown }>; isError?: boolean }) => (fake.onCallEnd?.({ id, index: 1, isError: !!result.isError, text: String(result.content[0]?.text ?? '') }), result));
+            // With `endOnAbort`, the stream ends at the abort while the handler still runs, as the SDK's own transport ends
+            // it when it closes the CLI; the handler's answer then reaches no one.
+            const result = fake.endOnAbort && signal ? await untilAbort(answered, signal) : await answered;
+            if (result === undefined) return;
             await mirrored;
             if (signal?.aborted) return;
             const r = entry('user', { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: !!result.isError, content: result.content[0]?.text }] } });
@@ -627,7 +687,8 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           } else {
             const read = readBack;
             readBack = undefined;
-            const reply = read && fake.reply ? fake.reply({ ...read, steers: [] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
+            // The message the resume is handed (a steer placed again) is folded into the turn that reads the result.
+            const reply = read && fake.reply ? fake.reply({ ...read, steers: [text] }) : text.startsWith('[Recovery]') ? 'Recovered from the log.' : `echo: ${text}`;
             yield* speak(reply);
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);

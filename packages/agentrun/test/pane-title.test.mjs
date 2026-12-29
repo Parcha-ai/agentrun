@@ -16,7 +16,7 @@ test("a pane's title names the TUI and the GitHub repo it was started in, else i
   const notes = join(dir, "notes");
   mkdirSync(notes);
   assert.equal(paneTitle("Codex", { ...env, GIT_DIR: github }, notes), "Codex · acme/widget", "the repo over the folder");
-  assert.equal(paneTitle("Claude Code", { ...env, GIT_DIR: other }, notes), "Claude Code · notes", "an origin not on GitHub: the folder");
-  assert.equal(paneTitle("pi", { ...env, GIT_DIR: join(dir, "none") }, notes), "pi · notes", "no checkout: the folder");
-  assert.equal(paneTitle("agy", { ...env, GIT_DIR: join(dir, "none") }, "/"), "agy session", "no name to give: the TUI's session");
+  assert.equal(paneTitle("Codex", { ...env, GIT_DIR: other }, notes), "Codex · notes", "an origin not on GitHub: the folder");
+  assert.equal(paneTitle("Codex", { ...env, GIT_DIR: join(dir, "none") }, notes), "Codex · notes", "no checkout: the folder");
+  assert.equal(paneTitle("Codex", { ...env, GIT_DIR: join(dir, "none") }, "/"), "Codex session", "no name to give: the TUI's session");
 });

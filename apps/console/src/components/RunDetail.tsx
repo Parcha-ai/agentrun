@@ -8,7 +8,7 @@ import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } fr
 import { type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
 import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
-import { RunResult } from "@/components/RunResult";
+import { RunResult, rootAnswer } from "@/components/RunResult";
 import { RunTrace } from "@/components/RunTrace";
 import { NativeRun } from "@/components/NativeRun";
 import { RunLearningResult } from "@/components/RunLearningResult";
@@ -23,7 +23,8 @@ import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
-import { runEnded } from "@/lib/format";
+import { capDollars, chargeWords, runEnded } from "@/lib/format";
+import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
@@ -117,18 +118,14 @@ const NOT_THE_ASK = {
 
 /** Each CLI a pane runs as a person says it, and the command that attaches to its pane (serve's attach-clis.ts
  *  PANE_CLI_WORDS). A pane takes its messages in its CLI: the server refuses them here (409 not_continuable). */
-const PANE_CLI: Record<NonNullable<Run["pane"]>, { name: string; command: string }> = {
-  codex: { name: "Codex", command: "agentrun codex" },
-  pi: { name: "pi", command: "agentrun pi" },
-  claude: { name: "Claude Code", command: "agentrun claude" },
-  agy: { name: "agy", command: "agentrun agy" },
-};
+const CODEX_PANE = { name: "Codex", command: "agentrun codex" };
+const paneCli = (pane: Run["pane"]) => pane === "codex" ? CODEX_PANE : undefined;
 
 /** What a pane run's timeline says while the run has not ended, empty or below its last step: between its person's turns
  *  (working, idle) nothing is starting or working, so no spinner; mid-turn, its steps arrive as the runner mirrors the
- *  CLI's transcript (agy's, its conversation stores), every few seconds. */
+ *  CLI's transcript every few seconds. */
 export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): { title: string; note: string; spin: boolean } | undefined {
-  const cli = run.pane ? PANE_CLI[run.pane] : undefined;
+  const cli = paneCli(run.pane);
   if (!cli || (run.status !== "working" && run.status !== "queued")) return undefined;
   const note = `Steps appear here a few seconds after ${cli.name} takes them.`;
   if (run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for you in ${cli.name}. ${note}`, spin: false };
@@ -141,7 +138,8 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
  *  paused workflow run starts no step until it is resumed. */
 function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, view: RunView): { title: string; note: string; spin: boolean } {
   // A pane between its person's turns: nothing is being written until they send the next one, in the CLI.
-  if (run.pane && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${PANE_CLI[run.pane].name}.`, spin: false };
+  const cli = paneCli(run.pane);
+  if (cli && run.status === "working" && run.state === "idle") return { title: "Between turns", note: `The session waits for your next message in ${cli.name}.`, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
@@ -158,9 +156,23 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
   const ask = askOf(run);
   if (ask) return { title: `Waiting for you at the ${askedAt(ask)}`, note: "The run continues once you answer the ask above, or hand the computer back on the Screen tab.", spin: false };
   if (run.status === "input_required" && run.state === "waiting") return { title: "Waiting for your answer", note: view.messageMode === "answer" ? "The run continues when you reply below." : "The run continues once the question is answered.", spin: false };
+  // The model gateway refused the run's own key (on_model_key_spent "wait"): a message with a new key goes on.
+  if (run.status === "input_required" && run.pending?.kind === "model_key_spent") return { title: "Waiting on its model key", note: "The key's budget is spent or it is blocked. The run continues with the next message and its new model key.", spin: false };
   if (run.status === "input_required") return { title: "Stopped", note: `Stopped before it wrote an answer.${view.canMessage ? " Send a message below to continue it." : ""}`, spin: false };
   if (run.status === "paused") return { title: "Paused", note: "No new step starts until it's resumed. The answer appears here when it finishes.", spin: false };
   return { title: "Writing the answer", note: "The answer appears here when the run finishes. Follow it on the timeline.", spin: view.live };
+}
+
+/** What the Report says of a completed run that wound down for its spend cap (`stopped_for`) and wrote no answer:
+ *  to its last message, when `earlier` (an earlier one was answered: the server then sends no final answer, though the
+ *  timeline holds one). Each figure only as served and above zero, worded as the run header words it: one missing is left out, an estimate stays
+ *  one ("about"), and a cost known only in part is not what was spent. */
+function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
+  const known = (usd: number | null | undefined): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd > 0;
+  const cap = known(cost?.cap_usd) ? `${capDollars(cost.cap_usd)} ` : "";
+  const about = cost?.basis === "estimate" && !cost.upper_bound ? "about " : "";
+  const spent = cost && known(cost.usd) ? `, having spent ${about}${chargeWords(cost)}` : "";
+  return `This run stopped for its ${cap}spend cap before it answered${earlier ? " the last message" : ""}${spent}.`;
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
@@ -173,10 +185,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: a message is no answer to it, but one to a working run.
   const ask = askOf(run);
   const askMode = !sdk && !cli && !native && ask ? (harnessSteers && messages.steer ? "steer" as const : messages.follow_up ? "follow_up" as const : null) : null;
-  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer);
+  const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
-  const pane = run.pane ? PANE_CLI[run.pane] : undefined;
-  const view = sdk || cli || native || budget || pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  const pane = paneCli(run.pane);
+  const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   const defaultTab: Tab = graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setTab] = useState<Tab>(initial ?? defaultTab);
   // A Graph tab that went away (the graph's read was refused) leaves the run's default tab open, never a blank view.
@@ -187,7 +199,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A tool call waiting on the owner's approval takes the question's place: an earlier question, answered, may still be
   // the newest waiting row, and is no question now.
   const approval = approvalOf(run);
-  const waiting = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  const asked = approval || ask ? null : pendingQuestion(run.status, run.state, rows);
+  // Every question of the answer that asked, as the run read says them: the newest row holds the last one alone.
+  const waiting = asked && run.pending?.kind === "question" ? { ...asked, text: run.pending.question } : asked;
+  // Their timeline rows: the newest, and the others of its round.
+  const askedRows = rows.filter((r) => r.id === asked?.id || (r.kind === "waiting" && asked?.round !== undefined && r.round === asked.round && r.conversation_id === asked.conversation_id)).map((r) => r.id);
   // The approval's timeline row, which follows the call's result: its step points to the card above.
   const approvalRow = approval ? rows.findLast((r) => r.kind === APPROVAL_ROW && r.tool_use_id === approval.call_id) : undefined;
   // A refused answer, in words. The run is read again after it, and when another answer, a stop or a cancel came first
@@ -265,10 +281,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
-    if (!pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
+    if (!run.pane || tab !== "files" || files.length > 0 || !readPaneFolder || paneFolder || paneFolderReading.current) return;
     paneFolderReading.current = true;
     readPaneFolder().then((folder) => { if (mounted.current && folder) setPaneFolder(folder); }, () => {}).finally(() => { paneFolderReading.current = false; });
-  }, [pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [run.pane, tab, files.length]); // eslint-disable-line react-hooks/exhaustive-deps
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
   const askShown = useRef<string | null>(null);
@@ -364,13 +380,19 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             <section className="border border-border-strong/60 p-4"><p className="caps text-label text-muted-foreground">Cancelled</p>
               <p className="mt-2 text-lead text-muted-foreground">This run was cancelled. It keeps what it did before; it takes no more messages.</p></section>
           )}
-          {run.status === "completed" && run.review && (
-            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Needs review"><p className="caps text-label text-warning-text">Needs review</p>
+          {run.review && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label={run.status === "completed" ? "Needs review" : "Review"}><p className="caps text-label text-warning-text">{run.status === "completed" ? "Needs review" : "Review"}</p>
               <p className="mt-2 text-lead">{run.review.reason}</p>
               <p className="mt-1 font-mono text-small text-muted-foreground">{[run.review.node && `Stopped at ${run.review.node}`, run.review.kind].filter(Boolean).join(" · ")}. A person takes it from here.</p></section>
           )}
           {refused && refused.id !== approval?.id && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {refused.text}</p>}
           {askRefused && askRefused.at !== ask?.asked_at && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {askRefused.text}</p>}
+          {!!run.refused_messages?.length && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
+              <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
+                <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
+                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
+          )}
           {approval ? <ApprovalCard key={approval.id} pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} />
             : ask ? <ComputerAskCard key={askKey} ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} />
@@ -381,16 +403,19 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}
           {tab === "report" && !run.result && !view.final && <Working {...beforeAnswer(run, view)} />}
-          {tab === "report" && view.final && !run.result?.final_answer?.trim() && !run.result?.output && !rows.some((r) => r.kind === "final_answer" && r.text?.trim()) && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
+          {tab === "report" && run.status === "completed" && run.stopped_for === "budget" && !(run.result ? run.result.final_answer : rootAnswer(run, rows))?.trim() && !run.result?.output && (
+            <p className="text-body">{endedAtCap(run.cost, rows.some((r) => r.kind === "final_answer" && !r.parent_tool_use_id && Boolean(r.text?.trim())))}</p>
+          )}
+          {tab === "report" && view.final && !rootAnswer(run, rows)?.trim() && !run.result?.output && run.status !== "failed" && run.status !== "cancelled" && !run.review && (
             <p className="font-mono text-body text-muted-foreground">{NO_ANSWER}{view.canMessage ? " Send a follow-up below to ask for one." : ""}</p>
           )}
-          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow?.id ?? (view.needsYou && !budget ? waiting?.id : undefined)} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
+          {tab === "timeline" && <Timeline rows={learningSteps(rows, run.learning)} live={view.live} liveNote={paneTimelineLive(run)} ended={runEnded(run.status)} asking={approvalRow ? [approvalRow.id] : view.needsYou && !budget ? askedRows : undefined} waitingOn={run.status === "input_required" ? run.pending?.kind : undefined} files={files} onOpen={show} fileUrl={fileUrl} />}
           {(tab === "report" || tab === "timeline") && <RunGrade run={run} graded={runGrade} onGrade={grade} onOpenTimeline={tab === "timeline" ? undefined : () => setTab("timeline")} />}
           {(tab === "report" || tab === "timeline") && <RunReceipt run={run} agentName={agentName} readUsage={readUsage} readTrace={readTrace} freeRequests={freeRequests} />}
           {(tab === "report" || tab === "timeline") && <RunUsed used={learning?.used ?? null} agentId={run.agent_id} />}
           {(tab === "report" || tab === "timeline") && changes && <RunChanges got={changes.got} retry={changes.retry} />}
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
-          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={pane ? { name: pane.name, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
+          {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={run.pane ? { name: pane?.name ?? run.pane, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
         </div>
           {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}
@@ -398,6 +423,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       </div>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
       {cli && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{cliRunLabel(cli.runtime)} runs in your CLI. Continue, interrupt or retry the task in that original session. AgentRun records completed prompt windows and checked learning.</p>}
+      {run.pane && !pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This pane kind is no longer supported. Stop this run and use a regular run instead.</p>}
       {pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run is a session in {pane.name}. Send it messages there: attach with <code className="font-mono">{pane.command} --run {run.run_id}</code>.</p>}
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}

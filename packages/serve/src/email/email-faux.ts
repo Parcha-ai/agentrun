@@ -263,7 +263,7 @@ const literal = (text: string) => `{${Buffer.byteLength(text, "utf8")}}${CRLF}${
  *  as Gmail's on a large mailbox (it indexes Message-ID and References, not In-Reply-To). `password`: the one it signs in
  *  with (default a fresh random one). `trailingDelimiter`: every mailbox name a command gives is read without one
  *  trailing `/`, as CREATE always reads it, so `Sent/` is Sent (a server that maps a name onto another's). */
-export async function startEmailFaux(options: { imapPort?: number; smtpPort?: number; layout?: Layout; now?: () => Date; slowInReplyTo?: boolean; password?: string; trailingDelimiter?: boolean } = {}): Promise<EmailFaux> {
+export async function startEmailFaux(options: { imapPort?: number; smtpPort?: number; layout?: Layout; now?: () => Date; slowInReplyTo?: boolean; password?: string; trailingDelimiter?: boolean; smtpAck?: Promise<void> } = {}): Promise<EmailFaux> {
   // Its clock: a seeded message's default date and an appended one's arrival (a template eval case's `now`, else the real one).
   const now = options.now ?? (() => new Date());
   const user = "agent@faux.example";
@@ -698,6 +698,8 @@ export async function startEmailFaux(options: { imapPort?: number; smtpPort?: nu
           delivered.push({ from: envelope?.from ?? "", to: envelope?.to ?? [], raw: data.join(CRLF) + CRLF });
           data = undefined;
           envelope = undefined;
+          // A test may hold the acknowledgement after receipt, while sendMail is still waiting.
+          if (options.smtpAck) return void options.smtpAck.then(() => send("250 2.0.0 queued"));
           return send("250 2.0.0 queued");
         }
         return void data.push(text.startsWith("..") ? text.slice(1) : text);

@@ -26,6 +26,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { gradeRow } from "../dist/runner/audit.js";
+import { putGrade } from "../dist/learn/promote.js";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -587,7 +589,7 @@ test("(r2) a run a schedule or a plain webhook started is audited: its whole con
   assert.equal(await notAuditableOf(w.server, "agent-1", "answer", DIGEST, { stop_window: 100 }), 0);
 });
 
-// Review on #3061 r3 (PRRT_kwDOUmdVMs64P8Kc): a hold's disagreement texts are redacted whole, then cut (learn/secrets.ts
+// Review on #3061 r3 (PRRT_kwDOUmdVMs64P8Kc): a hold's disagreement texts are redacted whole, then cut (redact/secrets.ts
 // excerptShown, the one rule a check's use too): cut first, a secret straddling CHECK_TEXT_MAX left its prefix, which no
 // later redactor (the promotions read, the recompile prompt) matches.
 test("(r3) a secret straddling char 1,200 of an audited input leaves no 8 characters of it in the ledger, the hold, the promotions read or the recompile prompt", { timeout: 300_000 }, async (t) => {
@@ -767,6 +769,19 @@ test("(r4) a shadow's cap is the served run's learning bound less what it spent:
   assert.ok(shadow.row.costUsd <= 2.7, `within its cap: ${shadow.row.costUsd}`);
 });
 
+test("(r4) a protected served run's shadow cap reads its turn's ledger through the run's spec: $0.50 settled there leaves the shadow $2.20, never the $2.70 its journal alone leaves", { timeout: 240_000 }, async (t) => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const w = await world(t, { learning: { audit_every: 1 }, priced: () => 0.3 });
+  // An earlier claim's protected tool call, settled on the turn's ledger at the host's rating: the journal never books it.
+  await w.store.settings.put(runnerLedgerKey("guarded-1"), { epoch: 0, settled: 500_000, open: {} });
+  // The turn's counter, as a usage cut would read it: nothing spent of its guard. This store keeps no cut to read.
+  w.store.runs.turnBudget = async () => ({ guardUsd: 1000, spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0, turnId: "turn-1", baselineSequence: 0 });
+  const served = await w.start("guarded-1", "What is six times seven", { max_cost_usd: 1, features: { turn_budget_v1: true }, turn_rates: { "*": 1 }, host_scope: { source: "example", kind: "session", id: "one", version: "1" } });
+  assert.equal(served.state, "ended", JSON.stringify(served));
+  const shadow = await w.shadowOf("guarded-1");
+  assert.equal(readLaunchBody((await w.server.runs.launch(shadow.row.id)).body).maxCostUsd, 2.2, "the $3.00 bound less the $0.30 booked and the $0.50 settled");
+});
+
 test("(r4) a shadow that stops on its cap is `parked`: no verdict, never counted toward the hold (hold_window 1, hold_disagree 1), where an uncapped disagreement holds", { timeout: 300_000 }, async (t) => {
   // The workflow answers these wrong; the agent (and so each shadow) answers 42. The served run's one request is booked
   // at $0.30, every later one at $2.50.
@@ -819,19 +834,41 @@ test("(agree_on) a served answer that differs from its shadow's only in its rati
 test("(agree_on) a revision read that fails while the audit is settled leaves its row for a later claim, never a whole-answer disagreement", { timeout: 300_000 }, async (t) => {
   const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1, agree_on: ["answer", "sure"] }, says: () => SHADOW_SAYS, submit: () => ({ answer: 42, sure: true }) });
   const revision = w.store.agents.revision.bind(w.store.agents);
-  let failing = false;
+  // Failing from before the served run: its audit is settled twice, by its shadow's own settle in the background once
+  // both runs ended (runner/audit.ts settleWhenShadowEnded) and by the next claim, in either order, and both read agree_on
+  // while it fails. Turned on only after the served run, the background settle may have written the row already, from a
+  // read that worked (the next test).
+  let failing = true;
   w.store.agents.revision = (id) => (failing && /agreeOnOfRun/.test(new Error().stack ?? "") ? Promise.reject(new Error("the store is busy")) : revision(id));
   const served = await w.start("same-1", "What is six times seven");
   assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
-  failing = true;
+  const unsettled = () => w.logs.some((line) => line.includes("the audits were not settled") && line.includes("the store is busy"));
+  await until(unsettled, "the shadow's settle, refused by the failed read");
+  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row from the shadow's settle while the read fails");
   const next = await w.start("same-next", "What is seven times six");
   assert.equal(next.metrics?.path, "workflow", `not held on a failed read: ${JSON.stringify(next.metrics)}`);
-  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row while the read fails");
-  assert.ok(w.logs.some((line) => line.includes("the audits were not settled") && line.includes("the store is busy")), w.logs.join("\n"));
+  assert.equal((await w.audits()).find((one) => one.run === "same-1"), undefined, "no row from the claim while the read fails");
   failing = false;
   const later = await w.start("same-later", "What is seven times six again");
   assert.equal(later.metrics?.path, "workflow", `not held: ${JSON.stringify(later.metrics)}`);
   assert.equal((await w.audits()).find((one) => one.run === "same-1")?.agreed, true, "settled at the later claim on agree_on");
+});
+
+// The other order: the shadow's settle wrote the row, from a read of agree_on that worked, before the read fails. The
+// claim whose read fails keeps it as written: it never rewrites it, adds another, or holds on it.
+test("(agree_on) a row the shadow's settle wrote before a revision read fails is kept as written: agreed on agree_on, no hold", { timeout: 300_000 }, async (t) => {
+  const w = await world(t, { learning: { audit_every: 1, hold_window: 1, hold_disagree: 1, agree_on: ["answer", "sure"] }, says: () => SHADOW_SAYS, submit: () => ({ answer: 42, sure: true }) });
+  const revision = w.store.agents.revision.bind(w.store.agents);
+  let failing = false;
+  w.store.agents.revision = (id) => (failing && /agreeOnOfRun/.test(new Error().stack ?? "") ? Promise.reject(new Error("the store is busy")) : revision(id));
+  const served = await w.start("same-1", "What is six times seven");
+  assert.equal(served.metrics?.path, "workflow", JSON.stringify(served.metrics));
+  const row = await until(async () => (await w.audits()).find((one) => one.run === "same-1"), "same-1's row, written by its shadow's settle");
+  assert.equal(row.agreed, true, JSON.stringify(row));
+  failing = true;
+  const next = await w.start("same-next", "What is seven times six");
+  assert.equal(next.metrics?.path, "workflow", `not held: ${JSON.stringify(next.metrics)}`);
+  assert.deepEqual((await w.audits()).filter((one) => one.run === "same-1"), [row], "the row as written, once");
 });
 
 // A run that asked to learn with agree_on (its launch's learning.settings), of an agent whose definition names none: its
@@ -1045,6 +1082,26 @@ test("a launch with its own denies has no learning start and is never drawn for 
   assert.deepEqual(await endOf("open", { learning: startAt("0".repeat(40)) }), ["audit.open"], "a learning run is drawn");
 });
 
+// A served run's egress is its shadow's: "open" as it is, none as none, and one this server does not read (a later
+// server's "open-v2", or a damaged "closed") carried as it was kept, never dropped to the list, which may reach more than
+// it: the shadow's claim then refuses it as the served run's does (workspace-computer-deps.test.mjs).
+test("a shadow keeps its served run's egress as kept: open, none, or one this server does not read, which it never drops", async () => {
+  const { startAudit } = await import("../dist/runner/audit.js");
+  const { launchBody } = await import("../dist/run-launch.js");
+  const { egressUnread } = await import("../dist/run-egress.js");
+  const serve = { name: "answer", digest: DIGEST };
+  for (const egress of ["open-v2", "closed", "open", undefined]) {
+    const { store, made, launches } = servedStore(3, { audit_every: 1 }, DIGEST);
+    const kept = { ...launchBody({ input: { content: "Next?" }, title: "Next", place: { mode: "runner" }, caller: CALLER, learning: startAt("0".repeat(40)) }), ...(egress === undefined ? {} : { egress }) };
+    const runId = `egress-${egress}`;
+    await startAudit({ store, agentId: "agent-1", revisionId: "rev-1", context: {}, shown: async () => ({ text: (text) => text }), log: () => {}, runId, launch: readLaunchBody(kept) }, serve);
+    assert.deepEqual(made, [`audit.${runId}`], String(egress));
+    const shadow = launches.get(`audit.${runId}`);
+    assert.equal(shadow.egress, egress, `${egress}: the shadow's launch keeps it as kept`);
+    assert.equal(egressUnread(shadow), egress === "open-v2" || egress === "closed", `${egress}: the shadow's claim refuses it as the served run's does`);
+  }
+});
+
 // Review on #3746 (PRRT_kwDOUmdVMs68K74_): a started line whose digest a purge took since the draw is refused in the append's
 // own transaction (appendLines' held). With no line, settleAudits would never settle a shadow, so none is made. A started
 // line already there (a crash between the line and its shadow) still makes the shadow.
@@ -1109,8 +1166,6 @@ test('a moved project refuses an auxiliary audit before starting a shadow and pr
 // answer. The agent says 42 every time and its owner's grades say 43, so the check promotes the revision that says 43,
 // while each shadow (the agent with learning off) still says 42. A served run the owner graded is judged against its
 // grade, never against its shadow; an audit hold's recompile shows the known answer and asks for it.
-const { gradeRow } = await import("../dist/runner/audit.js");
-const { putGrade } = await import("../dist/learn/promote.js");
 
 const CORRECTED = { answer: 43, sure: true };
 /** Grades run `runId` as PUT /runs/{id}/grade keeps it: the grade, then its audit row (runner/audit.ts gradeRow). */

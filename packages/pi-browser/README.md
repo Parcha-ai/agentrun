@@ -10,7 +10,7 @@ Your agent gets its own browser, and you can take over and hand it back.
 
 If the process dies, a pi-durable host recovers the session and does not repeat an action. See [For hosts](#for-hosts).
 
-Part of [AgentRun](https://github.com/Parcha-ai/agentrun). Node `>=24.22.3`, pi 1.8.0 exactly (its
+Part of [AgentRun](https://github.com/Parcha-ai/agentrun). Node `>=24.22.3`, pi 1.12.0 exactly (its
 pi-durable and chord peers). ESM only: the
 package has `import` entries and no `require` entry.
 
@@ -18,7 +18,7 @@ package has `import` entries and no `require` entry.
 
 ```sh
 npm install @parcha/pi-browser@latest       # the library: providers, driver, durable adapter
-npm install @parcha/pi-browser@latest @earendil-works/pi-durable@1.8.0 @earendil-works/chord@1.8.0 @earendil-works/pi-ai@1.8.0   # a pi-durable host: its peers, pinned to 1.8.0
+npm install @parcha/pi-browser@latest @earendil-works/pi-durable@1.12.0 @earendil-works/chord@1.12.0 @earendil-works/pi-ai@1.12.0   # a pi-durable host: its peers, pinned to 1.12.0
 ```
 
 ## Quick start
@@ -102,6 +102,26 @@ The local Chrome's options, in `cdpProvider({ chrome: { ... } })`:
 | `headless` | `true` by default; `false` shows the window. |
 | `args` | Extra Chrome flags, added after the package's own. |
 | `sandbox` | Chrome's own sandbox, on unless `false`. When absent, `PI_BROWSER_NO_SANDBOX=1` turns it off. Turn it off only where Chrome cannot start its sandbox (root, a container, restricted user namespaces), and only for pages you trust. A Chrome that exits before it opens its debugging port fails the create with its last lines of stderr, and with this hint when it aborted or named the sandbox. |
+
+### Attaching to a host-owned browser over CDP
+
+When the host already owns a running Chrome and exposes a CDP endpoint (either a direct `ws://` or `wss://` debugger URL, or an `http(s)://` debugging origin that `/json/version` resolves to one), pass `endpoint` to `cdpProvider` and pair it with `cdpDriver()`:
+
+```js
+import { cdpProvider } from "@parcha/pi-browser/providers/cdp";
+import { cdpDriver } from "@parcha/pi-browser/driver/cdp";
+
+// Read the existing browser's CDP endpoint (ws://, wss://, or http(s)://) from host configuration.
+const provider = cdpProvider({ endpoint: process.env.BROWSER_CDP_URL });
+const driver = cdpDriver();
+// Pass provider (`provider: () => provider`) and driver to createBrowserExtension(...).
+```
+
+Lease semantics in endpoint mode:
+
+- **One existing browser per provider.** Endpoint mode leases the existing browser at `endpoint` and attaches every lease to that same browser (`caps.sharedBrowser` is `true`, `caps.profiles` is `false`, and `downloads` is omitted). Two tasks that need isolation should start with separately assigned browsers and endpoints.
+- **The host owns the browser's lifetime.** Closing an opened driver (`close()`) detaches from the target and closes its WebSocket without stopping Chrome, so another connection can still attach. Calling `provider.release(session)` leaves Chrome running and marks that lease's `provider.status(session)` as `"gone"`; releasing the same lease again is idempotent. Stopping or retaining Chrome and revoking the endpoint stay with the host.
+- **Session vault (`ownBrowser`).** By default, endpoint mode omits `vault` so a shared browser is not offered to a session vault. Set `ownBrowser: true` only when the host started that browser exclusively for this run; never set it for a shared browser.
 
 A host passes the provider it wants; see [For hosts](#for-hosts).
 
@@ -235,6 +255,18 @@ Every failure is one envelope: `ok: false`, a `code`, `retryable`, `effect` (`no
 | `rate_limited` | The site or the provider answered 429. |
 | `waiting_for_human` | A person has the browser. |
 
+**Read policy.** A host can supply `redact.page` to apply its own redactor to page text and URLs before
+the browser checks, clips or files them. A host can pass `decisions.guardRead({ url, text, form, callId }, signal)` for `browser_read`
+and `snapshot`, and for `run` with `code`. It receives the redacted title and requested body together, the
+redacted snapshot, or the script's redacted string or serialized JSON result. AgentRun Serve checks script
+results only in `gate`. In `shadow` and `warn` it logs only form, size and count. Numbers, booleans, empty
+strings, null, absent results and structured actions skip the check. A retryable failure of the check
+leaves the script's effects in place. Check those effects before repeating the script.
+Return `{ withheld: line }` to withhold before filing, adding `retryable: true` for a failed check. The reply
+keeps notices about refused sends and interrupted actions. A withheld snapshot or read leaves the hold on
+repeating an interrupted action in place until a visible look. Return `{ show: text => ... }` to wrap the final
+inline rendering. An optional `limit` on that result caps the combined text before filing and adds a cut notice.
+
 **Walls.** Naming a wall takes a judge. A host passes `decisions.classifyPage`, which gets the page's URL, status, content type and text, and answers one of eight classes: `captcha_or_bot_check`, `login_wall`, `paywall`, `region_or_geo_block`, `consent_interstitial`, `error_or_not_found`, `loading_or_js_required` or `empty_or_template`. A bot check or a region block files as `blocked`, and the others as `not_content`, each with a next step. With no judge, no page is classified. A fetch the site refuses with 401, 403, 451 or 999 still answers `blocked`.
 
 A host with a typed-question judge (Jev's `createJevRunner`, or the DSL's `runJudge`) builds the method with `createPageClassifier({ judge, budget?, maxPages?, redact? })`. `judge` is read on each page and must return a `PageJudge`; the page takes one request, which asks for its wall and for the probability that it carries instructions addressed to an AI reader. Its `injection` decision is marked at `INJECTION_THRESHOLD`. A side counts at `PAGE_WALL_THRESHOLD` (0.6). The run's page budget (`pageBudget`, `PAGE_GUARD_MAX_PAGES` pages by default) bounds how many pages are judged. An aborted page, a spent budget, and a judge that throws or answers in the wrong shape (a probability outside 0 to 1 included) each leave the page `unjudged` with no score. An answer where neither side reaches 0.6 leaves it `unjudged` and keeps its injection score: a page at or over `INJECTION_THRESHOLD` is withheld from a search's snippets and marked as an injection on a read, whatever its wall. Each records the reason in its `guard` record. The method never rejects.
@@ -261,7 +293,7 @@ Stagehand, undici, zod and the two HTML packages are dependencies. Three optiona
 |---|---|
 | `@earendil-works/pi-durable` and `@earendil-works/chord` | `/durable`, the adapter for a pi-durable Harness. |
 
-The pi peers are `@earendil-works/pi-durable` and `chord` `1.8.0` exactly. CI tests pi 1.8.0.
+The pi peers are `@earendil-works/pi-durable` and `chord` `1.12.0` exactly. CI tests pi 1.12.0.
 
 ## Entries
 

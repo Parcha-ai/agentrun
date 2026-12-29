@@ -30,6 +30,8 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { checkedOf, landWorkflows, promoteChecked, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { learningAt, mergesOf, overStore } from "./learn-support.mjs";
+import * as repickPages from "../dist/learn/repick.js";
+import { repickSiteOf } from "../dist/learn/check.js";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -40,7 +42,6 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -120,8 +121,8 @@ const until = async (done, what, ms = 40_000) => {
  *  refused in it), as a CLI's recipe turn's is. `maxCostUsd`:
  *  the run's cap; `settleOn`: the run states it is read at once its runner lets it go (a park for a raise is "parked").
  *  `crashInCall`: the first runner is lost while the workflow's node request is out (nothing more it writes lands), and a
- *  second runner takes the run. */
-async function piRun(t, { input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
+ *  second runner takes the run. `origin`: the job is a trigger's, not a person's. */
+async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, question: QUESTION }, sure = true, learned = true, workflowFirst, toolSettings, approve = false, waiting, past = [], promotions, keptBefore: earlier = [], followUp, thenSend, mcpOf, personOnly, flows = FLOWS, saved = {}, answer, submitted, outputSchema, crashOnHandback = false, pastFromSecondClaim = false, pastUnreadFromSecondClaim = false, origin, agentCall, holdNode: givenHold, agentText, beforeRun, crashBeforeEnd, crashInCall = false, onCompileAsk, maxCostUsd, settleOn = ["ended", "failed", "stopped"] } = {}) {
   const holdNode = givenHold ?? (crashInCall ? async () => crash() : undefined);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-workflow-first-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -156,7 +157,7 @@ async function piRun(t, { input = { content: `${QUESTION}?`, question: QUESTION 
   for (const [name, value] of Object.entries(saved)) await putSealedKey(server, SEAL_KEY, name, value);
   // `beforeRun(dir)`: what changes on the agent's main after the run's seed was pinned, before the run starts.
   await beforeRun?.(dir);
-  const launch = { input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
+  const launch = { ...(origin ? { inputOrigin: origin } : {}), operatorSystem, input, title: "t", place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learned ? { learning: startAt(seed) } : {}), ...(workflowFirst === false ? { workflowFirst: false } : {}), ...(maxCostUsd !== undefined ? { maxCostUsd } : {}) };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   const price = (_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15 + (usage.cacheRead ?? 0) * 0.3 + (usage.cacheWrite ?? 0) * 3.75) / 1e6;
@@ -285,6 +286,12 @@ async function piRun(t, { input = { content: `${QUESTION}?`, question: QUESTION 
       return entries.find((entry) => entry.kind === "agentrun.ask")?.data?.callId;
     }, "the step's ask", 10_000);
     parked = { ...parked, callId, requestsWhileParked: gw.requests.length };
+    // `waiting`: a person's message that comes while the step waits for its approval.
+    if (waiting !== undefined) {
+      await sendCommand(server, RUN, { kind: "steer", body: { text: waiting } });
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      parked = { ...parked, claimsWhileParked: claims, requestsWhileParked: gw.requests.length };
+    }
     await sendCommand(server, RUN, approve === "stop" ? { kind: "stop" } : approve === "deny" ? { kind: "deny", body: { approval: callId, note: "Not now." } } : { kind: "approve", body: { approval: callId } });
   }
   let row = await settled(settleOn);
@@ -381,6 +388,23 @@ test("a workflow call a restart cut is a hand-back the summary counts as `cut`, 
   const escalated = await piRun(t, { sure: false });
   assert.deepEqual([escalated.row.metrics?.path, escalated.row.metrics?.workflow_cut], ["handed_back", undefined], JSON.stringify(escalated.row.metrics));
   assert.deepEqual((await agentCostOverStore(escalated.server, "agent-1")).summary.hand_backs, { ran: 1, back: 1, cut: 0 }, "the workflow's own escalate");
+});
+
+// A trigger's job is written with its origin before its workflow runs: that entry is no turn of the agent's, so the next
+// claim still hands it the job.
+const TRIGGERED = { kind: "trigger", source: "schedule", trigger_id: "tr-1" };
+test("a trigger's workflow call a restart cut: the next claim hands the agent the job", async (t) => {
+  const cut = await piRun(t, { crashInCall: true, origin: TRIGGERED });
+  assert.equal(cut.row.state, "ended", JSON.stringify(cut.row));
+  assert.equal(cut.claims, 2, "a second claim took the run");
+  const asked = cut.gateway.requests.filter((request) => !isNode(request));
+  assert.equal(asked.length, 1, "one request of the agent's");
+  assert.match(JSON.stringify(asked[0]), /handed it back to you/, "with the hand-back");
+});
+
+test("a follow-up on a trigger's run its workflow answered alone: the agent is told what it answered", async (t) => {
+  const { gateway } = await piRun(t, { followUp: LABEL, origin: TRIGGERED });
+  assert.match(textOf(gateway.requests.find((request) => !isNode(request)).body), /ran first on this job and answered it/);
 });
 
 // The quote check is code (the DSL's quote_missing): an answer quoting text the run's page does not hold hands the job
@@ -491,12 +515,13 @@ test("the compact re-pick: the answer reads the fast extract's facts and its dra
   const quotes = [MISSED, FOUND];
   let answers = 0;
   const submitted = (body) => (textOf(body).includes(ANSWER_FROM_FACTS) ? { answer: "Lisbon", evidence: [{ quote: quotes[Math.min(answers++, 1)] }] } : { lines: [FOUND] });
-  const run = await piRun(t, { ...cited(MISSED), flows: [{ name: "answer", description: "Answers from a page, quoting it", workflow: compactRepickFlow }], submitted });
+  const run = await piRun(t, { ...cited(MISSED), operatorSystem: "Use headings.", flows: [{ name: "answer", description: "Answers from a page, quoting it", workflow: compactRepickFlow }], submitted });
   assert.equal(run.row.state, "ended", JSON.stringify(run.row));
   assert.deepEqual(run.entries.filter((entry) => entry.kind === WORKFLOW_FIRST).map((entry) => entry.data.outcome), ["answered"], "the first pass ran: its absent draft read as null");
   assert.equal(run.row.metrics?.path, "workflow", JSON.stringify(run.row.metrics));
   assert.deepEqual(run.row.metrics?.loops, [{ node: "repick", iterations: 2, met: true, repick: true, workflow: "answer" }]);
   const [facts, ...rest] = submits(run.gateway);
+  for (const { body } of [facts, ...rest]) assert.match(textOf({ system: body.system }), /^Use headings\.\n\n/, "each workflow node starts with the operator section");
   assert.ok(textOf(facts.body).includes("hand-made wallets"), "the fast extract reads the page");
   const [draft, again, ...more] = rest.filter((request) => textOf(request.body).includes(ANSWER_FROM_FACTS));
   assert.ok(draft && again && !more.length, `two answers, the draft and its re-pick: ${rest.length}`);
@@ -515,8 +540,6 @@ test("the compact re-pick: the answer reads the fast extract's facts and its dra
 // pass 2, only after a quote miss, its clone reading the page too, told the page is untrusted data, offered no tool but
 // its submit, its state cut to the owner's cap (the quote check after it still reads the whole page), each request held
 // to the run's one cap at its worst case.
-const repickPages = await import("../dist/learn/repick.js");
-const { repickSiteOf } = await import("../dist/learn/check.js");
 const ANSWER_FROM_QUESTION = "Answer the question, quoting the page; a draft that is not null failed the quote check.";
 const questionRepickFlow = { ...citedFlow, root: { node: "chain", steps: [
   { node: "loop", label: "repick", maxIters: 2, until: { predicate: "not", of: QUOTES_MISSING }, body: { node: "decide", label: "answer", instructions: ANSWER_FROM_QUESTION, state: { question: "{question}", draft: "{answer?}" }, out: "Answer", as: "answer" } },
@@ -858,6 +881,17 @@ test("learned_workflow set to ask: the step parks before any node runs; approved
   assert.equal(row.metrics?.path, "workflow", JSON.stringify(row.metrics));
   assert.ok(gateway.requests.every(isNode), "approved, it ran the workflow alone");
   assert.ok(requests.every((request) => request.host === LEARNED_WORKFLOW_TOOL));
+});
+
+for (const approve of [true, "deny", "stop"]) test(`learned_workflow set to ask: a message while the step waits wakes the run once at most, and ${approve === true ? "an approval" : `a ${approve}`} is still carried out`, async (t) => {
+  const { row, parked, gateway, server } = await piRun(t, { toolSettings: { [LEARNED_WORKFLOW_TOOL]: { permission: "ask" } }, approve, waiting: "Also show your work." });
+  t.diagnostic(JSON.stringify([approve, row.state, row.summary, row.metrics?.path, parked.claimsWhileParked, gateway.requests.length, (await server.commands(RUN, 0)).map((one) => [one.kind, one.takenAt !== null, one.refused])]));
+  assert.ok(parked.claimsWhileParked <= 2, `the run woke again and again: ${parked.claimsWhileParked} claims`);
+  assert.equal(parked.requestsWhileParked, 0, "nothing was asked before the approval");
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  assert.equal(gateway.requests.some(isNode), approve === true, "the step ran only where it was approved");
+  const carrying = gateway.requests.filter((request) => JSON.stringify(request.body).includes("Also show your work."));
+  assert.deepEqual(carrying, gateway.requests.slice(-1), "the message is in one request, the last");
 });
 
 test("learned_workflow set to ask: a stop while the step waits ends the run stopped, the workflow never run", async (t) => {
@@ -1428,7 +1462,7 @@ async function cliRun(t, { sure = true } = {}) {
   const env = { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (name, given) => (name === HARNESS ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),

@@ -5,6 +5,7 @@
 // deployment's provider is the charge's. Where the response names none, the charge goes to the model's primary provider,
 // marked a fallback, so a reader can tell a guess from a fact.
 import { servedHostOf } from "@parcha/agentrun-kernel/host";
+import { absorbedProviders } from "./absorbed.js";
 import { MODEL_KEYS, MODEL_PROVIDER } from "./model.js";
 import { OPENROUTER_BASE, type Provider } from "./provider.js";
 
@@ -26,6 +27,12 @@ export function servedProviderOfHost(host: string | undefined): string | undefin
   if (!host) return undefined;
   return DEPLOYMENTS.find((row) => (row.suffix ? host.endsWith(row.host) && host.length > row.host.length : host === row.host))?.provider;
 }
+
+/** Who a model request is booked to on a server with environment `env`: the provider it was `admitted` against where the
+ *  server absorbs that one (absorbed.ts), whatever deployment served it, since the server pays for it as admitted; else
+ *  the provider of the deployment at `host` (servedProviderOfHost). */
+export const servedProviderOn = (env: NodeJS.ProcessEnv) => (host: string, admitted?: string): string | undefined =>
+  admitted !== undefined && absorbedProviders(env).has(admitted) ? admitted : servedProviderOfHost(host);
 
 /** The provider of the deployment a gateway response's `headers` say served it, else undefined. */
 export function servedProviderFrom(headers: Headers | Readonly<Record<string, string | undefined>> | undefined): { provider: string; fallback: false } | undefined {

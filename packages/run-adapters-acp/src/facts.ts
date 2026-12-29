@@ -40,6 +40,9 @@ export const ACP_CODES = Object.freeze({
   /** Under work "fresh", the session's directory is not this user's own, or others can write it: the agent was not
    *  started. */
   workNotPrivate: "ACP_WORK_NOT_PRIVATE",
+  /** Under quirks.workMarker, the sealed work directory held more than its empty marker, or was no longer read-only or
+   *  this user's, just before a session was opened or a prompt sent: the agent was not given it, and the run ends. */
+  workChanged: "ACP_WORK_CHANGED",
 } as const);
 
 export interface AcpFacts {

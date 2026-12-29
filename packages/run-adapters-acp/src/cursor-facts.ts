@@ -27,11 +27,12 @@ export type CursorLimits = { readonly maxTurns: number; readonly maxToolCalls: n
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
-/** The card the owner reads before choosing Cursor: whose terms and key it runs on, who bills it and where it stops,
- *  that it edits no file, and how its team's switch is said. */
+/** The card the owner reads before choosing Cursor: whose terms and key it runs on, that a run holds that key itself, who
+ *  bills it and where it stops, that it edits no file, and how its team's switch is said. */
 export function cursorCard(limits: CursorLimits = CURSOR_LIMITS): string {
   return [
     "Cursor: runs Cursor's CLI on your Cursor API key, under Cursor's terms (cursor.com/terms and its Acceptable Use Policy). AgentRun does not resell Cursor.",
+    "Cursor needs the key itself, so each run holds it, and whoever can start or message a run could have it read: use a separate key made for this server, and revoke it in Cursor if it gets out.",
     `Each run is billed to your Cursor plan, with no spend cap of AgentRun's: it stops after ${plural(limits.maxTurns, "turn")} or ${plural(limits.maxToolCalls, "tool call")}.`,
     "Cursor makes no file edits: every Write is denied until Cursor asks before an edit, as it asks before a shell command or a tool.",
     `If your Cursor team administrator turned headless CLI use off, its runs are refused (${CURSOR_CODES.headlessDisabled}).`,

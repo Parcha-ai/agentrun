@@ -138,7 +138,7 @@ async function sessionRecords(store) {
 
 /** A store with one queued workflow run (its launch body) and a runner on the workflow loop with the money spec.
  *  `providerOf` defaults to the gpt-6.1-sol provider on a submit origin; a test gives its own (a stalling origin for a stop). */
-async function worldWith(t, { capUsd, question, usage, providerOf, workflow = answerFlow(), journalOf, specOf: wrapSpec }) {
+async function worldWith(t, { capUsd, question, usage, providerOf, protectedTurn, workflow = answerFlow(), journalOf, specOf: wrapSpec }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-wf-money-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -150,12 +150,17 @@ async function worldWith(t, { capUsd, question, usage, providerOf, workflow = an
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question }, title: "t", place: { mode: "runner" }, ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}) } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {
+    ...(protectedTurn && { features: { turn_budget_v1: true }, turn_rates: { "*": 1, "azure/tokens": 3 },
+      host_scope: { source: "sample", kind: "session", id: "demo", version: "1" } }),
+    input: { question }, title: "t", place: { mode: "runner" }, ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}) } });
   // `journalOf`: wraps each journal the runner opens (a test that holds a commit); `wrapSpec`: wraps each claim's spec.
   if (journalOf) {
     const open = store.journal.bind(store);
     store.journal = (...args) => journalOf(open(...args));
   }
+  if (protectedTurn) store.runs.turnBudget = async () => ({ turnId: "first", baselineSequence: 0, guardUsd: 1000,
+    spentUsd: 0, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 });
   const made = workflowSpecOf({ store, providerOf: providerOf ?? gpt6Provider(submitOrigin(usage)) });
   const specOf = wrapSpec ? async (...args) => wrapSpec(await made(...args)) : made;
   runner = startRunner({ store, createLoop: createWorkflowLoop(specOf), name: "runner-a", ...TIMING });
@@ -495,4 +500,21 @@ test("a model node on a tier other than the default runs on that tier's model: a
   assert.equal(eight(row.costUsd), eight(100 * rates.strong), `booked at the strong price: ${row.costUsd}`);
   const held = (await sessionRecords(store)).requests[0]?.heldUsd;
   assert.equal(eight(held), eight(PRICED.outputCeiling * rates.strong), `held at the strong price's bound: ${held}`);
+});
+
+test("a protected workflow settles the serving deployment before the first usage sample", async t => {
+  const { runnerLedgerKey } = await import("../dist/runner/runner-ledger.js");
+  const origin = submitOrigin({ input_tokens: 100, output_tokens: 100 });
+  const provider = pricedProvider(async (...args) => {
+    const response = await origin(...args);
+    response.headers.set("x-litellm-model-api-base", "https://example.openai.azure.com/v1");
+    return response;
+  })();
+  const { server, store } = await worldWith(t, { capUsd: 10, question: "Six times seven?", protectedTurn: true,
+    providerOf: () => ({ ...provider, capModel: { ...provider.capModel, chargedBy: "openai" } }) });
+  const row = await waitRow(server, r => r.state === "ended" && r.runner === null);
+  assert.equal(row.costUsd, 0.01);
+  const ledger = await store.settings.get(runnerLedgerKey("run-1"));
+  assert.equal(ledger.settled, 30_000);
+  assert.equal(ledger.turn.settled, 30_000);
 });

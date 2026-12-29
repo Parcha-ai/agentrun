@@ -28,7 +28,8 @@ describe("StartHere", () => {
   it("starts with native connection, without model setup or expanded execution controls", () => {
     const h = html({ harnesses: [{ id: "pi", available: true, default_model: null }] });
     expect(h).toContain("No model key needed");
-    expect(h).toContain("Connect your agents");
+    expect(h).toContain("Connect a coding agent");
+    expect(h).not.toContain("Connect your agents");
     expect(h).toContain("live connection or a history import");
     expect(h).toContain('aria-expanded="false"');
     expect(h).not.toContain("Try it");

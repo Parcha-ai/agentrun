@@ -181,7 +181,9 @@ test("a price of $0, a model fal bills by its tokens and a bounded model's refus
   assert.doesNotMatch(seedance.unpriceable, /worst case/);
   const auto = await worstQuote("bytedance/seedance-2.0/fast/text-to-video", { prompt: "x" }, { unit: "1000 tokens", unitPrice: 0.0112 });
   assert.ok("usd" in auto, JSON.stringify(auto));
-  assert.doesNotMatch(auto.words, /estimated/);
+  // Held at its own bound ("auto": the longest it takes, an estimated length), never at the schema's worst case.
+  assert.match(auto.words, /^estimated: fal's model page for bytedance\/seedance-2\.0\/fast\/text-to-video: .*held at the longest it takes, 15 s\)$/, auto.words);
+  assert.doesNotMatch(auto.words, /lets one job make/);
   const hailuo = await worstQuote("fal-ai/minimax/hailuo-02/pro/text-to-video", { prompt: "x" }, { unit: "videos", unitPrice: 0.48 });
   assert.ok("unpriceable" in hailuo, JSON.stringify(hailuo));
   assert.doesNotMatch(hailuo.unpriceable, /worst case/);
@@ -217,10 +219,10 @@ test("the schema reading: longest output, most outputs, largest image, and what 
   assert.match(falWorstOf(DOCS["fal-ai/latentsync"], "fal-ai/latentsync").seconds.why, /no duration field/);
 });
 
-test("the fal tool tells the agent a job its input can't price is held at its worst case where estimates are on, refused where they are off", async () => {
+test("the fal tool tells the agent a job its input can't price is held at its worst case where estimates are on, sent unpriced where they are off", async () => {
   const { falDescription } = await import("../dist/fal-gateway.js");
   const on = falDescription([], "gateway", undefined, false, true);
   assert.match(on, /held and charged at its worst case, fal's price for the most the model's own input schema lets one job make/);
   assert.doesNotMatch(on, /ten seconds/);
-  assert.match(falDescription([], "gateway"), /a job whose price can't be read from its input is refused unsent/);
+  assert.match(falDescription([], "gateway"), /a job without a quote runs at the gateway's stated charge/);
 });

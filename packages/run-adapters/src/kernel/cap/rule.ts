@@ -15,7 +15,7 @@ import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js"
  *  streams (serve's wrap-up reserve: one typical step and one least answer); judgeModel says how it limits the output.
  *  `room`: on a run with allowances, what the step may draw (its provider's allowance left, then the pool left): what is
  *  left to it in place of the cap less the run's spend and holds, and refused in allowanceRefusal's words. */
-export type JudgeState = { capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom };
+export type JudgeState = { capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom; spentAtMost?: true };
 /** The state once both figures are known. */
 type Known = JudgeState & { spentUsd: number; heldUsd: number };
 
@@ -30,7 +30,7 @@ export const isFigure = (usd: unknown): usd is number => typeof usd === "number"
  *  it whole (the figure a cut of its answer names): its worst case at all it asks, and the keep-back beside it when one
  *  was asked (with the float's tail judgeModel keeps it with), so at that cap the same request is sent whole and the
  *  keep-back stays free. */
-export type Judged = { heldUsd: number; outputTokensMax?: number; thinkingBudget?: number; stoppedUsd(streamedTokens: number, input?: InputRead): number; uncutUsd?: number };
+export type Judged = { heldUsd: number; outputTokensMax?: number; thinkingBudget?: number; stoppedUsd(streamedTokens: number, input?: InputRead, seenOnly?: boolean, cachedInput?: number): number; uncutUsd?: number };
 
 /** A model request priced: its output asked and least, and its price at an output (price.ts requestPrice): its worst
  *  case, or with a cached prefix (ModelCapRequest.cachedInputTokens) that prefix at the cache-read rate. Every reader of
@@ -49,7 +49,7 @@ export function priced(request: ModelCapRequest) {
   return { asked, cost, least: asked === undefined ? 0 : outputLeast(request, asked) };
 }
 
-function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd, room }: Known): Judged {
+function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost }: Known): Judged {
   // A request on a person's subscription plan (CapModel.plan) is billed to the plan, never in dollars: held at $0, its
   // output never limited (the plan's own limits apply), and admitted at any known spend, even one at the cap. Whatever else the run pays for (a
   // paid tool, a model on a key) is judged as ever, so the cap still holds every dollar.
@@ -79,15 +79,21 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   const kept = keepBack === undefined ? undefined : mostOutput(p.cost, p.least, p.asked ?? 0, left - keepBack);
   const output = kept ?? mostOutput(p.cost, p.least, p.asked ?? 0, left);
   if (output === undefined) {
-    const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least));
+    const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
     throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
   }
   const heldUsd = p.cost(output);
   // A stop counts what streamed and the allowance, with its input: as its answer reported it when it did (its cache read
-  // at the cache-read rate), else its whole input bound uncached. Never past its hold (stoppedUsd).
-  const stoppedPrice = (streamed: number, read?: InputRead) => {
-    const counted = Math.min(output, streamed + STOP_ALLOWANCE_TOKENS);
-    if (read === undefined) return p.cost(counted);
+  // at the cache-read rate), else its whole input bound, of which `cachedInput` (what its provider was expected to read
+  // from its cache as the request left: ModelRequest.inputTokensCached, on every run) at the cache-read rate and the rest
+  // uncached. Never past its hold (stoppedUsd). `seenOnly` (a stop behind a gateway that keeps no record of it,
+  // booking.ts): what streamed alone, no allowance.
+  const stoppedPrice = (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => {
+    const counted = Math.min(output, seenOnly === true ? streamed : streamed + STOP_ALLOWANCE_TOKENS);
+    if (read === undefined) {
+      const warm = typeof cachedInput === "number" && Number.isSafeInteger(cachedInput) && cachedInput > 0 ? priced({ ...request, cachedInputTokens: cachedInput }) : undefined;
+      return (warm ?? p).cost(counted);
+    }
     const usd = readInputPrice(price, read, counted, request.feeUsd ?? 0);
     return request.rate === undefined ? usd : usd * request.rate;
   };
@@ -97,11 +103,11 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
     ...(p.asked === undefined ? {} : { outputTokensMax: output }),
     ...(thinking === undefined ? {} : { thinkingBudget: thinking }),
     ...(p.asked !== undefined && output < p.asked ? { uncutUsd: p.cost(p.asked) + (keepBack ?? 0) } : {}),
-    stoppedUsd: (streamed, read) => Math.min(heldUsd, stoppedPrice(streamed, read)),
+    stoppedUsd: (streamed, read, seenOnly, cachedInput) => Math.min(heldUsd, stoppedPrice(streamed, read, seenOnly, cachedInput)),
   };
 }
 
-function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held, room }: Known): Judged {
+function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: held, room, spentAtMost: atMost }: Known): Judged {
   // A hold that is not a finite figure of 0 or more cannot be kept within a cap (a NaN would fail every check open; a
   // negative one would free room): refused for good.
   if (typeof request.holdUsd !== "number" || !Number.isFinite(request.holdUsd) || request.holdUsd < 0) throw new CapRefused(noToolPrice(capUsd, request.name), { forGood: true, spentUsd: spent });
@@ -120,7 +126,7 @@ function judgeTool(request: ToolCapRequest, { capUsd, spentUsd: spent, heldUsd: 
   }
   // Refused: in the words of what it needs at the least, so the cap its words name sends it.
   const [needs, basis] = fits ? [least.usd, least.basis] : [request.holdUsd, request.basis];
-  const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, needs, { name: request.name, holdUsd: needs, basis }) : paidRefusal(capUsd, spent, held, request.name, needs, basis);
+  const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, needs, { name: request.name, holdUsd: needs, basis }) : paidRefusal(capUsd, spent, held, request.name, needs, basis, atMost);
   throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
 }
 

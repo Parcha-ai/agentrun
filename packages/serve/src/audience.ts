@@ -21,14 +21,14 @@ const CUSTOMER = [
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
   "getObservations", "getOpenapi", "getRevisionSkills", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
-  "getRunLearningDiff", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
+  "getRunLearningDiff", "getRunChanges", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",
   "importTemplate", "listAgents", "listAllRuns", "listFiles", "listHomeFiles", "listLearnedWorkflowRevisions",
-  "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
-  "listRunFiles", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
+  "listAgentPanes", "listLearningAudits", "listLearningLog", "listLearningPromotions", "listMarketplaceTemplates", "listRevisions",
+  "listRunFiles", "listRunRecordings", "listRuns", "listSuggestions", "listTemplates", "listTriggerFirings", "listTriggers", "listWorkspaceDiskFiles",
   "moveSourceAgent", "pauseRun", "putLearningCorrections", "raiseRunCap", "readHomeFile", "readLearningFile",
-  "readRunFile", "readWorkspaceDiskFile", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
+  "readRunFile", "readWorkspaceDiskFile", "registerPushDevice", "unregisterPushDevice", "releaseRunComputer", "releaseTriggerFiring", "resolveSourceSync", "restoreSuggestion", "resumeRun",
   "retireLearningFile", "reviewSourceProject", "revokeCaller", "rotateTriggerSecret", "scanForSuggestions", "sendMessage",
   "setCurrent", "setSourceSync", "setTriggerSecret", "startRun", "startSdkRun", "stopRun", "takeOverRunComputer",
   "unarchiveAgent", "unarchiveRun", "updateDefinition", "updateTrigger", "uploadFile", "validateWorkflow",
@@ -61,18 +61,25 @@ const OWNER = [
 ];
 
 const MACHINE = [
-  "attachComputer", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
+  "attachComputer", "attachEmbeddedDevice", "cliLearningEvents", "completeCliLearningRun", "completeRemoteCommand", "completeSdkRun",
   "getCliLearningRun", "getComputerDaemon", "getHealth", "getLive", "gitHubCallback", "gitHubInstalled", "grantSourceSync",
-  "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pollRemoteConnector",
+  "handPullRequestEvent", "handWakeEvent", "importRemoteHistory", "importRemoteTarget", "mcpOAuthCallback", "pairComputer", "pairEmbeddedDevice", "pollRemoteConnector", "receiveEmbeddedEvent", "receiveBoardEvent",
   "publishSourceSync", "receiveHook", "receiveHook_composio", "receiveHook_github", "registerRemoteConnector",
   "remoteCommandEvents", "sdkRunEvents", "sourceSyncFailure", "startCliLearningRun",
 ];
 
 const OPERATOR = [
+  "getLiveRunUsage",
+  // The scoped backend can manage the embedded devices reserved for its workspace.
+  "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
   // The price of a fal job at a fal unit price (fal-quote.ts): for a backend that charges for fal jobs on its own key.
-  "quoteFalJob",
+  "quoteFalJob", "createMediaRun",
   // A script run here whose calls the backend answers (remote-script.ts): its users' code mode over the backend's own API.
   "answerScript", "startScript", "stopScript",
+  // An agent's folder copied from another disk onto the workspace's own (workspace/disk-import.ts): the server's token.
+  "importWorkspaceDiskFolder",
+  // A host's sealed model login at its reserved place on the workspace's disk (model-login-store.ts): the server's token.
+  "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
 ];
 
 /** Each operation's audience, by operationId. */

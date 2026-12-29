@@ -134,6 +134,11 @@ const providerTo = (origin) => () => ({
   capModel: PRICED, fetch: origin.fetch,
 });
 
+async function createWorkflowRun(server, workflow) {
+  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+}
+
 /** run-1, a workflow run of `workflow` (twoNodes) under a cap of $100 (room for every hold), on a runner whose model nodes
  *  go to `origin`, its loop made with `loopOptions`, each claim's spec passed through `specWith` (as it is, by default). */
 async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, specWith = (specOf) => specOf) {
@@ -148,8 +153,7 @@ async function worldWith(t, origin, workflow = twoNodes(), loopOptions = {}, spe
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Flow" }, { id: "rev-1", kind: "workflow", body: { workflow } });
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { question: "Go." }, title: "t", place: { mode: "runner" }, max_cost_usd: 100 } });
+  await createWorkflowRun(server, workflow);
   const providerOf = providerTo(origin);
   runner = startRunner({ store, createLoop: createWorkflowLoop(specWith(workflowSpecOf({ store, providerOf })), loopOptions), name: "runner-a", ...TIMING });
   return { server, store };
@@ -259,6 +263,126 @@ test("the control: a run never paused ends with each request sent once, its cost
   assert.equal(row.state, "ended", JSON.stringify({ state: row.state, summary: row.summary }));
   assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 1, "second.1": 1 });
   assert.equal(eight(row.costUsd), eight(3 * PER_REQUEST), `booked once each: ${row.costUsd}`);
+});
+
+test("a stop before the next claim resends a cut request keeps the entire bound", { timeout: 90_000 }, async t => {
+  const { serve } = await import("./support.mjs");
+  const { api, store } = await serve(t, { runner: false });
+  await createWorkflowRun(store, twoNodes());
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const start = name => startRunner({ store, name, ...TIMING,
+    createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })) });
+  let runner = start("first");
+  try {
+    await arrived;
+    await runner.close();
+    await sendCommand(store, "run-1", { kind: "stop", body: {} });
+    runner = start("takeover");
+    const row = await rowWhen(store, endedRow, "the next claim handles the stop");
+    assert.deepEqual(origin.counts, { "first.1": 1, "first.2": 0, "second.1": 0 });
+    const hold = PRICED.outputCeiling * PRICED.price.output / 1e6;
+    assert.equal(row.costAtMostUsd, hold);
+    const { cost } = (await api("GET", "/runs/run-1")).body;
+    assert.equal(cost.upper_bound, true);
+    assert.equal(cost.usd, hold);
+    assert.equal(cost.billable_usd, hold);
+    assert.equal(cost.learning_spend.bill_usd, null);
+  } finally {
+    origin.releaseAll();
+    await runner.close();
+  }
+});
+
+test("a request cut by runner shutdown stays in cost but only its completed retry is billed", { timeout: 90_000 }, async t => {
+  const { serve } = await import("./support.mjs");
+  const { api, store, data } = await serve(t, { runner: false });
+  await createWorkflowRun(store, twoNodes());
+  const origin = scriptedOrigin();
+  origin.hold("first.1");
+  const arrived = origin.arrived("first.1");
+  const start = name => startRunner({ store, name, ...TIMING,
+    createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf: providerTo(origin) })) });
+  let runner = start("runner-a");
+  try {
+    await arrived;
+    await runner.close();
+    origin.release("first.1");
+    runner = start("runner-b");
+    const row = await rowWhen(store, endedRow, "the retry ends");
+    assert.equal(row.state, "ended");
+    assert.deepEqual(origin.counts, { "first.1": 2, "first.2": 1, "second.1": 1 });
+    const usage = (await api("GET", "/runs/run-1/usage")).body;
+    const excluded = usage.lines.filter(line => !line.billable);
+    assert.equal(excluded.length, 1);
+    const [cut] = excluded;
+    assert.equal(cut.absorbed, undefined);
+    assert.equal(cut.upper_bound, true);
+    assert.equal(cut.usd, PRICED.outputCeiling * PRICED.price.output / 1e6);
+    const billed = eight(usage.lines.filter(line => line.billable).reduce((sum, line) => sum + line.usd, 0));
+    assert.equal(billed, eight(3 * PER_REQUEST));
+    const { cost } = (await api("GET", "/runs/run-1")).body;
+    const gross = eight(billed + cut.usd);
+    assert.equal(eight(row.costAtMostUsd), gross, "the stored bound includes the unfinished request");
+    assert.equal(usage.total.upper_bound, true);
+    assert.equal(eight(usage.total.usd), gross);
+    assert.equal(Object.hasOwn(cost, "upper_bound"), false, "only the non-billable line has a bound");
+    assert.equal(cost.usd, null, "the hold is not an exact gross cost");
+    assert.equal(cost.so_far_usd, billed);
+    assert.equal(cost.unpriced, 1);
+    assert.equal(usage.total.unpriced, 1);
+    assert.equal(usage.total.so_far_usd, billed, "the three answered requests supply the entire known amount");
+    assert.equal(cost.billable_usd, billed);
+    assert.equal(cost.learning_spend.bill_usd, billed);
+    assert.equal(cost.cap_usd, 100);
+    assert.equal(cost.learning_spend.room_usd, eight(cost.cap_usd - gross), "reserve even the excluded hold against learning room");
+
+    // Stop polling before the artificial running state makes the row claimable again.
+    await runner.close();
+    // Vary the repair, state, stored amount and retry evidence independently on the same journal.
+    const { raw } = await import("./store-target.mjs");
+    const db = await raw(join(data, "store.sqlite"), { timeout: 15_000 });
+    try {
+      const { paidPartsOverStore } = await import("../dist/store-view.js");
+      const { endRepairKey } = await import("../dist/store/end-repair-mark.js");
+      const bound = { ...usage.total, usd: row.costAtMostUsd };
+      const quote = async () => (await paidPartsOverStore(store, "run-1", undefined, bound)).exactBill;
+      assert.equal((await quote()).billable_usd, billed);
+      const before = await db.get("SELECT metrics FROM runs WHERE id = ?", "run-1");
+      await db.run("UPDATE runs SET metrics = NULL WHERE id = ?", "run-1");
+      const key = endRepairKey("run-1");
+      await store.settings.put(key, { epoch: row.epoch, runner: "first", state: "pending", tries: 0,
+        cost: false, metrics: true, since: Date.now(), until: Date.now() + 60_000 });
+      const pending = (await api("GET", "/runs/run-1")).body.cost;
+      assert.equal(pending.repair, "pending");
+      assert.equal(pending.upper_bound, true);
+      assert.equal(pending.learning_spend.bill_usd, null);
+      await store.settings.put(key, null);
+      await db.run("UPDATE runs SET metrics = ?, state = 'running' WHERE id = ?", before.metrics, "run-1");
+      assert.equal(await quote(), undefined, "a running job cannot publish an exact retry bill");
+      await db.run("UPDATE runs SET state = 'ended' WHERE id = ?", "run-1");
+      const stillHeld = async amount => {
+        const { cost } = (await api("GET", "/runs/run-1")).body;
+        assert.equal(cost.upper_bound, true);
+        assert.equal(eight(cost.usd), amount);
+        assert.equal(eight(cost.billable_usd), amount, "without exact evidence the full bound stands");
+        assert.equal(cost.learning_spend.bill_usd, null);
+      };
+      await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", 2, "run-1");
+      assert.equal(await quote(), undefined, "a stale bound cannot price a changed stored amount");
+      await stillHeld(2);
+      await db.run("UPDATE runs SET cost_usd = ? WHERE id = ?", gross, "run-1");
+      await db.run("DELETE FROM run_attempts WHERE run_id = ?", "run-1");
+      await stillHeld(gross);
+      assert.equal((await api("GET", "/runs/run-1")).body.cost.billable_usd, gross);
+    } finally {
+      await db.close();
+    }
+  } finally {
+    origin.releaseAll();
+    await runner.close();
+  }
 });
 
 test("a pause between two nodes: the run parks with no claim held before the second node's request is sent, and nothing more is booked", async (t) => {

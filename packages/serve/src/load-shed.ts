@@ -7,7 +7,8 @@
 // is refused when
 //   - the event loop is behind: over the last 5 s, the 99th percentile of how late its watch's ticks came (liveness.ts
 //     LoopWatch, the measure GET /v2/live answers from) is LAG_MS or more, and the loop was held for HELD_PCT of that
-//     time or more, so one stall of a second is not a loop behind but holds one after another are. A loop that falls behind again soon after reads
+//     time or more by holds other than its longest, so one stall is not a loop behind however long it was (once it is
+//     over the loop is free, and the reads that waited on it are answered) but holds one after another are. A loop that falls behind again soon after reads
 //     were let back in keeps them refused for longer each time (a cool-off from COOL_MS, doubling up to COOL_MAX_MS), so
 //     reads that hold the loop are not let in again every 5 s;
 //   - READS reads are in flight on the server; or
@@ -22,7 +23,9 @@
 // most of that time, so they are not counted (WAITING_READS): the loop's lag still refuses them before they start.
 //
 // AGENTRUN_SHED=0 turns it off. Each bound is a variable: a number of 1 or more, else its default.
+import { createHmac, randomBytes } from "node:crypto";
 import { performance } from "node:perf_hooks";
+import { logLine } from "./print.js";
 
 export const SHED_ENV = "AGENTRUN_SHED";
 export const SHED_LAG_ENV = "AGENTRUN_SHED_LAG_MS";
@@ -93,16 +96,33 @@ export const SHED_REASONS: readonly ShedReason[] = ["loop_behind", "server_busy"
 export interface ShedLane {
   readonly kind: "caller" | "host" | "sweep";
   readonly key: string;
+  /** What the lane is for, as a refusal's line names it: a workspace, a person or an API key (`caller`, CALLER_READS
+   *  each); `host`, a server token's reads sent for no one, or `session`, the console's (`host`, HOST_READS each); a
+   *  server token's sweep (`sweep`). Its kind when not given. */
+  readonly source?: "workspace" | "person" | "key" | "host" | "session" | "sweep";
+}
+
+/** A read refused, as `onRefuse` is told it: why, whose lane, the lane's bound and its reads in flight, and the server's.
+ *  The lane's key is in `lane` for the caller to group by; a log line names it only by a digest (shedRefusalLog). */
+export interface ShedRefusal {
+  readonly reason: ShedReason;
+  readonly lane: ShedLane;
+  readonly laneCap: number;
+  readonly laneInFlight: number;
+  readonly reads: number;
+  readonly readsCap: number;
 }
 
 /** A read let in, to `release` once its answer is over (once: a second call does nothing); or refused, with why and how
  *  long its caller should wait. */
 export type ShedVerdict = { readonly release: () => void } | { readonly refused: ShedReason; readonly retryAfterMs: number };
 
-/** The loop as shedding reads it: its lag (LoopWatch.lagMs) and how long it was held in the window (LoopWatch.busyMs). */
+/** The loop as shedding reads it: its lag (LoopWatch.lagMs), how long it was held in the window (LoopWatch.busyMs), and
+ *  how much of that was its longest single hold (LoopWatch.longestMs; 0 when not given). */
 export interface LoopNow {
   readonly lagMs: number;
   readonly busyMs: number;
+  readonly longestMs?: number;
 }
 
 /** The shedding of one server. `loop()`: the loop now. `now` (ms, monotonic) is a test's to set; `windowMs` is the watch's. */
@@ -111,6 +131,7 @@ export class LoadShed {
   readonly #loop: () => LoopNow;
   readonly #now: () => number;
   readonly #windowMs: number;
+  readonly #onRefuse: ((refusal: ShedRefusal) => void) | undefined;
   /** Reads in flight by lane key, and on the server (the sweep's are only in its lane). */
   readonly #lanes = new Map<string, number>();
   #reads = 0;
@@ -123,23 +144,34 @@ export class LoadShed {
   #letIn = Number.NEGATIVE_INFINITY;
   #coolMs = 0;
 
-  constructor(settings: ShedSettings, loop: () => LoopNow, { now = () => performance.now(), windowMs = 5_000 }: { now?: () => number; windowMs?: number } = {}) {
+  /** `onRefuse`: told each read refused, with whose lane it was (a log line, shedRefusalLog). What it throws is dropped:
+   *  the refusal stands either way. */
+  constructor(settings: ShedSettings, loop: () => LoopNow, { now = () => performance.now(), windowMs = 5_000, onRefuse }: { now?: () => number; windowMs?: number; onRefuse?: (refusal: ShedRefusal) => void } = {}) {
     this.settings = settings;
     this.#loop = loop;
     this.#now = now;
     this.#windowMs = windowMs;
+    this.#onRefuse = onRefuse;
   }
 
   /** A read for `lane`, let in or refused. `counted`: false for a read that waits most of its time (a stream, a long poll),
    *  which only the loop's lag refuses and which is never in flight here. */
   admit(lane: ShedLane, counted = true): ShedVerdict {
-    if (lane.kind !== "sweep" && this.#loopBehind()) return this.#refuse("loop_behind", this.#coolMs + this.#windowMs);
-    if (!counted) return { release: () => undefined };
     const cap = lane.kind === "sweep" ? this.settings.sweepReads : lane.kind === "host" ? this.settings.hostReads : this.settings.callerReads;
     const key = `${lane.kind} ${lane.key}`;
     const inLane = this.#lanes.get(key) ?? 0;
-    if (lane.kind !== "sweep" && this.#reads >= this.settings.reads) return this.#refuse("server_busy", BUSY_RETRY_MS);
-    if (inLane >= cap) return this.#refuse("caller_busy", BUSY_RETRY_MS);
+    const refuse = (reason: ShedReason, waitMs: number): ShedVerdict => {
+      try {
+        this.#onRefuse?.({ reason, lane, laneCap: cap, laneInFlight: inLane, reads: this.#reads, readsCap: this.settings.reads });
+      } catch {
+        // Whoever is told (an embedder's log sink) never decides the answer: a teller that throws leaves the read refused.
+      }
+      return this.#refuse(reason, waitMs);
+    };
+    if (lane.kind !== "sweep" && this.#loopBehind()) return refuse("loop_behind", this.#coolMs + this.#windowMs);
+    if (!counted) return { release: () => undefined };
+    if (lane.kind !== "sweep" && this.#reads >= this.settings.reads) return refuse("server_busy", BUSY_RETRY_MS);
+    if (inLane >= cap) return refuse("caller_busy", BUSY_RETRY_MS);
     this.#lanes.set(key, inLane + 1);
     const server = lane.kind !== "sweep";
     if (server) this.#reads++;
@@ -172,13 +204,14 @@ export class LoadShed {
   }
 
   /** Whether reads are refused for the loop's lag now. While the lag is LAG_MS or more and the loop was held for HELD_PCT
-   *  of the window they are; once it is under, only
+   *  of the window by holds other than its longest they are; once it is under, only
    *  for this lag's cool-off from when a read first found it gone. A lag that comes back within RECUR_MS and the last cool-off of
    *  reads being let back in doubles the cool-off (COOL_MS at least, COOL_MAX_MS at most); one that comes later has none. */
   #loopBehind(): boolean {
     const now = this.#now();
     const loop = this.#loop();
-    if (loop.lagMs >= this.settings.lagMs && loop.busyMs * 100 >= this.#windowMs * this.settings.heldPct) {
+    const heldMs = loop.busyMs - (loop.longestMs ?? 0);
+    if (loop.lagMs >= this.settings.lagMs && heldMs * 100 >= this.#windowMs * this.settings.heldPct) {
       if (!this.#behind) {
         this.#behind = true;
         this.#coolMs = now - this.#letIn <= RECUR_MS + this.#coolMs ? Math.min(COOL_MAX_MS, Math.max(COOL_MS, this.#coolMs * 2)) : 0;
@@ -193,4 +226,63 @@ export class LoadShed {
     this.#letIn = now;
     return false;
   }
+}
+
+/** How often one lane's refusals are said in a line at most (ms): a lane refused again sooner is counted, and its next
+ *  line says how many. */
+export const REFUSAL_LINE_EVERY_MS = 5_000;
+/** The most refusal lines said in REFUSAL_LINE_EVERY_MS, whatever the lanes: past it, a lane's refusals wait for its next
+ *  line, and once the window is over one `read_shed_suppressed` line says how many lines were held back. */
+export const REFUSAL_LINES_AT_MOST = 50;
+/** The most lanes whose last line is remembered: past it, those last told longest ago are forgotten first. */
+const REFUSAL_LANES_KEPT = 1_024;
+
+/** The log lines of a read refused: a `read_shed` line, or none when its lane had one within REFUSAL_LINE_EVERY_MS or
+ *  REFUSAL_LINES_AT_MOST were said in the window. It says why, the lane's source (workspace, person, key, host, session
+ *  or sweep), a digest of the lane (8 hex of an HMAC under `salt`, random per server, so one lane's lines group together
+ *  and no line names a workspace, person, key or token, nor the same lane across restarts), the lane's bound and reads
+ *  in flight, the server's, and the reads refused in the lane since its last line, this one included. The first line of a
+ *  window after one that held lines back is preceded by `read_shed_suppressed` with how many. */
+export function shedRefusalLog({ now = () => performance.now(), salt = randomBytes(16) }: { now?: () => number; salt?: Buffer } = {}): (refusal: ShedRefusal) => string[] {
+  // The lanes told in a line, by when and their refusals since. At most REFUSAL_LINES_AT_MOST join it a window, so one
+  // told within REFUSAL_LINE_EVERY_MS is never among those forgotten. Apart from it, the refusals of lanes the global
+  // bound held back, never told: past REFUSAL_LANES_KEPT of those, the oldest's count is dropped, never a told lane's.
+  const told = new Map<string, { at: number; refused: number }>();
+  const held = new Map<string, number>();
+  const bounded = <V>(lanes: Map<string, V>, id: string, value: V) => {
+    lanes.delete(id);
+    lanes.set(id, value);
+    if (lanes.size > REFUSAL_LANES_KEPT) lanes.delete(lanes.keys().next().value as string);
+  };
+  let windowFrom = Number.NEGATIVE_INFINITY;
+  let said = 0;
+  let suppressed = 0;
+  return ({ reason, lane, laneCap, laneInFlight, reads, readsCap }) => {
+    const id = createHmac("sha256", salt).update(`${lane.kind} ${lane.key}`).digest("hex").slice(0, 8);
+    const at = now();
+    const last = told.get(id);
+    if (last && at - last.at < REFUSAL_LINE_EVERY_MS) {
+      last.refused++;
+      return [];
+    }
+    const lines: string[] = [];
+    if (at - windowFrom >= REFUSAL_LINE_EVERY_MS) {
+      if (suppressed) lines.push(logLine("read_shed_suppressed", { suppressed, level: "warn" }));
+      windowFrom = at;
+      said = 0;
+      suppressed = 0;
+    }
+    if (said >= REFUSAL_LINES_AT_MOST) {
+      // Its refusals wait for its next line.
+      suppressed++;
+      bounded(held, id, (held.get(id) ?? 0) + 1);
+      return lines;
+    }
+    said++;
+    const refused = (last?.refused ?? 0) + (held.get(id) ?? 0) + 1;
+    held.delete(id);
+    bounded(told, id, { at, refused: 0 });
+    lines.push(logLine("read_shed", { reason, lane: lane.source ?? lane.kind, lane_id: id, lane_cap: laneCap, lane_in_flight: laneInFlight, reads_in_flight: reads, reads_cap: readsCap, refused, level: "warn" }));
+    return lines;
+  };
 }

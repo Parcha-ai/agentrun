@@ -56,7 +56,7 @@ export const LOGIN_DEFAULT_MODEL = "anthropic/claude-sonnet-5-5";
  *  LOGIN_DEFAULT_MODEL, Anthropic's) or one of Anthropic's own (`anthropic/<id>`). Any other, Anthropic's through
  *  OpenRouter (`openrouter/anthropic/<id>`) included, goes on its provider's key whatever the login says. providerFor
  *  puts a run on the login by this rule, and loginOnRunnerOnly offers the move to the runner by it. The console reads no
- *  server code: its lib/claudeLogin.ts loginServes copies this, and both tests name the same cases. */
+ *  server code: its apps/console/src/lib/claudeLogin.ts loginServes copies this, and both tests name the same cases. */
 export const loginServes = (model: string | undefined): boolean => !model || model.startsWith("anthropic/");
 
 /** Where the login is: AgentRun's own directory in its data (`agentrun`, the default), or this machine's own Claude Code

@@ -21,6 +21,17 @@ describe("drawWorkflowGraph", () => {
     expect([...reg.querySelectorAll(".badge")].map((t) => t.textContent)).toEqual(["WEB"]);
     expect([...s.querySelectorAll('g[data-path="/root/steps/1/branches/1"] .badge')].map((t) => t.textContent)).toEqual(["IMG"]);
   });
+  it("draws a loop's frame from one side of its card round to the other, never behind it: a state's tint shows what is behind", () => {
+    const s = svg();
+    drawWorkflowGraph(s, { nodes: [{ path: "/root", kind: "loop", label: "again" }, { path: "/root/body", kind: "code", label: "tick" }] });
+    const box = s.querySelector('g[data-path="/root"] > .box')!;
+    const at = (name: string) => Number(box.getAttribute(name));
+    const [left, right, middle] = [at("x"), at("x") + at("width"), at("y") + at("height") / 2];
+    const line = s.querySelector('g[data-path="/root"] > .frame')!.getAttribute("d")!;
+    const [, x0, y0, xEnd, , , y1, x1] = /^M (\S+) (\S+) H (\S+) V (\S+) H (\S+) V (\S+) H (\S+)$/.exec(line)!.map(Number);
+    expect([x0, y0, y1, x1]).toEqual([right, middle, middle, left]);
+    expect(xEnd).toBeGreaterThan(right);
+  });
   it("draws a map's items as cells a click names, each in its state", () => {
     const run = batchRunAt(BATCH_MID);
     const s = svg();

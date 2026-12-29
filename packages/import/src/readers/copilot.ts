@@ -2,11 +2,9 @@
 // ({type, data, id, parentId, timestamp, agentId?, checkpoint?}); an older CLI wrote session-state/<session id>.jsonl.
 // Sources: github/copilot-cli changelog.md (0.0.342: sessions in ~/.copilot/session-state; 0.0.422: "Session usage
 // metrics (requests, tokens, code changes) are now persisted to events.jsonl after each session ends"); github/copilot-sdk
-// at 5378d2d47d nodejs/src/generated/session-events.ts (the event schema), docs/features/session-persistence.md (the
-// folder, events.N.jsonl archives and checkpoint records), docs/features/streaming-events.md (which events are persisted)
-// and docs/features/usage-and-billing.md (inputTokens holds the cache read and write); @github/copilot 1.0.40 and
-// 1.0.63 app.js (the config folder is --config-dir, else COPILOT_HOME, else ~/.copilot; a usage tracker made new for
-// each process, fed only by live assistant.usage events).
+// at 5378d2d47d documents the event schema, session persistence, streamed events and usage accounting.
+// The @github/copilot 1.0.40 and 1.0.63 CLI builds select the config folder from --config-dir, then COPILOT_HOME,
+// then ~/.copilot. Each process tracks usage from its live assistant.usage events.
 //
 // Tokens: assistant.usage, the one per-request record, is ephemeral: never written to disk. What is written is the
 // session.shutdown each process writes as it exits: each model's tokens (modelMetrics), its subagents' with them. A CLI

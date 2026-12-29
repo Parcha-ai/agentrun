@@ -11,6 +11,15 @@ import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import type { EntryLike, TimelineEvent } from "./timeline/index.js";
 import { redactedOutput } from "./key-refusal.js";
 import type { RunCut } from "./run-cut.js";
+import type { TimelineActivity } from "./store/store.js";
+
+/** Only the bookings needed by unanswered, from the snapshot that produced one page's rows. */
+export type TimelineBookings = { activity: TimelineActivity; since: number; entries: readonly EntryLike[] };
+
+export function bookingEntries(entries: readonly Pick<EntryLike, "kind" | "data" | "id" | "conversationId">[]): EntryLike[] {
+  return entries.filter((e) => e.kind === RUNNER_RECORDS.request || e.kind === RUNNER_RECORDS.turn)
+    .sort((a, b) => Number(a.id) - Number(b.id));
+}
 
 /** One request in flight. `name`: the model, by the id its request names (`inkling-2-mini`), the tool, or `decision` for
  *  a workflow decision's request. `started_at`: when it was sent (null for a model request a booking recorded before

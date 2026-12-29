@@ -39,3 +39,37 @@ test("the proxy's words name the model and the status, and its code is model_ref
   assert.equal(MODEL_REFUSED, 'model_refused');
   assert.equal(modelRefusedWords('team/gpt-x', 400), 'the model provider does not serve team/gpt-x (HTTP 400): name a model it serves');
 });
+
+// A provider's 404 for a model it does not serve, as each one answers it, and as LiteLLM passes a provider's on (its
+// NotFoundError, a status code as text). Each one the proxy reads as anything else reaches its client as it came, and
+// the Claude CLI words that as "There's an issue with the selected model", with neither the status nor the provider.
+const NOT_SERVED = [
+  ["Anthropic: not_found_error on the model", 404, { type: 'error', error: { type: 'not_found_error', message: 'model: claude-x-1' }, request_id: 'req_1' }, ['claude-x-1']],
+  ["LiteLLM around Fireworks: the model not found, its id unnamed", 404, { error: { message: 'litellm.NotFoundError: NotFoundError: Fireworks_aiException - Model not found, inaccessible, and/or not deployed', type: null, param: null, code: '404' } }, ['fireworks/glm-x']],
+  ["Fireworks itself: the model not found, its code NOT_FOUND", 404, { error: { object: 'error', type: 'invalid_request_error', code: 'NOT_FOUND', message: 'Model not found, inaccessible, and/or not deployed' } }, ['accounts/fireworks/models/glm-x']],
+  ["LiteLLM around OpenAI: the model deprecated", 404, { error: { message: 'litellm.NotFoundError: NotFoundError: OpenAIException - The model `gpt-x-mini` has been deprecated, learn more here: https://provider.example/deprecations', type: null, param: null, code: '404' } }, ['gpt-x-mini']],
+  ["OpenAI itself: the model deprecated, code model_not_found", 404, { error: { message: 'The model `gpt-x-mini` has been deprecated, learn more here: https://provider.example/deprecations', type: 'invalid_request_error', param: null, code: 'model_not_found' } }, ['gpt-x-mini']],
+];
+
+test("a provider's 404 for a model it does not serve is a model refusal, as each provider and LiteLLM answer it", () => {
+  for (const [what, status, body, models] of NOT_SERVED) assert.equal(modelRefusalOf(status, json(body), models), true, what);
+});
+
+// A 404 for anything else is its client's to answer: a route the gateway or the provider has not (a path, a page), an
+// agent or another object, and Anthropic's own not_found_error for a path. None refuses the model.
+test("a 404 for a route, a page, an agent or any object but the model is not a model refusal", () => {
+  const route = [
+    ["FastAPI's (LiteLLM's) unknown route", { detail: 'Not Found' }],
+    ["OpenAI's unknown route", { error: { message: 'Invalid URL (POST /v1/messagez)', type: 'invalid_request_error', param: null, code: null } }],
+    ["Anthropic's unknown route", { type: 'error', error: { type: 'not_found_error', message: 'Not Found' } }],
+    ["a route of serve's own model route", { type: 'error', error: { type: 'not_found_error', message: "POST /v1/x is not on this model's route: POST /v1/messages and /v1/messages/count_tokens only" } }],
+    ["a provider's page not found, through LiteLLM", { error: { message: 'litellm.NotFoundError: NotFoundError: OpenAIException - 404 page not found', type: null, param: null, code: '404' } }],
+    ["an agent not found", { error: { code: 'not_found', message: 'No agent named support-bot' } }],
+    ["a file not found, through LiteLLM", { error: { message: 'litellm.NotFoundError: NotFoundError: OpenAIException - No such File object: file-abc', type: null, param: null, code: '404' } }],
+    ["Anthropic's not_found_error on another object", { type: 'error', error: { type: 'not_found_error', message: 'file: file_011' } }],
+  ];
+  for (const [what, body] of route) assert.equal(modelRefusalOf(404, json(body), ['gpt-x', 'claude-x-1']), false, what);
+  // The words alone, at another status: a 400 must still name the request's own id (as before).
+  assert.equal(modelRefusalOf(400, json({ error: { message: 'Model not found, inaccessible, and/or not deployed' } }), ['gpt-x']), false, 'a 400 naming no id');
+  assert.equal(modelRefusalOf(400, json({ type: 'error', error: { type: 'not_found_error', message: 'model: claude-x-1' } }), ['claude-x-1']), false, "Anthropic's not_found_error is a 404's");
+});

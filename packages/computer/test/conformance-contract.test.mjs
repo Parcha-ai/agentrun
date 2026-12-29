@@ -1,11 +1,12 @@
 // The contract cases (health.declared, health.no-key-in-errors), the protocol version in hello, and the published spec
 // (spec/computer) against the code. Fakes only: no network, no vendor, no wall clock.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { conformanceCases, formatReport, runConformance } from "../dist/index.js";
-import { PROTOCOL_VERSION } from "../dist/protocol.js";
+import { FEATURES, PROTOCOL_VERSION } from "../dist/protocol.js";
 import { fakePhoneHarness, KEY, PHONED_JAR } from "./fake-phone-harness.mjs";
 
 const { create, memoryLedger } = await import("../dist/phone-harness.js");
@@ -156,12 +157,42 @@ test("helloDrift: the protocol is 0.2 or a later 0.x (helloProblem), the daemon 
 	}
 });
 
+test("the bounded guest probe checks the program and effects on every receipt", async () => {
+	async function run(badCall, patch) {
+		let calls = 0;
+		await caseOf("wasm.run-bounded").run({
+			equal: assert.equal, deepEqual: assert.deepEqual,
+			async call(method, { module }) {
+				assert.equal(method, "wasm.run");
+				const moduleSha256 = createHash("sha256").update(Buffer.from(module, "base64")).digest("hex");
+				const result = ++calls === 2 ? { outcome: "rejected", reason: "instruction limit" } : { outcome: "completed", result: 42 };
+				return { moduleSha256, elapsedMs: 3, ...result, effects: [], effectsApplied: false, ...(calls === badCall ? patch : {}) };
+			},
+		});
+		assert.equal(calls, 3);
+	}
+	await run();
+	await assert.rejects(run(1, { elapsedMs: undefined }), /elapsed/);
+	await assert.rejects(run(2, { reason: " " }), /reason/);
+	await assert.rejects(run(3, { effectsApplied: undefined }), /effectsApplied/);
+	await assert.rejects(run(2, { result: 42 }), /no result/);
+	await assert.rejects(run(2, { effectsApplied: true }), /hardware effects/);
+	await assert.rejects(run(2, { moduleSha256: "0".repeat(64) }), /uploaded module/);
+	await assert.rejects(run(3, { outcome: "rejected" }), /module ran/);
+	await assert.rejects(run(3, { effects: [{ kind: "pan", value: 1 }] }), /no effects/);
+});
+
 test("spec/computer matches protocol.ts, and computerd's protocol version is the TypeScript side's", async () => {
 	const root = new URL("../../../", import.meta.url).pathname;
 	const checked = await new Promise((resolve) => execFile(process.execPath, ["scripts/generate-computer-spec.mjs", "--check"], { cwd: root, timeout: 120_000 }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
 	assert.equal(checked.error, null, `${checked.stdout}${checked.stderr}`);
 	const constants = JSON.parse(readFileSync(new URL("../../../spec/computer/protocol.json", import.meta.url), "utf8"));
 	assert.equal(constants.protocolVersion, PROTOCOL_VERSION);
+	// A desktop driver implements the base protocol. It must not advertise the embedded extension.
+	assert.ok(Object.keys(constants.features).every((key) => !/^(wasm|events)\./.test(key)));
+	assert.equal(constants.embeddedFeatures["wasm.named"], FEATURES["wasm.named"]);
+	assert.equal(constants.embeddedFeatures["events.temperature_f"], FEATURES["events.temperature_f"]);
+	assert.deepEqual({ ...constants.features, ...constants.embeddedFeatures }, FEATURES);
 	const go = readFileSync(new URL("../daemon/internal/methods/methods.go", import.meta.url), "utf8");
 	assert.equal(/const ProtocolVersion = "([^"]+)"/.exec(go)?.[1], PROTOCOL_VERSION, "computerd's ProtocolVersion is PROTOCOL_VERSION");
 });

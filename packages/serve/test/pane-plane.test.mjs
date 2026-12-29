@@ -19,5 +19,5 @@ test("a pane run's plane resolves the web tools its pane offers, though its agen
   const plain = await server.api("POST", "/agents/coder/runs", { input: { content: "Fix the build." } });
   const webOf = async (runId) => { const plane = (await launchOf(server.store, runId))?.plane ?? {}; return { web_search: plane.web_search, web_fetch: plane.web_fetch }; };
   assert.deepEqual(await webOf(pane.body.run_id), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" });
-  if (plain.status === 202) assert.deepEqual(await webOf(plain.body.run_id), { web_search: undefined, web_fetch: undefined }, "a run that is no pane: its grants alone");
+  if (plain.status === 202) assert.deepEqual(await webOf(plain.body.run_id), { web_search: "firecrawl-keyless", web_fetch: "firecrawl-keyless" }, "a run that is no pane: its grants, the web among them by default");
 });

@@ -1,5 +1,6 @@
 // Three host tools over the run's own tools, on every harness: tools_search finds the run's tools by what they do,
-// tools_call calls one by name, and codemode runs a script that calls them (not on a Codex model its own code mode runs).
+// tools_call calls one by name, and codemode runs a script that calls them (in Python alone beside a harness's own code
+// mode, which runs the model's JavaScript: Codex's exec on a code-mode model).
 //
 // None of them is a door around the gate. Each call they make is a call of its own nested in theirs (NestedCalls, which
 // each harness gives a tool that `nests`): asked about at the gate as the tool it calls, by that tool's name, its intent
@@ -29,9 +30,10 @@ import type { HostTool, JsonValue, NestedCalls, NestedResult, ToolImage } from "
 import { COMPUTER_OP_TOOL, computerDeclarations, GUI_REACH, STEP_TOOL_OPS } from "@parcha/agentrun-kernel/kernel";
 
 import { CODEMODE, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH } from "../meta-tool-names.js";
+import { slots } from "../slots.js";
 import { NO_PROGRAMS_WORDS } from "../workspace/computer-ports.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
-import { JailedCodemodeSandbox, missetWords, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
+import { JailedCodemodeSandbox, missetWords, SCRIPT_JAIL_ENV, SCRIPT_READY_MS, type ScriptChild, scriptChild, scriptChildDone, scriptJailOf, unjailedWords } from "./script-jail.js";
 import { imagesIn } from "./script-values.js";
 
 export { CODEMODE, imagesIn, META_TOOLS, TOOLS_CALL, TOOLS_SEARCH };
@@ -48,13 +50,13 @@ export const CODEMODE_CPU_SECONDS = Math.ceil(CODEMODE_MS / 1000) + 60;
 export const CODEMODE_LANGUAGES = ["javascript", "python"] as const;
 
 /** What a script's call answers. */
-export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true };
+export type ScriptAnswer = { text: string; isError?: boolean; images?: readonly ToolImage[]; structured?: JsonValue; refused?: true; jailUnavailable?: true };
 
 export type SearchDocument = { readonly name: string; readonly text: string };
-/** pi-durable's BM25 ranking (its tool_search's and code mode's searchTools') and the words it reads a text as (stop
- *  words left out, each in its singular form), the same file its own tools rank with: the package exports its tools but
- *  not the ranker, so it is read from beside the package's entry. */
-export const { rankDocuments, tokenize } = (await import(new URL("./search.js", import.meta.resolve("@earendil-works/pi-durable")).href)) as {
+/** pi-codemode's BM25 ranking (pi-durable's tool_search and code mode's searchTools rank with it) and the words it reads a
+ *  text as (stop words left out, each in its singular form), the same file its own tools rank with: the package exports
+ *  its tools but not the ranker, so it is read from beside the package's entry. */
+export const { rankDocuments, tokenize } = (await import(new URL("./ranking.js", import.meta.resolve("@earendil-works/pi-codemode")).href)) as {
   rankDocuments: (query: string, documents: readonly SearchDocument[], limit: number) => string[];
   tokenize: (text: string) => string[];
 };
@@ -100,19 +102,25 @@ export function refusedName(caller: string, name: string, tools: readonly HostTo
   return undefined;
 }
 
+/** What codemode beside a harness's own JavaScript code mode answers a script that is not Python: nothing ran. */
+export const PYTHON_ONLY_WORDS = `${CODEMODE} runs Python only here: run JavaScript in your own code mode. Nothing was run.`;
+
 const NO_NESTED = (caller: string) => `${caller} can't run here: this harness gives it no way to call the run's tools. Nothing was run.`;
 
 /** A nested answer as a tool's answer. */
 const answered = (result: NestedResult) => ({ text: result.text, ...(result.isError ? { isError: true } : {}), ...(result.images?.length ? { images: result.images } : {}), ...(result.structured !== undefined ? { structured: result.structured } : {}), ...(result.refused ? { refused: true as const } : {}) });
 
 export interface MetaToolsOptions {
+  readonly shared?: boolean;
   /** The run's tools as the session gives them, the three left out (each call reads them now). */
   tools: () => readonly HostTool[];
   /** Whether a tool is granted to search: its setting is not deny. */
   granted: (name: string) => Promise<boolean>;
-  /** Whether to offer codemode (every session but one whose harness runs its scripts in its own code mode, Codex's on a
-   *  code-mode model; and not where its setting is deny). */
-  codemode: boolean;
+  /** Whether to offer codemode, and in which languages: true, JavaScript and Python (every session but one whose harness
+   *  runs its scripts in its own code mode); "python", Python alone, beside a harness's own code mode that runs the model's
+   *  JavaScript and has no Python (Codex's exec on a code-mode model), so the two never both run JavaScript; false, none
+   *  (its setting is deny). */
+  codemode: boolean | "python";
   /** Whether to offer tools_search and tools_call: the run's catalog tools are deferred (not listed), so the model finds
    *  and calls them through these (tool-deferral.ts; never where the harness defers them itself, or a setting is deny). */
   discovery: { search: boolean; call: boolean };
@@ -121,6 +129,9 @@ export interface MetaToolsOptions {
   /** The run's desktop or phone as a script gets it (RunTools.computer): a script's `computer`, bound to its card, each of
    *  whose calls is a nested call of the run's computer tools (scriptComputer). Absent: no `computer` in a script. */
   computer?: ScriptComputer;
+  /** A script runs jailed or not at all, on a runner whose AGENTRUN_SCRIPT_JAIL is off too: a run on a model login its
+   *  host supplies, whose process holds the login's token. */
+  jailedOnly?: true;
 }
 
 /** A script's `computer` (the computer package's bindComputer, over its card) as one expression of the script's isolate
@@ -144,9 +155,15 @@ function computerWords(computer: ScriptComputer): string {
   ].join("\n");
 }
 
+/** How many of a run's scripts (codemode, in either language) are open at once: each is a VM of its own, with its host. One
+ *  past it waits for one of them to end, in call order; its own time starts when it does. A script starts no other (refusedName),
+ *  and a subagent is given no codemode, so none waits on one that waits. */
+export const SCRIPTS_PARALLEL = 4;
+
 /** The three tools for a session: each `nests` (but the search, which calls nothing). */
 export function metaTools(options: MetaToolsOptions): HostTool[] {
   const own = () => options.tools().filter((tool) => !META_TOOLS.has(tool.name));
+  const places = slots(SCRIPTS_PARALLEL);
   const search: HostTool = {
     name: TOOLS_SEARCH,
     description: `This run lists only some of its tools. Search all of them by what they do, and get each match's name, description and input schema, best match first. Call a match with ${options.discovery.call ? TOOLS_CALL : "its name"}${options.codemode ? `, or from a ${CODEMODE} script` : ""}.`,
@@ -187,33 +204,57 @@ export function metaTools(options: MetaToolsOptions): HostTool[] {
   const files = (["read", "write"] as const).filter((name) => names.has(name));
   const reach = files.length === 2 ? "reads and writes the run's folder" : files[0] === "read" ? "reads the run's folder" : "writes files in the run's folder";
   const filesLine = files.length ? `It ${reach} through ${files.map((name) => `\`tools.${name}\``).join(" and ")}, and has no timers or network of its own.` : "It has no timers, network or files of its own: only the tools.";
+  // Beside a harness's own code mode (Codex's exec), which runs the model's JavaScript: Python alone, the one language it
+  // lacks, so a run with no computer still has somewhere to run Python and never looks for one off the run.
+  const pythonOnly = options.codemode === "python";
+  const pythonWords = [
+    `Run a Python script (Monty's subset of Python, no packages) that calls this run's tools as \`await tools.<name>(...)\` with a dict or keyword arguments${options.discovery.search ? `; find them with ${TOOLS_SEARCH}` : ""}. A call answers its value, and a call that fails raises. A tool is called by its own name${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix. JavaScript runs in your own code mode, not here: this is where Python runs.`,
+    ...(noShell ? ["This run has no shell, so this is where its Python runs: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters."] : []),
+    `The script's print() output, and its returned or last value, are the answer. ${filesLine}`,
+    "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
+  ];
   const codemode: HostTool = {
     name: CODEMODE,
-    description: [
+    // A Python script has no `computer` (only a JavaScript one has), so its words declare none.
+    description: pythonOnly ? pythonWords.join(" ") : [
       `Run a JavaScript script (the body of an async function: top-level await and return work) that calls this run's tools as \`await tools.<name>(args)\`; ${options.discovery.search ? `find them with ${TOOLS_SEARCH}, and ` : ""}\`ALL_TOOLS\` lists them. A call answers its value, and a call that fails throws. A tool is called by its own name, exactly as \`ALL_TOOLS\`${options.discovery.search ? ` and ${TOOLS_SEARCH}` : ""} give it${examples.length ? ` (here: ${examples.join(", ")})` : ""}, never by the name your own tool list may show for it with a harness's prefix (\`hands_\`, \`mcp__hands__\`): leave the prefix off.`,
       ...(noShell ? ["This run has no shell, so this is where it runs code: reshape JSON and CSV, sum, count and group, work out dates and percentages, parse text, or call a tool once per item of a list and keep only what matters."] : []),
       `The script's text(...) and console output, and its returned value, are the answer. ${filesLine}`,
       "Each call is asked about and recorded as that tool's own. A call that needs a person's approval stops the script: once they answer, that call runs (or is refused), its outcome is the answer, and the rest of the script does not run. A refused call ends the script with the refusal.",
       `With \`language: "python"\` it is Python (Monty's subset, no packages): \`await tools.<name>(...)\` takes a dict or keyword arguments, and print() output and the returned or last value are the answer.`,
     ].join(" ") + (options.computer ? `\n${computerWords(options.computer)}` : ""),
-    inputSchema: {
-      type: "object",
-      properties: {
-        script: { type: "string", description: "The script: the body of an async function." },
-        language: { type: "string", enum: [...CODEMODE_LANGUAGES] },
-      },
-      required: ["script"],
-      additionalProperties: false,
-    },
+    inputSchema: pythonOnly
+      ? {
+          type: "object",
+          properties: { script: { type: "string", description: "The Python script." }, language: { type: "string", enum: ["python"] } },
+          required: ["script", "language"],
+          additionalProperties: false,
+        }
+      : {
+          type: "object",
+          properties: {
+            script: { type: "string", description: "The script: the body of an async function." },
+            language: { type: "string", enum: [...CODEMODE_LANGUAGES] },
+          },
+          required: ["script"],
+          additionalProperties: false,
+        },
     replay: "safe",
     nests: true,
     call: async (args, context) => {
       const { script, language } = (args ?? {}) as { script?: unknown; language?: unknown };
+      if (pythonOnly && language !== "python") return { text: PYTHON_ONLY_WORDS, isError: true };
       if (language !== undefined && !CODEMODE_LANGUAGES.includes(language as (typeof CODEMODE_LANGUAGES)[number])) return { text: `${CODEMODE}'s language is javascript (the default) or python. Nothing was run.`, isError: true };
       if (typeof script !== "string" || script.trim() === "") return { text: `${CODEMODE} needs a script: ${language === "python" ? "Python" : "the body of an async function"}.`, isError: true };
       if (!context.nested) return { text: NO_NESTED(CODEMODE), isError: true };
-      if (language === "python") return (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { ...(options.computer ? { computer: options.computer } : {}) });
-      return runScript(script, own(), context.nested, context.signal, { ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      if (options.jailedOnly && scriptJailOf(process.env, options.shared).mode === "off") return { text: unjailedWords(CODEMODE, `${SCRIPT_JAIL_ENV} is off, and this run is on a model login its host supplies`), isError: true };
+      const release = await places.take(context.signal);
+      try {
+        if (language === "python") return await (await import("./codemode-python.js")).runPython(script, own(), context.nested, context.signal, { shared: options.shared, ...(options.computer ? { computer: options.computer } : {}) });
+        return await runScript(script, own(), context.nested, context.signal, { shared: options.shared, ...(options.hostName ? { hostName: options.hostName } : {}), ...(options.computer ? { computer: options.computer } : {}) });
+      } finally {
+        release();
+      }
     },
   };
   return [...(options.discovery.search ? [search] : []), ...(options.discovery.call ? [call] : []), ...(options.codemode ? [codemode] : [])];
@@ -286,7 +327,7 @@ function withImageData(value: unknown, images: readonly ToolImage[]): unknown {
 
 /** The name a script calls its tools under, whose they are, and what they are called, for the words of a name it lacks:
  *  a run's `tools` (RUN_BINDING), or the MCP endpoint's `computers` (mcp-code.ts). Python imports it as a module. */
-export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string };
+export type ScriptBinding = { readonly name: string; readonly owner: string; readonly members: string; readonly jsonResult?: true };
 export const RUN_BINDING: ScriptBinding = { name: "tools", owner: "this run", members: "tools" };
 
 /**
@@ -325,7 +366,11 @@ export async function scriptStart(tools: readonly HostTool[], nested: NestedCall
  *  `until`: the script's deadline as a time (Date.now()), set before its engine started, `ms` before it: the engine's
  *  start counts in it (a jailed child's can take seconds cold), and the script gets what is left (timeLeft). Absent:
  *  `ms` from once the engine is up. */
-export type ScriptOptions = { readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true };
+export type ScriptOptions = { readonly shared?: boolean; readonly hostName?: (given: string) => string; readonly computer?: ScriptComputer; readonly ms?: number; readonly until?: number; readonly binding?: ScriptBinding; readonly concurrent?: true; readonly onScriptError?: ScriptErrorSink };
+/** Told only when the script's own code threw or failed to parse: never for its time, its engine, its jail or a host
+ *  fault, so a caller can tell the caller's program failing from the runner failing. `name` is its error's class where
+ *  the engine gives one; `message` is the script's own words, which may quote caller data. */
+export type ScriptErrorSink = (error: { readonly name?: string; readonly message: string }) => void;
 
 /** What is left of a script's time now: `ms`, or with `until` what is left before it. */
 export const timeLeft = (ms: number, until: number | undefined): number => (until === undefined ? ms : Math.max(0, until - Date.now()));
@@ -343,9 +388,9 @@ export const MAX_IN_FLIGHT = 16;
  * first one that runs now ends the script with its outcome (Codex's rule), as does any refusal or interrupted call.
  * `concurrent` (ScriptOptions) answers each call as it ends instead, for a caller with nothing to replay.
  */
-export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent }: ScriptOptions = {}): Promise<ScriptAnswer> {
+export async function runScript(script: string, tools: readonly HostTool[], nested: NestedCalls, signal: AbortSignal, { shared, hostName, computer, ms = CODEMODE_MS, until, binding = RUN_BINDING, concurrent, onScriptError }: ScriptOptions = {}): Promise<ScriptAnswer> {
   // AGENTRUN_SCRIPT_JAIL=required: the VM runs in a jailed child (script-jail.ts), or the script doesn't run.
-  const jail = scriptJailOf();
+  const jail = scriptJailOf(process.env, shared);
   if (jail.mode === "misset") return { text: missetWords(CODEMODE, jail.value), isError: true };
   let child: ScriptChild | undefined;
   if (jail.mode === "required") {
@@ -354,7 +399,7 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     } catch (error) {
       if (signal.aborted) throw signal.reason ?? new Error(`${CODEMODE} was stopped`);
       if (timeLeft(ms, until) === 0) return { text: coldWords(ms), isError: true };
-      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true };
+      return { text: unjailedWords(CODEMODE, error instanceof Error ? error.message : String(error)), isError: true, jailUnavailable: true };
     }
   }
   const { start, rerun, kept } = await scriptStart(tools, nested).catch((error: unknown) => {
@@ -371,6 +416,8 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
   const sandbox = child ? new JailedCodemodeSandbox(child, { memoryLimitBytes: CODEMODE_MEMORY_BYTES }) : new CodemodeSandbox({ memoryLimitBytes: CODEMODE_MEMORY_BYTES });
   const calls: CodemodeHostCall[] = [];
   const told: { name: string; result: NestedResult }[] = [];
+  // Each call as it starts, its result once it has one: what a script whose child is gone is told of (cutWords).
+  const made: { name: string; result?: NestedResult }[] = [];
   // The files it wrote on a computer the run's folder is not mounted in, told once it finishes (ownDiskLine).
   const ownDisk: string[] = [];
   let ended: { text: string; isError: boolean; images?: readonly ToolImage[] } | undefined;
@@ -402,8 +449,11 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
       const tool = toolNamed(call.name, tools, hostName);
       const refused = call.target !== "tool" ? `${call.name} is no tool of this run.` : refusedName(CODEMODE, call.name, tools, hostName);
       const args = call.args && typeof call.args === "object" && !Array.isArray(call.args) ? (call.args as Record<string, unknown>) : {};
+      const entry: { name: string; result?: NestedResult } = { name: tool?.name ?? call.name };
+      made.push(entry);
       const result: NestedResult = refused || !tool ? { text: refused ?? `${call.name} is no tool of this run.`, isError: true, refused: true, fresh: true } : await nested.call(tool.name, args, `s${call.id}`);
-      told.push({ name: tool?.name ?? call.name, result });
+      entry.result = result;
+      told.push({ name: entry.name, result });
       const line = ownDiskLine(computer, tool?.name ?? call.name, args, result);
       if (line !== undefined) ownDisk.push(line);
       if (result.refused || result.interrupted || (rerun && result.fresh)) {
@@ -448,11 +498,13 @@ export async function runScript(script: string, tools: readonly HostTool[], nest
     const shown = shownOf(result.output, result.ok ? result.value : undefined);
     // The files it wrote on a computer's own disk, then what it showed.
     const text = withOwnDisk(shown.text, ownDisk);
+    if (!result.ok && child?.died) return { text: [text, cutWords(made, child.gone ?? result.error.message)].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     if (!result.ok) {
+      if (result.error.kind === "script") onScriptError?.({ ...(result.error.name ? { name: result.error.name } : {}), message: result.error.message });
       const why = result.error.kind === "timeout" ? `the script ran past ${ms} ms: ${result.error.message}` : result.error.message;
       return { text: [text, `The script failed: ${why}`].filter(Boolean).join("\n"), isError: true, ...(shown.images.length ? { images: shown.images } : {}) };
     }
-    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: withoutImageData(result.value) as JsonValue } : {}) };
+    return { text: text || "(the script returned nothing and showed nothing)", ...(shown.images.length ? { images: shown.images } : {}), ...(result.value !== undefined ? { structured: (binding.jsonResult ? result.value : withoutImageData(result.value)) as JsonValue } : {}) };
   } finally {
     await sandbox.close();
     if (child && jail.mode === "required") scriptChildDone(child, jail.binary, CODEMODE_CPU_SECONDS);
@@ -473,6 +525,15 @@ export function scriptValue(result: NestedResult): unknown {
   } catch {
     return result.text;
   }
+}
+
+/** The words of a script whose child ended before the script did, with `why`: every call it had made, by its outcome, so the
+ *  model runs again only what did not run. A call with no result yet may have taken effect. */
+export function cutWords(made: readonly { name: string; result?: NestedResult }[], why: string): string {
+  const head = `The script ended before its own end (${why}). `;
+  if (made.length === 0) return `${head}It had made no call.`;
+  const lines = made.map(({ name, result }, i) => lineOf(i + 1, name, result ?? { text: "", interrupted: true, fresh: true }));
+  return `${head}Nothing after these calls ran. Its calls, in order:\n${lines.join("\n")}`;
 }
 
 /** The answer of a script that ended at `last`: a refusal's words, or (`ranNow`: the first call that ran on the script's

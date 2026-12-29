@@ -176,6 +176,19 @@ function fanOut() {
   return { requests, fetch };
 }
 
+test("the tool gate's words ask for a short answer and rule out the budget alone as a reason to decline: a refusal for any other reason stands", () => {
+  // The fixed text keeps its first sentence ("Budget nearly spent", which every harness's refused call carries) and ends
+  // with the kernel's BUDGET_NOT_A_REASON, as the budget note does.
+  assert.equal(
+    WRAP_UP_TEXT,
+    "Budget nearly spent: stop calling tools and answer now from what you have. This call was not done. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.",
+  );
+  assert.doesNotMatch(WRAP_UP_TEXT, /Don't decline the task\./, "never a bare don't-decline, which could override a refusal that is right");
+  // A cap below one step and an answer still names itself after them, for whoever reads the run.
+  const below = wrapUpText(0.25, "gpt-6.1-sol", 0.32);
+  assert.ok(below.startsWith(`${WRAP_UP_TEXT} This run's cap of $0.25 is below what gpt-6.1-sol needs`), below);
+});
+
 test("the rule: a capped run wraps up once its spend and holds leave too little to keep back a typical step and a final answer at its least; no cap, a figure unknown, or no reserve yet, never", () => {
   // A request priced at $0.04 for its step-0 answer and $0.01 at its least; its run's typical answer $0.03.
   const figures = { leastUsd: 0.01, step0Usd: 0.04, worstUsd: 0.06 };
@@ -213,6 +226,26 @@ test("a cap below what the model needs for one more step and an answer is named 
   assert.equal(wrapUpText(1, SOL.id, need), WRAP_UP_TEXT);
   assert.equal(wrapUpText(need, SOL.id, need), WRAP_UP_TEXT, "a cap at the need is not below it");
   assert.equal(wrapUpText(0.25, SOL.id, undefined), WRAP_UP_TEXT);
+  // A run with no rates, or a rate of 1, reads as above: the cap and the need are the provider's dollars.
+  assert.equal(wrapUpText(0.25, SOL.id, need, "medium", undefined), wrapUpText(0.25, SOL.id, need, "medium"));
+  assert.equal(wrapUpText(0.25, SOL.id, need, "medium", 1), wrapUpText(0.25, SOL.id, need, "medium"));
+});
+
+test("on a run with rates, a cap below the need names the cap as its host set it and the share of it left for the model: a $0.50 cap at a rate of 2 leaves Sol $0.25, below its about $0.32", async () => {
+  const { requestFigures } = await import("@parcha/agentrun-kernel/kernel/cap");
+  // The request above at a rate of 2 (limits.rates): every figure priced from it is the host's dollars, twice the
+  // provider's, so the need is some $0.63 of the host's against a $0.50 cap. Named in the host's dollars alone, the
+  // sentence would read a need the person never sees priced; named in the provider's alone, a cap they never set.
+  const SOL = { id: "gpt-6.1-sol", api: "openai-responses", price: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 }, outputCeiling: 128_000, reasoning: true };
+  const figures = requestFigures({ kind: "model", id: "p", model: SOL, inputTokens: 12_200, outputAsked: 32_000, outputTokensLeast: 9_216, rate: 2 });
+  const need = stepAndAnswerFor(figures, (step0Usd) => step0Usd);
+  assert.ok(Math.abs(need - 2 * 0.31678) < 1e-9, `the need in the host's dollars: $${need}`);
+  assert.equal(wrapUpText(0.5, SOL.id, need, "medium", 2), `${WRAP_UP_TEXT} This run's cap of $0.50 leaves $0.25 for gpt-6.1-sol at medium effort, below the about $0.32 it needs for one more step and an answer.`);
+  assert.equal(wrapUpText(0.5, SOL.id, need, undefined, 2), `${WRAP_UP_TEXT} This run's cap of $0.50 leaves $0.25 for gpt-6.1-sol, below the about $0.32 it needs for one more step and an answer.`);
+  // A cap that holds the need in the host's dollars is not below it, whatever the rate.
+  assert.equal(wrapUpText(1, SOL.id, need, "medium", 2), WRAP_UP_TEXT);
+  assert.equal(wrapUpText(need, SOL.id, need, "medium", 2), WRAP_UP_TEXT, "a cap at the need is not below it");
+  assert.equal(wrapUpText(0.5, SOL.id, undefined, "medium", 2), WRAP_UP_TEXT);
 });
 
 test("children whose reservations push the run near its cap wrap up: every conversation that started answers, the root answers, no request is refused for the cap, and nothing is billed past it", async (t) => {
@@ -538,6 +571,25 @@ test("a call a running script makes is never refused by the wrap-up (the tool in
   assert.equal(results[0]?.isError, false, JSON.stringify(results));
   assert.match(results[0].text, /both ran/);
   assert.deepEqual(results[1], { text: WRAP_UP_TEXT, isError: true }, JSON.stringify(results));
+});
+
+test("a refused call's answer says the call was not done: a tool's call, and a spawn's, which opens no conversation", async (t) => {
+  // As above, held at $0.004 a request. The model's first call lowers the cap to $0.0045 and runs; the read and the spawn
+  // it asks for next are refused.
+  const HOLD = 0.004;
+  let capNow = 1_000;
+  const { tools, ran } = suiteTools();
+  const lower = { name: "lower", replaySafe: true, run: async () => ((capNow = 0.0045), "lowered") };
+  const requests = [];
+  const origin = scriptedOrigin([{ call: "lower" }, { calls: [{ call: "read" }, { call: "delegate", args: { n: 1 } }] }, { say: "answered" }], requests);
+  const [first, rest] = [billedAt(origin, 0.002, HOLD), billedAt(origin, 0.001, HOLD)];
+  const fetch = (url, init) => ((JSON.parse(String(init.body)).messages ?? []).some((message) => message.role === "assistant") ? rest : first)(url, init);
+  await wrapRun(t, { capUsd: () => capNow, hold: HOLD, fetch, tools: { ...tools, lower }, price: (_model, usage) => (usage.output * HOLD) / OUTPUT });
+  const refused = resultsIn(requests).filter((result) => result.isError);
+  assert.equal(refused.length, 2, JSON.stringify(resultsIn(requests)));
+  for (const { text } of refused) assert.match(text, /^Budget nearly spent: stop calling tools and answer now from what you have\. This call was not done\. Don't decline /);
+  assert.equal(ran.read, 0, "the read did not run");
+  assert.equal(requests.filter((body) => childOf(body) !== 0).length, 0, "no child was asked anything");
 });
 
 test("a refusal is kept under the cap it was judged under: a raise landing while the gate reads the run's spend is the next call's", async (t) => {

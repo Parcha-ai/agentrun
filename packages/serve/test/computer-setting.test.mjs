@@ -223,3 +223,23 @@ test("a revise naming only place replaces the computer the old one said; only co
   assert.deepEqual(two.body.error.fields.map((f) => [f.field, f.message]), [["definition.place", "computer and place say two settings: give one (place is computer's v2 view)"]]);
   assert.deepEqual((await api("GET", "/agents/swap")).body.definition.computer, { kind: "sandbox", provider: "docker" });
 });
+
+test("through the API: a computer with no provider is shown the form that names one, never a computer of another kind", async (t) => {
+  const { api } = await serve(t);
+  for (const kind of ["browser", "desktop", "sandbox"]) {
+    const refused = await api("POST", "/agents", agent(`no-${kind}`, { computer: { kind } }));
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    const [field] = refused.body.error.fields;
+    assert.deepEqual([field.field, field.reason], ["definition.computer", "missing"]);
+    assert.equal(field.message, `a ${kind} computer names its provider (Settings → Computers lists them): {"kind":"${kind}","provider":"<provider id>"}`);
+    assert.equal(field.fix, `Add definition.computer.provider, a ${kind} provider's id.`);
+    assert.equal(field.example, undefined, "a placeholder is no value the server takes");
+  }
+});
+
+test("an embedded computer can be written back with its runner place, never a sandbox", () => {
+  const board = { kind: "embedded", provider: "cmp-abcdefghijkmnpqr" };
+  assert.deepEqual(placeOfComputer(board), { mode: "runner" });
+  assert.deepEqual(settingConflict(board, { mode: "runner" }, "definition"), []);
+  assert.equal(settingConflict(board, { mode: "sandbox", box: "docker" }, "definition")[0].field, "definition.place");
+});

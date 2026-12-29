@@ -15,16 +15,16 @@ const SMALL_MAX = 12_288;
 const BIG = `START-OF-RESULT ${'x'.repeat(50_000)}`;
 const WINDOW_NOTE = /\n\[kept \d+ of 50016 characters: the result was cut to fit this model's context window\./;
 
-/** The end the host heard of one call of a tool answering BIG, on a session whose window is `options.contextWindow` (the
+/** The end the host heard of one call of a tool answering `result`, on a session whose window is `options.contextWindow` (the
  *  adapter's) or `spec` (the session's own). */
-async function ended(t, { options = {}, spec = {} } = {}) {
+async function ended(t, { options = {}, spec = {}, result = BIG } = {}) {
   const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: {} }, { say: 'done' }] });
   const { countFile: _, ...plain } = recipe;
   const adapter = acpAdapter({ recipe: plain, sessionsDir: join(scratch(), 'sessions'), ...options });
   const events = [];
   const store = memorySessionStore();
   const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) };
-  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool('lookup', () => BIG, 'safe')], context: 'fresh', ...spec }, io);
+  const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool('lookup', () => result, 'safe')], context: 'fresh', ...spec }, io);
   t.after(() => session.close());
   await session.send('go');
   const end = await session.turnEnd();
@@ -51,4 +51,18 @@ test("ACP, the session's own 16k window wins over the adapter's: the same cut", 
 test('ACP, no window known: a 50k result reaches the agent whole, within the host bound', async (t) => {
   const end = await ended(t);
   assert.equal(end.result, BIG);
+});
+
+test("ACP, an agent that hands its model so many bytes of a result (resultMaxBytes): one at them whole, one past them cut to fit, its note counted, whatever its characters' size", async (t) => {
+  const options = { resultMaxBytes: 40_000 };
+  assert.equal((await ended(t, { options, result: 'é'.repeat(20_000) })).result.length, 20_000, 'at the bound: whole');
+  for (const character of ['x', 'é', '🙂']) {
+    const end = await ended(t, { options, result: character.repeat(40_001) });
+    const bytes = Buffer.byteLength(end.result);
+    assert.ok(bytes <= 40_000 && bytes > 39_000, `${character}: ${bytes} bytes`);
+    assert.match(end.result, /\n\[kept \d+ of \d+ characters: /);
+    assert.equal(end.truncated, true);
+  }
+  const both = await ended(t, { options: { ...options, contextWindow: 16_384 } });
+  assert.ok(both.result.length <= SMALL_MAX, 'the window still binds where it is the smaller');
 });

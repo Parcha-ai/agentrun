@@ -21,7 +21,7 @@ import { AttachHub, attachedProvider, DaemonClient, PROTOCOL_VERSION, pushTar, r
 import { pairedEntry, pairedOf, servesNoKind, withPaired } from "../dist/workspace/attached-computers.js";
 import { archilWorkspace, computerForClaim, resolveComputer, runKey } from "../dist/workspace/index.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
-import { computerReadiness, noNetworkRefusal } from "../dist/workspace/resolve-computer.js";
+import { computerReadiness, networkRefusal } from "../dist/workspace/resolve-computer.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
@@ -51,8 +51,10 @@ test("a headless Linux box pairs as a sandbox that takes the run's folder as a s
 
 test("a person's own box is on its own network: a run's start under AGENTRUN_BOX_ALLOW none is refused in the words every computer that needs a network gets, and a create asking another network than open is refused", async () => {
   const registry = withPaired(KINDS, [rowOf(LINUX)]);
-  assert.deepEqual(await computerReadiness(SANDBOX, 2, registry, async () => undefined, undefined, "none"), { refused: noNetworkRefusal("lab (linux)", "sandbox") });
+  assert.deepEqual(await computerReadiness(SANDBOX, 2, registry, async () => undefined, undefined, "none"), { refused: networkRefusal("lab (linux)", "sandbox", "none") });
   assert.deepEqual(await computerReadiness(SANDBOX, 2, registry, async () => undefined, undefined, ["pypi.org"]), { ok: true });
+  const listed = await computerReadiness(SANDBOX, 2, registry, async () => undefined, undefined, ["pypi.org"], undefined, undefined, { explicitNetwork: true });
+  assert.match(listed.refused, /cannot enforce.*AGENTRUN_BOX_ALLOW/);
   const provider = attachedProvider(pairedOf(rowOf(LINUX)), new AttachHub());
   const refused = await provider.create({ image: "attached", lifetimeMs: 60_000, network: { allow: ["pypi.org"] }, mount: { kind: "sync" }, labels: { "agentrun.run": "r1", "agentrun.epoch": "1" } }, { requestId: "r1#1" });
   assert.deepEqual(refused.error, { code: "refused", message: 'lab is a person\'s own machine on its own network, which a run cannot block or limit: network {"allow":["pypi.org"]} is refused; ask for network "open"' });

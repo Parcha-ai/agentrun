@@ -19,7 +19,7 @@ import { type HostCall, HostError, type HostFacts, type Machine, type MachineHos
 import { type FramedEvent, framedExec } from "./hosted/framed-exec.js";
 import { boundOf, orThrow, pause, seconds } from "./hosted/process.js";
 import { HostedProvider, type HostedOptions } from "./hosted/provider.js";
-import { allPages, httpsBase, jsonOf, type Rest, rest } from "./hosted/rest.js";
+import { allPages, httpsBase, jsonOf, type Rest, rateResetMs, rest } from "./hosted/rest.js";
 import { PID_ECHO, PID_KILL, ROOT } from "./hosted/scripts.js";
 import { dateOf, isWhole } from "./hosted/values.js";
 import type { ComputerResources, ComputerSpec, Refusal } from "./provider.js";
@@ -55,6 +55,10 @@ export interface GroundboxProviderOptions extends HostedOptions {
 	 * pauses reading, and the level it resumes at).
 	 */
 	streamBounds?: Partial<StreamBounds>;
+	/** For tests: the pause before a call refused by Groundbox's rate limit is sent again, or a refused stream opened again. */
+	pause?: (ms: number, signal?: AbortSignal) => Promise<void>;
+	/** For tests: the jitter added to such a pause of ms. Default a random part of up to a quarter of it, 5 s at most. */
+	jitter?: (ms: number) => number;
 }
 
 export async function create(options: GroundboxProviderOptions): Promise<GroundboxProvider> {
@@ -68,6 +72,19 @@ export const conformance = () => import("./conformance/groundbox.js");
 export const DEFAULT_API_URL = "https://api.groundbox.dev/v1";
 /** The longest a resumable command may run, in seconds: 30 days (EXEC_STREAM_MAX_TIMEOUT_S in Groundbox's contracts). The sandbox's own timer ends it first. */
 const EXEC_STREAM_MAX_S = 30 * 24 * 3_600;
+/**
+ * The first pause before a command stream whose upgrade was refused (no socket opened, so nothing was sent) is opened
+ * again on a sandbox that reads live, and the longest: a refused upgrade hides its status, which under a rate limit is
+ * 429. Each next pause doubles, the tries within the start's bound.
+ */
+const REOPEN_MIN_MS = 1_000;
+/**
+ * The daemon's handshake bound (HostedTimeouts.helloMs) unless the caller names one: past STEP_MS, the most a write to the
+ * daemon's stdin spends waiting out Groundbox's rate limit, so a write held by a rate window answers before the
+ * handshake it carries gives up on the computer.
+ */
+const HELLO_MS = 90_000;
+const REOPEN_MAX_MS = 16_000;
 /** The most timeout_minutes takes: 30 days (SANDBOX_MAX_TIMEOUT_MINUTES). */
 const MAX_TIMEOUT_MINUTES = 30 * 24 * 60;
 /**
@@ -330,6 +347,11 @@ function labelProblem(labels: Record<string, unknown>): string | undefined {
 }
 
 /** Groundbox's sandboxes as a MachineHost (./host.ts). */
+
+/** A command stream whose upgrade was refused on a sandbox that reads live: no socket opened, so nothing was sent. */
+class Unopened extends Error {
+	override name = "Unopened";
+}
 class GroundboxHost implements MachineHost {
 	readonly descriptor = GROUNDBOX;
 	readonly facts: HostFacts = {
@@ -350,9 +372,11 @@ class GroundboxHost implements MachineHost {
 	readonly #diskGb: number | undefined;
 	readonly #kind: "desktop" | "linux";
 	readonly #bounds: StreamBounds;
+	readonly #pause: (ms: number, signal?: AbortSignal) => Promise<void>;
+	readonly #jitter: ((ms: number) => number) | undefined;
 	readonly #api: Rest;
 
-	constructor(options: { apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds> }) {
+	constructor(options: { apiKey: string; apiUrl: string; fetch?: typeof fetch; webSocket: GroundboxSocketFactory; diskGb?: number; kind: "desktop" | "linux"; streamBounds?: Partial<StreamBounds>; pause?: (ms: number, signal?: AbortSignal) => Promise<void>; jitter?: (ms: number) => number }) {
 		this.#apiKey = options.apiKey;
 		this.#apiUrl = options.apiUrl;
 		this.#fetch = options.fetch;
@@ -360,6 +384,8 @@ class GroundboxHost implements MachineHost {
 		this.#diskGb = options.diskGb;
 		this.#kind = options.kind;
 		this.#bounds = { silenceMs: SILENCE_MS, queueHighBytes: QUEUE_HIGH, queueLowBytes: QUEUE_LOW, resumeGiveUpMs: RESUME_GIVE_UP_MS, ...options.streamBounds };
+		this.#pause = options.pause ?? pause;
+		this.#jitter = options.jitter;
 		this.#api = this.#client();
 	}
 
@@ -371,19 +397,22 @@ class GroundboxHost implements MachineHost {
 			vendor: GROUNDBOX.id,
 			...(this.#fetch ? { fetch: this.#fetch } : {}),
 			timeoutMs: 30_000,
-			retry: { attempts: 3, baseMs: 500 },
+			// A 429 (rate_limited, or concurrency_limit) is waited out within the call's bound: Groundbox's rate window resets
+			// in seconds (x-ratelimit-reset), and a sandbox of the team's may end meanwhile. Three tries for anything else.
+			retry: { attempts: 3, baseMs: 500, pause: this.#pause, limited: { resetMs: rateResetMs, ...(this.#jitter ? { jitter: this.#jitter } : {}) } },
 			// Every refusal's body is { error: { code, message } } (ErrorResponse): the code is read as the adapter's, the
-			// message is the words.
+			// message is the words. A 429 that is not concurrency_limit is the key's rate limit, never the team's capacity.
 			explain: ({ status, bytes, what }) => {
 				const error = (jsonOf(bytes) as { error?: { code?: unknown; message?: unknown } } | null)?.error;
 				const code = typeof error?.code === "string" ? CODES[error.code] : undefined;
 				const words = typeof error?.message === "string" ? error.message : "";
-				return { ...(code ? { code } : {}), message: `${what} answered ${status}${typeof error?.code === "string" ? ` ${error.code}` : ""}${words ? `: ${words}` : ""}` };
+				const rateLimited = status === 429 && error?.code !== "concurrency_limit";
+				return { ...(code ? { code } : {}), message: `${what} answered ${status}${typeof error?.code === "string" ? ` ${error.code}` : ""}${words ? `: ${words}` : ""}`, ...(rateLimited ? { rateLimited } : {}) };
 			},
 		});
 	}
 
-	async #call<T>(method: string, path: string, json: unknown, ctx: HostCall, extra: { retry?: boolean; bytes?: Uint8Array<ArrayBuffer> } = {}, api: Rest = this.#api): Promise<T> {
+	async #call<T>(method: string, path: string, json: unknown, ctx: HostCall, extra: { retry?: boolean | ((status: number) => boolean); bytes?: Uint8Array<ArrayBuffer> } = {}, api: Rest = this.#api): Promise<T> {
 		const answer = orThrow(await api.call(method, api.url(path), { ...(json === undefined ? {} : { json }), timeoutMs: ctx.timeoutMs, ...extra }, ctx.signal));
 		return jsonOf(answer.bytes) as T;
 	}
@@ -520,10 +549,14 @@ class GroundboxHost implements MachineHost {
 		clearTimeout(timer);
 	}
 
-	/** One short command beside a running one (POST .../exec), its stdin given whole: its exit code, -1 past its bound. Never sent twice. */
+	/**
+	 * One short command beside a running one (POST .../exec), its stdin given whole: its exit code, -1 past its bound.
+	 * Never run twice: sent again only on a 429, which Groundbox answers before it runs anything, so its rate limit is
+	 * waited out; no answer, a timeout or a 5xx may have run it, and is never sent again.
+	 */
 	async #step(command: Command, script: readonly string[], stdin?: Uint8Array): Promise<number> {
 		const body = { args: ["sh", "-c", ...script], timeout_s: STEP_S, ...(stdin === undefined ? {} : { stdin_base64: Buffer.from(stdin).toString("base64") }) };
-		const ran = await this.#call<{ exit_code?: unknown; timed_out?: unknown }>("POST", `/sandboxes/${encodeURIComponent(command.sandbox)}/exec`, body, { timeoutMs: STEP_MS });
+		const ran = await this.#call<{ exit_code?: unknown; timed_out?: unknown }>("POST", `/sandboxes/${encodeURIComponent(command.sandbox)}/exec`, body, { timeoutMs: STEP_MS }, { retry: (status) => status === 429 });
 		return typeof ran?.exit_code === "number" && ran.timed_out !== true ? ran.exit_code : -1;
 	}
 
@@ -534,13 +567,26 @@ class GroundboxHost implements MachineHost {
 		const dir = `${DIR_PREFIX}${randomBytes(8).toString("hex")}`;
 		const command: Command = { sandbox: id, dir, seq: 0, mark: markOf(dir), marked: false, held: Buffer.alloc(0), lineStart: true, begun, begin, events: [], queued: 0, paused: false, resuming: false, ended: false, wake: () => {}, quiet: () => {} };
 		const first = { type: "start", args: ["sh", "-c", START_SCRIPT, "sh", command.dir, ...argv], resumable: true, encoding: "base64", timeout_s: EXEC_STREAM_MAX_S };
-		try {
-			await this.#connect(command, first, ctx);
-		} catch (error) {
-			this.#end(command);
-			throw error;
+		const since = Date.now();
+		// A stream whose upgrade was refused sent nothing, so nothing started: it is opened again while the sandbox reads
+		// live, with doubling pauses, until the next would pass the start's bound (by the clock, or by the pauses taken).
+		let waited = 0;
+		for (let wait = REOPEN_MIN_MS; ; wait = Math.min(wait * 2, REOPEN_MAX_MS)) {
+			try {
+				// Each try, and its read of the sandbox, within what is left of the start's one bound.
+				const left = Math.max(1, ctx.timeoutMs - Math.max(Date.now() - since, waited));
+				await this.#connect(command, first, { ...ctx, timeoutMs: left });
+				return command;
+			} catch (error) {
+				const ms = wait + Math.max(0, this.#jitter?.(wait) ?? Math.floor(Math.random() * (wait / 4)));
+				if (!(error instanceof Unopened) || ctx.signal?.aborted || Math.max(Date.now() - since, waited) + ms >= ctx.timeoutMs) {
+					this.#end(command);
+					throw error;
+				}
+				waited += ms;
+				await this.#pause(ms, ctx.signal);
+			}
 		}
-		return command;
 	}
 
 	/**
@@ -628,6 +674,8 @@ class GroundboxHost implements MachineHost {
 		command.quiet = () => clearTimeout(silence);
 		/** This socket was given up on: nothing it says is read any more, and its close opens no other. */
 		let abandoned = false;
+		/** The upgrade went through: the first message may have been sent. */
+		let opened = false;
 		/**
 		 * Lets this socket go while the command runs on: its later messages and its close are ignored, since a close may
 		 * never come (WebSocket's close waits for a peer that may be gone). Silent: another socket attaches at once. Full:
@@ -656,6 +704,7 @@ class GroundboxHost implements MachineHost {
 			if (command.execId !== undefined && !command.ended) (silence = setTimeout(() => letGo("silent"), this.#bounds.silenceMs)).unref?.();
 		};
 		socket.addEventListener("open", () => {
+			opened = true;
 			try {
 				socket.send(JSON.stringify(first));
 				heard();
@@ -717,11 +766,15 @@ class GroundboxHost implements MachineHost {
 			socket.close(first.type === "start" ? END : DROP);
 			const name = (error as { name?: unknown }).name;
 			if (error instanceof HostError || name === "AbortError" || name === "TimeoutError") throw error;
-			const read = await this.#api.json("GET", this.#api.url(`/sandboxes/${encodeURIComponent(command.sandbox)}`), { timeoutMs: ctx.timeoutMs }, ctx.signal);
-			if (!read.ok) throw new HostError(read.error.code, `${(error as Error).message}; ${read.error.message}`);
+			// The read waits out Groundbox's rate limit: a 429 here is no answer about the sandbox. Only a 429 is sent again,
+			// within the try's bound; a read with no answer is not, so the try ends within what the start left it.
+			const read = await this.#api.json("GET", this.#api.url(`/sandboxes/${encodeURIComponent(command.sandbox)}`), { retry: (status) => status === 429, timeoutMs: ctx.timeoutMs }, ctx.signal);
+			if (!read.ok) throw new HostError(read.error.code, `${(error as Error).message}; ${read.error.message}`, read.error.status, read.error.rateLimited);
 			const status = (read.value as Sandbox | null)?.status;
 			const words = `${(error as Error).message}; Groundbox reads the sandbox as ${show(status)}`;
-			throw typeof status === "string" && status in STATES && STATES[status] === undefined ? new HostError("gone", words) : new Error(words);
+			if (typeof status === "string" && status in STATES && STATES[status] === undefined) throw new HostError("gone", words);
+			// A refused upgrade on a sandbox that is there: its status is hidden, and a 429 is the likely one.
+			throw !opened && typeof status === "string" && (STATES[status] === "running" || STATES[status] === "starting") ? new Unopened(words) : new Error(words);
 		} finally {
 			bound.clear();
 		}
@@ -818,7 +871,7 @@ export class GroundboxProvider extends HostedProvider {
 	}
 
 	constructor(options: GroundboxProviderOptions) {
-		const { apiKey, apiUrl = DEFAULT_API_URL, diskGb, fetch, webSocket, streamBounds, maxLifetimeMs = DEFAULT_LIFETIME_MS, ...rest } = options ?? ({} as GroundboxProviderOptions);
+		const { apiKey, apiUrl = DEFAULT_API_URL, diskGb, fetch, webSocket, streamBounds, pause: wait, jitter, maxLifetimeMs = DEFAULT_LIFETIME_MS, ...rest } = options ?? ({} as GroundboxProviderOptions);
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the Groundbox API key, is required: the provider reads no environment, so the caller passes it");
 		// The key rides every call and the stream's upgrade (wss).
 		const base = httpsBase(apiUrl, "the Groundbox API URL");
@@ -833,8 +886,10 @@ export class GroundboxProvider extends HostedProvider {
 				...(diskGb === undefined ? {} : { diskGb }),
 				kind: rest.kind === "desktop" ? "desktop" : "linux",
 				...(streamBounds === undefined ? {} : { streamBounds }),
+				...(wait === undefined ? {} : { pause: wait }),
+				...(jitter === undefined ? {} : { jitter }),
 			}),
-			{ ...rest, maxLifetimeMs },
+			{ ...rest, timeouts: { helloMs: HELLO_MS, ...rest.timeouts }, maxLifetimeMs },
 		);
 	}
 }

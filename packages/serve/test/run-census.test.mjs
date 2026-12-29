@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { CENSUS_JSON_MAX, CENSUS_RANGES_MAX, censusAfter, censusCut, censusOf, fileMac, pathMac } from "../dist/run-census.js";
 import { RUN_FILE_CUT_MAX } from "../dist/run-files.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
@@ -125,7 +125,7 @@ test("the store: a sealed launch has no census until an end writes one, made und
   const census = JSON.stringify({ v: 1, files: { "a.txt": { mac: "aa", cut: [] } } });
   const make = (id, sealed) => store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Answer." } }, sealed });
   const end = async (id, patch = {}) => store.runs.update(await store.claim(id, "runner-a", { leaseMs: 30_000 }), { state: "ended", summary: "Done.", ...patch });
-  const launch = (id) => store.runs.launch(id);
+  const launch = (id) => store.runs.launchWithCensus(id);
 
   await make("none", null);
   assert.equal((await launch("none")).census, null, "never handed a secret: no census");
@@ -191,8 +191,8 @@ test("a store an earlier build of this version made (no run_launch.census): a ru
   await assert.rejects(openSqliteStore({ file, role: "runner" }), /Start the AgentRun server to add each run's census before opening a runner/);
   const second = await openSqliteStore({ file, role: "server", now: () => T0 });
   try {
-    assert.equal((await second.runs.launch("live")).census, null, "a launch holding sealed bytes: no end counted them yet, so its end does");
-    assert.equal((await second.runs.launch("plain")).census, null, "one holding none: no census");
+    assert.equal((await second.runs.launchWithCensus("live")).census, null, "a launch holding sealed bytes: no end counted them yet, so its end does");
+    assert.equal((await second.runs.launchWithCensus("plain")).census, null, "one holding none: no census");
   } finally {
     await second.close();
   }
@@ -219,9 +219,9 @@ test("a store an earlier release left with \"pending\" censuses: the server sett
   }
   const second = await openSqliteStore({ file, role: "server", now: () => T0 });
   try {
-    assert.equal((await second.runs.launch("live")).census, null, "a launch still holding sealed bytes: no end counted them yet, so its end does");
-    assert.equal((await second.runs.launch("plain")).census, CENSUS_UNSCANNED, "one an end erased: nothing counted them, so its files are withheld");
-    assert.equal((await second.runs.launch("counted")).census, counted, "a census an end wrote is kept");
+    assert.equal((await second.runs.launchWithCensus("live")).census, null, "a launch still holding sealed bytes: no end counted them yet, so its end does");
+    assert.equal((await second.runs.launchWithCensus("plain")).census, CENSUS_UNSCANNED, "one an end erased: nothing counted them, so its files are withheld");
+    assert.equal((await second.runs.launchWithCensus("counted")).census, counted, "a census an end wrote is kept");
   } finally {
     await second.close();
   }
@@ -268,8 +268,8 @@ test("migrations run_launch_census and run_launch_census_settle add run_launch.c
   }
   const second = await openPostgresStore({ url: PG_URL, schema });
   try {
-    assert.equal((await second.runs.launch("live")).census, null, "a launch holding sealed bytes: no end counted them yet");
-    assert.equal((await second.runs.launch("plain")).census, null);
+    assert.equal((await second.runs.launchWithCensus("live")).census, null, "a launch holding sealed bytes: no end counted them yet");
+    assert.equal((await second.runs.launchWithCensus("plain")).census, null);
   } finally {
     await second.close();
   }
@@ -372,9 +372,9 @@ test("migration run_launch_census_settle settles each \"pending\" 0027 left as t
   }
   const second = await openPostgresStore({ url: PG_URL, schema });
   try {
-    assert.equal((await second.runs.launch("live")).census, null, "pending on a launch still holding its bytes: null, its end counts them");
-    assert.equal((await second.runs.launch("plain")).census, CENSUS_UNSCANNED, "pending on one an end erased: unscanned, its files withheld");
-    assert.equal((await second.runs.launch("counted")).census, census, "an end's census stays");
+    assert.equal((await second.runs.launchWithCensus("live")).census, null, "pending on a launch still holding its bytes: null, its end counts them");
+    assert.equal((await second.runs.launchWithCensus("plain")).census, CENSUS_UNSCANNED, "pending on one an end erased: unscanned, its files withheld");
+    assert.equal((await second.runs.launchWithCensus("counted")).census, census, "an end's census stays");
   } finally {
     await second.close();
   }

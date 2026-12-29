@@ -3,32 +3,92 @@
 
 /** The API-only profile (api-only.ts). */
 export const API_ONLY_ENV = "AGENTRUN_API_ONLY";
+/** Several servers on one Postgres store (shared-store.ts). */
+export const SHARED_STORE_ENV = "AGENTRUN_SHARED_STORE";
+/** The phone calls (phone-calls.ts), read by the CLI's start alone: 1 on; unset, empty or 0 off. */
+export const PHONE_CALLS_ENV = "AGENTRUN_PHONE_CALLS";
 /** The run-keys setting (run-keys.ts). */
 export const RUN_KEYS_ENV = "AGENTRUN_RUN_KEYS";
 /** The share host (share-host.ts), as --share-host. */
 export const SHARE_HOST_ENV = "AGENTRUN_SHARE_HOST";
-/** Jev off for the web tools (web-run.ts jevWebOf): web_search's results go unranked, whatever key the server holds. */
+/** Jev's ranking and picking off for the web tools (web-run.ts jevWebOf), whatever key the server holds: never the
+ *  safety check, but that under it an unset page guard is off (pageGuardFrom). */
 export const WEB_JEV_OFF_ENV = "AGENTRUN_WEB_JEV_OFF";
+
+const warned = new Set<string>();
+function resultModeFrom(value: string | undefined, name: "AGENTRUN_RESULT_GUARD" | "AGENTRUN_WEB_RESULT_GUARD"): "off" | "shadow" | "gate" {
+  const mode = value?.trim() || "shadow";
+  if (mode === "off" || mode === "shadow" || mode === "gate") return mode;
+  if (!warned.has(name)) {
+    warned.add(name);
+    process.stderr.write(`at=${new Date().toISOString()} event=result_guard_setting level=warn setting=${name} mode=shadow reason=invalid meaning="${MEANS[name]}"\n`);
+  }
+  return "shadow";
+}
+
+export const resultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_RESULT_GUARD, "AGENTRUN_RESULT_GUARD");
+export const webResultGuardFrom = (env: NodeJS.ProcessEnv) => resultModeFrom(env.AGENTRUN_WEB_RESULT_GUARD, "AGENTRUN_WEB_RESULT_GUARD");
+
+/** Whether Jev is asked about MCP results under `env`: the one rule of the runner's check (mcp-run.ts resultGuardForClaim)
+ *  and of what the server says of it (decisions.ts resultInjectionRoute). The page guard has no say. Under
+ *  AGENTRUN_WEB_JEV_OFF, once the way to send TypeSafe nothing, only where AGENTRUN_RESULT_GUARD is set. */
+export const asksJevOfResults = (env: NodeJS.ProcessEnv): boolean => !webJevOff(env) || Boolean(env.AGENTRUN_RESULT_GUARD?.trim());
+
+/** Operator policy for fetched pages and browser reads, shared across all runs on this runner. */
+export function pageGuardFrom(env: NodeJS.ProcessEnv) {
+  // AGENTRUN_WEB_JEV_OFF was once the way to send TypeSafe nothing: under it an unset guard stays off, so an upgrade
+  // never starts sending. A guard that is set wins.
+  const mode = env.AGENTRUN_PAGE_GUARD?.trim() || (webJevOff(env) ? "off" : "shadow");
+  if (mode !== "off" && mode !== "warn" && mode !== "shadow" && mode !== "gate") throw new TypeError("AGENTRUN_PAGE_GUARD must be off, warn, shadow or gate");
+  const raw = env.AGENTRUN_PAGE_GUARD_THRESHOLD?.trim();
+  const threshold = raw ? Number(raw) : undefined;
+  if (threshold !== undefined && !(threshold >= 0 && threshold <= 1)) throw new TypeError("AGENTRUN_PAGE_GUARD_THRESHOLD must be a probability from 0 to 1");
+  return { mode, ...(threshold === undefined ? {} : { threshold }) } as const;
+}
+
 /** No cost in a billing row's words (TimelineOptions.costWords): for a host in front that prices the runs itself. */
 export const NO_COST_WORDS_ENV = "AGENTRUN_NO_COST_WORDS";
 /** On an API-only server, a workspace's per_run MCP server saved at any public https origin, not only the operator's MCP
  *  origins (api-only.ts apiOnlyMcpSave; the serve README's API-only section). */
 export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_PUBLIC_HTTPS";
 
+/** A run that completed sleeps and is woken: a message_run trigger opens it again, and its agent may set such a trigger on
+ *  its own run (the serve README's section on wakes). On only when every server and every runner of the store is of a
+ *  build that knows it, and off again before any of them goes back to an earlier one: an earlier server takes a wake for
+ *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
+export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
+
+/** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
+ *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
+ *  it does with this off. */
+export const DIAL_HANDOVER_ENV = "AGENTRUN_DIAL_HANDOVER";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
-const MEANS = {
+const SWITCHES = {
+  AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
+  AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
+  AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
   [API_ONLY_ENV]: ["serve the run API only", "the whole server"],
+  [SHARED_STORE_ENV]: ["serve beside the other servers of its Postgres store that set it", "the one server of its store"],
   [RUN_KEYS_ENV]: ["each run brings the tool keys this server does not hold"],
   [SHARE_HOST_ENV]: ["serve shares under /r/ alone", "the whole server"],
-  [WEB_JEV_OFF_ENV]: ["the web tools run without Jev", "Jev ranks web_search's results where the server holds a TypeSafe key"],
+  [WEB_JEV_OFF_ENV]: ["Jev ranks and picks nothing for the web tools", "Jev ranks web_search's results where the server holds a TypeSafe key"],
   [NO_COST_WORDS_ENV]: ["timeline rows say no cost in words, their usage alone carries it", "the usage and charge rows say their cost"],
+  [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
+  [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
+
+const MEANS = {
+  ...SWITCHES,
+  AGENTRUN_RESULT_GUARD: "MCP result moderation",
+  AGENTRUN_WEB_RESULT_GUARD: "host result moderation for web fetches and browser reads, independent of page checks",
+} as const;
 
 /** Whether `env` turns setting `name` on: `1` or `true` on; unset, empty, `0` or `false` off. Any other value is refused
  *  in words that say what each means (a TypeError), so a typo never leaves the console open on a server meant to be
  *  API-only. */
-export function switchFrom(name: keyof typeof MEANS, env: NodeJS.ProcessEnv = process.env): boolean {
+export function switchFrom(name: keyof typeof SWITCHES, env: NodeJS.ProcessEnv = process.env): boolean {
   const given = env[name]?.trim().toLowerCase() ?? "";
   if (given === "1" || given === "true") return true;
   if (given === "" || given === "0" || given === "false") return false;
@@ -53,13 +113,32 @@ export function servesOthersWhy(env: NodeJS.ProcessEnv): string | undefined {
   return named ? `${named} is set` : undefined;
 }
 
-/** Whether Jev is off for the web tools under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
+/** Whether Jev's ranking and picking are off under `env`: AGENTRUN_WEB_JEV_OFF on. The CLI refuses any other value at start;
  *  one met later (a runner's claim) reads as off, so a typo never turns Jev on. */
 export function webJevOff(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(WEB_JEV_OFF_ENV, env);
   } catch {
     return true;
+  }
+}
+
+/** Whether runs are woken here (AGENTRUN_RUN_WAKES on). The CLI refuses any other value at start; one met later reads as off. */
+export function runWakes(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(RUN_WAKES_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a stopping runner hands its dialing computers on (AGENTRUN_DIAL_HANDOVER on). The CLI refuses any other value at
+ *  start; one met later reads as off. */
+export function dialHandover(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(DIAL_HANDOVER_ENV, env);
+  } catch {
+    return false;
   }
 }
 

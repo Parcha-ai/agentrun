@@ -6,13 +6,15 @@
 // end, which took it on, or by the left sandbox's own drop, LEFT_MS after the loss, where no claim took it back.
 // Both spec builders, pi's (adapterRunSpecFromLaunch) and the CLI harnesses' (cliRunSpecFromLaunch), over the Archil
 // fake and its control plane's fake (fixtures/mode2-mounted-run.mjs), the runner's loss played as the runner makes it:
-// its fence says lost (LoopDeps.claimLost), then the claim's signal aborts.
+// its fence says lost (LoopDeps.claimLost), then the claim's signal aborts. A runner's shutdown keeps the sandbox for the
+// next runner's claim and aborts the same signal, so the credential must outlive that abort too.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
-const { LEFT_MS, leftOf } = await import("../dist/workspace/computer-left.js");
+const { LEFT_MS, takeLeft } = await import("../dist/workspace/computer-left.js");
+const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
 const { FakeArchilDisk } = await import("./fixtures/archil-fake.mjs");
 const { firstToolCall, RUN, mode2Run } = await import("./fixtures/mode2-mounted-run.mjs");
 const { until } = await import("./runner-support.mjs");
@@ -21,6 +23,14 @@ const BUILDERS = [["pi's spec", undefined, adapterRunSpecFromLaunch], ["the CLI 
 const INCARNATION = "inc-a";
 /** The claim's lease in the fixture (claimNext's default), which the store's clock is moved past for the next claim. */
 const LEASE_MS = 60_000;
+
+async function takeLeftFor(run, claim, epoch) {
+  const { store } = run.deps;
+  const { runId, runner } = claim;
+  const server = await serverIdOf(store);
+  const { startedAt } = await store.runs.get(runId);
+  return takeLeft({ runId, server, startedAt, epoch }, { runner, incarnation: INCARNATION }, { provider: "e2b", kind: "sandbox", folder: "archil" });
+}
 
 /** The run's mount credentials still at Archil, by their token users' nicknames (agentrun:<run>:<epoch>). */
 const credentials = (run) => [...run.control.users.values()].map((user) => user.nickname).filter((name) => name?.startsWith("agentrun:")).sort();
@@ -59,7 +69,6 @@ for (const [name, harness, build] of BUILDERS) {
     assert.deepEqual(removes(run), [], "nothing removed at the loss: the left sandbox's mount still carries the credential");
     assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "the credential stands at Archil");
     assert.equal(run.mounts[0].releasedAt, undefined, "the sandbox is left running");
-    assert.ok(leftOf(RUN), "left for the runner's next claim");
 
     // The runner's next poll claims the run again once its lease ran out on the store's clock.
     run.time.skewMs += LEASE_MS;
@@ -68,12 +77,36 @@ for (const [name, harness, build] of BUILDERS) {
     assert.equal(run.mounts.length, 1, "taken back: no new sandbox, no new mount");
     assert.equal(run.mounts[0].releasedAt, undefined, "the same sandbox, still running");
     assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "its mount's credential is still there: the reattached sandbox's mount is live");
-    assert.equal(leftOf(RUN), undefined, "nothing left any more");
+    assert.equal(await takeLeftFor(run, second.claim, second.claim.epoch), undefined, "the next claim consumed the left sandbox");
 
     await second.spec.release();
     await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the run's end lands", 10_000).catch(() => undefined);
     assert.deepEqual(credentials(run), [], "the run's end removes the credential the next claim took on");
     assert.notEqual(run.mounts[0].releasedAt, undefined, "and lets the sandbox go");
+  });
+
+  test(`${name} in Mode 2, a runner's shutdown: the sandbox it keeps for the next runner's claim keeps its mount's credential, and that claim takes both back`, async (t) => {
+    const run = await mode2Run(t, { harness, disk: new FakeArchilDisk() });
+    const closing = new AbortController();
+    let shutDown = false;
+    const first = await run.claimNext(build, { run: { signal: closing.signal, incarnation: INCARNATION, claimLost: () => false, shutDown: () => shutDown } });
+    await firstToolCall(first.spec);
+    assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "its mount's credential, minted by claim 1");
+    // As the runner's close does: the loop stopped for a shutdown, the claim's signal aborted, then the release.
+    shutDown = true;
+    closing.abort(new Error("the runner is closing"));
+    await first.spec.release({ parked: "shutdown" });
+    await settle();
+    assert.equal(run.mounts[0].releasedAt, undefined, "the sandbox is kept");
+    assert.deepEqual(removes(run), [], "nothing removed at the abort: the kept sandbox's mount still carries the credential");
+
+    run.time.skewMs += LEASE_MS;
+    const second = await run.claimNext(build, { run: { incarnation: "inc-b" } });
+    assert.equal(run.mounts.length, 1, "taken back: no new sandbox, no new mount");
+    assert.deepEqual(credentials(run), [`agentrun:${RUN}:1`], "its mount's credential is still there");
+    await second.spec.release();
+    await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the run's end lands", 10_000).catch(() => undefined);
+    assert.deepEqual(credentials(run), [], "the run's end removes the credential the next claim took on");
   });
 }
 
@@ -87,8 +120,9 @@ test("pi's spec in Mode 2, a claim this runner lost while it goes on, never clai
     if (ms === LEFT_MS) leftTimer = callback;
     return timer;
   };
+  let first;
   try {
-    await lostClaim(t, run, adapterRunSpecFromLaunch);
+    first = await lostClaim(t, run, adapterRunSpecFromLaunch);
   } finally {
     globalThis.setTimeout = realSetTimeout;
   }
@@ -98,7 +132,7 @@ test("pi's spec in Mode 2, a claim this runner lost while it goes on, never clai
 
   leftTimer();
   await until(() => credentials(run).length === 0 && run.mounts[0].releasedAt !== undefined, "the left sandbox's drop lands", 10_000).catch(() => undefined);
-  assert.equal(leftOf(RUN), undefined, "dropped at LEFT_MS");
+  assert.equal(await takeLeftFor(run, first.claim, first.claim.epoch + 1), undefined, "expiry leaves no sandbox for the next claim");
   assert.notEqual(run.mounts[0].releasedAt, undefined, "the left sandbox deleted");
   assert.deepEqual(credentials(run), [], "its mount's credential removed with it, by the lost claim's revoke");
 });

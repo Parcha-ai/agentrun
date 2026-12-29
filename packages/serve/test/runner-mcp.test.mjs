@@ -207,6 +207,26 @@ test("R1: an allowed MCP call answers, goes once with its credential, and is boo
   assert.deepEqual(await entriesOf(server, TOOL_COST), [], "no cost booked");
 });
 
+// A tool whose field has no shape (fal's run_model `input`: an object with no properties) is offered as that object or
+// as JSON text, since such a field arrived empty from particle-1's native calls: text reaches the server as the object
+// (its own check takes it), and a call that fails with the field empty tells the model how to send it whole.
+const RUN_MODEL = { name: "run_model", description: "Run a fal model.", inputSchema: { type: "object", properties: { model: { type: "string" }, input: { type: "object", description: "The model's input fields.", additionalProperties: {} } }, required: ["model", "input"] } };
+test("R1c: a shapeless MCP field is offered as its value or JSON text; text reaches the server as the object, and a failed call with it empty says how to resend it", async (t) => {
+  const input = { prompt: "a red apple", image_size: "square" };
+  const script = [{ call: "mcp__fake__run_model", args: { model: "fal-ai/flux/schnell", input: JSON.stringify(input) } }, { call: "mcp__fake__run_model", args: { model: "fal-ai/flux/schnell", input: {} } }, { sayLastResult: true }];
+  const received = [];
+  const before = ({ fake }) => {
+    fake.tools.run_model = { description: RUN_MODEL.description, input: RUN_MODEL.inputSchema, run: ({ input: given }) => (received.push(given), Object.keys(given).length ? { content: [{ type: "text", text: "image made" }] } : { content: [{ type: "text", text: "refused: needs prompt" }], isError: true }) };
+  };
+  const { row, sent } = await mcpRun(t, { script, grants: ["mcp:fake/run_model"], tools: [RUN_MODEL], settings: { "mcp:fake/run_model": { permission: "allow" } }, before });
+  assert.equal(row.state, "ended", JSON.stringify(row));
+  const offered = sent[0].tools.find((tool) => tool.name === "mcp__fake__run_model").input_schema.properties.input;
+  assert.deepEqual(offered.anyOf, [{ type: "object", additionalProperties: {} }, { type: "string" }], "offered as the object or text");
+  assert.match(offered.description, /^The model's input fields\. An object, or the same object written as JSON text/);
+  assert.deepEqual(received, [input, {}], "the text reached the server as the object");
+  assert.match(lastResult(sent), /^refused: needs prompt\n\nNote: `input` arrived empty\. .*Call again with `input` written as JSON text/s);
+});
+
 test("R2: by default an MCP call asks: the run parks on it with nothing sent, its card priced not metered; Allow runs it exactly once", async (t) => {
   const script = [{ call: "mcp__fake__add", args: { a: 4, b: 5 } }, { sayLastResult: true }];
   const run = await mcpRun(t, { script, grants: ["mcp:fake/add"] });

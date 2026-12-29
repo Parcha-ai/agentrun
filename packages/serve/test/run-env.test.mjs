@@ -13,7 +13,20 @@ import { RELAY_SIGNING_KEY_ENV } from "../dist/live-reach.js";
 import { COMPOSIO_KEY_ENV } from "../dist/composio-made.js";
 import { SECOND_LOGS_ENDPOINT } from "../dist/otel/logs-on.js";
 
-const RUNNER_ONLY = ["AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_EMAIL_HOOK_SECRET", WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
+test("the supplied runner grant wins over the process and stays out of the run", async (t) => {
+  const { runnerLoop } = await import("../dist/runner/main.js");
+  const { withEnv } = await import("./support.mjs");
+  const { store, dir } = await (await import("./store-helpers.mjs")).storeOn(t);
+  const grant = { workspace: "org:one", computer: "cmp-abcdefghijkmnpqr" };
+  const name = "AGENTRUN_EMBEDDED_GRANT";
+  withEnv(t, { [name]: JSON.stringify({ ...grant, workspace: "org:other" }) }, ["AGENTRUN_EMBEDDED_GRANTS"]);
+  const runner = runnerLoop(store, dir, { [name]: JSON.stringify(grant) }, Buffer.alloc(32));
+  assert.deepEqual(runner.computers.embeddedGrant, [grant]);
+  assert.equal(runner.env[name], undefined);
+  assert.equal(runnerLoop(store, dir, {}, Buffer.alloc(32)).computers.embeddedGrant, undefined);
+});
+
+const RUNNER_ONLY = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS", "AGENTRUN_TOKEN", "AGENTRUN_TOKENS", "AGENTRUN_API_KEY", SEAL_KEY_ENV, LAUNCH_HOOK_SECRET_ENV, "AGENTRUN_EMAIL_HOOK_SECRET", WEBHOOK_SECRET_ENV, RELAY_SIGNING_KEY_ENV, COMPOSIO_KEY_ENV, SECOND_LOGS_ENDPOINT, "AGENTRUN_STORE_URL", "OTEL_EXPORTER_OTLP_HEADERS", "SENTRY_DSN"];
 
 // In the child: runEnv given the environment its process started with (read from its stdin), and what it made, said as
 // JSON.

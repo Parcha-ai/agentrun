@@ -43,7 +43,7 @@ const HOST_ENV = { PATH: process.env.PATH, LANG: 'C.UTF-8', TZ: 'UTC', HOST_CANA
 
 /** A Goose session on `store` under key s1, booked by the kernel's model port on the session's writer. `egress`: the
  *  proxy the recipe's HTTP(S)_PROXY name in place of its dead port, so what Goose reaches for is seen. */
-async function gooseSession(t, { origin, store = memorySessionStore(), sessionsDir = join(scratch(), 'sessions'), gate = async () => 'allow', cap, egress, tools = [echoTool().tool] } = {}) {
+async function gooseSession(t, { origin, store = memorySessionStore(), sessionsDir = join(scratch(), 'sessions'), gate = async () => 'allow', cap, egress, maxOutputTokens, tools = [echoTool().tool] } = {}) {
   const logs = [];
   const log = (message, fields) => logs.push({ message, ...(fields ?? {}) });
   const provider = { origin: origin.url, credential: () => PROVIDER_KEY };
@@ -54,7 +54,7 @@ async function gooseSession(t, { origin, store = memorySessionStore(), sessionsD
     for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) env[name] = egress;
     adapter = acpAdapter({ recipe: { ...recipe, env }, sessionsDir, env: HOST_ENV, log, proxy: gooseProxy({ model: MODEL, provider, price, log }) });
   } else {
-    adapter = gooseAdapter({ binary: GOOSE, model: MODEL, provider, price, sessionsDir, env: HOST_ENV, log });
+    adapter = gooseAdapter({ binary: GOOSE, model: MODEL, provider, price, sessionsDir, env: HOST_ENV, log, ...(maxOutputTokens ? { maxOutputTokens } : {}) });
   }
   const writer = await store.open('s1');
   const ends = [];
@@ -244,4 +244,11 @@ test('(g) the cap: each answered request is booked at its price; one past the ca
   assert.ok(refused.length > 0 || /spend_cap|cap/i.test(second.error ?? ''), `the refusal: ${JSON.stringify(refused)} ${second.error}`);
   const turns = (await writer.read()).filter((r) => r.kind === RUNNER_RECORDS.turn);
   assert.equal(turns.length, 1, 'one runner.turn per answered request');
+});
+
+test("(h) a host's maxOutputTokens is the most Goose's requests are sent asking, though Goose asks more", async (t) => {
+  const origin = await originFor(t);
+  const { turn } = await gooseSession(t, { origin, maxOutputTokens: 16_384 });
+  assert.equal((await turn('SAY capped')).status, 'completed');
+  assert.deepEqual([...new Set(origin.messages().map((sent) => sent.body.max_tokens))], [16_384]);
 });

@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { redactSecrets } from "../dist/learn/secrets.js";
+import { redactSecrets } from "../dist/redact/secrets.js";
 import { gluedVariants } from "./fixtures/redact-glued-variants.mjs";
 
 const rows = JSON.parse(readFileSync(new URL("./fixtures/redact-main-glued.json", import.meta.url), "utf8"));

@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { LoopWatch } from "../dist/liveness.js";
 import { startFakeComposio } from "./fixtures/fake-composio.mjs";
 import { secretWritePath, serve, serverLog, storeBytes } from "./support.mjs";
 
@@ -20,11 +21,11 @@ const TOOLS = [
 const ADD = { slug: "add", name: "Add", description: "Add two numbers." };
 const TOOLKITS = { github: { no_auth: false, tools: TOOLS }, slack: { no_auth: false, tools: [...TOOLS, ADD] }, hackernews: { no_auth: true, tools: [...TOOLS, ADD] } };
 
-async function setup(t, options = {}) {
+async function setup(t, options = {}, loopWatch) {
   const composio = await startFakeComposio({ toolkits: TOOLKITS, ...options });
   t.after(() => composio.close());
   const log = serverLog(t);
-  const server = await serve(t, { composioControl: { baseUrl: composio.baseUrl } });
+  const server = await serve(t, { composioControl: { baseUrl: composio.baseUrl }, loopWatch });
   return { composio, log, server, api: server.api };
 }
 /** The address Composio's MCP endpoint was called at (its path and query), as the server sent it. */
@@ -185,7 +186,10 @@ test("a body that is missing its key, toolkit or tools is 422 on the field", asy
 
 test("a save takes every action of a toolkit as large as Composio's GitHub (1,332), and refuses more than the cap capabilities announce before any call", async (t) => {
   const big = Array.from({ length: 1332 }, (_, i) => ({ slug: `GITHUB_ACTION_${String(i).padStart(4, "0")}`, name: `Action ${i}`, description: "An action." }));
-  const s = await setup(t, { toolkits: { ...TOOLKITS, github: { no_auth: true, tools: big } }, toolsPage: 200 });
+  // Keep the loop clock steady while building the large snapshot. A loaded host can otherwise
+  // shed the very read that checks the saved tools. The server still admits and serves the GET.
+  const loopWatch = new LoopWatch({ now: () => 0 });
+  const s = await setup(t, { toolkits: { ...TOOLKITS, github: { no_auth: true, tools: big } }, toolsPage: 200 }, loopWatch);
   const cap = (await s.api("GET", "/capabilities")).body.features.mcp_client.composio_max_tools;
   assert.equal(cap, 2000);
   const over = await s.api("PUT", "/settings/mcp-servers/gh/composio", { api_key: s.composio.apiKey, toolkit: "github", tools: Array.from({ length: cap + 1 }, (_, i) => `GITHUB_ACTION_${i}`) });
@@ -203,7 +207,9 @@ test("a save takes every action of a toolkit as large as Composio's GitHub (1,33
   assert.equal(res.status, 200, JSON.stringify(res.body).slice(0, 300));
   assert.deepEqual(s.composio.to("/api/v3.1/mcp/servers/custom", "POST")[0].body.allowed_tools, all, "every action is one server's");
   assert.equal(res.body.not_served, undefined, "every granted action is served");
-  const saved = (await s.api("GET", "/settings/mcp-servers/gh")).body;
+  const read = await s.api("GET", "/settings/mcp-servers/gh");
+  assert.equal(read.status, 200, JSON.stringify(read.body.error));
+  const saved = read.body;
   assert.deepEqual(saved.tools.map((tool) => tool.name).sort(), all, "the saved snapshot holds every action");
   assert.ok(JSON.stringify(saved.tools).length > 2 ** 20, "the snapshot is past the old 1 MiB");
 });

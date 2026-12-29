@@ -37,7 +37,7 @@ export default async function reply(context, faux) {
   const tools = [...new Set([...(context.tools ?? []), ...systems.flatMap((m) => m.toolsAdded ?? [])].map((tool) => tool.name))];
   const asker = context.messages.findIndex((m) => m.role === "user");
   const asked = textOf(context.messages[asker]).split("\n")[0];
-  note({ model: faux.model, child, tools, asked });
+  note({ model: faux.model, child, tools, asked, ...(child ? { system } : {}) });
   const results = context.messages.slice(asker + 1).filter((m) => m.role === "toolResult");
   if (!child) {
     if (results.length) return faux.message(`Results: ${results.map((m) => textOf(m)).join(" | ")}`);
@@ -60,6 +60,7 @@ export default async function reply(context, faux) {
   // "Cut <text>": an answer its provider cut at the output limit.
   const cut = /^Cut (.*)$/.exec(asked);
   if (cut) return faux.message(cut[1], { stopReason: "length" });
+  if (/^Too long$/m.test(asked)) return faux.message("", { stopReason: "error", errorMessage: "400 This model's maximum context length is 128000 tokens. raw provider detail" });
   const hold = /^Hold (.*)$/.exec(asked);
   if (hold) {
     note({ held: hold[1] });

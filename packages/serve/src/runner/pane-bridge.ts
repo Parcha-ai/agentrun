@@ -1,13 +1,13 @@
 // EXPERIMENTAL (a pane, pane-loop.ts): a pane's tool bridge, on the runner's loopback, between a CLI's tools and the
 // agent's sandbox. Each operation is a POST of one JSON body behind the bridge's own token (32 random bytes, in a file of
 // the claim's private folder, 0600, which the CLI's tools read and the sandbox never sees): a file's probe, read or write,
-// a command, or (for pi) one of its output files kept in the sandbox. Each runs in the sandbox as one program over the
+// or a command. Each runs in the sandbox as one program over the
 // computer protocol's process calls (pi-box.ts), and its answer streams back as JSON lines: `{output}` (base64 bytes, as
 // they come), then `{done}` or `{failed, code?}` (a file's failure keeps Node's code). A client gone stops its program
 // (the sandbox's process killed).
 //
-// Its clients: a pi pane's extension (pi-pane-extension.ts, inside pi), the pane MCP server's file tools (pane-mcp.ts,
-// pi's same definitions, for a CLI that takes its tools from MCP), and Claude's shell prefix (pane-sh.ts).
+// Its clients: the pane MCP server's file tools (pane-mcp.ts: pi's tool definitions with the sandbox operations of
+// pi-pane-extension.ts, for a CLI that takes its tools from MCP) and Claude's shell prefix (pane-sh.ts).
 //
 // The sandbox is the session's (sharedBox): got when an operation first needs it, and each operation work on the
 // session's one clock while it runs, so the sandbox never goes under it.
@@ -19,10 +19,11 @@ import { join } from "node:path";
 import type { ActivityClock } from "./activity-clock.js";
 import { BOX_CWD, type CodexBox, type SharedBox } from "./codex-attach.js";
 import { BRIDGE_ENV, BRIDGE_TOKEN_ENV } from "./pi-pane-extension.js";
-import { boxExec, boxProbe, boxRead, boxWrite } from "./pi-box.js";
+import { boxExec, boxProbe, boxRead, boxWrite, ProcessStartTimeout } from "./pi-box.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { byteMask } from "../onepassword/screen-mask.js";
 import { secretExec } from "../onepassword/secret-command.js";
+import type { CommandEnv } from "./operator-github.js";
 
 /** Where the bridge listens: the runner's loopback, for the CLI alone (the runner's child). */
 const LOOPBACK = "127.0.0.1";
@@ -34,18 +35,20 @@ export function bearerIs(header: unknown, token: string): boolean {
   return given.length === want.length && timingSafeEqual(given, want);
 }
 
-/** A CLI's output file (pi's: the whole text of a result it cut) kept in the sandbox by `/keep`: the pane's own, which
- *  checks the file is one of the CLI's, copies it in (on the sandbox's clock, boxWork) and answers its path there; it
- *  rejects a file it keeps not, with why. pi's keeps each file once, whoever asks (pi-attach.ts keepOutput). */
-export type BridgeKeep = (from: string, signal?: AbortSignal) => Promise<string>;
-
 /** `work` on the sandbox's client (the session's, got when first needed), work on the session's clock while it runs. */
 export async function boxWork<T>(box: SharedBox<CodexBox>, clock: ActivityClock, work: (client: CodexBox["client"]) => Promise<T>): Promise<T> {
   clock.work.start();
+  let held: CodexBox | undefined;
+  let timedOut = false;
   try {
-    return await work((await box.get(() => undefined)).client);
+    held = await box.get(() => undefined);
+    return await work(held.client);
+  } catch (error) {
+    timedOut = error instanceof ProcessStartTimeout;
+    throw error;
   } finally {
     clock.work.end(Date.now());
+    if (timedOut && held) void box.drop("process start timed out", held, "idle");
   }
 }
 
@@ -57,12 +60,16 @@ export type PaneBridgeOptions = {
   readonly clock: ActivityClock;
   /** A command's text as the sandbox runs it (a CLI's own working directory linked there first, pane-sh.ts). */
   readonly command?: (command: string) => string;
-  /** `/keep`, for a CLI whose output files go in the sandbox; none, no such operation. */
-  readonly keep?: BridgeKeep;
   /** The keys the owner granted the pane's agent (onepassword/pane-secrets.ts), for a command that asks for them with
    *  `agentrun-secret` (onepassword/secret-command.ts). None: every such command is refused unsent. */
   readonly secrets?: PaneSecrets;
+  /** The run's operator GitHub tokens (operator-github.ts), for a run launched with `github: "operator"`: each command's
+   *  environment gets the token's variables, and what the CLI is shown is cut of every token handed. None: no token. */
+  readonly github?: PaneGithub;
 };
+
+/** What the bridge needs of a run's operator tokens: a command's environment, and every token handed so far. */
+export type PaneGithub = { readonly commandEnv: CommandEnv; shown(): readonly string[] };
 
 /** The bridge, listening: where it answers, its token's file, the environment a client reads both from, and its close. */
 export type PaneBridge = { readonly url: string; readonly tokenFile: string; readonly env: Readonly<Record<string, string>>; close(): Promise<void> };
@@ -70,7 +77,7 @@ export type PaneBridge = { readonly url: string; readonly tokenFile: string; rea
 type Operation = (body: Record<string, unknown>, output: (data: Buffer) => void, signal: AbortSignal) => Promise<unknown>;
 
 export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBridge> {
-  const { box, clock, keep } = opts;
+  const { box, clock } = opts;
   const inBox = <T>(work: (client: CodexBox["client"]) => Promise<T>): Promise<T> => boxWork(box, clock, work);
   const token = randomBytes(32).toString("base64url");
   const tokenFile = join(opts.dir, "bridge-token");
@@ -85,9 +92,10 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
   // call, a value split across its chunks too. A read that is not shown (an edit's, which writes the file back) gets
   // the bytes as they are: a cut there would write the *s over the key.
   const secrets = opts.secrets;
+  const github = opts.github;
   const cut = (output: (data: Buffer) => void) => {
-    if (!secrets) return output;
-    const mask = byteMask(() => secrets.shown());
+    if (!secrets && !github) return output;
+    const mask = byteMask(() => [...(secrets?.shown() ?? []), ...(github?.shown() ?? [])]);
     return (data: Buffer) => output(mask(data));
   };
   const operations: Record<string, Operation> = {
@@ -108,11 +116,17 @@ export async function startPaneBridge(opts: PaneBridgeOptions): Promise<PaneBrid
       const asked = await secretExec(body.command, opts.secrets);
       if (asked && "refused" in asked) return (output(Buffer.from(`${asked.refused}\n`)), { exitCode: 2 });
       const command = (asked?.prelude ?? "") + (opts.command ? opts.command(body.command) : body.command);
-      return inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, asked?.env) }));
+      // The run's operator GitHub token, when it has one, in this command's environment alone (operator-github.ts).
+      const env = github ? await github.commandEnv(asked?.env ?? {}) : asked?.env;
+      try {
+        return await inBox(async (client) => ({ exitCode: await boxExec(client, command, cwd, cut(output), signal, env) }));
+      } catch (error) {
+        if (!(error instanceof ProcessStartTimeout)) throw error;
+        output(Buffer.from(`${error.message}\n`));
+        return { exitCode: 124 };
+      }
     },
   };
-  // The pane's own keep: what it answers is where the file is in the sandbox (the path the model is told).
-  if (keep) operations["/keep"] = async (body, _output, signal) => ({ path: await keep(pathOf(body), signal) });
   const bridge = createServer((req, res) => {
     if (req.method !== "POST" || !bearerIs(req.headers.authorization, token)) return void res.writeHead(req.method !== "POST" ? 405 : 401).end();
     const operation = operations[req.url ?? ""];

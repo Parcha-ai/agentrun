@@ -3,6 +3,7 @@
 // client goes away.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { HOST_CALL_STOP_MS } from "@parcha/agentrun-kernel";
 import { startMcpServer } from "../dist/harness-opencode/host/mcp.js";
 
 const KEY = "session-key-not-a-secret";
@@ -85,4 +86,28 @@ test("a client that goes away before the answer stops the call", async (t) => {
   await asked;
   for (let i = 0; i < 50 && !stopped; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(stopped, true);
+});
+
+test("close() waits for a call it stopped that lands 8 s later, inside HOST_CALL_STOP_MS, and keeps it counted until then", async (t) => {
+  // 8 s is past the 5 s close() gave a stopped call before, and inside HOST_CALL_STOP_MS.
+  const LATE_MS = 8_000;
+  assert.ok(LATE_MS > 5_000 && LATE_MS < HOST_CALL_STOP_MS);
+  const started = Promise.withResolvers();
+  let landedAt = 0;
+  const logged = [];
+  // A paid call that ignores its abort and lands late, as one reading back what it was charged does.
+  const mcp = await server(t, async () => {
+    started.resolve();
+    await new Promise((resolve) => setTimeout(resolve, LATE_MS));
+    landedAt = Date.now();
+    return { text: "paid", isError: false };
+  }, { log: (line) => logged.push(line) });
+  const asked = post(mcp.url, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { text: "x" } } }).then((r) => r.text()).catch(() => undefined);
+  await started.promise;
+  const stoppedAt = Date.now();
+  await mcp.close();
+  const closedAt = Date.now();
+  await asked;
+  assert.ok(landedAt > 0 && landedAt <= closedAt, `close() returned ${closedAt - stoppedAt} ms after the stop, ${landedAt ? `${landedAt - closedAt} ms before the call landed` : "before the call landed"}`);
+  assert.deepEqual(logged, [], "no call was let go");
 });

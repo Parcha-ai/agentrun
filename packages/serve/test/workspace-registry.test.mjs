@@ -5,14 +5,16 @@
 // processesOf, the kernel's narrow port over computerd's calls). bash's bound is the registry's, by the hands' ceiling;
 // a timeout keeps what the command printed; the run's end ends background processes, then sweeps where its claim holds.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { NEEDS_A_COMPUTER, NO_SHELL } from "@parcha/agentrun-kernel/kernel";
-import { localWorkspace, processesOf, runTools } from "../dist/workspace/index.js";
+import { archilWorkspace, localWorkspace, processesOf, runTools } from "../dist/workspace/index.js";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
@@ -48,8 +50,47 @@ test("no computer in Mode 1: the file tools alone (no bash family), no processes
 
 test("no computer in Mode 2: bash on Archil's exec (never a process of this server's), the background tools still refused", async () => {
   const run = await runTools(localWorkspace(scratch()), undefined, { mode: 2, context: ctx });
-  assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit", "bash"]);
+  assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit", "grep", "bash"]);
   assert.equal((await run.registry.invoke("bash_list", {}, { hands: run.hands })).error, NEEDS_A_COMPUTER);
+});
+
+test("on Archil read brings grep, answered by the disk's grep (not the run's shell), scoped to the run's folder", async () => {
+  const disk = new FakeArchilDisk();
+  const workspace = archilWorkspace(disk, "run/work");
+  await workspace.write("notes/a.md", "first\nneedle 12\n");
+  await workspace.write("notes/a.txt", "needle 34");
+  await archilWorkspace(disk, "other/work").write("notes/b.md", "needle 56");
+  const run = await runTools(workspace, undefined, { mode: 2, context: ctx, skills: {} });
+  assert.equal(run.shell, "local");
+  assert.deepEqual(run.hostTools(["write"]).map((tool) => tool.name), ["write"]);
+  const tools = run.hostTools(["read"]);
+  assert.deepEqual(tools.map((tool) => [tool.name, tool.replay]), [["read", "safe"], ["grep", "safe"]]);
+  const answer = await call(tools, "grep", { pattern: "^needle [0-9]+", glob: "*.md" });
+  assert.deepEqual(answer, { text: "notes/a.md:2:needle 12", isError: false });
+  const cut = await call(tools, "grep", { pattern: "needle", path: "notes", maxMatches: 1 });
+  assert.match(cut.text, /\(cut: more lines match than the 1 shown\)$/);
+  assert.deepEqual(disk.calls.filter((one) => one.op === "grep").map(({ directory, within, globs, maxResults }) => [directory, within, globs, maxResults]),
+    [["run/work", "", ["*.md"], 1000], ["run/work", "notes", undefined, 1]], "the run's folder is what the disk mounts; the path searched is inside it");
+  assert.ok(!disk.calls.some((one) => one.op === "exec"));
+});
+
+test("in a region with no serverless calls (no exec), read brings no grep: Archil's grep runs where its exec does", async () => {
+  const run = await runTools(archilWorkspace(new FakeArchilDisk(), "run/work"), undefined, { mode: 2, noExec: "gcp-us-central1", context: ctx, skills: {} });
+  assert.equal(run.shell, "none");
+  assert.deepEqual(run.registry.list().map((def) => def.name), ["read", "write", "edit"]);
+  assert.deepEqual(run.hostTools(["read"]).map((tool) => tool.name), ["read"]);
+});
+
+test("grep on the disk leaves a lazy sandbox unmade", async () => {
+  const workspace = archilWorkspace(new FakeArchilDisk(), "run/work");
+  await workspace.write("notes.txt", "needle");
+  let starts = 0;
+  const lazy = { setUp() {}, made: () => false, async starting() {}, async make() { starts++; throw new Error("unexpected start"); } };
+  const run = await runTools(workspace, { kind: "sandbox", computer: {}, check: { readBackOf }, lazy }, { mode: 2, context: ctx });
+  const tools = run.hostTools(["read"]);
+  assert.ok(tools.some((tool) => tool.name === "grep"));
+  assert.deepEqual(await call(tools, "grep", { pattern: "needle" }), { text: "notes.txt:1:needle", isError: false });
+  assert.equal(starts, 0);
 });
 
 test("bash's bound is the registry's: no timeout runs at 120 s; one past the hands' ceiling runs at it and says so; a timeout keeps its output", async () => {
@@ -74,6 +115,44 @@ test("a computer: the registry's computer list, with the five background tools o
   assert.equal(listed.isError, false, listed.text);
   assert.ok(computer.calls.some(([method]) => method === "process.list"), "bash_list read the computer's processes");
   await run.end();
+});
+
+test("a background command runs on past its call and later ones; the run's end ends it, and a reopened run does not get it back", async () => {
+  const root = scratch();
+  const computer = realProcesses(fakeComputer(root), root);
+  // The fixture runs real processes but lists none: list what this test started, as the computer's table does.
+  const start = computer.overrides["process.start"];
+  const started = [];
+  computer.overrides["process.start"] = async (params) => {
+    const made = await start(params);
+    started.push({ id: made.id, pid: made.pid, argv: params.argv });
+    return made;
+  };
+  computer.overrides["process.list"] = async () => ({
+    processes: await Promise.all(started.map(async (one, at) => ({ ...one, argvClipped: false, pty: false, ...(await computer.overrides["process.wait"]({ id: one.id, timeoutMs: 0 })), startedAt: at, endedAt: null }))),
+    truncated: false,
+    next: 0,
+  });
+  const open = () => runTools(localWorkspace(root), { kind: "sandbox", computer, check: { readBackOf } }, { mode: 1, context: ctx });
+  const names = ["bash", "bash_background", "bash_list"];
+  const ticks = () => (existsSync(join(root, "ticks")) ? statSync(join(root, "ticks")).size : 0);
+  const grows = async () => {
+    const from = ticks();
+    for (let i = 0; i < 100 && ticks() === from; i += 1) await delay(50);
+    return ticks() > from;
+  };
+  const run = await open();
+  const tools = run.hostTools(names);
+  assert.equal((await call(tools, "bash_background", { command: "for i in $(seq 300); do echo tick >> ticks; sleep 0.05; done" })).isError, false);
+  assert.equal((await call(tools, "bash", { command: "true" })).isError, false);
+  assert.ok(await grows(), "alive after its own call returned and another call ran");
+  assert.match((await call(tools, "bash_list", {})).text, /^1 of at most \d+ running\./);
+  await run.end();
+  assert.ok(!(await grows()), "the run's end ended it");
+  const reopened = await open();
+  assert.match((await call(reopened.hostTools(names), "bash_list", {})).text, /^0 of at most \d+ running\./);
+  assert.ok(!(await grows()), "and reopening does not start it again");
+  await reopened.end();
 });
 
 test("processesOf: the kernel's port over the attached Workspace's process calls, only the fields the tools use; a refusal throws its code and words", async () => {

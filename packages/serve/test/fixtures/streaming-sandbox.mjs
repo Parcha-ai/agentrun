@@ -7,6 +7,14 @@ import { join } from "node:path";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { fakeComputer } from "../workspace-fake-computer.mjs";
 
+const killGroup = (child) => {
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    child.kill("SIGKILL");
+  }
+};
+
 /** The computer at `folder` (the run's folder, which /workspace binds), as a claim's computerForClaim answers it. */
 export function streamingSandbox(folder) {
   const computer = fakeComputer(folder);
@@ -15,14 +23,19 @@ export function streamingSandbox(folder) {
   let next = 0;
   computer.overrides["process.start"] = ({ argv, cwd, env }) => {
     const id = `p${(next += 1)}`;
-    const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { PATH: process.env.PATH, ...env } });
-    const proc = { child, out: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, exit: undefined, waiters: new Set() };
+    const child = spawn(argv[0], argv.slice(1), { cwd: host(cwd), env: { PATH: process.env.PATH, ...env }, detached: true });
+    const proc = { child, argv, out: { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) }, exit: undefined, waiters: new Set() };
     const wake = () => { for (const resolve of proc.waiters) resolve(); proc.waiters.clear(); };
     for (const stream of ["stdout", "stderr"]) child[stream].on("data", (chunk) => { proc.out[stream] = Buffer.concat([proc.out[stream], chunk]); wake(); });
     child.on("close", (code, signal) => { proc.exit = { exitCode: code, signal: signal ? signal.replace(/^SIG/, "") : null }; wake(); });
     procs.set(id, proc);
     return { id, pid: child.pid };
   };
+  computer.overrides["process.list"] = () => ({
+    processes: [...procs].map(([id, proc]) => ({ id, pid: proc.child.pid, argv: proc.argv, argvClipped: false, pty: false, startedAt: 0, endedAt: null, running: proc.exit === undefined, exitCode: proc.exit?.exitCode ?? null, signal: proc.exit?.signal ?? null })),
+    truncated: false,
+    next: procs.size,
+  });
   computer.overrides["process.read"] = async ({ id, stream, offset, waitMs = 0 }) => {
     const proc = procs.get(id);
     if (proc.out[stream].length <= offset && proc.exit === undefined && waitMs > 0) {
@@ -43,6 +56,8 @@ export function streamingSandbox(folder) {
   };
   return {
     computer: { kind: "sandbox", computer, check: { readBackOf } },
-    release: async () => { for (const proc of procs.values()) if (proc.exit === undefined) proc.child.kill("SIGKILL"); },
+    // The box goes with everything in it: each process's whole group (`detached`), or a command its shell left behind keeps
+    // its output pipe, and the test's process with it, open until it ends.
+    release: async () => { for (const proc of procs.values()) if (proc.exit === undefined) killGroup(proc.child); },
   };
 }

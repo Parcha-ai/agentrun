@@ -139,16 +139,18 @@ for (const [kind, check] of [
     // folder, and it records each call's GIT_CEILING_DIRECTORIES.
     const spy = join(dir, "spy");
     const ceilings = join(dir, "ceilings.log");
+    const homes = join(dir, "homes.log");
     await mkdir(spy);
     const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8", env: { PATH: "/usr/bin:/bin" } }).trim();
-    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config; printf '%s\\n' "$PWD" >> '${marks}.planted' ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
-    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, PATH: `${spy}:${options.env.PATH}` } }));
+    writeFileSync(join(spy, "git"), `#!/bin/sh\nprintf '%s\\n' "\${GIT_CEILING_DIRECTORIES-unset}" >> '${ceilings}'\nprintf '%s\\n' "\${HOME-unset}:\${XDG_CONFIG_HOME-unset}" >> '${homes}'\ncase " $* " in *" checkout "*) printf '[core]\\n\\tfsmonitor = %s\\n' '${monitor}' >> .git/config; printf '%s\\n' "$PWD" >> '${marks}.planted' ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 });
+    spyExec(t, (argv, options, exec) => exec(argv, { ...options, env: { ...options.env, HOME: folder, XDG_CONFIG_HOME: folder, PATH: `${spy}:${options.env.PATH}` } }));
     const made = await check({ workspace, fromGitHub: true, input: firing("acme/widgets", { head, base }), web: `file://${gh}` });
     assert.match(made.note, / is checked out in repo\//, made.note);
     assert.ok(existsSync(`${marks}.planted`), "the fsmonitor was planted before the checkout");
     assert.equal(existsSync(marks), false, `the fsmonitor never ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
     const seen = readFileSync(ceilings, "utf8").trim().split("\n");
     assert.ok(seen.length > 0 && seen.every((one) => one !== "unset" && one !== ""), `every git call has a ceiling: ${seen.join(" | ")}`);
+    assert.deepEqual(new Set(readFileSync(homes, "utf8").trim().split("\n")), new Set(["/dev/null:/dev/null"]), "Git and its helpers ignore the persisted home");
     await made.end();
   });
 }
@@ -451,7 +453,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
       assert.equal(git(repo, "merge-base", "HEAD", "refs/repo/head"), git(repo, "rev-parse", "refs/repo/head"), "merge-base works, at refs/repo/head");
     }
     await made.end();
-    assert.deepEqual(await readdir(folder), [], "the end removed it");
+    // A pull request's checkout goes with its claim; a repository's is the run's work and stays (repoCheckout).
+    assert.deepEqual(await readdir(folder), kind === "repository" ? [CHECKOUT_DIR] : [], kind === "repository" ? "the end kept it" : "the end removed it");
   });
 
   for (const [how, stop] of [["a disk error", `printf 'mv: write error: No space left on device\\n' >&2; exit 1`], ["a stop (the script killed)", "kill -KILL $PPID; exit 1"]]) {
@@ -510,7 +513,8 @@ for (const [kind, script] of Object.entries(SCRIPTS)) {
     const made = await script.run({ workspace, mint: server.mint }, server);
     assert.equal(git(join(folder, CHECKOUT_DIR), "rev-parse", "HEAD"), script.at(server.pull), made.note);
     await made.end();
-    assert.deepEqual(await readdir(folder), [], "the end removed it");
+    // A pull request's checkout goes with its claim; a repository's is the run's work and stays (repoCheckout).
+    assert.deepEqual(await readdir(folder), kind === "repository" ? [CHECKOUT_DIR] : [], kind === "repository" ? "the end kept it" : "the end removed it");
     assert.ok(!existsSync(marks), `no planted program ran: ${existsSync(marks) ? readFileSync(marks, "utf8") : ""}`);
     for (const path of paths) assert.match(path, /^\/usr\/bin:\/bin:/, "the checkout's exec and its removal find programs in /usr/bin and /bin first");
   });

@@ -1,10 +1,11 @@
 // The agents this server holds, over the one store (store.agents); the body check is store/agent-body.ts. An agent is a
 // row with revisions written once; a definition is one revision; an edit commits the next and makes it current. A
 // revision's body is checked by store/agent-body.ts before anything is written; its skill texts ride on the revision's row.
-// The one server per store (the owner lock) is the sole writer of agents and revisions, so a read-then-write here is not
-// racing another writer; the store's own transactions make each write atomic.
+// The API's writes to an agent go one at a time across the servers on a store (agent-turn.ts). A source checkpoint a runner
+// publishes takes no turn: it commits only while the revision it was built on is current. Each write is one store transaction.
 //
 // The run counts an agent view shows (runs.count, runs.live) are E3's run reads, not this module's; agentView takes them.
+import { subagentsSettingOf } from "./subagents-setting.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { purgedAgent } from "./agents.js";
 import { uuidv7 } from "./ids.js";
@@ -14,6 +15,8 @@ import { ApiError, invalid } from "./errors.js";
 import { harnessOfBody } from "./harness.js";
 import { type LearningSetting, learningSettingIssue } from "./learning-setting.js";
 import { learningSettingForBody } from "./store/agent-body.js";
+import type { MutationKey } from "./store/mutation-receipt.js";
+import { isCatalogName } from "./tool-names.js";
 import { storedHarness } from "./harness-table.js";
 import {
   AgentBodyInvalid, type AgenticBody, RevisionMoved, type AgentRow, bodyOf, canonical, isObject, type NewRevision, type SettingsGuard, type RevisionBodyInput,
@@ -128,26 +131,39 @@ function revisionInputOf(definition: Json, files: Record<string, string>): Revis
     ...(isObject(definition.output_schema) ? { outputSchema: definition.output_schema } : {}),
     ...(definition.checkout === "pull_request" || definition.checkout === "repository" ? { checkout: definition.checkout } : {}),
     ...(typeof definition.repo === "string" ? { repo: definition.repo } : {}),
+    ...(subagentsSettingOf(definition.subagents) ? { subagents: subagentsSettingOf(definition.subagents)! } : {}),
     ...common,
     ...learning,
     ...capped,
   };
 }
 
-/** The new revision (NewRevision for the store) a checked definition makes: its body and skills from bodyOf, a fresh id. */
-function newRevisionOf(definition: Json, files: Record<string, string>): NewRevision {
+type Draft = Omit<NewRevision, "id">;
+
+/** The same canonical contents for a save and a preview. Only a save allocates an id. */
+function revisionFields(definition: Json, files: Record<string, string>): Draft {
   const input = revisionInputOf(definition, files);
   const { body, skills } = bodyOf(input);
-  return { id: uuidv7(), kind: input.kind, body, skills };
+  return { kind: input.kind, body, skills };
+}
+
+/** A syntactically valid name can still be a rename. The preview and the commit both refuse it. */
+export function editNameIssues(agent: AgentRow, definition: Json) {
+  return definition.name !== undefined && definition.name !== agent.name ? [{ field: "definition.name", reason: "not_allowed", message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name." }] : [];
 }
 
 /** `definition.version`, when given, is the number of the revision the request leaves current. The refusal gives that
  *  number as its example, so the schema's generic one (1, the field's minimum) never tells an edit to send what it
  *  refused. */
-function checkVersion(definition: Json, version: number): void {
+function versionIssue(definition: Json, version: number) {
   if (definition.version !== undefined && definition.version !== version) {
-    throw invalid([{ field: "definition.version", reason: "not_an_option", message: `definition.version is ${version} here: the number of the revision this definition leaves current`, fix: `Send ${version}, or leave definition.version out.`, example: version }]);
+    return { field: "definition.version", reason: "not_an_option", message: `definition.version is ${version} here: the number of the revision this definition leaves current`, fix: `Send ${version}, or leave definition.version out.`, example: version };
   }
+}
+
+function checkVersion(definition: Json, version: number): void {
+  const issue = versionIssue(definition, version);
+  if (issue) throw invalid([issue]);
 }
 
 /** What a refused contract version is told to send: a version past `current`, the next one as the example. */
@@ -160,14 +176,49 @@ function checkPast(definition: Json, current: number): void {
   }
 }
 
+/** Whether a workflow body's definition names a catalog tool, in its tools or on a node: read from its text, as a preview
+ *  only needs to know that a pin may differ. */
+const namesCatalogTool = (body: unknown): boolean => {
+  let found = false;
+  JSON.stringify([(body as WorkflowBody).tools, (body as WorkflowBody).workflow], (key, value) => {
+    if (typeof value === "string" && (key === "tool" || /^\d+$/.test(key)) && isCatalogName(value)) found = true;
+    return found ? undefined : value;
+  });
+  return found;
+};
+
 /** Whether committing `next` would leave the agent's current revision unchanged: the same kind and body (skills are in the
  *  body as their SHA-256, so equal files are an equal body — and equal pins an equal body, keys sorted by the validator),
  *  and the same pins: a save after a server changed a granted tool (or monid an endpoint) is a new revision, pinned anew
  *  (that is how a person takes a server's changed tools). */
-function sameRevision(current: RevisionRow, next: NewRevision): boolean {
-  // A template's update (next.package) that changes only the package (its version, its parameters) is a new revision too.
-  return current.kind === next.kind && canonical(current.body) === canonical(next.body) && canonical(current.mcpPin ?? null) === canonical(next.mcpPin ?? null) && canonical(current.monidPin ?? null) === canonical(next.monidPin ?? null)
-    && (next.package === undefined || canonical(current.package ?? null) === canonical(next.package));
+function compareRevision(current: RevisionRow, next: Draft, pins: "preview" | "checked") {
+  if (current.kind !== next.kind || canonical(current.body) !== canonical(next.body)) return "changed";
+  // A template's update that changes only the package is a new revision too.
+  if (next.package !== undefined && canonical(current.package ?? null) !== canonical(next.package)) return "changed";
+  // A preview cannot list granted tools. Only equal bodies can depend on the result.
+  if (pins === "preview" && (next.kind === "agentic" ? (next.body as AgenticBody).tools?.some(isCatalogName) : namesCatalogTool(next.body))) return "unlisted";
+  return canonical(current.mcpPin ?? null) === canonical(next.mcpPin ?? null) && canonical(current.monidPin ?? null) === canonical(next.monidPin ?? null)
+    ? "current" : "changed";
+}
+
+/** A changed description alone makes a revision. Restoring an older revision changes the current number, not the count. */
+function editVersion(now: AgentEntry, contract: boolean, description: unknown, next: Draft, pins: "preview" | "checked") {
+  const described = description !== undefined && description !== now.agent.description;
+  if (!contract && !described && now.revision) {
+    const kind = compareRevision(now.revision, next, pins);
+    if (kind !== "changed") return { kind, version: now.version, described };
+  }
+  if (contract) return { kind: "past", version: now.version, described };
+  return { kind: "next", version: now.revisions + 1, described };
+}
+
+/** Explain a checked edit against the authorized read. The save decides again on its fresh read with actual pins. */
+export function previewVersion(entry: AgentEntry, { definition, skills, note }: DefinitionBody, contract: boolean) {
+  const draft = buildEdit(entry, definition, skills, note, false, revisionFields);
+  const rule = editVersion(entry, contract, definition.description, draft, "preview");
+  if (rule.kind === "unlisted") return undefined;
+  if (rule.kind === "past") return pastVersion(rule.version);
+  return { example: rule.version, issue: versionIssue(definition, rule.version) };
 }
 
 /** What a save's check stamps on the revision it let through: its MCP pin (the granted MCP tools as their servers listed
@@ -229,11 +280,12 @@ export async function listAgents(store: AgentsStore, options: { archived?: boole
 
 /** A new agent and its first revision, current, in one store transaction (store.agents.create). A definition id already
  *  here is 409 agent_exists. `check` sees the revision before anything is written and may refuse it (a workflow's own
- *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone). */
+ *  check). `fresh`: the place and tools a new agent that names none is saved with (an agentic definition alone).
+ *  `receipt`: the request's key, kept with the agent (Agents.create). */
 export async function createAgent(
   store: AgentsStore,
   { definition, skills = {}, note }: DefinitionBody,
-  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string } = {},
+  options: { check?: SaveCheck; fresh?: { place: RevisionPlace; tools: readonly string[] }; template?: TemplatePackage; workspace?: string; receipt?: MutationKey } = {},
 ): Promise<AgentEntry> {
   const given = typeof definition.id === "string" ? definition.id : undefined;
   if (given !== undefined && !ID_PATTERN.test(given)) throw invalid([{ field: "definition.id", reason: "invalid", message: `definition.id does not match ${ID_PATTERN.source}` }]);
@@ -250,7 +302,7 @@ export async function createAgent(
   const id = given ?? uuidv7();
   const name = definition.name as string;
   try {
-    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision);
+    await store.agents.create({ id, name, ...(typeof definition.description === "string" ? { description: definition.description } : {}), ...(options.workspace !== undefined ? { workspace: options.workspace } : {}) }, revision, options.receipt);
   } catch (error) {
     if (error instanceof StoreConstraint && given !== undefined) throw new ApiError("agent_exists", `an agent ${given} exists here`);
     storeError(error);
@@ -264,7 +316,8 @@ export async function createAgent(
 export function makeRevision(definition: Json, files: Record<string, string>, note: string | undefined): NewRevision & { note?: string } {
   let revision: NewRevision;
   try {
-    revision = newRevisionOf(definition, files);
+    const fields = revisionFields(definition, files);
+    revision = { id: uuidv7(), ...fields };
   } catch (error) {
     storeError(error);
   }
@@ -311,7 +364,7 @@ export async function commitAgent(
   const { agent } = entry;
   const kept = [
     ...(definition.id !== undefined && definition.id !== agent.id ? [{ field: "definition.id", reason: "not_an_option", message: `definition.id is ${agent.id}, the agent's id` }] : []),
-    ...(definition.name !== undefined && definition.name !== agent.name ? [{ field: "definition.name", reason: "not_allowed", message: "An agent keeps the name it was created with; an edit does not change it.", fix: "Remove definition.name." }] : []),
+    ...editNameIssues(agent, definition),
   ];
   if (kept.length) throw invalid(kept);
   // The description is a label on the agent's row, not part of a revision: an edit that names one writes it with its
@@ -330,16 +383,13 @@ export async function commitAgent(
     const landed = await (inTurn ?? ((work) => work()))(async (): Promise<AgentEntry | undefined> => {
       const now = held((await getAgent(store, agent.id)) ?? entry);
       if ((now.revision?.id ?? null) !== base) return undefined;
-      // A new description is a real edit: a revision, even with the body unchanged. The same one again writes nothing.
-      const described = description !== undefined && description !== now.agent.description;
-      if (!contract && !described && now.revision && sameRevision(now.revision, revision)) {
-        checkVersion(definition, now.version);
+      const { kind, version, described } = editVersion(now, contract, description, revision, "checked");
+      if (kind === "current") {
+        checkVersion(definition, version);
         return now;
       }
-      // The contract's form takes any version past the current one (the revision is numbered the next all the same); the
-      // server's own form names the next revision's number, or none.
-      if (contract) checkPast(definition, now.version);
-      else checkVersion(definition, now.revisions + 1);
+      if (kind === "past") checkPast(definition, version);
+      else checkVersion(definition, version);
       const prepared = await prepare?.(revision, now.revision);
       try {
         await store.agents.addRevision({ agentId: agent.id, ifCurrent: base, ...(settingsGuards ? { settingsGuards } : {}), ...(prepared?.revision ?? revision), ...(described ? { description } : {}) });
@@ -360,6 +410,13 @@ export async function commitAgent(
  *  files, harness, place, learning switch and default cap. Absent here is unchanged, not the default. An apply's plan
  *  builds an update's revision with it too (server.ts planTemplate), as the update's commit does. */
 export function editOn(entry: AgentEntry, definition: Json, skills: Record<string, string> | undefined, note: string | undefined, fromPackage = false): NewRevision & { note?: string } {
+  return buildEdit(entry, definition, skills, note, fromPackage, makeRevision);
+}
+
+function buildEdit<T extends Draft>(
+  entry: AgentEntry, definition: Json, skills: Record<string, string> | undefined, note: string | undefined,
+  fromPackage: boolean, make: (...args: Parameters<typeof makeRevision>) => T,
+): T {
   const current = entry.revision;
   const currentBody = (current?.body ?? {}) as Partial<AgenticBody & WorkflowBody>;
   let files = skills;
@@ -375,6 +432,9 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
         ...((currentBody as AgenticBody).sdk && definition.sdk === undefined ? { sdk: (currentBody as AgenticBody).sdk } : {}),
         ...((currentBody as AgenticBody).native && definition.native === undefined ? { native: (currentBody as AgenticBody).native } : {}),
         ...(definition.harness === undefined && currentBody.harness ? { harness: currentBody.harness } : {}),
+        // Its sub-agents are the host's too ({} clears them to the server's default): an edit or a template's update that
+        // leaves them out never turns an owner's choice back to the default. A package that names them sets them.
+        ...(definition.subagents === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).subagents !== undefined ? { subagents: (currentBody as AgenticBody).subagents } : {}),
         // The agent's own repository is the host's binding (the CLI's), never a package's: an edit or an update that leaves
         // it out keeps it; null clears it.
         ...(definition.repo === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).repo !== undefined ? { repo: (currentBody as AgenticBody).repo } : {}),
@@ -384,7 +444,7 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
     : {};
   // A template's update (fromPackage) replaces what the package owns: the learning switch, the default cap, the input and
   // answer schemas and the checkout it leaves out are gone, never carried from the revision the package wrote before.
-  // What the host owns (the sdk and native references, the harness, the computer and place) carries as an edit's does,
+  // What the host owns (the sdk and native references, the harness, sub-agents, the computer and place) carries as an edit's does,
   // unless the update changes the agent's kind (kindChanged).
   const owned = current && !fromPackage
     ? {
@@ -402,7 +462,7 @@ export function editOn(entry: AgentEntry, definition: Json, skills: Record<strin
         ...(definition.checkout === undefined && current.kind === "agentic" && !isObject(definition.workflow) && (currentBody as AgenticBody).checkout !== undefined ? { checkout: (currentBody as AgenticBody).checkout } : {}),
       }
     : {};
-  const made = makeRevision({ ...definition, ...carried, ...owned }, files, note);
+  const made = make({ ...definition, ...carried, ...owned }, files, note);
   const sourceSync = sourceSyncOf(currentBody);
   if (sourceSync) {
     if (made.kind !== "agentic") throw new ApiError("input_invalid", "A synced agent keeps its agentic execution. Create a workflow separately.");
@@ -459,7 +519,7 @@ export function definitionOf(agent: AgentRow, revision: RevisionRow, version: nu
   // (the host's default applies).
   const computer = settingOfDefinition(body)?.computer;
   const kindBody = revision.kind === "agentic"
-    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...common }
+    ? { instructions: (body as AgenticBody).instructions, ...((body as AgenticBody).model ? { model: (body as AgenticBody).model } : {}), ...((body as AgenticBody).modelTiers ? { model_tiers: (body as AgenticBody).modelTiers } : {}), ...((body as AgenticBody).thinking ? { thinking: (body as AgenticBody).thinking } : {}), ...(learningSettingForBody(body) !== undefined ? { learning: learningSettingForBody(body) } : {}), ...((body as AgenticBody).inputSchema !== undefined ? { input_schema: (body as AgenticBody).inputSchema } : {}), ...((body as AgenticBody).outputSchema !== undefined ? { output_schema: (body as AgenticBody).outputSchema } : {}), ...((body as AgenticBody).checkout !== undefined ? { checkout: (body as AgenticBody).checkout } : {}), ...((body as AgenticBody).repo !== undefined ? { repo: (body as AgenticBody).repo } : {}), ...((body as AgenticBody).subagents !== undefined ? { subagents: (body as AgenticBody).subagents } : {}), ...common }
     : { workflow: (body as WorkflowBody).workflow, ...common };
   return {
     id: agent.id,

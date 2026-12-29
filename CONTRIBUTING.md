@@ -7,10 +7,12 @@ consumer the package checks install into. From the repository root:
 corepack enable   # or: npm install --global pnpm@12.22.0 --ignore-scripts
 npm install --global npm@11.21.0 --ignore-scripts
 pnpm install --frozen-lockfile
-pnpm run check
-pnpm --filter @parcha/agentrun-computer run build:daemon
-pnpm run verify:packages
+pnpm run build
+pnpm run test:affected
 ```
+
+That is enough for most changes. `pnpm run check` runs every check and suite and takes much longer; the merge queue does
+that for you. A packaging change also needs `pnpm run verify:packages`.
 
 pnpm lays `node_modules` out as npm did (`nodeLinker: hoisted`), each file a hard link into its one store, so another
 checkout of the repository costs links rather than another copy of the tree. pnpm links a stored file only when its mode
@@ -28,8 +30,36 @@ built from the daemon source in your checkout; once you change the daemon, you n
 - `pnpm test` runs every workspace's tests, several workspaces at once, with at most one test file per core in all (`AGENTRUN_TEST_TOTAL=<n>` sets that total, `AGENTRUN_TEST_JOBS=<n>` how many workspaces, `1` one by one), and ends with each one's result and time.
 - `pnpm run test:changed` runs only the workspaces changed since `origin/main` (`pnpm run test:changed --base <ref>` for another base), and every workspace that depends on them.
 - `pnpm --filter @parcha/agentrun-dsl test` runs one workspace's tests.
+- One file or one test of `packages/serve`, run from that folder. Keep the `--import`: it loads the guard the package's test script loads, and without it a test can pass by hand and fail in the checks.
 
-Rounds run the affected tests, and so does CI on a pull request in its `any` shards; the `lean` shards, the merge queue and `main` run everything. `pnpm run test:affected` runs only the test files a change reaches since its merge base with `origin/untangle/cutover` (else `origin/main`; `--base <ref>` for another, or `<path>...` for given paths): a changed test file, every test that imports a changed source file directly or through other files (read from the imports, with `dist/` mapped back to `src/` and workspace names resolved through `exports`), every test of a package whose `package.json`, tsconfig or build script changed, and the tests that name a changed file where an import can't say (a fixture read by path). A change to the root manifests, `scripts/` or `.github/` adds only the tests that import it. A fast smoke file per package always runs. `node scripts/test-affected.mjs` prints the command per suite without running it, `--list` the files, `--json` why each was picked; `--concurrency <n>` caps each command on a shared machine. On a pull request CI runs the same selection (`scripts/ci-affected.mjs`), but every test when a shared root changed, and every test of a package whose changed file no test reaches (a Go source, a SQL migration). It is not the record: the merge queue runs every suite, so a test the selection misses fails there, not on `main`.
+  ```sh
+  node --test --import=./test/fixtures/sqlite-guard-register.mjs test/http-list-params.test.mjs
+  node --test --import=./test/fixtures/sqlite-guard-register.mjs --test-name-pattern="empty cursor" test/http-list-params.test.mjs
+  ```
+  The tests read `dist/`: after a change to `src/`, run `pnpm --filter @parcha/agentrun-serve run build` first. Leave out `--test-force-exit` with a name pattern: on Node 24 it can cancel or drop a test registered after a top-level await.
+- `pnpm run test:affected` runs the test files near your change, the selection CI runs on the pull request. Run this one before you push.
+
+`pnpm run test:affected` reads what changed since the merge base with `origin/untangle/cutover` (else `origin/main`; `--base <ref>` for another, or `<path>...` for given paths). It runs:
+
+- a changed test file, however long it takes;
+- a test that imports a changed file itself (read from the imports, with `dist/` mapped back to `src/` and workspace names resolved through `exports`);
+- a test that names a changed file it reads by path;
+- a smoke file per package, the repository-wide checks, and the quick tests that list the source tree.
+
+It leaves a test that takes over 40 seconds, or that reaches the change only through other files, to the merge queue, and prints the slow ones by name. `--deep` follows the imports all the way, for a change whose reach you want to see first. `node scripts/test-affected.mjs` prints the command per suite without running it, `--list` the files, `--json` why each was picked; `--concurrency <n>` caps each command on a shared machine.
+
+### What CI runs
+
+A pull request runs what tells its author early that the change is wrong; the merge queue runs everything, on the commit that becomes `main`.
+
+| | Pull request | Merge queue |
+|---|---|---|
+| Build, type checks, generated files | all | all |
+| Tests | the files `test:affected` picks (`scripts/ci-affected.mjs`) | every file |
+| Store tests on Postgres | the picked files that open the store; all of them when the Postgres store changed | every file |
+| Lean, console, image, Docker, Chrome, package and platform jobs | those whose own files changed (`scripts/ci-changes.mjs`) | every job |
+
+`verify` is the required check for all of them but `lean`: in the queue every job must have passed, and on a pull request it accepts a job that was left out, never one that failed. A test the selection misses fails in the queue, before `main` moves: the queue takes the pull request out, and it needs a fix and another entry.
 
 Tests use scripted adapters and must not require model credentials. Package verification installs built tarballs into a separate application and needs network access to download dependencies. Live examples are opt-in.
 
@@ -78,9 +108,30 @@ If the model does not need to change, say why in the pull request. Never delete 
 
 ### Changing the store's Postgres schema
 
-A schema change is a new file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`, never an edit of an applied one). The server applies it at its start, while runners of the earlier release keep running on the schema it leaves. So a migration is additive by default: add tables, nullable columns, or NOT NULL columns with a default.
+Follow the [migration policy](docs/postgres-migrations.md) to plan expand and contract releases and record each new file's step in the serve changelog. Check both the previous published release and the build being replaced.
 
-A migration that an earlier runner can't run beside carries `-- runners: breaking` on a line of its leading comment. That covers a migration that drops or renames anything, changes a column's type, makes a column NOT NULL, or adds a NOT NULL column with no default. Applying a breaking migration raises the store's runner floor to its version: every runner of an earlier build stops claiming, hands its runs back and exits 3, and its platform starts one of the new release. Split such a change across two releases: the additive half first, and the destructive cleanup, marked, one release later. `test/store-migration-lint.test.mjs` fails an unmarked migration with any of these statements. It reads statements, not meaning: a new UNIQUE, CHECK or foreign key that an earlier runner's writes would break is not found, and neither is a destructive statement inside a function or DO block's body, so mark those too. A runner notices a raised floor at its next read, up to 10 s after the migration, and drains on the new schema: the two-release split is what makes that safe. The SQLite store has no migration files: a SQLite runner opens only its own schema version.
+Add a file in `packages/serve/src/store/postgres/migrations/` (`NNNN_name.sql`). Never edit an applied file. The server applies pending files at startup, or you can run `agentrun-serve migrate` before starting the server with `AGENTRUN_MIGRATE=off`.
+
+From 0045 on, the previous release's server and runners must still read and write the schema a migration leaves. That lets you roll back the app without restoring the database. Add tables, nullable columns, NOT NULL columns with a default, or constraints as described below. A table or column drop or rename needs a [reviewed contract](docs/postgres-migrations.md#retire-one-object). Avoid schema moves, type changes, new required values without defaults and rewrites of existing data. CI, startup, `migrate` and `migrate --plan` refuse the `-- runners: breaking` header and flag breaking statements even if marked.
+
+Follow these steps for a CHECK or foreign key on an existing table.
+
+1. Check that the previous release's writes already satisfy it. `NOT VALID` skips the scan of old rows, but the constraint binds new writes as soon as the migration commits. Explain the check in the pull request so the reviewer can confirm it.
+2. Use the unqualified table name and add a named constraint with `NOT VALID`. Guard the addition by checking both the table and the constraint name in `pg_constraint`, as in `0041_run_attempts_died.sql`. This makes replay safe if the ledger loses the file's entry. The policy checks constraint operations in a `DO` block's `ALTER TABLE` statements. Review the guards, other procedural statements and dynamically constructed SQL by hand.
+3. Register the table and constraint name in `VALIDATED_AT_OPEN` in `migrate.ts`. The server or `agentrun-serve migrate` validates existing rows after commit. Keep `VALIDATE CONSTRAINT` out of migration files because adjacent ordinary files share a transaction.
+
+For a new index, follow the [concurrent build rules](docs/postgres-migrations.md#build-an-index). Defer existing-table UNIQUE additions and attachments. Prefer nullable columns or literal defaults. The policy refuses defaults it cannot establish as safe, including volatile functions, and additions of identity, serial or stored generated columns. Declare scalar text columns as `TEXT COLLATE "C"`.
+
+**Historical files.** Stop the previous release's servers and runners before applying pending files through 0044. In 0023–0044, a breaking migration carried `-- runners: breaking` in its leading comment. Applying one raises the store's runner floor to its version. An earlier runner notices the raised floor within 10 seconds, stops claiming, hands its runs back and exits 3. The SQLite store has no migration files and a SQLite runner opens only its own schema version.
+
+For updates of `runs` or a journal table, use a resumable backfill at server open as in `backfillNativeCommandOwners`. The only SQL exception is one marked batch in the following form. Select the complete primary key in key order, use a literal limit from 1 to 1000, assign a single literal to one column and match every key column in order. Keep the aliases shown here.
+
+```sql
+-- backfill: batched
+WITH batch AS (SELECT run_id, id FROM pi_entries ORDER BY run_id, id LIMIT 100)
+UPDATE pi_entries AS target SET example_column = 1
+FROM batch WHERE target.run_id = batch.run_id AND target.id = batch.id;
+```
 
 The [findings table](spec/lean/README.md#findings) distinguishes runtime fixes, validation gaps, and documented limits. Documentation-only changes do not require installing Lean. CI runs the Lean checks separately from `pnpm run check`.
 

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model, type ProviderStreams, type StreamOptions } from "@earendil-works/pi-ai";
 import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
 import { createProvider } from "@earendil-works/pi-ai/models";
+import type { ToolsAs } from "./local-models.js";
 
 /** Regular peak list prices, USD per million tokens (https://docs.particle.ai/models, 2026-11-15).
  * Cached input is part of prompt_tokens; reasoning is already part of completion_tokens. Off-peak,
@@ -9,19 +10,25 @@ import { createProvider } from "@earendil-works/pi-ai/models";
  * never claim to be a provider-reported charge. */
 export const PARTICLE_1_PRICE = { input: 0.25, output: 1, cacheRead: 0.03, cacheWrite: 0 } as const;
 
-/** Direct Particle uses Chat Completions, not OpenRouter's reasoning envelope or text tools.
+// https://docs.particle.ai/models-endpoint lists the whole window as the explicit output
+// ceiling. Pi subtracts the prompt and its safety margin before the spend check.
+const PARTICLE_WINDOW = 1_048_576;
+
+/** Direct Particle uses Chat Completions, not OpenRouter's reasoning envelope.
  * HTTP Responses is unsupported (https://docs.particle.ai/responses); Pi translates its session
- * requests through this provider. Limits are Particle's own model catalog, not OpenRouter's. */
-const PARTICLE_1: Model<"openai-completions"> = {
+ * requests through this provider. Limits are Particle's own model catalog, not OpenRouter's.
+ * Its tools go as text (local-models.ts gatewayToolsAs says why), read back by the translation. */
+const PARTICLE_1: Model<"openai-completions"> & { readonly toolsAs: ToolsAs } = {
   id: "particle-1",
   name: "Particle-1",
   provider: "particle",
   api: "openai-completions",
+  toolsAs: "text",
   baseUrl: "https://api.particle.ai/v1",
   reasoning: true,
   input: ["text", "image"],
-  contextWindow: 1_048_576,
-  maxTokens: 131_072,
+  contextWindow: PARTICLE_WINDOW,
+  maxTokens: PARTICLE_WINDOW,
   cost: PARTICLE_1_PRICE,
   thinkingLevelMap: { off: "none", minimal: "low", low: "low", medium: "high", high: "high", xhigh: "high", max: "max" },
   compat: {

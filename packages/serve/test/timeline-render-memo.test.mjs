@@ -4,6 +4,8 @@
 // - a secret rotated in (the server's secrets, read for each page) is cut on the very next tick, though the run's journal
 //   is unchanged: its cut is a new set, so the rows are rendered and cut again;
 // - a new entry renders again;
+// - the same journal read with other render options (a server that shows no cost words) renders its own rows, never
+//   the rows another set of options rendered: the memo's key holds the options;
 // - a run forgotten (a purge or a delete) keeps no render, and a read that holds a caller's own redactor (a `calls` read)
 //   is never kept.
 import assert from "node:assert/strict";
@@ -86,6 +88,24 @@ test("a new entry renders the rows again, with it among them", async (t) => {
   const next = await rendersOf(() => timelines.page(store, "run-1", first.next_after, 0, 1_000));
   assert.ok(next.renders.length > 0, "rendered again");
   assert.ok(next.value.rows.some((row) => row.text === "Fresh words."), `the new entry's row is served: ${JSON.stringify(next.value.rows.map((row) => [row.kind, row.text]))}`);
+});
+
+test("the same journal read with other render options renders its own rows, never the rows kept for another's", async (t) => {
+  const { store } = await runningRun(t);
+  const { deps } = served();
+  const usage = (rows) => rows.find((row) => row.kind === "usage")?.summary;
+  // A server that shows no cost words reads it first: its rows are kept under its options.
+  const plain = await servedTimelineRows({ ...deps, costWords: false }, store, "run-1", context);
+  assert.equal(usage(plain), "1 model request");
+  // The same journal, the same cut, read with cost words: its own render, with them.
+  const worded = await rendersOf(() => servedTimelineRows(deps, store, "run-1", context));
+  assert.ok(worded.renders.length > 0, "another set of options is rendered, not taken from the other's kept rows");
+  assert.equal(usage(worded.value), "Cost so far: $0.0100 over 1 model request");
+  assert.equal(rendersKeptOf(store).keys.filter((key) => key.startsWith("run-1\0")).length, 2, "each set of options keeps its own rows");
+  // Each read again takes its own kept rows, and renders nothing.
+  const again = await rendersOf(async () => [await servedTimelineRows({ ...deps, costWords: false }, store, "run-1", context), await servedTimelineRows(deps, store, "run-1", context)]);
+  assert.deepEqual(again.renders, []);
+  assert.deepEqual(again.value.map(usage), ["1 model request", "Cost so far: $0.0100 over 1 model request"]);
 });
 
 test("a run forgotten keeps no render; a read with a caller's own redactor (a calls read) is never kept", async (t) => {
@@ -173,4 +193,24 @@ test("reads of one journal revision at once share one sum: a second reader waits
   } finally {
     spendsRead.seen = undefined;
   }
+});
+
+test("overlapping renders join only for the same cut and generation, and cannot refill a forgotten slot", async (t) => {
+  const { store, journal } = await runningRun(t);
+  const { rowCutsOnce, runTimeline, servedSince } = await import("../dist/store-reads/journal.js");
+  const { journalRecords } = await import("../dist/runner/journal-reader.js");
+  const records = await journalRecords(journal, context);
+  const read = (values) => runTimeline(store, "run-1", context, rowCutsOnce(store, "run-1", { values }, servedSince(store)), records);
+  const { renders, value } = await rendersOf(async () => {
+    const together = [read([]), read([]), read([VALUE])];
+    forgetServedAnswers(store, "run-1");
+    return Promise.all(together);
+  });
+  assert.equal(renders.length, 2);
+  assert.notEqual(value[0], value[1]);
+  assert.deepEqual(value[0], value[1]);
+  assert.ok(JSON.stringify(value[0]).includes(VALUE));
+  assert.ok(!JSON.stringify(value[2]).includes(VALUE));
+  assert.equal(rendersKeptOf(store).bytes, 0);
+  assert.equal((await rendersOf(() => read([]))).renders.length, 1);
 });

@@ -3,7 +3,7 @@
 // Both withhold the text: in a calls read's result, the row's preview, and the answer the runner stores.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { redactSecrets, valueMatcher } from "../dist/learn/secrets.js";
+import { redactSecrets, valueMatcher } from "../dist/redact/secrets.js";
 import { redacted, redactedAnswer, redactedCall, withheldWhole } from "../dist/key-refusal.js";
 import { answersCut } from "../dist/runner/adapter-run-spec.js";
 import { answersCutInside } from "../dist/tools.js";
@@ -34,7 +34,7 @@ test("a held value written as JSON \\uXXXX escapes, every character or some, wit
 });
 
 test("valueLeft maps each \\uXXXX escape to its six raw characters: a value escaped wholly inside a cut is not left, one split by the cut's edge is", async () => {
-  const { valueLeft } = await import("../dist/learn/secrets.js");
+  const { valueLeft } = await import("../dist/redact/secrets.js");
   const text = `see ${escaped(KEY)} ok`;
   const [start, end] = [4, 4 + escaped(KEY).length];
   assert.equal(valueLeft(text, [KEY], []), true);

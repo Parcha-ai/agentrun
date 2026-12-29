@@ -112,8 +112,8 @@ export interface TransactionOptions {
   readonly lazy?: boolean;
 }
 
-/** The store's connection as its shared domain code (store.ts here, run-patch.ts, journal/storage.ts) uses it, whichever
- *  database is under it: this file's Connection on SQLite, postgres/connection.ts on Postgres. Statements take `?`
+/** The store's connection as its shared domain code (store.ts here, run-patch.ts, packages/serve/src/store/journal/storage.ts) uses it, whichever
+ *  database is under it: this file's Connection on SQLite, packages/serve/src/store/postgres/connection.ts on Postgres. Statements take `?`
  *  parameters; a statement's `expect` (a fence, a final run) rolls its transaction back when it changes no row. */
 export interface StoreConnection {
   readonly dialect: Dialect;

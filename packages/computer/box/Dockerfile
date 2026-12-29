@@ -12,6 +12,9 @@
 #     to computerd's archil relay on the computer's loopback;
 #   - /workspace, empty and root's, where the helper mounts the run's folder; a synced folder's computer has it made the
 #     computer user's, 0700, before init (by the provider's install, or by agentrun-dial on a machine that dials);
+#   - op, a shim for the 1Password CLI, not the CLI (this folder's op): it downloads 1Password's pinned release on a
+#     user's first call and checks it before it runs, with unzip and gpgv beside it. A run started with a 1Password
+#     service account token gets the token in each command's environment, so `op read` and `op run` work in the box;
 #   - a desktop, with nothing started: Xvfb and xfwm4 (with dbus-run-session, which xfconf's packages bring) and
 #     xsetroot (x11-xserver-utils, the desktop's background), which the provider starts through computerd as the tool
 #     user on :0 (src/desktop.ts), and the apps E2B Desktop has that are cheap to carry: Xfce's terminal, text editor
@@ -34,6 +37,7 @@ FROM python:3.12-slim@sha256:b18b261e1b4974b4f321451ad5251ded85abb22c2b8b262da52
 
 COPY install.sh /tmp/agentrun-box/install.sh
 COPY agentrun-archil /tmp/agentrun-box/agentrun-archil
+COPY op /tmp/agentrun-box/op
 RUN sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box
 
 USER root

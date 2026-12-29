@@ -4,6 +4,13 @@
 // taken out, not left to expire.
 /** @type {({ package: string, under: string | string[], advisories: string[], expires: string } | { package: string, requiredBy: Record<string, string>, advisories: string[], expires: string })[]} */
 export const AUDIT_EXCEPTIONS = [
+  // domutils 3.2.2: six advisories published 2026-12-22, each a crafted document that costs time or stack in one of its
+  // functions, all fixed in 4.1.0 and none in 3.x. mailparser brings it (html-to-text, htmlparser2), and no release of it
+  // takes 4.x; pi-browser does (node-html-parser 6, css-select 5), and node-html-markdown's latest still requires
+  // node-html-parser 6, though node-html-parser 9.0.20 and newer take 4.x. Neither chain calls a domutils function:
+  // html-to-text only parses with htmlparser2, whose one use of domutils is parseFeed's getFeed, and node-html-parser
+  // gives css-select an adapter of its own in place of domutils. Taken out when both chains take 4.1.0 or newer.
+  { package: 'domutils', requiredBy: { htmlparser2: '10.1.0', 'css-select': '5.2.2' }, advisories: ['GHSA-42h4-gpjh-8xhf', 'GHSA-67qx-9g9r-35qr', 'GHSA-qx47-vpjg-465w', 'GHSA-f3vc-4w2g-4762', 'GHSA-5pwf-qwq7-cwxj', 'GHSA-pvqx-4ghw-x6gp'], expires: '2027-01-05' },
 ];
 
 const advisoryId = via => typeof via === 'object' && via !== null ? String(via.url ?? '').match(/GHSA(?:-[a-z0-9]{4}){3}$/)?.[0] : undefined;

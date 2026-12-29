@@ -22,43 +22,44 @@ export const CODEX_BASE_INPUT_TOKENS = 12_200;
  * copy of these; test/pins.test.mjs keeps the repository's lockfile equal to them.
  */
 export const CODEX_NPM_INTEGRITY: Readonly<Record<string, string>> = Object.freeze({
-  "@openai/codex": "sha512-lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ==",
-  "@openai/codex-linux-x64": "sha512-QLkH+KleMFfkEZpVojdhbJkjSKpVi01CHu43KM8aeQ/prbp+6q1184cs061kFRdpSVI94xnKG85+iVfXAj0L8Q==",
-  "@openai/codex-linux-arm64": "sha512-CtIXduWiXm0+Nx1W2KAb0dtgs7WFm5acm8Je/eVqLbVqLIqmRCGZh9kMlGo66Uq+55SudhPpwjSTIeFBe/cmzw==",
-  "@openai/codex-darwin-x64": "sha512-1LyS4j3cZMJ3Hcad2z9nYWw+c/NXBQTlTfbKJJEXtK4scp3ukqBmo8Zy34GGNgm6k83HF9LYBmSxgt+nom6O5g==",
-  "@openai/codex-darwin-arm64": "sha512-ie0JZzv1LN9jfbD8qNHYFSFNKdcaupfzHyxlXEyIpmyImAOq3Hf5Gj0FvQybgPIj7whAbypDM7Ym8ykf2AVANA==",
-  "@openai/codex-win32-x64": "sha512-mtEih+wFTZwiWqY+zpuf7PIknEDUUAob5s3Cr5uRu4YeNYUZr9kJrNEZGLmYLs23gUj4Xu4kja1MpKiEr7DlEQ==",
-  "@openai/codex-win32-arm64": "sha512-m5z48pFiVAJVyi2ThBVr8r//uzGWCpa2zEFkFQH16Cw3dYhNySjQddfaVpp/3Qfslrc1o+52eSiN/eLppsVjEw==",
+  "@openai/codex": "sha512-zzTQhaseqFwVMeOSQmZEsNfdB/WfNwntpu2AQ9LBpolgdCPJswsdPSbjqT4e4jzrUjM/bcNyCtzoVEfk3UUNXA==",
+  "@openai/codex-linux-x64": "sha512-J4NDVus5omTCK+onN+a8KFUcXmP2ddc3FB/FPikrGQfIU5eJyMZ/5gu5bvp49+9pbbvx2YwO6VDMqmT+arcyQg==",
+  "@openai/codex-linux-arm64": "sha512-8biBqj5XLrjfB1PKB5/WlZjKUGhQ8koRBVi5CIRwg97ZXlcd039vizJ3gOfr/3z/0sUaI+9Rx8GVEtS+fsQ5sA==",
+  "@openai/codex-darwin-x64": "sha512-ActayWiZ1sOVQCZkZEMFzRB5eEYi8Baiesav+QLZSkwjH8ZTPMRVVM/9mRkHRXv0LYdsjYrEr8okKSPNiqmHCA==",
+  "@openai/codex-darwin-arm64": "sha512-19IG8fNGmwNPqdkP9EusfDJKCP1iexr+WqpgUMSBD5fSstK25p4G+g4w43G1Mlu286PI+nFEDWyA1bjVSTxAJA==",
+  "@openai/codex-win32-x64": "sha512-d2lvL89PG2IqUOoF66EeGOUP9swhXcXDrjcEUqf0oEwa6jUWbGGpi6pnZWugr4UsqsHNcPgMlA5JnHINRH6g0Q==",
+  "@openai/codex-win32-arm64": "sha512-Xgm/yL/aXoyP3AGMPKCGf7n0MK6svAjEr9KZCjodbGnhESTLEpxgw13Qotc4swycbqmRVLOTMvArq/jrVOFbcw==",
 });
 
 /** The sha256 of the pinned native binary (`vendor/<target>/bin/codex` in the platform package), per target, read from
  *  the published packages those integrities name. A binary for a target listed here runs only if it matches. */
 export const CODEX_BINARY_SHA256: Readonly<Record<string, string>> = Object.freeze({
-  "x86_64-unknown-linux-musl": "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f",
-  "aarch64-unknown-linux-musl": "33a9518a5c8a23bb9e6706f57dae81db0dd48c2f7defd024edb3e060411806f7",
-  "x86_64-apple-darwin": "eb2f2f803a94c7e2299f79c4fbd08c465bba0c09c6ab9e084f88e43cb4e054a8",
-  "aarch64-apple-darwin": "5a636cfee64f3f39399a37ba9808fdeb737c6d90c5534dfa90deab7b8b9126c7",
+  "x86_64-unknown-linux-musl": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
+  "aarch64-unknown-linux-musl": "d18547f82cd1c96d6610efd397cf313a64da3803bc2ee037fe20002ff65d624e",
+  "x86_64-apple-darwin": "7ce6b3eb5897d4606b5640a6ebafd35ff8dc991108843feff05ce29abb081eaa",
+  "aarch64-apple-darwin": "80203a1d83c9e8ec14ae4089f33adc3cd0d9df1007498cb129f14b2fe811316c",
 });
 
 /** The sha256 of the pinned code-mode host (`vendor/<target>/bin/codex-code-mode-host` in the platform package), per
  *  target, read from the same published packages: the binary Codex runs a code-mode model's `exec` in (config.ts
  *  code_mode_host). It runs only if it matches, wherever Codex finds it (verify.ts codeModeHostOf). */
 export const CODE_MODE_HOST_SHA256: Readonly<Record<string, string>> = Object.freeze({
-  "x86_64-unknown-linux-musl": "97fccc459ee93f9592217edeb50b203165f7a30792d817afbe5759ce159c02b1",
-  "aarch64-unknown-linux-musl": "a3b6ddf0fd15f6d67ece389ff59d3f68813f7bb6d699c76c99cf9e297d6f7f03",
-  "x86_64-apple-darwin": "2c06bbe14cb8839d53cf60295eb6494d6996d794f3503a9ed806baf1c7e79b80",
-  "aarch64-apple-darwin": "24a9270b23b65f641f97a07ff2c33eee455b9a3be4e5891a716f04414129c3e2",
+  "x86_64-unknown-linux-musl": "9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012",
+  "aarch64-unknown-linux-musl": "5b04ca9d454276596cfe9eae0b86122f6ce48cf999162dd72de374df59745773",
+  "x86_64-apple-darwin": "bb3f80ed65793296411add88f6a63786db9e0f8032cf254c5351b68b69edbeac",
+  "aarch64-apple-darwin": "00038cc642d3e9ffe1d0418f984aa3c2947639db734116958d767293149fecad",
 });
 
 /** The sha256 of the code-mode host's wrapper (host-jail.ts CODE_MODE_HOST_WRAPPER), a pin of the adapter's own: a file
  *  where Codex looks for its host first (codex-resources/) runs only if it is the pinned host or this wrapper, byte for
  *  byte, and the wrapper only with the pinned host beside it in bin/ (verify.ts). */
-export const CODE_MODE_HOST_WRAPPER_SHA256 = "8c5f0991ec6c333a3c927fd0ec5a6f090d5a00049df64821f60a1767e5548fbb";
+export const CODE_MODE_HOST_WRAPPER_SHA256 = "84f9345b0216d780f13707a161de4de071ae22fd4a8f369ec562e10b484381e3";
 
 /** The pinned Codex's bundled model catalog (`codex debug models --bundled`): each model id, and whether its `tool_mode` is
  *  `code_mode_only`, a model Codex runs its own code mode for (catalog.ts codexRunsCodeMode). test/own-codemode.test.mjs
  *  reads it from the pinned binary, so a pin bump that changes the catalog fails there until this is its copy. */
 export const CODE_MODE_CATALOG: Readonly<Record<string, boolean>> = Object.freeze({
+  "gpt-6.3-astra": true,
   "gpt-6.2-sol": true,
   "gpt-6.2-astra": true,
   "gpt-6-astra": true,
@@ -86,6 +87,17 @@ export class CodexPinMismatch extends Error {
     const what = pin === "package_version" ? "platform package" : pin === "code_mode_host_sha256" ? "code-mode host" : "binary";
     super(`agentrun-harness-codex: the Codex ${what}${path ? ` at ${path}` : ""} is not the pinned build: its ${pin === "code_mode_host_sha256" ? "sha256" : pin.replace("_", " ")} is ${found}, not ${expected}`);
     this.name = "CodexPinMismatch";
+  }
+}
+
+/** A code-mode model's session refused before anything ran, because this runner can't jail the code-mode host: no
+ *  jail or wrapper, AGENTRUN_SCRIPT_JAIL misset, or a Codex the run user could change. Its words say which. The code
+ *  ends in _NOT_INSTALLED, like CodexNotInstalled's, because the fix is the runner's install, not the run. */
+export class CodexHostJailNotInstalled extends Error {
+  readonly code = "CODEX_HOST_JAIL_NOT_INSTALLED";
+  constructor(readonly why: string) {
+    super(`agentrun-harness-codex: ${why}`);
+    this.name = "CodexHostJailNotInstalled";
   }
 }
 

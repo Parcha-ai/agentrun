@@ -1,7 +1,6 @@
-// bash bounded to the run's hands (moved from serve's coding-tools.ts boundedBash): a call with no timeout runs at the
-// default, one asking for more than the hands' ceiling runs at the ceiling and says so: in a diagnostic when it ends,
-// and after its error when it times out. The run itself is the host's (pi's bash over the run's hands); it answers a
-// timeout as its error, so what the command printed before it is kept.
+// Bash uses the run's execution limit. A missing timeout gets the default, and a request
+// above the host's ceiling uses that ceiling. The result gives a diagnostic for the reduced
+// timeout. When a command times out, its output up to that point stays available.
 import { answerOf, type Executor } from "./hands.js";
 import { BASH_DEFAULT_TIMEOUT_S } from "./limits.js";
 

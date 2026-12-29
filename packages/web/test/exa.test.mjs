@@ -38,7 +38,7 @@ test("a search is one paid request to Exa's /search on the run's key: auto, the 
   // MUTATION: highlights sent with a fixed maxCharacters: Exa's guidance asks bare highlights, a limit only where one is required.
   assert.deepEqual(exa.got[0].body, { query: "widgets", type: "auto", numResults: 3, contents: { highlights: true } });
   assert.deepEqual(answer, { provider: "exa", objective: "widgets", queries: ["widgets"], results: [
-    { url: "https://first.example/widgets", title: "Widgets, explained", snippet: "Widgets are small parts. … They fit together.", published: "2026-11-01T00:00:00.000Z" },
+    { url: "https://first.example/widgets", title: "Widgets, explained", snippet: "Widgets are small parts. … They fit together.", published: "2026-11-01" },
     { url: "https://second.example/gadgets", title: "Gadgets", snippet: "A second result." },
   ] }, "highlights joined, links as their text, a hit with no URL dropped");
   assert.deepEqual([receipt.provider, receipt.tries.map((one) => [one.provider, one.outcome])], ["exa", [["exa", "ok"]]]);

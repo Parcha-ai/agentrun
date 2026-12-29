@@ -12,12 +12,17 @@
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { RECORDING_LIMITS } from "./computer-record.js";
+import { redacted } from "./key-refusal.js";
 import { localWorkspace, readOnlyWorkspace, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
 
 /** One recording as the run read lists it. `finished`: ffmpeg finished the file, or the run has ended and the file has
  *  stopped changing (an encoder cut short leaves a file that plays up to its last fragment). */
 export type RecordingView = { path: string; computer: string; seconds: number; bytes: number; finished: boolean };
+
+/** `list` as a reader is shown it: a path and its computer cut of `values`, as every word served of the run is. */
+export const shownRecordings = (list: readonly RecordingView[], values: readonly string[]): RecordingView[] =>
+  list.map((one) => ({ ...one, path: redacted(one.path, values), computer: redacted(one.computer, values) }));
 
 /** The recordings `folder` holds as a read-only Workspace, or null when it holds none (the run recorded nothing). */
 export async function recordingsWorkspace(folder: string): Promise<Workspace | null> {

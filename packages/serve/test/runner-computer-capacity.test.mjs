@@ -157,3 +157,16 @@ test("a create that fails for any other reason fails the run computer_unavailabl
   assert.ok(line, `the server's log keeps the provider's words with the run: ${JSON.stringify(run.logged)}`);
   assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words: "Docker refused its key. Check the Docker key in Settings.", class: "key" }, JSON.stringify(run.lastStart));
 });
+
+// A create Groundbox's (or any provider's) rate limit kept refusing past the waits its calls had (ComputerError.rateLimited):
+// the provider's side, never its capacity nor a refused start, so a caller tells it apart by its reason, rate_limited,
+// retryable since the window resets in seconds.
+test("a create its provider's rate limit kept refusing past the waits fails the run computer_unavailable, retryable, reason rate_limited, never capacity or start_refused; the vendor's words on the server's log alone", { timeout: 120_000 }, async (t) => {
+  const vendor = "POST /v1/sandboxes answered 429 rate_limited: Too many requests for this API key; still refused after 4 tries and 96 s of waits for its rate limit";
+  const run = await failedRun(t, { code: "limit", message: vendor, status: 429, rateLimited: true });
+  const words = "Docker could not start a sandbox computer: the computer provider kept rate-limiting this server's calls; try again shortly.";
+  assert.deepEqual(run.served.error, { code: "computer_unavailable", message: words, retryable: true, details: { reason: "rate_limited", provider: "docker", status: 429 } }, JSON.stringify(run.served.error));
+  assert.doesNotMatch(JSON.stringify(run.served), /Too many requests|POST \/v1/, "nothing of the vendor's words is served");
+  assert.ok(run.logged.some((one) => one.includes(RUN) && one.includes(vendor)), `the server's log keeps the vendor's words with the run: ${JSON.stringify(run.logged)}`);
+  assert.deepEqual({ ...run.lastStart, at: typeof run.lastStart?.at }, { at: "number", ok: false, words, class: "rate_limited" }, JSON.stringify(run.lastStart));
+});

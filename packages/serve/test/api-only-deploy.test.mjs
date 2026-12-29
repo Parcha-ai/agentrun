@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { feed, posts } from "./feed-support.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { fakeClock, hookServer, until } from "./trigger-support.mjs";
+import { fakeClock, hookServer, onlyLooks, until } from "./trigger-support.mjs";
 
 const { apiOnlyTriggerEdit, apiOnlyTriggerSkipped } = await import("../dist/api-only.js");
 const { NOT_SET_UP } = await import("../dist/runnable.js");
@@ -211,7 +211,7 @@ test("an API-only server purges one ended run of an agent its deploy made, with 
   assert.equal((await server.store.agents.get(agent)).archivedAt, null, "and not archived");
 });
 
-test("on an API-only server a template's schedule is never armed on the triggers' own clock, so its time passing starts no run; the whole server arms it", { timeout: 60_000 }, async (t) => {
+test("on an API-only server a template's schedule is never on the triggers' own clock, so its time passing starts no run; on the whole server it fires", { timeout: 60_000 }, async (t) => {
   const apiOnlyClock = fakeClock("2026-06-01T08:00:00Z");
   const wholeClock = fakeClock("2026-06-01T08:00:00Z");
   const apiOnly = await deployServer(t, { apiOnly: true, triggerClock: apiOnlyClock }, NO_MAIL);
@@ -223,12 +223,23 @@ test("on an API-only server a template's schedule is never armed on the triggers
   const own = await send(whole, "POST", "/v2/templates/deployed/apply", { body: { parameters: { topic: "tides" } } });
   assert.equal(own.status, 201, JSON.stringify(own.body));
 
-  // The whole server's schedule is armed for its 09:00; a due schedule's run is the trigger tests' (on the same clock).
+  // The whole server's schedule fires at its 09:00, and not before.
+  const [{ id: schedule }] = (await whole.store.triggers.list(own.body.agent_id)).filter((one) => one.source.kind === "schedule");
+  const fired = async () => (await whole.store.triggers.firings(schedule)).map((one) => new Date(one.nominalAt).toISOString());
+  await until(() => wholeClock.timer !== null, 20_000, "the whole server never armed its timer");
+  wholeClock.to("2026-06-01T08:59:45Z");
   await until(() => wholeClock.timer?.at === Date.parse("2026-06-01T09:00:00Z"), 20_000, "the whole server never armed its schedule for 09:00");
-  // The API-only server holds no trigger, so its clock holds nothing to fire, and passing 09:00 fires nothing.
+  assert.deepEqual(await fired(), [], "not before its time");
+  wholeClock.to("2026-06-01T09:00:00Z");
+  await until(async () => (await fired()).length > 0, 20_000, "the whole server's schedule fired");
+  assert.deepEqual(await fired(), ["2026-06-01T09:00:00.000Z"]);
+  await until(async () => (await runsOf(whole, own.body.agent_id)).length === 1, 20_000, "and started its run");
+  // The API-only server holds no trigger: its clock only looks at the store, and the look at 09:00 starts nothing. The
+  // runs are read once that look has ended, which arms the next.
   assert.deepEqual(await apiOnly.store.triggers.list(hosted.body.agent_id), [], "it holds no trigger");
-  assert.equal(apiOnlyClock.timer, null, "nothing armed on its clock");
+  await until(() => onlyLooks(apiOnlyClock), 20_000, "the API-only server's clock is armed for more than its next look");
   apiOnlyClock.to("2026-06-01T09:00:00Z");
+  await until(() => onlyLooks(apiOnlyClock), 20_000, "the API-only server's look at 09:00 never ended");
   assert.deepEqual(await runsOf(apiOnly, hosted.body.agent_id), [], "no run started on the API-only server");
 });
 
@@ -688,8 +699,17 @@ test("an API-only PATCH of a trigger in a workspace: any field; a new source or 
   const startRun = { kind: "start_run", agent_id: "agt_1", input: { content: "Answer." } };
   for (const kind of SOURCE_KINDS) {
     const makes = kind === "schedule" || kind === "feed" || kind === "webhook";
-    // A name, caps and a catch-up window change on any trigger, hook or not, as they make it no other trigger.
-    for (const hooked of [true, false]) assert.deepEqual(reasons({ name: "renamed", max_active_runs: 2, catchup_window_s: 0 }, kind, hooked), [], `${kind} renamed, hooked ${hooked}`);
+    // Both subscription formats reserve edits to the backend. A member can still pause them.
+    const subscription = kind === "device";
+    for (const hooked of [true, false]) {
+      for (const patch of [
+        { name: "renamed", max_active_runs: 2, catchup_window_s: 0 },
+        { max_active_runs: 2 }, { catchup_window_s: 0 }, { enabled: false, max_active_runs: 2 },
+      ]) {
+        assert.deepEqual(reasons(patch, kind, hooked), subscription ? ["source:not_allowed"] : [], `${kind} ${JSON.stringify(patch)}, hooked ${hooked}`);
+        if (subscription) assert.deepEqual(apiOnlyTriggerEdit(patch, kind, hooked, "start_run", true, true), []);
+      }
+    }
     // A new source or target: the trigger as it would be, as a make in the workspace takes it (apiOnlyTriggerMade).
     for (const body of [{ source: { kind } }, { target: startRun }, { source: { kind }, target: startRun, enabled: true }]) {
       assert.deepEqual(reasons(body, kind, true), makes ? [] : ["source.kind:not_an_option"], `${kind} ${JSON.stringify(body)}, hooked`);

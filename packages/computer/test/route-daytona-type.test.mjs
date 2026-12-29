@@ -48,3 +48,21 @@ test("CPU sizes leave the default sweep and the default GPU offer intact", () =>
   assert.match(route({ type: small.type, image: build.image }).skipped[0].reason, /snapshot-small/);
   assert.match(route({ type: small.type, image: small.image, gpu }).skipped[0].reason, /offers no GPU/);
 });
+
+test("the shipped table measures Daytona's sized snapshots: a 2 CPU / 4 GB ask reads the daytona-medium row, passed", () => {
+  const shipped = { providers: [entryOf(DAYTONA)], ready: () => undefined };
+  const route = (ask) => routeComputer({ ...request, ...ask }, shipped, ROUTE_TABLE, options).picks[0];
+  const typed = (type) => ROUTE_TABLE.find((row) => row.provider === "daytona" && row.setting?.type === type);
+
+  const medium = route({ cpus: 2, memoryGb: 4 });
+  assert.deepEqual(medium.setting, { type: "daytona-medium", image: "daytona-medium" });
+  assert.equal(medium.unmeasured, false);
+  assert.equal(medium.why, typed("daytona-medium"));
+  assert.equal(medium.demoted, undefined);
+  for (const type of ["daytona-small", "daytona-medium", "daytona-large"]) {
+    const pick = route({ size: type });
+    assert.deepEqual([pick.setting, pick.unmeasured, pick.demoted], [{ type, image: type }, false, undefined], type);
+    assert.equal(pick.why, typed(type), type);
+  }
+  assert.equal(route({}).why, ROUTE_TABLE.find((row) => row.provider === "daytona" && row.setting === undefined), "an unsized ask keeps the default row");
+});

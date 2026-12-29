@@ -70,7 +70,7 @@ function imageProvider(account, { declares = true } = {}) {
 				ctx.onWait?.("build", name);
 				const machine = await vendor.boot("python:3.12-slim", ctx);
 				try {
-					for (const file of ["install.sh", "agentrun-archil"]) await vendor.upload(machine, `/tmp/agentrun-box/${file}`, await readFile(new URL(file, BOX)), ctx);
+					for (const file of ["install.sh", "agentrun-archil", "op"]) await vendor.upload(machine, `/tmp/agentrun-box/${file}`, await readFile(new URL(file, BOX)), ctx);
 					await vendor.run(machine, ["sh", "-c", "sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box"], ctx);
 					await vendor.snapshot(machine, name, ctx).catch(async (error) => {
 						if (!(await vendor.findSnapshot(name, ctx))) throw error;
@@ -121,13 +121,14 @@ test("the worked example builds the box image once and finds it by name after: n
 	const told = [];
 	assert.deepEqual(await provider.prepareImage({ onWait: (...args) => told.push(args) }), { ok: true, value: NAME });
 	assert.deepEqual(told, [["build", NAME]]);
-	// One build: the base booted, install.sh and the helper put beside each other and run as root, the machine
-	// snapshotted under the recipe's name and deleted.
+	// One build: the base booted, install.sh, the helper and the op shim put beside each other and install.sh run as
+	// root, the machine snapshotted under the recipe's name and deleted.
 	const size = (file) => readFileSync(new URL(file, BOX)).length;
 	assert.deepEqual(account.booted, ["python:3.12-slim"]);
 	assert.deepEqual(account.ran, [
 		`vm-1: upload /tmp/agentrun-box/install.sh, ${size("install.sh")} bytes`,
 		`vm-1: upload /tmp/agentrun-box/agentrun-archil, ${size("agentrun-archil")} bytes`,
+		`vm-1: upload /tmp/agentrun-box/op, ${size("op")} bytes`,
 		"vm-1: sh -c sh /tmp/agentrun-box/install.sh && rm -rf /tmp/agentrun-box",
 	]);
 	assert.deepEqual([...account.snapshots], [NAME]);
@@ -220,7 +221,7 @@ function dockerfileProvider(account, { findsByName }) {
 				if (image === undefined) {
 					ctx.onWait?.("build", name);
 					const box = (file) => readFile(new URL(file, BOX));
-					await vendor.build(name, { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil") }, ctx).catch(async (error) => {
+					await vendor.build(name, { Dockerfile: await box("Dockerfile"), "install.sh": await box("install.sh"), "agentrun-archil": await box("agentrun-archil"), op: await box("op") }, ctx).catch(async (error) => {
 						if (!(await vendor.listImages(ctx)).some((one) => one.name === name)) throw error;
 					});
 				}
@@ -242,8 +243,8 @@ test("on the Dockerfile path, a prepareImage that finds its name in the vendor's
 	assert.deepEqual(result.observed, [`the first prepareImage was told onWait(build ${NAME}) and answered ${NAME}`]);
 	assert.equal(account.builds.length, 1);
 	const [{ context }] = account.builds;
-	// The box Dockerfile as it is, with the two files it copies: a builder that uploads a context builds it unchanged.
-	assert.deepEqual(Object.keys(context), ["Dockerfile", "install.sh", "agentrun-archil"]);
+	// The box Dockerfile as it is, with the three files it copies: a builder that uploads a context builds it unchanged.
+	assert.deepEqual(Object.keys(context), ["Dockerfile", "install.sh", "agentrun-archil", "op"]);
 	for (const file of Object.keys(context)) assert.deepEqual(context[file], readFileSync(new URL(file, BOX)), file);
 	// The next run on an account that has the image builds nothing.
 	const again = await run(dockerfileProvider(account, { findsByName: true }));

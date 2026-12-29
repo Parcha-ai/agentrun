@@ -36,6 +36,25 @@ const until = async (done, what, ms = 20_000) => {
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 };
+/** How long a runner may answer no poll at all before `untilPolls` calls it stalled. */
+const STALLED_MS = 120_000;
+/** `done` within `n` of the runner's polls the store answered (`polls.answered`, askRun's), counted from the call: the
+ *  runner's own clock. A loaded box, or a writer that holds the store's lock, slows the runner's polls as much as the
+ *  work they wait on, where a bound in ms runs out under them. A runner that answers no poll for STALLED_MS fails as
+ *  stalled, so a hang still ends. */
+const untilPolls = async (done, what, polls, n) => {
+  const from = polls.answered;
+  let seen = from;
+  let movedAt = Date.now();
+  for (;;) {
+    const value = await done();
+    if (value) return value;
+    if (polls.answered - from >= n) throw new Error(`not within ${n} of the runner's polls: ${what}`);
+    if (polls.answered !== seen) [seen, movedAt] = [polls.answered, Date.now()];
+    else if (Date.now() - movedAt > STALLED_MS) throw new Error(`the runner answered no poll for ${STALLED_MS} ms: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+};
 const modelCalls = (gw) => gw.requests.filter((r) => r.path.endsWith("/messages"));
 
 /** The gateway's answer: on a request offering ask_person with no tool result yet (the first turn), the model calls it;
@@ -53,13 +72,22 @@ const driveAsk = ({ body }) => {
  *  `sessionOf(session, claim)`: the n-th claim's session as the loop sees it, in place of the one its adapter opened.
  *  `outputSchema`: the agent's output contract. `stoppedBeforeInput`: the first claim's spec waits until the run is stopped
  *  and then fails, as a harness's first-use install does when a person stops the run during it, so the run ends stopped
- *  with its session never sent its input. `endCheckout(claim, own)`: the n-th claim's end checkout (writeEnd runs it
+ *  with its session never sent its input; `settled` is told once it waits (`installing`). `specs`: the epoch of each claim
+ *  that asked for its spec. `endCheckout(claim, own)`: the n-th claim's end checkout (writeEnd runs it
  *  before the end commits), handed the spec's own. The runner stays up so a test may resume it; its store, server and
  *  gateway are returned. */
-async function askRun(t, { tools, personWait, beforeRelease, settled, loopOptions = {}, upstream, drive = driveAsk, outcomes = [], mcpOf, sessionOf, personOnly, beforeStart, outputSchema, stoppedBeforeInput = false, endCheckout }) {
+async function askRun(t, { tools, personWait, beforeRelease, settled, loopOptions = {}, upstream, drive = driveAsk, outcomes = [], mcpOf, sessionOf, personOnly, beforeStart, outputSchema, stoppedBeforeInput = false, specs = [], endCheckout }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-ask-person-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // Each claim poll the store answered the runner (untilPolls' clock). A runner with room polls while it holds a run too.
+  const polls = { answered: 0 };
+  const claimMany = store.runs.claimMany.bind(store.runs);
+  store.runs.claimMany = async (...args) => {
+    const claims = await claimMany(...args);
+    polls.answered += 1;
+    return claims;
+  };
   const gw = await startFauxGateway({ call: drive, text: "done" });
   let runner;
   t.after(async () => {
@@ -77,8 +105,13 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
   const route = { model: "claude-sonnet-5-5", provider: { api: "anthropic-messages", origin: gw.url, credential: () => `not-a-secret-${"pi"}` }, cost: { input: 2, output: 10 }, outputCeiling: 8_192, price, fetch: (...args) => (upstream ?? globalThis.fetch)(...args) };
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
   let claims = 0;
+  let installing = false;
   const specOf = async (claim, run) => {
-    if (stoppedBeforeInput && claims === 0) {
+    specs.push(claim.epoch);
+    // The run's first claim by its epoch, never by a count of the specs asked for: a first claim that reads the stop before
+    // it asks for its spec ends the run without one, and the reopen's claim would then wait here for a stop of its own.
+    if (stoppedBeforeInput && claim.epoch === 1) {
+      installing = true;
       await new Promise((resolve) => (run.stopped.aborted ? resolve() : run.stopped.addEventListener("abort", resolve, { once: true })));
       claims += 1;
       throw new Error("the harness's install was stopped");
@@ -115,11 +148,11 @@ async function askRun(t, { tools, personWait, beforeRelease, settled, loopOption
     await between?.();
     start("runner-b");
   };
-  const row = await until(settled ? () => settled(server) : async () => {
+  const row = await until(settled ? () => settled(server, { installing }) : async () => {
     const now = await server.runs.get(RUN);
     return ["parked", "ended", "failed", "stopped"].includes(now.state) && now.runner === null && now;
   }, "the run's park or end");
-  return { row, server, store, gw, restart, outcomes };
+  return { row, server, store, gw, restart, outcomes, polls };
 }
 
 test("park: a pi run that calls ask_person parks on its question, input_required with the question pending, claim released, one request and no re-run", async (t) => {
@@ -549,11 +582,16 @@ const TRIGGER_BODY = { text: "A push came in.", answers: false, origin: { kind: 
 const SIGN_IN_ONLY = "this session runs on its owner's sign-in: a trigger's message is not placed in it";
 const JOB = "Pick a region.";
 
+/** How many of runner-b's polls the reopen's claim has to let the run go in: well past the few dozen it takes, loaded
+ *  or not. */
+const REOPEN_POLLS = 1_000;
+
 /** A run stopped before its first input, then reopened (no runner up meanwhile) by the trigger's message, settled once
  *  the reopen's claim let it go (and `done(server, rows)` holds): its row when it stopped, its row now, the model
  *  requests, each text a claim's session was sent or steered (with the claim's number), and the loop's answers to the
- *  rows. */
-async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) {
+ *  rows. The stop comes while the first claim's install waits; with `early`, before any claim, so it is read before a
+ *  spec is asked for. */
+async function stoppedThenReopened(t, { done, outcomes = [], early = false, ...options } = {}) {
   const placed = [];
   const sessionOf = (session, claim) => new Proxy(session, {
     get: (target, key) => {
@@ -562,12 +600,13 @@ async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) 
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  let stopSent = false;
-  const { row: stopped, server, gw, restart } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...options, settled: async (s) => {
+  let stopSent = early;
+  const stop = (s) => sendCommand(s, RUN, { kind: "stop", body: {} });
+  const { row: stopped, server, gw, restart, polls } = await askRun(t, { tools: ["ask_person"], stoppedBeforeInput: true, personOnly: SIGN_IN_ONLY, sessionOf, outcomes, ...(early ? { beforeStart: stop } : {}), ...options, settled: async (s, { installing }) => {
     const now = await s.runs.get(RUN);
-    if (!stopSent && now.runner !== null) {
+    if (!stopSent && installing) {
       stopSent = true;
-      await sendCommand(s, RUN, { kind: "stop", body: {} });
+      await stop(s);
     }
     return now.state === "stopped" && now.runner === null && now;
   } });
@@ -576,12 +615,12 @@ async function stoppedThenReopened(t, { done, outcomes = [], ...options } = {}) 
   await restart(async () => {
     trigger = await server.runs.reopen(RUN, { kind: "steer", body: TRIGGER_BODY });
   });
-  const row = await until(async () => {
+  const row = await untilPolls(async () => {
     const now = await server.runs.get(RUN);
     const rows = await server.commands(RUN, 0);
     const refused = rows.find((one) => one.id === trigger.id)?.refused != null;
     return refused && now.runner === null && ["parked", "ended", "stopped", "failed"].includes(now.state) && now.epoch > stopped.epoch && (await (done ?? (() => true))(server, rows)) && now;
-  }, "the reopen's claim let the run go");
+  }, "the reopen's claim let the run go", polls, REOPEN_POLLS);
   return { stopped, row, server, gw, placed, outcomes, trigger };
 }
 
@@ -599,6 +638,15 @@ test("reopen of a run stopped before its first input, with an output schema, by 
   const { stopped, row, gw, placed } = await stoppedThenReopened(t, { outputSchema });
   assert.deepEqual([row.state, row.outcome, row.summary], [stopped.state, stopped.outcome, stopped.summary], `back at the end it had before: ${JSON.stringify(row)}`);
   assert.deepEqual(placed, [], `no output retry, nor anything else, was sent into the session that never started: ${JSON.stringify(placed)}`);
+  assert.equal(modelCalls(gw).length, 0, "no model request");
+});
+
+test("reopen of a run whose stop was read before its claim asked for a spec, by a trigger's message its session refuses: the claim lets the run go, back at its stop, nothing sent and no model request", async (t) => {
+  const specs = [];
+  const { stopped, row, gw, placed } = await stoppedThenReopened(t, { early: true, specs });
+  assert.deepEqual(specs, [stopped.epoch + 1], "the first claim ended the run without asking for a spec: only the reopen's did");
+  assert.deepEqual([row.state, row.outcome, row.summary], [stopped.state, stopped.outcome, stopped.summary], `back at the end it had before: ${JSON.stringify(row)}`);
+  assert.deepEqual(placed, [], "nothing was sent into the session that never started");
   assert.equal(modelCalls(gw).length, 0, "no model request");
 });
 

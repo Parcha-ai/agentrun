@@ -106,7 +106,7 @@ test("a trigger's target takes limits: its runs start with them, capped at their
 test("capabilities say this server enforces a run's per-provider allowances, and not its time/other split, which paid tools' providers an allowance may name, and that a run may be started never to be raised, priced expected, given a ceiling or given rates", async (t) => {
   const { api } = await serve(t, { runner: false });
   const caps = (await api("GET", "/capabilities")).body;
-  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal", "monid"], raises: true, cap_pricing: true, ceiling: true, rates: true });
+  assert.deepEqual(caps.budgets, { limits: false, allowances: true, tool_providers: ["fal", "monid"], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true });
 });
 
 test("an inline run takes an allowance for fal, the paid tool its capabilities list, and keeps it as given", { timeout: 120_000 }, async (t) => {
@@ -135,6 +135,7 @@ test("the OpenAPI document's capabilities describe budgets.allowances as a requi
   const budgets = doc.components.schemas.Capabilities.properties.budgets;
   assert.deepEqual(budgets.required, ["limits", "allowances"]);
   assert.equal(budgets.properties.allowances.type, "boolean");
+  assert.equal(budgets.properties.pane_ceiling?.type, "boolean", "optional because earlier servers accepted ceilings only for ordinary runs");
   assert.equal(budgets.properties.tool_providers.type, "array", "optional: a server before it takes an allowance for no paid tool");
   assert.equal(budgets.properties.limits.type, "boolean");
 });

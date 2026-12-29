@@ -1,4 +1,4 @@
-import { BrowserFailureError, FenceRefusal, type BrowserDriver, type CustodyPort, type ToolOutput } from "./custody.js";
+import { BrowserFailureError, FenceRefusal, refuseDriverCall, type BrowserDriver, type CustodyPort, type ToolOutput } from "./custody.js";
 import { drivingGates, epochOf, isHeld, isSettling, personDrivingFailure, PERSON_DRIVING, type DrivingGate, type DrivingGates } from "./driving.js";
 import { asPartial, browserFailure, classifyBrowserError, PARTIAL } from "./failures.js";
 import { ACTION } from "./moves.js";
@@ -94,12 +94,13 @@ function epochFenced<D extends BrowserDriver>(driver: D, gate: DrivingGate, epoc
     get(target, key) {
       const value = Reflect.get(target, key);
       if (typeof value !== "function") return value;
+      if (key === "movedTab") return value.bind(target);
       // A run of several actions is one batch inside the browser, out of reach once it is sent: it is sent one action at
       // a time, each checked here first, so none after the person took over reaches the page. Their answers are summed
       // as the batch's would be: how many completed, and the page's address after the last.
       const actions = key === "run" ? (arguments_: unknown[]) => (arguments_[0] as { actions?: unknown } | undefined)?.actions : () => undefined;
       return (...args: unknown[]) => {
-        if (moved()) return Promise.reject(new FenceRefusal(personTookFailure(acted)));
+        if (moved()) return refuseDriverCall(key, personTookFailure(acted));
         const list = actions(args);
         if (!Array.isArray(list) || list.length < 2) {
           acted = true;

@@ -13,24 +13,30 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Models } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, createModels, getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
-import { AgentDoc, AssistantEntry, type Conversation, type Cursor, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, type JsonObject, ProviderDoc, type Registry, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
+import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, InboxDoc, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
-import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
-import { conversationLabel, LOCAL_MODEL_STALL_MS, type ModelProxy, NATIVE_SEARCH_USD, type ProviderPolicy, startModelProxy } from "@parcha/agentrun-kernel/host";
+import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
+import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, type ModelProxyOptions, NATIVE_SEARCH_USD, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
-import { boundTo, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
+import { boundTo, type CutRule, cutRuleOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
 import { randomBytes } from "node:crypto";
+import { harnessLog } from "../../adapters.js";
 import { DEFAULT_HARNESS } from "../../harness.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { HOSTED_SEARCH_ALLOWANCE_TOKENS } from "../../hosted-search.js";
-import { sessionProvider, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
+import { sessionProvider, sessionRequestOutcome, type SessionLike, type SessionModelPort, tierProvider } from "../../port-models.js";
 import { type CallStatus, KINDS } from "../journal-kinds.js";
-import { CALL_REFUSED } from "../../timeline/index.js";
+import { CALL_REFUSED, resultCut } from "../../timeline/index.js";
+import { ENDS_READ, withoutEndsRead } from "../loop/background-ended.js";
 import { type ComputerCallRecord, recordingCalls } from "../../computer-calls.js";
 import { TOOL_VALUE } from "../../result.js";
+import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../tool-input-depth.js";
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
+import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
 export interface PiRun {
@@ -38,10 +44,13 @@ export interface PiRun {
   readonly registry: Registry;
   /** The Harness reads its models through this (HarnessOptions.models as a function): the adapter sets them at open. */
   setModels(models: Models): void;
+  /** Whether the next summary goes up to the last answer, as after a request refused as too long. The Harness
+   *  reads it as pi picks what to summarise (HarnessOptions.settings as a function). */
+  summariseAll?(all: boolean): void;
 }
 
 /** A call as the gate is asked about it, before pi stores its intent. */
-export interface PreIntentCall {
+export interface PreIntentCall extends InConversation {
   readonly callId: string;
   readonly tool: string;
   readonly args: Record<string, unknown>;
@@ -76,6 +85,10 @@ export type PiSessionIO = SessionIO & {
    *  never says as an event otherwise, the turn's answer (a `text` per message of it, then its `text_end`, read from pi's
    *  record before the turn's end) and a pi-native tool's result text (on its `tool_end`). Unset, neither is read. */
   content?: true;
+  /** Clients are attached to the run's session (AdapterRunSpec.attached): a turn this session's own stop cut (interrupt),
+   *  its input settled unanswered as aborted, ends interrupted with no error, as a CLI's turn does, and the run holds for
+   *  them (adapter-loop.ts). Unset, it ends failed, as every turn pi left unanswered does. */
+  attached?: true;
 };
 
 /** `extension` with each of its tools run inside recordingCalls, its calls kept by `keep` under the call's id. A call pi
@@ -139,11 +152,14 @@ const announcingExtension = (extension: Extension, io: PiSessionIO): Extension =
 
 export interface PiAdapterOptions {
   readonly run: PiRun;
+  /** The run's id, which its proxies' log lines name (ModelProxyOptions.peers' `session`): a runner holds many runs. */
+  readonly runId?: string;
   /** The provider the session's proxy forwards to: the API it speaks (a wire main's pi speaks, provider.ts: Anthropic's
    *  Messages or OpenAI's Responses) at `origin`, its credential, sent as `auth` says (Messages' default x-api-key;
    *  Responses' is always a bearer token). `api` is the one source of the session's wire: its policy, pi-ai's client and
-   *  its port all read it. */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly watch?: KeyWatch };
+   *  its port all read it. `maxOutputTokens`: the most output its policy lets a request ask on Responses (a gateway
+   *  model's ceiling: model-route.ts); absent, the policy's own. */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: ModelProxyOptions["credentialRefused"]; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   /** The model pi asks for. */
   readonly model: string;
   /** The catalog's entry for the model: whether it reasons, its window and its output ceiling, as pi-ai's model of it. */
@@ -178,11 +194,14 @@ export interface PiAdapterOptions {
    *  its own beside the session's (its origin, credential, price and fetch), on the session's booking (io.models), so its
    *  requests are the run's, under its one cap, each priced at its own model. Reached through `port(label, tier)`. */
   readonly tiers?: ReadonlyMap<string, TierModel>;
+  /** Clients on the run's root conversation (pi-attach.ts): each session gets `attach(client, door)`, which sends a client
+   *  the conversation and each commit to it, and hands its turns to the run's door. Off: a session has no `attach`. */
+  readonly attach?: boolean;
 }
 
 const PROVIDER = "agentrun-session";
 
-/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.8.0) sends in a
+/** The input tokens pi (the @earendil-works/pi-* packages serve pins; measured on 1.5.2, the same on 1.12.0) sends in a
  *  run's first model request before the agent's own prompt: pi writes no system prompt of its own, so it is serve's (the
  *  environment line and the wrapper around the agent's instructions) and the host's code mode tool, which every run is
  *  offered, with no tool granted.
@@ -219,14 +238,16 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
   // The session's route: pi-ai's requests reach the provider only through this proxy, which admits and books each one
   // through the runner's booking (io.models).
   // Its web_search native (options.webSearch): the session's own proxy admits the hosted search and prices its searches.
-  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true);
+  /** The calls whose arguments did not parse, by id: pi sends them back empty. */
+  const broken = new Set<string>();
+  const proxy = await routeProxy(options, io.models, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], options.redact, undefined, options.webSearch === true, broken, options.runId);
   // An open that fails from here (the claim lost while the session opened) closes the proxies: their servers would hold
   // the runner's process open.
   let tiers: TierProxies | undefined;
   try {
     // A tier's proxy admits the session's tools too: a subagent's child on the tier offers them (runner/subagent.ts).
-    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)]);
-    return await sessionOn(proxy, options, spec, io, context, tiers);
+    tiers = await openTierProxies(options.tiers ?? new Map(), io.models, options.redact, [...spec.tools.map((tool) => tool.name), ...nativeToolNames(options)], broken, options.runId);
+    return await sessionOn(proxy, options, spec, io, context, tiers, broken);
   } catch (error) {
     await proxy.close().catch(() => undefined);
     await tiers?.close();
@@ -239,9 +260,8 @@ async function openPi(options: PiAdapterOptions, spec: SessionSpec, io: PiSessio
  *  model is on the host's own machine (the route's `local`), which sets its stall bound (tierStallMs). */
 export type TierModel = Pick<PiAdapterOptions, "provider" | "model" | "like" | "price" | "fetch" | "stallMs"> & { readonly contextWindow?: number; readonly local?: boolean };
 
-/** How long a tier's provider may send nothing before its proxy stops the request: its own `stallMs`, else for a model on
- *  the host's own machine (an Ollama tier, which says nothing while it loads) LOCAL_MODEL_STALL_MS, as the session's
- *  (adapters/index.ts piOptionsOf); else the proxy's own bound. pi's client of the tier waits on its proxy as long. */
+/** An explicit tier stallMs wins. Local models otherwise get LOCAL_MODEL_STALL_MS while they load.
+ *  Other tiers default to the proxy's timeout. Pi waits for the proxy for the same interval. */
 export const tierStallMs = (route: TierModel): number | undefined => route.stallMs ?? (route.local ? LOCAL_MODEL_STALL_MS : undefined);
 
 /** The tier proxies a session holds (openTierProxies): each tier's port for a side request under `label`, and their close. */
@@ -255,13 +275,21 @@ export interface TierProxies {
 /** A proxy on `hooks` (the session's booking: its requests are the run's, under its one cap) for `route`'s model, with its
  *  origin, credential, price and fetch, its provider's errors through `redact`. `tools`: the tool names its policy admits
  *  by name on a request of the session's own key (none for a tier's: only side keys reach it). `webSearch`: the session's
- *  own proxy admits its provider's hosted search and prices each search it ran (policyFor, withSearches). */
-async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false): Promise<ModelProxy> {
+ *  own proxy admits its provider's hosted search and prices each search it ran (policyFor, withSearches).
+ *
+ *  pi calls it from this process, so this process alone may send its key (peer.ts): any other of the user's that has the
+ *  key is refused, as every other harness's proxy refuses it. The check's lines go to the harness's log. */
+async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: readonly string[], redact: (text: string) => string, tier?: string, webSearch = false, broken?: ReadonlySet<string>, runId?: string): Promise<ModelProxy> {
   const price = route.price && webSearch ? await withSearches(route.provider.api, route.price) : route.price;
-  return startModelProxy({
+  const log = harnessLog(DEFAULT_HARNESS, process.env, undefined, redact);
+  const proxy = await startModelProxy({
+    peers: { mode: peerModeOf(process.env), ...(runId !== undefined ? { session: runId } : {}) },
+    log: (message, detail) => {
+      if (detail?.event === "model_proxy.peer") log(message, detail);
+    },
     // A tier's proxy names its tier on each request (ModelRequest.route), so the run's cap prices it as this route books it.
     ...(tier === undefined ? {} : { route: tier }),
-    policy: await policyFor(route.provider, route.model, tools, webSearch),
+    policy: { ...(await policyFor(route.provider, route.model, tools, webSearch)), brokenCalls: broken && brokenRowOf(route.provider.api, broken) },
     hooks,
     model: route.model,
     origin: route.provider.origin,
@@ -271,10 +299,27 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
     ...(route.provider.watch ? { providerError: route.provider.watch.providerError, onResponse: route.provider.watch.onResponse } : {}),
     ...(price ? { price: price as never } : {}),
     ...(route.provider.headers ? { headers: route.provider.headers } : {}),
+    ...(route.provider.gateway ? { gateway: route.provider.gateway } : {}),
     ...(route.fetch ? { fetch: route.fetch } : {}),
     ...(tierStallMs(route) === undefined ? {} : { stallMs: tierStallMs(route) }),
     redact,
   }, randomBytes(32).toString("base64url"));
+  proxy.admitProcess(process.pid);
+  return proxy;
+}
+
+/** The row of broken calls at a request's end (ProviderPolicy.brokenCalls), on pi's wire: those `broken` names by id that
+ *  went back empty. Neither alone says it: a model may use an id again, and a tool may take no arguments. */
+const brokenRowOf = (api: Wire, broken: ReadonlySet<string>): ProviderPolicy["brokenCalls"] =>
+  api === "anthropic-messages"
+    ? (body) => messagesBrokenRow(body, (call) => broken.has(String(call.id)) && JSON.stringify(call.input) === "{}")
+    : (body) => responsesBrokenRow(body, (call) => broken.has(String(call.call_id)) && call.arguments === "{}");
+
+/** The ids, as its wire sends them back, of an answer's calls whose arguments pi could not parse. On Responses pi joins the
+ *  call's id and its item's with a bar. */
+function brokenCallsOf(message: { readonly content?: unknown }): string[] {
+  const calls = Array.isArray(message.content) ? (message.content as { type?: unknown; id?: unknown; argumentsError?: unknown }[]) : [];
+  return calls.filter((call) => call.type === "toolCall" && call.argumentsError !== undefined).map((call) => String(call.id).split("|")[0]!);
 }
 
 /** A run's models of other tiers than its own (a learned workflow's node of a tier: AGENT_MODEL_FAST, AGENT_MODEL_STRONG),
@@ -283,13 +328,13 @@ async function routeProxy(route: TierModel, hooks: SessionIO["models"], tools: r
  *  keys, AdapterSession.port's `tier`), sent by pi-ai's client of the tier model's own wire (port-models.ts), so a tier
  *  proxy speaks its model's route (model-route.ts routeOf, its translation fetch for a model of neither wire), never the
  *  harness's. One that fails to start closes those started. */
-export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = []): Promise<TierProxies> {
+export async function openTierProxies(tiers: ReadonlyMap<string, TierModel>, hooks: SessionIO["models"], redact: (text: string) => string, tools: readonly string[] = [], broken?: ReadonlySet<string>, runId?: string): Promise<TierProxies> {
   const open = new Map<string, { proxy: ModelProxy; route: TierModel }>();
   const close = async () => {
     for (const { proxy } of open.values()) await proxy.close().catch(() => undefined);
   };
   try {
-    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier), route });
+    for (const [tier, route] of tiers) open.set(tier, { proxy: await routeProxy(route, hooks, tools, redact, tier, false, broken, runId), route });
   } catch (error) {
     await close();
     throw error;
@@ -330,15 +375,18 @@ function searchesAllowed(body: Record<string, unknown>, isSearch: (tool: Record<
  *  Messages as claude-agent's (piPolicy), OpenAI's Responses as codex's, which takes pi's tools as the session's own by
  *  name. Either way every other tool definition is dropped and the request that offers them is the turn's answer
  *  request. `webSearch`: the run's web_search is the provider's hosted search, whose one tool each wire's policy admits
- *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). */
+ *  as its CLI's own search (claude-agent's on Messages, codex's live search on Responses). On Responses, a request asks
+ *  at most the provider's `maxOutputTokens` (a gateway model's ceiling), else codex's own 32,000. */
 export async function policyFor(provider: PiAdapterOptions["provider"], model: string, tools: readonly string[], webSearch = false): Promise<ProviderPolicy> {
   if (provider.api === "anthropic-messages") return piPolicy(model, tools, provider.auth, webSearch);
   // Loaded when a session of its wire opens, as the runner loads the codex harness.
-  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
-  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`).
-  const plan = provider.plan ? { plan: true } : {};
-  if (!webSearch) return codexPolicy({ model, tools, ...plan });
-  return searchOnce(codexPolicy({ model, tools, webSearch: "live", ...plan }), codexPolicy({ model, tools, ...plan }), webSearchUsd(model));
+  const { codexPolicy, webSearchUsd } = (await import("@parcha/agentrun-harness-codex")) as { codexPolicy(options: { model: string; tools: readonly string[]; webSearch?: "live"; plan?: boolean; maxOutputTokens?: number }): ProviderPolicy; webSearchUsd(model: string): number | undefined };
+  // A ChatGPT plan's route keeps the plan's rules (codexPolicy's `plan`); a gateway model's asks up to its ceiling.
+  const own = { ...(provider.plan ? { plan: true } : {}), ...(provider.maxOutputTokens ? { maxOutputTokens: provider.maxOutputTokens } : {}) };
+  // Codex's cached share across turns is its CLI's: pi's requests claim none.
+  const unshared = ({ cachedAcrossTurns: _, ...policy }: ProviderPolicy): ProviderPolicy => policy;
+  if (!webSearch) return unshared(codexPolicy({ model, tools, ...own }));
+  return unshared(searchOnce(codexPolicy({ model, tools, webSearch: "live", ...own }), codexPolicy({ model, tools, ...own }), webSearchUsd(model)));
 }
 
 /** Codex's live-search policy (`live`) as pi's session takes it. The Codex CLI offers its search on every request; pi
@@ -407,8 +455,32 @@ export async function piReasoningOf(route: { readonly provider: { readonly api: 
   return Object.fromEntries(["thinking", "output_config", "reasoning"].filter((key) => built![key] !== undefined).map((key) => [key, built![key]]));
 }
 
+/** Appended to every compaction summary request Pi sends through `models.completeSimple`. Pi 1.12.0's compaction
+ *  shortens long tool results in the summary copy to 2,000 characters with `[... N more characters truncated]`, without
+ *  saying that only the summary copy was shortened, so summaries can wrongly describe tool results as truncated or
+ *  values the assistant reported as unverified or not seen. Drop this once Pi's own note says the assistant read past
+ *  the summary cut. */
+const SUMMARY_COPY_NOTE =
+  'Additional focus: Long tool results are shortened in this copy only, at each note "[... N more characters truncated]". The assistant read on past every such note. Record what it said about a result as it said it: the values it reported, and also where it said that a result was cut or incomplete. Never describe a result as truncated, or a value as unverified or not seen, because of such a note.';
+
+type SimpleContext = Parameters<Models["completeSimple"]>[1];
+
+/** Return a shallow copy of `context` with `SUMMARY_COPY_NOTE` appended to its trailing single-text user message,
+ *  without mutating `context`. Returns `context` unchanged for any other shape. */
+function withSummaryCopyNote(context: SimpleContext): SimpleContext {
+  const { messages } = context;
+  const last = messages.at(-1);
+  if (last?.role !== "user" || !Array.isArray(last.content) || last.content.length !== 1) return context;
+  const [part] = last.content;
+  if (part?.type !== "text") return context;
+  return {
+    ...context,
+    messages: [...messages.slice(0, -1), { ...last, content: [{ ...part, text: `${part.text}\n\n${SUMMARY_COPY_NOTE}` }] }],
+  };
+}
+
 /** The session on its proxy: pi's models through it, the host's tools and the gate as pi's extension, the root's state. */
-async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies): Promise<AdapterSession> {
+async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: SessionSpec, io: PiSessionIO, context: Context, tiers: TierProxies, broken: Set<string>): Promise<AdapterSession> {
   const { run, model, like } = options;
   const { api } = options.provider;
   const models = createModels();
@@ -416,17 +488,19 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // proxy's booking does), so the model's cost stays $0. Image input on either wire (sessionModel): a host tool's images
   // (a screenshot) reach the model in its tool result. A proxy given its own stall bound (a local model's) is waited on
   // that long: the transport's 5 minutes would cut first.
-  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
+  models.setProvider(sessionProvider(api, proxy, model, { provider: PROVIDER, keyName: "AGENTRUN_SESSION_KEY", ...(like ? { like } : {}), reasoning: false, keepOutcome: true, ...(options.stallMs === undefined ? {} : { wait: options.stallMs }) }));
   // Each tier's model at its own proxy, under its own provider id (tierProvider): a conversation whose agent names it
   // (a subagent's) is sent there, and booked as the session's own requests are.
-  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
+  for (const [tier, route, at] of tiers.each) models.setProvider(sessionProvider(route.provider.api, at, route.model, { provider: tierProvider(tier), keyName: "AGENTRUN_SESSION_KEY", ...(route.like ? { like: route.like } : {}), reasoning: false, keepOutcome: true, ...(tierStallMs(route) === undefined ? {} : { wait: tierStallMs(route) }) }));
   // A child made on an earlier claim keeps the tier's model it was made on; when the tier's model has changed since (the
   // server's AGENT_MODEL_STRONG, say), that one is not here, and the child resumes on the tier's model now, as a new call
-  // on the tier would run.
+  // on the tier would run. Compaction summaries (`completeSimple`) also append `SUMMARY_COPY_NOTE` here, covering both
+  // the root session and every tier model in one place.
   const tierModel = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.model]));
-  run.setModels(tierModel.size === 0 ? models : new Proxy(models, {
+  run.setModels(new Proxy(models, {
     get(target, key) {
-      if (key === "getModel") return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "getModel" && tierModel.size > 0) return (provider: string, id: string) => target.getModel(provider, id) ?? (tierModel.has(provider) ? target.getModel(provider, tierModel.get(provider)!) : undefined);
+      if (key === "completeSimple") return (m: Parameters<Models["completeSimple"]>[0], c: SimpleContext, o?: Parameters<Models["completeSimple"]>[2]) => target.completeSimple(m, withSummaryCopyNote(c), o);
       const value = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -448,9 +522,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // session's, from its catalog), or a tier's (its route's). None: the host's bound alone holds each result.
   const tierWindows = new Map(tiers.each.map(([tier, route]) => [tierProvider(tier), route.contextWindow] as const));
   const windowOf = (ref: { readonly provider: string } | undefined): number | undefined => (ref === undefined || ref.provider === PROVIDER ? spec.contextWindow : tierWindows.get(ref.provider));
-  // Each conversation's turn budget (the kernel's): what its model's window has left for the results of the calls its
-  // last answer made, which those calls share. pi reports each answer's facts (afterResponse); with none yet, the
-  // session's system text, counted, is what the context holds.
+  // Pi reports each answer's usage and calls to the conversation's turn budget (afterResponse).
+  // With input usage, calls share a fixed part of a large window or the room left in a smaller window.
   const turns = new Map<string, TurnBudget>();
   const turnOf = (conversationId: unknown): TurnBudget => {
     const key = String(conversationId);
@@ -460,8 +533,8 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   };
   // A session opened again in a turn (a park, a lost claim) has a budget that has read no answer: before its first call
   // runs (beforeTool; piTool's execute for a call pi reruns without it) it takes the turn back from the conversation's
-  // own entries (turnRecordsOf), once per conversation, so the calls this process answers split what their answer left
-  // beside the results handed before it. A conversation whose answer this process read (afterResponse) has its turn
+  // own entries (turnRecordsOf), once per conversation, so the calls still waiting share the room left
+  // after earlier results. A conversation whose answer this process read (afterResponse) has its turn
   // already and reads nothing. A read that fails is not the turn: it rejects in plain words (the store's own error is its
   // cause, never the model's to read) and is not kept, so the next call reads again; the call that met it never runs.
   const restoring = new Map<string, Promise<void>>();
@@ -473,7 +546,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     if (known) return known;
     const restored = (async () => {
       const conversation = await run.harness.conversation(conversationId as never, context);
-      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context)));
+      if (conversation) turnOf(key).restore(await turnRecordsOf((cursor) => conversation.entries({}, TURN_PAGE, cursor as Cursor | undefined, context), windowOf));
     })().catch((error: unknown) => {
       if (restoring.get(key) === restored) restoring.delete(key);
       throw new Error(TURN_UNREAD, { cause: error });
@@ -483,9 +556,31 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   };
   // A call whose turn could not be read before it ran, blocked (beforeTool): its result is these words alone, an error.
   const unread = new Set<string>();
-  const tools = [...spec.tools.filter((tool) => !owned.has(tool.name)).map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
+  // Whether the session is stopping its turn (interrupt, settleOpenTurn) until the next send: a call let go then is closed
+  // by the stopped turn's end, as interrupted (piTool).
+  let stopping = false;
+  const hostTools = spec.tools.filter((tool) => !owned.has(tool.name));
+  const tools = [...hostTools.map((tool) => piTool(tool, io, (callId) => (io.gate ? (passed.has(callId) ? 0 : 1) : undefined), touched, nestedRefusals, windowOf, turnOf, restoreOf, () => stopping)), ...(options.tools ?? []).map((tool) => announcing(tool, io))];
   // A refused call's words (the gate's deny, main's), by call: its result is those words alone, as main gives them.
   const refusals = refusalWords();
+  // The conversations whose next summary goes up to the last answer: from a request refused as too long to that summary's
+  // choice of what it covers, or to the end of the conversation's turn, however it ends (a subagent's too).
+  const tooLong = new Set<string>();
+  const summariseAll = (conversationId: unknown, all: boolean): void => {
+    if (all) tooLong.add(String(conversationId));
+    else tooLong.delete(String(conversationId));
+    run.summariseAll?.(tooLong.size > 0);
+  };
+  // Failed background summary task ids seen in the current turn of each conversation, capped at two tries; kept in
+  // memory for the turn, so a new runner that takes over the run may try twice more.
+  const FAILED_BACKGROUND_SUMMARY_TRIES = 2;
+  const startedBackgroundSummaries = new Map<string, Set<string>>();
+  const failedBackgroundSummaries = new Map<string, Set<string>>();
+  const clearBackgroundSummaries = (conversationId: unknown): void => {
+    const key = String(conversationId);
+    startedBackgroundSummaries.delete(key);
+    failedBackgroundSummaries.delete(key);
+  };
   const extension = defineExtension({
     name: `agentrun-session-${spec.key}`,
     tools,
@@ -493,6 +588,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       hook(ToolTask, {
         beforeTool: async (call, api, hookContext: Context) => {
           touched.add(call.id);
+          // A call whose arguments nested too deeply (afterResponse) is never run, even by a tool whose schema takes the
+          // marker that replaced them: its result is the words alone (afterTool).
+          if (omittedArguments(call.arguments)) return { block: NESTED_TOO_DEEPLY };
           // A call the model made takes its turn back before it runs (restoreOf): a pi-native tool (bash, web_fetch, a
           // subagent) has no execute of the host's to read it in, and a read after its run could only lose what it did.
           // A read that fails blocks the call before its intent, so nothing ran and the model may ask again.
@@ -505,7 +603,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           }
           if (!io.gate) return undefined;
           // A nested call (one a tool made) is marked so: the cap's wrap-up lets it through, as its parent's part.
-          const answer = await io.gate({ callId: call.id, tool: call.name, args: (call.arguments ?? {}) as Record<string, unknown>, ...(call.parent === undefined ? {} : { nested: true as const }) }, hookContext);
+          const answer = await io.gate({ callId: call.id, tool: call.name, args: (call.arguments ?? {}) as Record<string, unknown>, ...(call.parent === undefined ? {} : { nested: true as const }), ...(api.conversationId === ROOT_CONVERSATION_ID ? {} : { conversation: String(api.conversationId) }) }, hookContext);
           if (answer === "allow") {
             passed.add(call.id);
             return undefined;
@@ -530,6 +628,9 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
         // bridge holds each result. This hook runs on every result pi's tool task writes, so no result reaches the model
         // around it. A call the model made (not one nested in a tool's) is held to its share of its turn as well.
         afterTool: async (call, result, api, hookContext: Context) => {
+          // A call whose arguments nested too deeply: its result is the words alone, an error, whether pi refused the
+          // marker against the tool's schema or beforeTool blocked it.
+          if (omittedArguments(call.arguments)) return { output: [{ type: "text", text: NESTED_TOO_DEEPLY }], isError: true } as never;
           const refused = refusals.resultOf(call.id, result, call.parent !== undefined);
           if (refused) return refused as never;
           if (unread.delete(call.id) && result.diagnostics?.some((diagnostic) => diagnostic.code === "blocked")) return { output: [{ type: "text", text: TURN_UNREAD }], isError: true } as never;
@@ -538,17 +639,30 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           // cannot be read keeps what the tool did, held to the window's bound alone: a run that may have spent is never
           // replaced by an error the model would answer by running it again.
           const turn = call.parent === undefined && (await restoreOf(api.conversationId, hookContext).then(() => true, () => false)) ? turnOf(api.conversationId) : undefined;
-          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined)) as never;
+          const schema = hostTools.find((tool) => tool.name === call.name)?.inputSchema;
+          return (await boundPiResult(result, windowOf(agent?.model), turn ? { turn, callId: call.id } : undefined, cutRuleOf(schema, call.arguments))) as never;
         },
       }),
       // An answer's cost is the runner's booking of its request, never pi's $0 for a model it has no price for: set on
       // the answer before pi stores it, so the answer, pi.usage and the live timeline carry it; unknown stays unknown.
       hook(GenerationTask, {
+        // What pi says of a call that was cut off leaves out that its work may go on: said in full in every request, one
+        // from before an upgrade and one pi settled with no afterTool hook (at its restart limit) alike.
+        beforeRequest: async ({ messages }) => ({ messages: messages.map(cutOffTold) }) as never,
         afterResponse: async (message, api, hookContext: Context) => {
+          // A call whose arguments nest deeper than a request can carry them back (tool-input-depth.ts): its arguments
+          // replaced before the answer is stored, so neither the history every later request replays nor the journal
+          // holds them, and that call alone fails (beforeTool, afterTool).
+          omitNestedArguments(message);
+          // After a request refused as too long, by the model or before it is sent (its input fills the window), pi
+          // summarises up to its last answer, and goes on.
+          if (message.stopReason === "error" && isContextOverflow(message)) summariseAll(api.conversationId, true);
+          Object.assign(message, { agentrunRequestOutcome: sessionRequestOutcome(message) });
           // The turn's facts, for its calls' results: the input its request held (cached input included), the answer's
           // output, and the calls it made.
           turnOf(api.conversationId).open(turnFactsOf(message));
           answered.add(String(api.conversationId));
+          for (const id of brokenCallsOf(message)) broken.add(id);
           if (!io.bookedCost) return;
           // The conversation that asked, by the id pi sends with each of its requests (its pi.provider document's), as
           // the session's client names it to the proxy (port-models.ts sessionApi).
@@ -557,6 +671,77 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           if (usd === undefined) return;
           const cost = (message.usage as { cost?: Record<string, unknown> } | undefined)?.cost;
           if (cost) cost.total = usd;
+        },
+        // One summary at a time: when a background summary is still on its way and the next request after this tool
+        // round would pass the reserve line, wait for it before pi asks for a blocking second one.
+        afterTools: async (assistant, results, api, hookContext: Context) => {
+          const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+          const pending = live?.compactions?.filter((compaction) => !compaction.blocking) ?? [];
+          if (pending.length === 0) return undefined;
+          const agent = await api.agent(hookContext);
+          const contextWindow = agent?.model
+            ? (api.models.getModel(agent.model.provider, agent.model.modelId)?.contextWindow ?? windowOf(agent.model))
+            : windowOf(undefined);
+          if (!contextWindow || contextWindow <= 0) return undefined;
+          const reserveTokens = agent?.compaction?.reserveTokens ?? DEFAULT_COMPACTION_POLICY.reserveTokens;
+          const assistantEntry = await api.entry(assistant, hookContext);
+          const [assistantMessage] = assistantEntry?.model ?? [];
+          if (!assistantMessage) return undefined;
+          const { inputTokens, outputTokens } = turnFactsOf(assistantMessage as never);
+          let nextTokens = inputTokens === undefined ? estimateMessageTokens(assistantMessage as never) : inputTokens + (outputTokens ?? 0);
+          for (const id of results) {
+            const entry = await api.entry(id, hookContext);
+            for (const message of entry?.model ?? []) nextTokens += estimateMessageTokens(message as never);
+          }
+          if (nextTokens <= contextWindow - reserveTokens) return undefined;
+          for (const compaction of pending) await durableWait((at) => run.harness.waitForTask(compaction.taskId, at), hookContext);
+          return undefined;
+        },
+        onRunEnd: (_end, api) => {
+          summariseAll(api.conversationId, false);
+          clearBackgroundSummaries(api.conversationId);
+        },
+      }),
+      hook(CompactionTask, {
+        // A background summary that finished between a tool round and the next request waits in pi's inbox for the next
+        // round, and that request still looks long: pi would start a second one of the same messages beside it. It is
+        // declined. After two failed background summaries in one turn of a conversation, further background summaries are
+        // also declined until the turn ends or a summary is written. One a request waits for (blocking), one after a
+        // request refused as too long and one asked for by hand are never declined.
+        beforeCompact: async ({ reason }, api, hookContext: Context) => {
+          if (reason === "threshold") {
+            const key = String(api.conversationId);
+            const live = await api.snapshot(LiveDoc, api.conversationId, hookContext);
+            const inbox = await api.snapshot(InboxDoc, api.conversationId, hookContext);
+            const waits = inbox?.items.some((item) => item.mode === "write" && item.entry.kind === CompactionEntry.kind);
+            const own = live?.compactions?.find((compaction) => compaction.taskId === api.taskId);
+            const background = own?.blocking === false;
+            const failedId = live?.compactionFailure ? String(live.compactionFailure.taskId) : undefined;
+            if (!failedId) {
+              failedBackgroundSummaries.delete(key);
+            } else if (startedBackgroundSummaries.get(key)?.has(failedId)) {
+              let seen = failedBackgroundSummaries.get(key);
+              if (!seen) {
+                seen = new Set();
+                failedBackgroundSummaries.set(key, seen);
+              }
+              seen.add(failedId);
+            }
+            if (waits && !live?.compactions?.some((compaction) => compaction.blocking)) return { kind: "decline" };
+            if (background && (failedBackgroundSummaries.get(key)?.size ?? 0) >= FAILED_BACKGROUND_SUMMARY_TRIES) {
+              return { kind: "decline" };
+            }
+            if (background) {
+              let started = startedBackgroundSummaries.get(key);
+              if (!started) {
+                started = new Set();
+                startedBackgroundSummaries.set(key, started);
+              }
+              started.add(String(api.taskId));
+            }
+          }
+          summariseAll(api.conversationId, false);
+          return undefined;
         },
       }),
     ],
@@ -587,12 +772,24 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   if (existing) input = await run.harness.submission(existing.id, context);
   // Once that first input is settled, a later input of the root still in flight (a follow-up a reopen sent, its turn cut by
   // a lost claim or a drain) is the turn the session is in: its end is the one recover() reads, never the first input's.
-  const later = existing && (existing.status === "done" || existing.status === "unanswered")
+  // A run started blank has no first input: one still in flight is a terminal's or a message's turn, cut the same way.
+  const later = !existing || existing.status === "done" || existing.status === "unanswered"
     ? (await run.harness.inspect(context)).submissions.filter((one) => one.conversationId === root.id && one.type === "input").at(-1)
     : undefined;
   if (later) input = await run.harness.submission(later.id, context);
-  let state: AdapterSession["state"] = existing === undefined ? "new" : later ? "open_turn" : existing.status === "done" ? "idle" : "open_turn";
-  let running: Promise<{ status: TurnStatus; error?: string }> | undefined;
+  /** Whether the root ever took an input: a run started blank that had its turns is idle, never new, on a later claim. An
+   *  input entry with no request id is the job as the run's learned workflow took it first, which its agent never had. */
+  const hadTurn = async (): Promise<boolean> => {
+    let cursor: Cursor | undefined;
+    do {
+      const page = await root.entries({ order: "ascending" }, TURN_PAGE, cursor, context);
+      if (page.items.some((entry) => entry.kind === "pi.user" || (entry.kind === KINDS.input && typeof (entry.data as { requestId?: unknown } | undefined)?.requestId === "string"))) return true;
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return false;
+  };
+  let state: AdapterSession["state"] = later ? "open_turn" : existing === undefined ? ((await hadTurn()) ? "idle" : "new") : existing.status === "done" ? "idle" : "open_turn";
+  let running: Promise<{ status: TurnStatus; error?: string; reason?: string }> | undefined;
   /** The turn's answer (its entry, `answer`), as pi kept it: a `text` and `text_end` per message of the model's in it. */
   const answerSaid = async (answer: EntryId): Promise<void> => {
     try {
@@ -612,9 +809,12 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       (record) => {
         const ended = () => {
           state = "idle";
-          const status: TurnStatus = record.status === "done" ? "completed" : "failed";
+          // Cut by this session's own stop with clients attached: interrupted only where pi's record says the stop is why
+          // (its input settled unanswered as aborted), never for a turn that failed on its own as the stop came.
+          const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
+          const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
-          return { status };
+          return { status, ...(status === "failed" && record.status === "unanswered" && record.reason !== undefined ? { reason: record.reason } : {}) };
         };
         // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
         // nothing and never fails the turn. Unset, the turn ends as it always did.
@@ -629,14 +829,29 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // No watch here: recover() starts it. A watch from open would set state idle as soon as a settled (or fast-recovered)
   // turn's wait returned, before the loop read state, and the loop would take the turn as never placed and so completed.
 
+  // The session's attach point (options.attach), following the root from here, before the loop places any input of this
+  // open: a client is sent the conversation up to where the hub stands, and every commit after it. It ends with the session.
+  const hub = options.attach ? await piAttachHub(root, context) : undefined;
+
+  /** A message for this session: the broken tool calls before it do not count, on any of its proxies. */
+  const messaged = () => {
+    for (const each of [proxy, ...tiers.each.map(([, , at]) => at)]) each.message();
+  };
+
   return {
     get state() {
       return state;
     },
+    get stopped() {
+      return stopping;
+    },
+    ...(hub ? { attach: hub.attach, background: hub.background } : {}),
     async send(text, options) {
+      stopping = false;
+      messaged();
       // The run's first input under INPUT_REQUEST; a follow-up (a raised run's turn) under its own id, a turn of its own.
       // With `origin` (a trigger's first input), the host's input entry carries it, as a trigger's steer's does.
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      const entry = options?.origin ? inputEntry(options.origin, options.id) : {};
       input = await root.submit({ type: "input", content: text, requestId: options?.id ?? INPUT_REQUEST, ...entry } as never, context);
       state = "open_turn";
       watch(input);
@@ -646,6 +861,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       if (input) watch(input);
     },
     async settleOpenTurn() {
+      stopping = true;
       await root.abort(context).catch(() => undefined);
       await run.harness.waitForIdle(context).catch(() => undefined);
       state = "idle";
@@ -655,10 +871,12 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
       return running;
     },
     async interrupt() {
+      stopping = true;
       await root.abort(context).catch(() => undefined);
     },
     async close() {
       closed = true;
+      await hub?.close().catch(() => undefined);
       await proxy.close().catch(() => undefined);
       await tiers.close();
     },
@@ -674,11 +892,16 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     // commit that places it is the one that takes its row. `origin` (a trigger's message): its input is the host's user
     // entry (KINDS.input) with that origin, in the same submission, so the attribution lands with the message or not at all.
     async steer(text: string, id?: string, mode: "steer" | "followUp" = "steer", options?: { readonly origin?: { readonly [key: string]: unknown } }) {
-      const entry = options?.origin ? { entry: { kind: KINDS.input, data: { origin: options.origin } as JsonValue } } : {};
+      messaged();
+      const entry = options?.origin ? inputEntry(options.origin, id) : {};
       await root.submit({ type: "input", content: text, whenBusy: mode, ...(id ? { requestId: id } : {}), ...entry } as never, context);
     },
   } satisfies AdapterSession;
 }
+
+/** The host's input entry for a message with an origin: its origin, and its request id when it has one, which says what a
+ *  server's text told (runner/loop/background-ended.ts backgroundIn). */
+const inputEntry = (origin: unknown, requestId: string | undefined) => ({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as JsonValue } });
 
 /** A refused call's words by call (the gate's deny, main's words), held from the refusal (beforeTool's block) to the
  *  call's result (afterTool): a blocked result becomes those words alone, an error, as main gives a refused call's
@@ -704,6 +927,19 @@ export function refusalWords() {
       return words.size;
     },
   };
+}
+
+/** What the model reads of a call that was cut off before it reported an outcome. */
+export const CUT_OFF_TEXT = "This call was interrupted before it reported an outcome, and it is not run again by itself. What it started may still be running, or may have ended with some or all of it done. Look first (is its process still there, what is in its files, what is the state it was to change) before repeating any of it.";
+/** pi's own words for that call: one line of the block it ends a result with, after what the call had put out. */
+const PI_CUT_OFF = /^\[error\] Tool \S+ was interrupted(?: by a restart)?(?: and may have partially run| (?:once|\d+ times in a row); it is not run again)$/m;
+
+/** A message as the model is sent it: a cut-off call's result says so in CUT_OFF_TEXT, its output before that kept. */
+export function cutOffTold<M extends { readonly role: string; readonly content?: unknown }>(message: M): M {
+  if (message.role !== "toolResult" || !Array.isArray(message.content)) return message;
+  const last = message.content.at(-1) as { type?: string; text?: string } | undefined;
+  if (last?.type !== "text" || !last.text?.startsWith("<harness>\n") || !PI_CUT_OFF.test(last.text)) return message;
+  return { ...message, content: [...message.content.slice(0, -1), { ...last, text: last.text.replace(PI_CUT_OFF, `[error] ${CUT_OFF_TEXT}`) }] };
 }
 
 /** pi's output limits for a host tool, from the host's result bound: a result within it holds at most that many
@@ -778,14 +1014,20 @@ const TURN_UNREAD = "This call did not run: its turn could not be read back from
  *  earlier attempt may have taken effect before the crash, so it is never told it is free to call again. */
 const TURN_UNREAD_RESUMED = "This call stopped before running again: it was resuming after a restart, and its turn could not be read back from its conversation. An earlier attempt of it may already have taken effect; check what it did before calling it again.";
 
+// A cut can reserve more than the kept text uses. Save the charge so a reopened turn keeps the same shares.
+const TURN_CHARGE = "agentrunTurnCharge";
+
 /**
  * A conversation's turn as its entries keep it (newest first, a page at a time from `page`): its last answer's facts and
- * the length of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
+ * the charge of each result handed since, in the order they were, as TurnBudget.restore takes them. pi writes an
  * answer's entry before any of its calls runs and a result's entry as afterTool held it, so a stop anywhere in the turn
  * leaves both. No answer: nothing.
  */
-export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>): Promise<TurnRecord[]> {
-  const settled: TurnRecord[] = [];
+export async function turnRecordsOf(
+  page: (cursor: unknown) => Promise<{ readonly items: readonly EntryRecord[]; readonly next?: unknown }>,
+  windowOf?: (ref: { readonly provider: string } | undefined) => number | undefined,
+): Promise<TurnRecord[]> {
+  const results: { callId: string; text: string; charge?: number }[] = [];
   let cursor: unknown;
   do {
     const { items, next } = await page(cursor);
@@ -793,11 +1035,21 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
       const [message] = entry.model ?? [];
       if (AssistantEntry.is(entry) && message) {
         const { inputTokens, outputTokens, calls } = turnFactsOf(message as never);
-        return [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }, ...settled.reverse()];
+        const contextWindow = windowOf?.("provider" in message ? message : undefined);
+        const records: TurnRecord[] = [{ open: inputTokens === undefined ? null : { inputTokens, outputTokens: outputTokens ?? 0, ...(calls === undefined ? {} : { calls }) } }];
+        for (const { callId, text, charge } of results.reverse()) {
+          // An older entry or a result written without the hook has only its text.
+          const chars = contextWindow !== undefined && contextWindow >= HALF_WINDOW_MIN_TOKENS
+            ? charge ?? await TurnBudget.resultCharge(text.slice(0, resultMaxChars({ contextWindow })))
+            : text.length;
+          records.push({ settled: { callId, chars } });
+        }
+        return records;
       }
       if (ToolResultEntry.is(entry) && message && "toolCallId" in message) {
         const text = (message.content as readonly { type: string; text?: string }[]).map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-        settled.push({ settled: { callId: message.toolCallId, chars: text.length } });
+        const charge = (message.details as { [TURN_CHARGE]?: unknown } | undefined)?.[TURN_CHARGE];
+        results.push({ callId: message.toolCallId, text, ...(typeof charge === "number" && Number.isSafeInteger(charge) && charge >= text.length ? { charge } : {}) });
       }
     }
     cursor = next;
@@ -806,29 +1058,48 @@ export async function turnRecordsOf(page: (cursor: unknown) => Promise<{ readonl
 }
 
 /**
- * `result` with its text held to the kernel's bound for a model of `contextWindow` (boundResult: the window's share, under
- * HOST_RESULT_MAX_CHARS; none known, that bound alone), as every bridged harness's tool bridge holds a result, and, for a
- * call the model made (`claim`), to the call's share of what its turn has left (the kernel's TurnBudget): within it,
- * undefined (the result stands as it is); past it, its text parts as one text cut at the bound with its note, or refused
- * in words for a window too small for any cut, its images kept after it. Never the oversized text.
+ * Hold the result's text to its own limit and, for model calls, the call's share of the turn.
+ * Return undefined when neither text nor details change. Join cut text parts and include the cut note or, where
+ * too little fits, a refusal. Keep the images after the text.
  */
-export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<R | undefined> {
+export async function boundPiResult<R extends { readonly output?: readonly { readonly type: string; readonly text?: string }[]; readonly isError?: boolean; readonly details?: unknown }>(result: R, contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}): Promise<R | undefined> {
   const parts = result.output;
   if (!parts) return undefined;
   const whole = parts.map((part) => (part.type === "text" ? (part.text ?? "") : "")).join("");
-  const { text, truncated } = boundTo(whole, await maxOf(contextWindow, claim), { error: Boolean(result.isError) });
-  claim?.turn.settle(claim.callId, text.length);
-  if (!truncated) return undefined;
-  return { ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] } as unknown as R;
+  const max = await maxOf(contextWindow, claim);
+  const { text, truncated, charge, bound } = await boundText(whole, max, Boolean(result.isError), claim, rule);
+  claim?.turn.settle(claim.callId, charge);
+  const changed = truncated ? withoutEndsRead({ ...result, output: [{ type: "text", text }, ...parts.filter((part) => part.type !== "text")] }) : undefined;
+  const details = (changed ?? result).details;
+  if ((bound || charge !== text.length) && (details === undefined || (details && typeof details === "object" && !Array.isArray(details)))) {
+    // A host tool may already have cut its answer. Never count any of its notice as original text.
+    const first = resultCut((details as { agentrunResultCut?: unknown } | undefined)?.agentrunResultCut);
+    const cut = bound && { kept: Math.min(bound.kept, first?.kept ?? bound.kept), whole: first?.whole ?? bound.whole };
+    return { ...(changed ?? result), details: {
+      ...details,
+      ...(cut ? { agentrunResultCut: cut } : {}),
+      ...(charge !== text.length ? { [TURN_CHARGE]: charge } : {}),
+    } } as R;
+  }
+  return changed as R | undefined;
 }
 
-/** The most characters a result reaches a model of `contextWindow` with: the window's share (resultMaxChars), and, for a
- *  call the model made (`claim`), its claim on its turn, the same figure each time it is asked in one turn. */
+async function boundText(text: string, max: number, error: boolean, claim?: { readonly turn: TurnBudget; readonly callId: string }, rule: CutRule = {}) {
+  if (claim) return claim.turn.bound(claim.callId, text, max, error, rule);
+  const result = boundTo(text, max, { error, ...rule });
+  return { ...result, charge: result.text.length };
+}
+
+// Pi summarises earlier messages, so on large windows the latest results can share a fixed part of the window.
+const HALF_WINDOW_MIN_TOKENS = 100_000;
+
+/** On smaller windows both the result limit and the turn's room depend on what the conversation already holds. */
 async function maxOf(contextWindow: number | undefined, claim?: { readonly turn: TurnBudget; readonly callId: string }): Promise<number> {
   const max = resultMaxChars(contextWindow === undefined ? undefined : { contextWindow });
   if (!claim || contextWindow === undefined) return max;
   await claim.turn.ready();
-  return Math.min(max, claim.turn.claim(claim.callId, contextWindow));
+  const options = contextWindow >= HALF_WINDOW_MIN_TOKENS ? { windowShare: 0.5 } : undefined;
+  return Math.min(max, claim.turn.claim(claim.callId, contextWindow, options));
 }
 
 /** The line a tool's live output ends with where boundedProgress stopped passing it on. */
@@ -868,7 +1139,7 @@ export function boundedProgress(forward: (chunk: string) => void, max: number): 
  *  which a file read sizes an image by), and pi's output stream (the running tool's live slot); and its attempt
  *  (`attemptOf`: above 0 for a call the gate did not pass in this session, pi's rerun after a crash). Exported for the
  *  test of what its tool streams to pi (test/pi-tool-progress.test.mjs); the session builds it (sessionOn). */
-export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: string) => number | undefined = () => undefined, touched: Set<string> = new Set(), nestedRefusals: ReadonlyMap<string, string> = new Map(), windowOf: (ref: { readonly provider: string } | undefined) => number | undefined = () => undefined, turnOf?: (conversationId: unknown) => TurnBudget, restoreOf?: (conversationId: unknown, context: Context) => Promise<void>) {
+export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: string) => number | undefined = () => undefined, touched: Set<string> = new Set(), nestedRefusals: ReadonlyMap<string, string> = new Map(), windowOf: (ref: { readonly provider: string } | undefined) => number | undefined = () => undefined, turnOf?: (conversationId: unknown) => TurnBudget, restoreOf?: (conversationId: unknown, context: Context) => Promise<void>, stopping: () => boolean = () => false) {
   return defineTool({
     name: tool.name,
     description: tool.description,
@@ -886,7 +1157,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       const ref = (await api.agent(toolContext)).model;
       const model = ref === undefined ? undefined : api.models.getModel(ref.provider, ref.modelId);
       const window = windowOf(ref);
-      // A call the model made claims its share of its turn (a nested call's result goes to the tool that made it).
+      // Only model calls share the turn. A nested result goes to the tool that called it.
       const claim = turnOf && !api.callId.includes("/") ? { turn: turnOf(api.conversationId), callId: api.callId } : undefined;
       // A first run read its turn in beforeTool (or was blocked there), so a read that fails here is a call pi runs again
       // after a crash, with no beforeTool: an earlier attempt of it may have acted, and its words say so (TURN_UNREAD_RESUMED).
@@ -894,25 +1165,32 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
         throw new Error(TURN_UNREAD_RESUMED, { cause: error instanceof Error && error.cause !== undefined ? error.cause : error });
       });
       const max = await maxOf(window, claim);
-      const answer = await tool.call(args ?? {}, {
-        callId: api.callId, signal: toolContext.abortSignal ?? io.signal,
+      const signal = toolContext.abortSignal ?? io.signal;
+      // A call told to stop (an interrupt aborts pi's task) has HOST_CALL_STOP_MS to settle, so a paid one reads back what
+      // it was charged; one that ignores its stop longer is answered as let go, so the turn settles and the stop ends it.
+      const letGo = { text: LET_GO_TEXT, isError: true };
+      const answer = await letGoAfter(signal, tool.call(args ?? {}, {
+        callId: api.callId, signal,
         ...(model ? { model } : {}),
         // What the tool streams is what pi's slot keeps, and the result pi writes without its hooks (past its restart
         // limit) is that text: held to the same bound as the answer (boundedProgress).
         output: boundedProgress((chunk) => api.output(chunk), max),
         ...(attempt === undefined ? {} : { attempt }),
         ...(tool.nests ? { nested: piNested(api, toolContext, touched, nestedRefusals, io.nestedEnded) } : {}),
-      });
+      }), letGo);
       // The answer's text within the bound for the calling agent's model (its window, when the host knows it), as the
       // tool bridge holds a bridged harness's; the host's record of the call (its tool_end) carries the same text.
-      const { text, truncated } = boundTo(answer.text, max, { error: Boolean(answer.isError) });
-      io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
+      const { text, truncated, bound } = await boundText(answer.text, max, Boolean(answer.isError), claim, cutRuleOf(tool.inputSchema, args));
+      // A call let go while the session stops its turn has no outcome: it gets no tool_end, so the stopped turn's end closes
+      // it as interrupted, never as failed. One let go while the turn goes on (a script's deadline cut a nested call) ends
+      // here, an error in the let-go words, so its record closes.
+      if (answer !== letGo || !stopping()) io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: Boolean(answer.isError), result: text, ...(truncated ? { truncated } : {}) });
       const images = (answer.images ?? []).map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType }));
       // A nested call's (its id `<callId>/<key>`) value in the result's details (which the model never reads), recorded
       // with it: what tools_call or a script reads (piNested). A call the model made itself keeps its result as it was.
       // A nesting tool that ended at a refused nested call (a script stopped there) carries the refusal mark, as the
       // nested call's result does (refusalWords): its rows read refused, never as a call that ran and failed.
-      const details = { ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
+      const details = { ...(bound && !api.callId.includes("/") ? { agentrunResultCut: resultCut(bound) } : {}), ...(answer.endsRead && !truncated && !api.callId.includes("/") ? { [ENDS_READ]: answer.endsRead } : {}), ...(answer.structured !== undefined && api.callId.includes("/") ? { [TOOL_VALUE]: answer.structured } : {}), ...(answer.refused && answer.isError ? { [CALL_REFUSED]: true } : {}) };
       return { output: [{ type: "text" as const, text }, ...images], ...(answer.isError ? { isError: true } : {}), ...(Object.keys(details).length ? { details } : {}) } as never;
     },
   });

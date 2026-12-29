@@ -59,9 +59,18 @@ export function pathPattern(path: string): RegExp {
   return new RegExp(`^${source}$`);
 }
 
-const MATCHERS = PRE_ROUTES.map(({ name, paths }) => ({ name, patterns: paths.map(pathPattern) }));
+const MATCHERS = PRE_ROUTES.map(({ name, paths }) => ({ name, patterns: paths.map(pathPattern), paths }));
 
 /** The pre-route whose paths take `raw` (the path as sent), or undefined: the route table's, or nobody's. */
 export function preRouteOf(raw: string): PreRouteName | undefined {
   return MATCHERS.find(({ patterns }) => patterns.some((pattern) => pattern.test(raw)))?.name;
+}
+
+/** The PRE_ROUTES path that takes `raw`, as written there (`/v2/files/{file_id}/content`), or undefined. */
+export function preRouteTemplate(raw: string): string | undefined {
+  for (const { patterns, paths } of MATCHERS) {
+    const at = patterns.findIndex((pattern) => pattern.test(raw));
+    if (at >= 0) return paths[at];
+  }
+  return undefined;
 }

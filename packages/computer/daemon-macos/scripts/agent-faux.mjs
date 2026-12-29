@@ -29,7 +29,7 @@ export default function reply(context, faux) {
   const path = /(\/private\/tmp\/agentrun-demos\/[^\n]*?\/totals-[0-9a-f]+\.txt)/.exec(words)?.[1];
   if (!path) return faux.message("This faux model has a script for the TextEdit task only.");
   if (results.length === 0) {
-    return faux.message([faux.text("I'll open the file in TextEdit, change Pears to 42, and save it."), faux.toolCall("codemode", { code: SCRIPT(path, "Apples: 3\nPears: 42\nPlums: 7\n") })], { stopReason: "toolUse" });
+    return faux.message([faux.text("I'll open the file in TextEdit, change Pears to 42, and save it."), faux.toolCall("codemode", { script: SCRIPT(path, "Apples: 3\nPears: 42\nPlums: 7\n") })], { stopReason: "toolUse" });
   }
   return faux.message("Pears is 42 now, and the file is saved.");
 }

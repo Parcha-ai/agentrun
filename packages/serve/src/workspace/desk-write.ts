@@ -1,10 +1,10 @@
-// EXPERIMENTAL: desk_write, a pane's one way to write the workspace disk's shared folders (workspace-disk.ts). A pane
-// mounts its agent's workspace at /workspace and the whole disk read-only at /ws (pane-folder.ts), so its commands write
-// nothing else there. The server writes for it, through the disk's file API, which a pane never holds:
-//   desk/<file>               the workspace's notes and instructions (desk/AGENTS.md, which every agent reads)
-//   agents/<agent>/<file>     that pane's own agent's folder alone (its AGENTS.md, its notes)
-// and never another agent's folder, the pane's own workspace (agents/<agent>/workspace: its box holds that folder, and
-// the pane writes it directly at /workspace), wt/, repos/ or the disk's root. The path's rules are the API's for a
+// EXPERIMENTAL: desk_write, a pane's one way to write the workspace disk outside its own workspace (workspace-disk.ts). A
+// pane mounts its agent's workspace at /workspace, and the disk's desk/ and repos/ read-only at /ws (pane-folder.ts), so
+// its commands write nothing else there. The server writes for it, through the disk's file API, which a pane never holds:
+//   desk/<file>               shared notes, except the two instruction files read by instructionLayersRead
+// and nothing else: not the rest of the agent's folder (runs/ holds each run's files, which are its own person's), not the
+// pane's own workspace (agents/<agent>/workspace: its box holds that folder, and the pane writes it directly at
+// /workspace), not another agent's folder, wt/, repos/ or the disk's root. The path's rules are the API's for a
 // person's write (workspace-disk-files.ts diskFilePath). Each write is one PUT, so a reader sees the old file or the new
 // one, never half of it; of two at once, the last one wins.
 import { WORKSPACE_VIEW } from "@parcha/agentrun-computer";
@@ -12,6 +12,7 @@ import { ApiError } from "../errors.js";
 import { diskFilePath } from "../workspace-disk-files.js";
 import { archilWorkspace } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
+import { foldedName } from "./folded.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
 /** The most bytes one desk_write writes: small enough that its MCP request fits the pane server's body limit
@@ -23,7 +24,7 @@ const WORKSPACE_VIEW_PREFIX = `${WORKSPACE_VIEW}/`;
 
 export type DeskAnswer = { ok: boolean; text: string; refused?: true };
 
-/** The disk path `path` names: as the disk holds it (desk/notes.md), or as a pane sees it under /ws. */
+/** The disk path `path` names: as the disk holds it (desk/notes.md), or as a pane names it under /ws. */
 function onDisk(path: string): string {
   const trimmed = path.trim();
   return trimmed.startsWith(WORKSPACE_VIEW_PREFIX) ? trimmed.slice(WORKSPACE_VIEW_PREFIX.length) : trimmed.replace(/^\/+/, "");
@@ -32,11 +33,15 @@ function onDisk(path: string): string {
 /** Why agent `agentId`'s pane may not write `rel` (a path diskFilePath took), or undefined when it may. */
 export function deskRefusal(rel: string, agentId: string): string | undefined {
   const own = agentFolderKey(agentId);
-  if (rel.startsWith("desk/")) return undefined;
+  const [folder, name] = rel.split("/");
+  if (folder === "desk") {
+    if (["agents.md", "claude.md"].includes(foldedName(name ?? ""))) return "only a workspace editor can change pane instructions";
+    return undefined;
+  }
   if (rel === `${own}/workspace` || rel.startsWith(`${own}/workspace/`)) return `${own}/workspace is this pane's own /workspace: write it there directly`;
-  if (rel.startsWith(`${own}/`)) return undefined;
-  if (rel.startsWith("agents/")) return `another agent's folder is that agent's own: a pane writes desk/ and its own agent's folder, ${own}/`;
-  return `a pane writes desk/ and its own agent's folder, ${own}/`;
+  const writes = "a pane writes shared notes under desk/ only. Ask a workspace editor to change instructions";
+  if (rel.startsWith("agents/") && !rel.startsWith(`${own}/`)) return `another agent's folder is that agent's own: ${writes}`;
+  return writes;
 }
 
 /** desk_write for agent `agentId`'s pane on workspace disk `disk` (pane-mcp.ts PaneMcpOptions.desk). A call whose

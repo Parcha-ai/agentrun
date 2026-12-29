@@ -1,0 +1,110 @@
+{
+  "description": "A judge with choicesFrom takes its questions from state and writes its value at as and the answers sidecar at <as>$answers.",
+  "workflow": {
+    "v": 2,
+    "name": "refund-pick",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      },
+      "Asked": {
+        "type": "object"
+      }
+    },
+    "output": {
+      "schemaId": "Any",
+      "path": "picked"
+    },
+    "root": {
+      "node": "judge",
+      "label": "pickRefund",
+      "state": {
+        "note": "{note}"
+      },
+      "out": "Asked",
+      "as": "picked",
+      "choicesFrom": "{plan.questions}"
+    }
+  },
+  "input": {
+    "note": "Refund the April desk.",
+    "plan": {
+      "questions": {
+        "invoice": {
+          "type": "choice",
+          "instructions": "Which invoice does the customer want refunded?",
+          "criteria": {
+            "inv_1042": "March order, 3 chairs",
+            "inv_1057": "April order, 1 desk"
+          }
+        }
+      }
+    }
+  },
+  "script": {
+    "judge": {
+      "/root": {
+        "answers": {
+          "invoice": {
+            "type": "choice",
+            "choice": "inv_1057",
+            "probabilities": {
+              "inv_1042": 0.1,
+              "inv_1057": 0.9
+            },
+            "confidence": 0.8
+          }
+        }
+      }
+    }
+  },
+  "expected": {
+    "valid": true,
+    "outcome": "complete",
+    "state": {
+      "note": "Refund the April desk.",
+      "plan": {
+        "questions": {
+          "invoice": {
+            "type": "choice",
+            "instructions": "Which invoice does the customer want refunded?",
+            "criteria": {
+              "inv_1042": "March order, 3 chairs",
+              "inv_1057": "April order, 1 desk"
+            }
+          }
+        }
+      },
+      "picked": {
+        "invoice": "inv_1057"
+      },
+      "picked$answers": {
+        "answers": {
+          "invoice": {
+            "type": "choice",
+            "choice": "inv_1057",
+            "probabilities": {
+              "inv_1042": 0.1,
+              "inv_1057": 0.9
+            },
+            "confidence": 0.8
+          }
+        },
+        "confidence": {
+          "invoice": 0.8
+        },
+        "weakest": "invoice",
+        "min_confidence": 0.8
+      }
+    },
+    "output": {
+      "invoice": "inv_1057"
+    },
+    "events": {
+      "/root": [
+        "node.start:pickRefund",
+        "node.end:pickRefund:ok"
+      ]
+    }
+  }
+}

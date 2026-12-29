@@ -49,7 +49,7 @@ test("on the real store, under a claim from runs.claimMany: put, read, read by i
   for (const { token } of [a, b]) assert.equal(holds(rows, token), false, "the row holds the sealed token alone");
 
   // A session's release drops its own row.
-  await dropLiveViewer(store, first, b.tag);
+  await dropLiveViewer(store, first, b);
   assert.deepEqual((await readLiveViewers(store, KEY, "run-1")).map((v) => v.tag), [a.tag]);
 
   // A stale claim: the run released and claimed again, the first claim's put answers false and writes nothing.

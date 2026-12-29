@@ -3,18 +3,18 @@
 New source connections keep setup sync on by default. Sync copies the selected project's instructions, authored
 skills and their assets, supported settings, tool requirements, project files and bounded Git history. It does not
 copy native sign-in credentials or import past conversations. The connection command describes the scope before
-export; `--no-sync` connects without exporting setup.
+export; `--no-sync` connects without exporting setup. On the server's own machine, sync runs on Linux only: elsewhere, such as on
+macOS, `native connect` and `learning connect` are refused without `--no-sync`.
 
 Git transfer covers the checked-out commit and its ancestry, its branch name and the working files. Other branch
 and tag references, remotes and Git configuration are not migrated.
 
-The source and server must use matching development builds. This feature does not change the published
-observation-only connector.
+The source and server must use matching builds.
 
 ## Connect once
 
-On the same machine as a loopback AgentRun server, `agentrun-serve native connect` and
-`agentrun-serve learning connect` enable setup sync. The source proves the selected machine, user and project/profile
+On the same machine as a loopback AgentRun server, `npx @parcha/agentrun native connect` and
+`npx @parcha/agentrun learning connect` enable setup sync. The source proves the selected machine, user and project/profile
 folders match the server's context; a forwarded loopback port alone does not prove this. The server keeps publishing
 complete snapshots while it runs. Existing API enrollments that do not include source consent retain their old scope.
 
@@ -47,6 +47,20 @@ committed candidate after restart without rerunning the task. A crash before cap
 a saved project. Concurrent runs cannot overwrite each other's project version: an update whose original revision
 changed remains a conflict. Following up an existing run continues its retained workspace rather than starting a
 new run from the current saved project.
+
+A checkpoint keeps the pinned source versions of files that programs can load automatically. These include
+Git settings and hook directories, shell startup files, MCP definitions, editor tasks, project instructions and
+agent configuration such as `.agents/`, `.claude/` and `.codex/`, including nested copies. Edits, additions,
+moves and deletions remain in the original run. If a file replaces a directory needed for pinned settings,
+that file also stays in the run so the checkpoint can save unrelated outputs. To adopt a change, review it
+separately and update the source you sync. A saved skill can also be changed through the agent's skill editor.
+
+Git history can still contain those changes. Restoration rebuilds Git metadata and the index separately from
+the working files. A file present only in a commit can therefore appear deleted in the restored working tree.
+Review changes before checking out a commit or opening an exported folder in a trusted editor. A checkpoint
+does not certify project code, files referenced by settings, or configuration saved before this protection.
+If initialization stops after creating Git metadata, use a fresh destination. A retry refuses the existing
+repository before running Git.
 
 If a run's project save is uncertain or conflicted, the agent page links its run for review. **Continue with saved
 project** acknowledges only the listed receipts and permits later runs to use the current saved project. It does

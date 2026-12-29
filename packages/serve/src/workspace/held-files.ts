@@ -20,12 +20,24 @@
 // - A path that holds a held value is refused before anything is sent, in words that do not repeat it.
 // - A redactor that does not know its values (a caller's own) cannot cut in place: a file it would change is refused.
 //
+// - A write, create or put of more than HELD_INLINE_BYTES, and each piece a sync streams of more, is cut in a worker
+//   thread (held-cut-worker.ts) with the redactor made again from its layers, so a file of megabytes never holds the
+//   runner's event loop: that loop renews every claim the runner holds and writes its heartbeat. A redactor whose layers
+//   are not known (a caller's own) cuts here, as before. Fail closed: a cut the worker does not finish within
+//   heldCutMs(size), or that fails, refuses the write (HELD_UNSERVED_WORDS); nothing of it is written, cut or uncut.
+//   One of more than APART_BYTES is cut in a process of its own, one at a time and only with room for it
+//   (checks-apart.ts), so another run's small file never waits behind it.
+//
 // What the runner never sees is not cut here: a file a command writes on a computer's Archil mount or in Archil's
 // serverless exec goes from there to the disk. A value split across two files, or across two puts of a sync, is found
 // in neither. Reads, stats, lists, greps, removes and exec go as they are: exec must, since a checkout hands a token's
 // header to its command on stdin (pr-checkout.ts).
 import { fail, type FolderMeta, type Result } from "@parcha/agentrun-computer";
-import { bytesHold, fileReadBudget, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
+import { bytesHold, fileReadBudget, type HeldRedact, HeldLeft, type Redact, requestCut } from "../runner/redact.js";
+import { serveFile } from "../serve-file.js";
+import { WorkerPool } from "../worker-pool.js";
+import { APART_BYTES, checkApart } from "./checks-apart.js";
+import type { HeldCutJob, HeldCutReply, HeldCutSpec } from "./held-cut-worker.js";
 import type { FolderStore } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -40,6 +52,10 @@ export const HELD_BINARY_WORDS = "is not UTF-8 text and holds a value the runner
 export const HELD_LEFT_WORDS = "holds a value the runner keeps secret in a form that can't be cut where it stands, so it was not written to the run's folder";
 /** What a synced file streamed in pieces that holds a held value is refused in, after REFUSED_FILE. */
 export const HELD_STREAM_WORDS = "is too large to cut where it stands and holds a value the runner keeps secret, so it was not written to the run's folder";
+/** What a write whose cut was not made in time (heldCutMs), or whose worker failed, is refused in, after REFUSED_FILE. */
+export const HELD_UNSERVED_WORDS = "could not be checked for values the runner keeps secret in time, so it was not written to the run's folder: try again";
+/** What a synced file is refused in, after REFUSED_FILE, whose check had the worker to itself and still ran out of time. */
+export const HELD_LATE_WORDS = "could not be checked for values the runner keeps secret in time, so it was not written to the run's folder until it changes";
 /** What an append that completes a held value with the bytes before it in its file is refused in, after REFUSED_FILE. */
 export const HELD_JOIN_WORDS = "would hold a value the runner keeps secret, split between this append and what was written before it, so it was not appended";
 
@@ -66,8 +82,83 @@ function textOf(data: Uint8Array): string | undefined {
   }
 }
 
+/** The most bytes (or characters) of one write, or one streamed piece joined to the bytes before it, cut on the event
+ *  loop: a cut of that many takes a few ms. Past it, in the worker. */
+export const HELD_INLINE_BYTES = 64 * 1024;
+const MIB = 1024 * 1024;
+/** How long a write of `size` bytes waits for its cut: in the worker its wait behind another included, in a process of its
+ *  own (checks-apart.ts) from that process's start, its wait for one having a limit of its own. Two minutes and
+ *  a second a MiB (a 200 MiB video: 320 s), several times what a healthy runner takes (about 0.2 s a MiB). */
+export const heldCutMs = (size: number): number => 120_000 + Math.ceil(size / MIB) * 1_000;
+/** The deadline a check in the worker is held to: heldCutMs, which a test sets shorter. */
+export const heldCutTime = { ms: heldCutMs };
+
+/** A cut the worker did not make: past heldCutMs, or its worker failed. Its message names why, never the data. */
+export class HeldCutUnserved extends Error {
+  override readonly name = "HeldCutUnserved";
+  /** Its whole time, or the memory there was, ran out with the check at work from the start: the same bytes would run out
+   *  of it again. */
+  readonly late: boolean;
+  constructor(why: string, late = false) {
+    super(why);
+    this.late = late;
+  }
+}
+
+/** Counts of the cuts made in the worker, for a test. */
+export const heldCutsPooled = { data: 0, holds: 0 };
+
+/** Each member of `T` without its `id` (Omit over a union keeps only the keys they share). */
+type WithoutId<T> = T extends unknown ? Omit<T, "id"> : never;
+type HeldCutAsk = WithoutId<HeldCutJob>;
+type HeldCutAnswer = WithoutId<HeldCutReply>;
+let pool: WorkerPool<HeldCutAsk, HeldCutAnswer> | undefined;
+const poolOf = () =>
+  (pool ??= new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
+    noun: "secret check of a file",
+    unserved: (why) => new HeldCutUnserved(why),
+    late: (why, alone) => new HeldCutUnserved(why, alone),
+    answer: (reply) => {
+      const { id: _id, ...answer } = reply as HeldCutReply;
+      return "failed" in answer ? { failed: answer.failed } : { value: answer };
+    },
+  }));
+
+/** `reply` when it is a whole answer to an ask of `kind`, else undefined: anything less is never read as "none found". */
+function wholeAnswer(kind: HeldCutAsk["kind"], reply: unknown): HeldCutAnswer | undefined {
+  if (typeof reply !== "object" || reply === null) return undefined;
+  const got = reply as Record<string, unknown>;
+  if (typeof got.failed === "string") return { failed: got.failed };
+  if (kind === "holds") return typeof got.holds === "boolean" ? { holds: got.holds } : undefined;
+  if (got.same === true) return { same: true };
+  if (typeof got.refused === "string") return { refused: got.refused };
+  return typeof got.data === "string" || got.data instanceof Uint8Array ? { data: got.data } : undefined;
+}
+
+/** `ask` of `size` answered off the event loop: in the runner's worker, or past APART_BYTES in a process of its own, in
+ *  `owner`'s turn. */
+async function askedOff(owner: object, ask: HeldCutAsk, size: number): Promise<HeldCutAnswer> {
+  if (size <= APART_BYTES) return poolOf().run(ask, heldCutTime.ms(size));
+  const got = wholeAnswer(ask.kind, await checkApart(owner, { ...ask, id: 1 }, size, heldCutTime.ms(size), (why, own) => new HeldCutUnserved(`the secret check of a file was not made: ${why}`, own)));
+  if (got === undefined) throw new HeldCutUnserved("the secret check of a file gave no whole answer");
+  if ("failed" in got) throw new HeldCutUnserved(`the secret check of a file failed (${got.failed})`);
+  return got;
+}
+
+/** What the run's log says as a big write's check starts in the worker: its kind and size alone. */
+export const heldCutStartWords = (kind: string, bytes: number): string => `a check for values the runner keeps secret started off the runner's event loop, for a ${kind} write of ${bytes} bytes`;
+
+/** The spec the worker makes `redact` again from: the runner's redactor, its layers known; else none (cut here). */
+function specOf(redact: Redact): HeldCutSpec | undefined {
+  const layers = (redact as Partial<HeldRedact>).layers?.();
+  return layers?.base ? { base: layers.base, held: layers.held } : undefined;
+}
+
+/** `data` as its own bytes: a view of part of a larger buffer is copied, so the worker is handed only these. */
+const ownBytes = (data: Uint8Array): Uint8Array => (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength ? data : data.slice());
+
 /** The cuts of one redactor for what a run writes: `path` when a path holds a held value, `data` for what is written. */
-function heldCuts(redact: Redact) {
+export function heldCuts(redact: Redact) {
   const text = requestCut(redact, { keep: false, left: "throw", readBudget: fileReadBudget });
   const bytes = bytesHold(redact);
   const none = (): boolean => redact.heldValues?.().length === 0;
@@ -104,20 +195,69 @@ function heldCuts(redact: Redact) {
   };
 }
 
+/** heldCuts' `data` and `holds`, made in the worker past HELD_INLINE_BYTES when `redact`'s layers are known, else here.
+ *  A check the worker does not make is refused in HELD_UNSERVED_WORDS (`data`), or answers "unserved" (`holds`): never
+ *  said as a value found, since none was. One that had the worker to itself and ran out of its time says so (`late`). */
+function pooledCuts(redact: Redact, cuts: ReturnType<typeof heldCuts>, owner: object, said?: (words: string) => void) {
+  const big = (size: number): HeldCutSpec | undefined => (size > HELD_INLINE_BYTES && redact.heldValues?.().length !== 0 ? specOf(redact) : undefined);
+  /** Said as the check starts, so a check that never ends is in the log too: its kind and size, never its path. */
+  const starts = (kind: string, size: number): void => {
+    try {
+      said?.(heldCutStartWords(kind, size));
+    } catch {
+      // The caller's log.
+    }
+  };
+  return {
+    data: async (data: Uint8Array | string): Promise<{ readonly data: Uint8Array | string } | { readonly refused: string; readonly late?: true }> => {
+      const size = typeof data === "string" ? data.length : data.byteLength;
+      const spec = big(size);
+      if (!spec) return cuts.data(data);
+      heldCutsPooled.data += 1;
+      // Named by what was handed, never read for it here: reading a file of megabytes for its kind is what this avoids.
+      starts(typeof data === "string" ? "text" : "file", size);
+      try {
+        const got = await askedOff(owner, { kind: "data", spec, data: typeof data === "string" ? data : ownBytes(data) }, size);
+        if ("same" in got) return { data };
+        if ("refused" in got) return { refused: got.refused };
+        if ("data" in got) return { data: typeof got.data === "string" ? got.data : Buffer.from(got.data.buffer, got.data.byteOffset, got.data.byteLength) };
+        return { refused: HELD_UNSERVED_WORDS };
+      } catch (error) {
+        if (error instanceof HeldCutUnserved) return { refused: HELD_UNSERVED_WORDS, ...(error.late ? { late: true as const } : {}) };
+        throw error;
+      }
+    },
+    holds: async (bytes: Buffer): Promise<boolean | "unserved" | "late"> => {
+      const spec = big(bytes.length);
+      if (!spec) return cuts.holds(bytes.toString("latin1"));
+      heldCutsPooled.holds += 1;
+      starts("streamed piece of a", bytes.length);
+      try {
+        const got = await askedOff(owner, { kind: "holds", spec, bytes: ownBytes(bytes) }, bytes.length);
+        return "holds" in got ? got.holds : "unserved";
+      } catch (error) {
+        if (error instanceof HeldCutUnserved) return error.late ? "late" : "unserved";
+        throw error;
+      }
+    },
+  };
+}
+
 /** `ws` with what it sends cut of every value `redact` holds: its writes, creates and appends cut, a file that is not
  *  text and holds one refused, a path that holds one refused, and the same of the Workspace its attach hands back and of
  *  the store its syncStore hands. Reads, lists, exec and the rest go to `ws` as they are. */
-export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFolder = { tails: new Map(), turns: new Map() }): Workspace {
+export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFolder = { tails: new Map(), turns: new Map() }, said?: (words: string) => void): Workspace {
   const cuts = heldCuts(redact);
+  const pooled = pooledCuts(redact, cuts, shared, said);
   const refuse = (words: string): never => {
     throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${words}`, { words });
   };
   const pathChecked = (path: string): void => {
     if (cuts.path(path)) throw new WorkspaceError("REFUSED", HELD_PATH_WORDS, { words: HELD_PATH_WORDS });
   };
-  const cutFor = (path: string, data: Uint8Array | string): Uint8Array | string => {
+  const cutFor = async (path: string, data: Uint8Array | string): Promise<Uint8Array | string> => {
     pathChecked(path);
-    const got = cuts.data(data);
+    const got = await pooled.data(data);
     if ("refused" in got) return refuse(got.refused);
     return got.data;
   };
@@ -145,8 +285,8 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
   };
   /** `data` cut for an append to `path`, refused when, joined to `tail` (the file's last bytes), it completes a held
    *  value. */
-  const appendFor = (path: string, data: Uint8Array | string, tail: Buffer): Buffer => {
-    const sent = bytesOf(cutFor(path, data));
+  const appendFor = async (path: string, data: Uint8Array | string, tail: Buffer): Promise<Buffer> => {
+    const sent = bytesOf(await cutFor(path, data));
     if (tail.length) {
       const join = Buffer.concat([tail, sent.subarray(0, tailOf(redact))]);
       const got = cuts.data(join);
@@ -170,14 +310,14 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
   return {
     read: (path, range) => ws.read(path, range),
     write: (path, data) => inTurn(path, async () => {
-      const sent = cutFor(path, data);
+      const sent = await cutFor(path, data);
       await ws.write(path, sent);
       keepTail(path, bytesOf(sent));
     }),
     ...(writeNew
       ? {
           writeNew: (path: string, data: Uint8Array | string) => inTurn(path, async () => {
-            const sent = cutFor(path, data);
+            const sent = await cutFor(path, data);
             const made = await writeNew(path, sent);
             if (made) keepTail(path, bytesOf(sent));
             return made;
@@ -188,7 +328,7 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
       // The path first: a path that holds a value is refused before the file's last bytes are asked for.
       pathChecked(path);
       const tail = await tailFor(path);
-      const sent = appendFor(path, data, tail);
+      const sent = await appendFor(path, data, tail);
       await ws.append(path, sent);
       keepTail(path, Buffer.concat([tail, sent]));
     }),
@@ -210,26 +350,56 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
     },
     mountSpec: () => ws.mountSpec(),
     // The computer mounts the same folder: its Workspace reads and keeps the same files' tails and turns.
-    attach: async (computer, check) => heldFilesWorkspace(await ws.attach(computer, check), redact, shared),
-    ...(syncStore ? { syncStore: () => heldFolderStore(syncStore(), redact) } : {}),
+    attach: async (computer, check) => heldFilesWorkspace(await ws.attach(computer, check), redact, shared, said),
+    ...(syncStore ? { syncStore: () => heldFolderStore(syncStore(), redact, said, shared) } : {}),
   };
 }
+
+/** How long a folder's paths are read before the event loop is given back. */
+const PATHS_MS = 20;
 
 /** `store` with what a sync lands cut as heldFilesWorkspace cuts a write: a put of text cut, one of a file that is not
  *  text and holds a held value refused, a file streamed in pieces that holds one refused (the store's own putStream
  *  kept, so a large file is never held whole), a path or a link that holds one refused, each refusal a Result in words,
- *  which the sync reports and sends again at the next (synced-folder.ts). */
-export function heldFolderStore(store: FolderStore, redact: Redact): FolderStore {
+ *  which the sync reports and sends again at the next (synced-folder.ts); one whose check ran out of its own time or memory
+ *  is `untilChanged`, so the sync does not send it again until the file changes. `owner`: whose turn its big files take
+ *  (checks-apart.ts), the run's. */
+export function heldFolderStore(store: FolderStore, redact: Redact, said?: (words: string) => void, owner: object = store): FolderStore {
   const cuts = heldCuts(redact);
+  const pooled = pooledCuts(redact, cuts, owner, said);
   const refused = (): Result<void> => fail("refused", HELD_PATH_WORDS);
-  const metaHolds = (meta: FolderMeta): boolean =>
-    Object.keys(meta.modes).some(cuts.path) || Object.entries(meta.links).some(([path, target]) => cuts.path(path) || cuts.path(target));
+  const late = (): Result<void> => ({ ok: false, error: { code: "refused", message: `${REFUSED_FILE} ${HELD_LATE_WORDS}`, untilChanged: true } });
+  /** The paths and link targets of the last list let through, and the values they were read for. */
+  let clear: { readonly values: readonly string[]; readonly paths: ReadonlySet<string> } | undefined;
+  /** Whether a path or a link's target of `meta` holds a held value: every one is read, PATHS_MS of them at a time with
+   *  the event loop given back between, but for those read before for the same values. A value held meanwhile may be in
+   *  one read already, so all are read again. A redactor that does not know its values can't say that: in one go. */
+  const metaHolds = async (meta: FolderMeta): Promise<boolean> => {
+    const paths = new Set([...Object.keys(meta.modes), ...Object.entries(meta.links).flat()]);
+    for (;;) {
+      const values = redact.heldValues?.();
+      const same = (others: readonly string[] | undefined): boolean => values !== undefined && others?.length === values.length && values.every((value, n) => value === others[n]);
+      const read = same(clear?.values) ? clear?.paths : undefined;
+      let from = performance.now();
+      for (const path of paths) {
+        if (read?.has(path)) continue;
+        if (cuts.path(path)) return true;
+        if (values === undefined || performance.now() - from < PATHS_MS) continue;
+        await new Promise((resolve) => setImmediate(resolve));
+        from = performance.now();
+      }
+      if (values === undefined) return false;
+      if (!same(redact.heldValues?.())) continue;
+      clear = { values, paths };
+      return false;
+    }
+  };
   const { putStream } = store;
   return {
     put: async (path, body) => {
       if (cuts.path(path)) return refused();
-      const got = cuts.data(body);
-      if ("refused" in got) return fail("refused", `${REFUSED_FILE} ${got.refused}`);
+      const got = await pooled.data(body);
+      if ("refused" in got) return got.late ? late() : fail("refused", `${REFUSED_FILE} ${got.refused}`);
       return store.put(path, typeof got.data === "string" ? Buffer.from(got.data, "utf8") : got.data);
     },
     // A file the sync streams (one larger than it hands whole): each piece read joined to the last bytes before it
@@ -239,34 +409,36 @@ export function heldFolderStore(store: FolderStore, redact: Redact): FolderStore
       : {
           putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<Result<void>> => {
             if (cuts.path(path)) return refused();
-            let held = false;
+            /** Why the stream was refused: a value found in it, or a check of a piece not made in time. */
+            let held: string | undefined;
             async function* checked(): AsyncGenerator<Uint8Array> {
               let tail = Buffer.alloc(0);
               for await (const chunk of chunks) {
                 const joined = Buffer.concat([tail, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
-                if (cuts.holds(joined.toString("latin1"))) {
-                  held = true;
-                  throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`, { words: HELD_STREAM_WORDS });
+                const found = await pooled.holds(joined);
+                if (found !== false) {
+                  held = found === "late" ? HELD_LATE_WORDS : found === "unserved" ? HELD_UNSERVED_WORDS : HELD_STREAM_WORDS;
+                  throw new WorkspaceError("REFUSED", `${REFUSED_FILE} ${held}`, { words: held });
                 }
                 tail = Buffer.from(joined.subarray(Math.max(0, joined.length - tailOf(redact))));
                 yield chunk;
               }
             }
-            const streamRefused = (): Result<void> => fail("refused", `${REFUSED_FILE} ${HELD_STREAM_WORDS}`);
+            const streamRefused = (words: string): Result<void> => words === HELD_LATE_WORDS ? late() : fail("refused", `${REFUSED_FILE} ${words}`);
             try {
               const got = await putStream.call(store, path, size, checked());
-              return held ? streamRefused() : got;
+              return held ? streamRefused(held) : got;
             } catch (error) {
-              if (held) return streamRefused();
+              if (held) return streamRefused(held);
               throw error;
             }
           },
         }),
     mkdir: async (path) => (cuts.path(path) ? refused() : store.mkdir(path)),
     remove: (path, type) => store.remove(path, type),
-    meta: async (meta) => (metaHolds(meta) ? refused() : store.meta(meta)),
+    meta: async (meta) => ((await metaHolds(meta)) ? refused() : store.meta(meta)),
     entries: (onPage) => store.entries(onPage),
-    read: (path, size) => store.read(path, size),
-    readMeta: () => store.readMeta(),
+    read: (path, size, signal) => store.read(path, size, signal),
+    readMeta: (signal) => store.readMeta(signal),
   };
 }

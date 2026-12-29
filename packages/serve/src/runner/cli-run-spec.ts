@@ -1,7 +1,8 @@
-// The runner's spec for a run on a CLI harness (claude-agent, codex, opencode): what the old per-run process built for
-// one (app.ts, its harness branch), built here from the run's launch record and its revision, and handed to the kernel's
-// adapter loop as one AdapterRunSpec, the CLI counterpart of adapterRunSpecFromLaunch (adapter-run-spec.ts). The
-// dispatch runs a CLI run on `createAdapterLoop((claim, run) => cliRunSpecFromLaunch(launch, run, deps, claim))`.
+import { drainReportsFor } from "./end-reports.js";
+import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
+// The runner builds the spec for a Claude Agent, Codex or OpenCode run from its launch record and revision. Dispatch
+// passes the CLI spec builder to the kernel's adapter loop, alongside the corresponding builder for pi in
+// adapter-run-spec.ts.
 //
 // The adapter is the one main builds for the harness (its harness-table entry's adapter, adapters.ts): the installed SDK,
 // CLI or binary, its provider on the harness's own wire (Anthropic's Messages, or the Responses API through serve's
@@ -12,59 +13,75 @@
 //
 // Shared with the pi spec: the run's Workspace and its uploaded files, a sandbox run's computer, the kernel registry's
 // hands on them (runTools), the gate from the store's tool settings, the system prompt (environment line, instructions
-// with what the agent learned and its skills, effort guidance), the first message, the end's metrics and the release.
+// with what the agent learned and its skills), the first message, the end's metrics and the release.
 import { runToolCheck, servedCheckOf, toolCheckOf } from "../learning-judge.js";
 import { constants } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { chmod, type FileHandle, lstat, mkdir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { stopRunWith } from "../paid-calls.js";
+import { bookedIn, stopRunWith } from "../paid-calls.js";
+import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { type CapModel, type CapRefused, checkRaise, followUpOf, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
-import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec } from "@parcha/agentrun-kernel";
-import { modelWire, routed } from "../wires.js";
+import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
+import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
+import { modelWire, routed, wireOf } from "../wires.js";
 import type { AdapterNeeds } from "../adapters.js";
-import { confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
+import { CLI_UNCONFINED, strictProcesses } from "../process-confinement.js";
+import { servesOthers } from "../serves-others.js";
+import { scriptJailOf } from "./script-jail.js";
+import { codexStandIn, confineOf, noNewPrivsPrefix, ownSearchRuns, standsIn, thinkingFor } from "../adapters.js";
+import { CLAUDE_CLI, followsRecord, runAttachCliOf } from "../attach-clis.js";
+import { type PiAttachHub, piAttachHub } from "./adapters/pi-attach.js";
+import { ATTACH_FIRST_MS, type AttachableSession, attachable, keptOutput, onceNotice, type RunFront, type RunShell } from "./codex-run-front.js";
+import { idlePauseOf, openRunFront } from "./run-front-open.js";
 import { type BakedFound, bakedCheck, bakeRefusal, claimSettled, claudeCliOf, installDirOf, installForClaim, installingWords } from "../harness-install.js";
 import { heldHarnessLook, heldOwnedLook } from "./harness-look.js";
+import { hostsWorkspaces } from "../onepassword/lease.js";
+import { claimSubagents, harnessSubagents } from "../subagents-setting.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
-import { effortGuidance } from "../effort-guidance.js";
 import { wireName } from "../catalog.js";
-import { environmentLine, runZone } from "../environment.js";
+import { environmentLine, runZone, subagentFolderNote } from "../environment.js";
 import { factsOf, type HarnessEntry, harnessOf, planRecipeOf } from "../harness-table.js";
 import { layHarnessKeys, openHarnessKeys, RECIPE_SIGN_IN_PERSON_ONLY, RECIPE_TURN_PERSON_ONLY } from "../harness-keys.js";
 import { secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
-import { learningEndOfRun, spentBesideOf } from "./learning-end.js";
-import { type ModelRef, type PinnedModel, runModels, type Tier, wireModels } from "../model.js";
+import { learningEndOfRun, roomReadsOf, spentBesideOf } from "./learning-end.js";
+import { catalogPrices, gatewayBaseCeiling, MODEL_PROVIDER, type ModelRef, type PinnedModel, runModels, type Tier, vendorWindow, windowUnderTier, wireModels } from "../model.js";
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
+import { conversationOf, learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
 import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
-import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchFolder } from "../workspace/paths.js";
+import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchLeftFolder, scratchFolder } from "../workspace/paths.js";
 import { diskRecordings } from "../recordings-disk.js";
+import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import type { Workspace } from "../workspace/workspace.js";
-import { BROWSER_SKILL, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
+import { withFalVoice } from "../workspace/fal-voices.js";
+import { BROWSER_SKILL, withDeviceSkill, withoutKindSkill, withoutSkill } from "../workspace/kind-skills.js";
 import { layOwnSkills } from "../workspace/revision-skills.js";
-import { runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
-import { archilWhereHeld, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
+import { attachedIn, runTools, type ToolResults, withKindTools } from "../workspace/run-tools.js";
+import type { Hands } from "../workspace/hands.js";
+import { archilWhereHeld, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
+import { claimArchilEnv, loadArchilSettings, noExecRegionOf, withArchilRegion } from "../archil-settings.js";
 import { settingOfDefinition } from "../computer-setting.js";
-import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
+import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyTells, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
+import { keptBefore, lettingKeptGo, mayRefuseWrites } from "./kept-folder.js";
 import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
+import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
+import { withDiskTokenNote, withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
 import { openTierProxies, type TierProxies } from "./adapters/pi.js";
 import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
@@ -72,23 +89,29 @@ import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
 import { ASK_TOOL, askPerson, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
-import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
+import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
-import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
+import { resultGuardFrom } from "../env-switch.js";
+import { claimMetering, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
-import { held as runnerSeam, heldSignInReads } from "./held.js";
+import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
+import { loginEgressOf, missetEgress } from "./login-egress.js";
+import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
 import { type ScratchHold, scratchHold } from "../store/scratch-hold.js";
 import { DECISION_PROVIDER_KEYS, TOOL_PLANE_ENV } from "../tool-plane.js";
-import { decisionProvidersIn } from "../decisions.js";
+import { runnableDecisionProvidersIn } from "../decisions.js";
 import { resolveHarness } from "./adapters/index.js";
-import { entriesOf } from "./loop.js";
+import { agentEntriesOf, entriesOf } from "./loop.js";
+import { KINDS, toolCalls, loweringOf } from "./journal-kinds.js";
 import { type Claim, ClaimRefused } from "./loop-contract.js";
 import { claudeSkillArgs, KNOWS_NOTHING } from "../claude-skill-args.js";
 import { bookedSpend, cliModelWorked, cliRunMetrics, costBasisOf, endCostOf, runCostOf } from "./metrics.js";
 import { journalEntries } from "./journal-reader.js";
 import { hashedMcpOf, piShaped } from "../store-reads/journal.js";
 import { replayCallsOver } from "./promotion.js";
+import { messageFilesWhereHeld, placeMessageFiles } from "./message-files.js";
 import { fastModelOf, type LearnedFirst, learnedFirstWhereHeld } from "./learned-first.js";
 import { servedDigests, servedLearning } from "./learning-served.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
@@ -96,7 +119,7 @@ import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { heldRedactor, holdClaimed, mustHold, runnerSecrets, secretRedactor } from "./redact.js";
-import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
+import { planBeforeRun, PLAN_PROVIDER, withPlan } from "../chatgpt-plan.js";
 import { CLAUDE_LOGIN_PROVIDER, loginBeforeRun, loginByToken, loginCli, loginForRun, type RunLogin, withClaudeLogin } from "../claude-login.js";
 import { heldTokenLogin } from "../claude-login-token.js";
 import { heldSpecOf, startWithinCap } from "./held-run.js";
@@ -105,12 +128,19 @@ import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
 import type { AgenticBody } from "../store/agent-body.js";
 import { holdStored, storeSecrets } from "./store-secrets.js";
+import { computerRuns, runnerPolicy } from "../sandbox-policy.js";
+import { commandGrantsAllowed } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
-import { besideBuiltInWeb, builtInWebOn, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
+import { bindDirectWeb } from "../web-run.js";
+import { recoverDirectCuts, flushDirect, directFor } from "../direct-tools.js";
+import { monidSaveOf } from "./monid-files.js";
+import { besideBuiltInWeb, builtInWebOn, pinLessLeftOut, monidSchemaOf, monidWhereHeld, withMonid } from "./monid-run.js";
 import { verifyPlacedProject, movedSkills } from "../source-sync/claim.js";
 import { projectCheckpointForRun } from "./project-checkpoint.js";
+import { keepOf, registerComputerRelease } from "./final-sync.js";
 import { sourceAuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { agentOfRun, routeTrace } from "../otel/genai.js";
+import { HOST_PHASE, USER_SHELL } from "../timeline/index.js";
 
 /** The process paths every native CLI session receives. Conformance uses this same assignment so its subject and a
  *  claimed run differ only in the fixture that supplies the environment and adapter needs. */
@@ -126,9 +156,8 @@ export type CliSpecDeps = AdapterSpecDeps;
 /** The revision's body, as the store keeps it (agent-body.ts). */
 type RevisionBody = Readonly<Partial<AgenticBody>>;
 
-/** The run's model and the catalog that prices it, as main chooses a CLI run's (app.ts wireModels and runModels): on the
- *  harness's own wire where its entry says its model is chosen there (a pin there is its own provider/model-id, never a
- *  gateway's), else as the run's usual models, a pin sent as pinned (modelAskOf). */
+/** Resolve the run's model and pricing catalog. When the harness chooses on its own wire, pass the pin as that
+ *  provider/model ID. Otherwise pass the original pin to the normal run model resolver. */
 async function modelsOf(entry: HarnessEntry, env: NodeJS.ProcessEnv, ref: string | PinnedModel | undefined): Promise<{ model: ModelRef; models: AdapterNeeds["models"]; unpriced: ReadonlySet<string> }> {
   if (entry.onWire(env)) {
     // As main chooses it (wireModels): the gateway's Claude model, claude-agent's default behind it, priced as the gateway's.
@@ -188,7 +217,10 @@ async function chosenCapModel(entry: HarnessEntry, env: NodeJS.ProcessEnv, chose
   const listed = chosen.models.getModel(priced.provider, priced.modelId) as { cost?: Partial<CapPrice>; maxTokens?: number } | undefined;
   const capped = capModelOf(priced.modelId, wire, listed, chosen.unpriced.has(priced.modelId) || listed === undefined, priced.provider === PLAN_PROVIDER || priced.provider === CLAUDE_LOGIN_PROVIDER || !modelWire(wire));
   const chargedBy = capped.plan ? undefined : routeChargerOf(wire, env, chosen.model, entry.id);
-  const charged = chargedBy === undefined ? capped : { ...capped, chargedBy };
+  // Keep the previous no-usage booking for gateway models with a raised output ceiling.
+  const base = capped.plan ? undefined : gatewayBaseCeiling(chosen.model.provider, capped.outputCeiling);
+  const based = base === undefined ? capped : { ...capped, baseCeiling: base };
+  const charged = chargedBy === undefined ? based : { ...based, chargedBy };
   // A model of this machine's own Ollama (the route's translation, provider.ts routedProvider): its requests never count
   // toward the run's free-model limit, as pi's on the same route do (model-route.ts ModelRoute.local).
   return priced.provider === OLLAMA_PROVIDER ? { ...charged, local: true } : charged;
@@ -212,10 +244,18 @@ function routeChargerOf(wire: HarnessWire, env: NodeJS.ProcessEnv, model: ModelR
 
 /** The context window of the run's model (modelsOf), in tokens, from its catalog entry, or the entry that bills it (its
  *  entry's priceModel) where the chosen one is not listed: the session's window (SessionSpec.contextWindow), which the
- *  kernel's tool bridge holds each result to its share of. Undefined where neither names one: the host's bound alone. */
-function chosenWindow(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>): number | undefined {
-  const windowOf = (ref: ModelRef) => (chosen.models.getModel(ref.provider, ref.modelId) as { contextWindow?: unknown } | undefined)?.contextWindow;
-  const window = windowOf(chosen.model) ?? windowOf(entry.priceModel(env, chosen.model));
+ *  kernel's tool bridge holds each result to its share of. For a harness that summarises at a window of its own
+ *  (AdapterFacts.vendorWindow) it is the vendor's, on the gateway too, and never past the input where the model's price
+ *  first rises. Undefined where neither names one: the host's bound alone. */
+async function chosenWindow(entry: HarnessEntry, env: NodeJS.ProcessEnv, chosen: Awaited<ReturnType<typeof modelsOf>>): Promise<number | undefined> {
+  const { model } = chosen;
+  const own = entry.facts?.vendorWindow ? wireOf(entry.facts.wire)?.vendor : undefined;
+  const windowOf = (ref: ModelRef) => {
+    const listed = chosen.models.getModel(ref.provider, ref.modelId) as Parameters<typeof windowUnderTier>[0];
+    return own ? windowUnderTier(listed) : listed?.contextWindow;
+  };
+  const vendors = own && model.provider === MODEL_PROVIDER ? vendorWindow(await catalogPrices(), model.modelId, own) : undefined;
+  const window = vendors ?? windowOf(model) ?? windowOf(entry.priceModel(env, model));
   return typeof window === "number" && Number.isFinite(window) && window > 0 ? window : undefined;
 }
 
@@ -397,6 +437,26 @@ async function setAside(harnesses: string, epoch: number): Promise<string | unde
   return moved();
 }
 
+/** Where a run is marked (scratchLeftFolder), for its harnesses folder. */
+const leftMark = (harnesses: string): string => join(scratchLeftFolder(dirname(dirname(dirname(dirname(harnesses))))), basename(dirname(harnesses)));
+
+/** Marks, on this disk, that a claim of the run left its scratch behind, so a process of its may still live and write by
+ *  full path: from then on no claim of the run here is given SAME_FOLDER. Written before what was left is moved. */
+async function markLeft(harnesses: string): Promise<void> {
+  const mark = leftMark(harnesses), folder = dirname(mark);
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  if (!(await lstat(folder)).isDirectory()) throw new Error(`${folder} is not a folder (a link or a file in its place); no run is marked through it`);
+  await (await open(mark, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600)).close();
+}
+
+const isThere = (at: string): Promise<boolean> => lstat(at).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error)));
+
+/** The folder a claim's harness gets when every earlier claim of the run on this disk ended with its processes gone: the
+ *  same name at each claim. A harness keeps its folder's full path in its own saved session and in what it tells the
+ *  model, so a name that changed would cost it its session or the model's cache. The numbered folder beside it says, as
+ *  ever, which claim holds the scratch. */
+const SAME_FOLDER = "run";
+
 /** A folder `setAside` named, removed whatever it holds (removeEntry), outside the scratch's hold. */
 const removeAside = (harnesses: string, name: string | undefined): Promise<void> => (name === undefined ? Promise.resolve() : removeEntry(asideOf(harnesses), name));
 
@@ -423,25 +483,40 @@ export async function sweepAside(dataDir: string, graceMs: number = SCRATCH_ASID
 
 /** A claim's start, before its harness does, under the scratch's `hold`: the run's whole scratch folder set aside in one
  *  rename (setAside: what any earlier claim, its CLI or any writer left, a folder already named for this claim's epoch
- *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid; the folder set aside is removed once the
+ *  among it), then this claim's own folder (`<harnesses>/<epoch>`, 0700) laid, and SAME_FOLDER beside it unless an
+ *  earlier claim left anything here, now or before (markLeft); the folder set aside is removed once the
  *  hold is let go, so the hold lasts one rename whatever the scratch holds. A claim the store records above this one
  *  that holds the scratch (laterClaimHolds) keeps it all, and this claim is refused: it is superseded. Anything else
  *  that fails (a hold not had within its wait or refused at a link, the scratch not set aside, this claim's folder not
  *  laid, what was set aside not removed) refuses the claim for good (ClaimRefused: the run fails in these words, never
- *  tried again unseen, a parked run's resume included): a harness never starts on what an earlier claim left. */
-export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<void> {
+ *  tried again unseen, a parked run's resume included): a harness never starts on what an earlier claim left. Returns the
+ *  folder this claim's harness keeps its files in, SAME_FOLDER or its numbered one: decided here once, under the hold,
+ *  and handed on, never read again from what is on the disk by then. */
+export async function sweepAtStart(harnesses: string, epoch: number, recorded: Recorded, hold: ScratchHold): Promise<string> {
   const refused = (error: unknown): never => {
     throw new ClaimRefused(`the run's scratch folder could not be swept before its harness started: ${(error as Error)?.message ?? String(error)}`, { cause: error });
   };
+  const numbered = join(harnesses, String(epoch)), same = join(harnesses, SAME_FOLDER);
+  let own = numbered;
   let aside: string | undefined;
   const superseded = new Error("a later claim of the run holds its scratch folder");
   await hold(async () => {
     if (await laterClaimHolds(harnesses, epoch, recorded)) throw superseded;
+    // A claim's end takes the scratch only after its processes: one still here is of a claim that was never seen to end.
+    if (await isThere(dirname(harnesses))) await markLeft(harnesses).catch(refused);
     aside = await setAside(harnesses, epoch).catch(refused);
+    const left = await isThere(leftMark(harnesses));
     // Made again if a parent went as it was made (another run's sweep removing the then empty agent folder).
     for (let tries = 1; ; tries += 1) {
       try {
-        await mkdir(join(harnesses, String(epoch)), { recursive: true, mode: 0o700 });
+        await mkdir(numbered, { recursive: true, mode: 0o700 });
+        // Not recursive: a name already there, a link's too, is never taken. Whoever laid it since the rename is no claim
+        // of this run's: the run is marked, and this claim keeps to its numbered folder.
+        if (!left) {
+          const laid = await mkdir(same, { mode: 0o700 }).then(() => true, (error: unknown) => (errno(error) === "EEXIST" ? false : Promise.reject(error)));
+          if (laid) own = same;
+          else await markLeft(harnesses).catch(refused);
+        }
         return;
       } catch (error) {
         if (errno(error) !== "ENOENT" || tries === 3) throw error;
@@ -450,6 +525,7 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
   }).catch((error: unknown) => (error === superseded || error instanceof ClaimRefused ? Promise.reject(error) : refused(error)));
   // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
   await removeAside(harnesses, aside).catch(refused);
+  return own;
 }
 
 /** A claim's end, under the scratch's `hold`: the run's whole scratch folder set aside in one rename (setAside: this
@@ -457,12 +533,14 @@ export async function sweepAtStart(harnesses: string, epoch: number, recorded: R
  *  removed once the hold is let go, unless a later claim holds it
  *  (laterClaimHolds: a follow-up's, claimed while this one let go), whose working directory it then is, swept at that
  *  claim's own end. Which claim is later is the store's word, read under the hold, never a folder's name. Then each of
- *  `parents` in order while it is empty. Run again over what a cut-off sweep left, it finishes it. */
-export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: Recorded, hold: ScratchHold): Promise<void> {
+ *  `parents` in order while it is empty. Run again over what a cut-off sweep left, it finishes it. `unseen`: whoever
+ *  sweeps cannot say the claim's processes are all gone (a runner's start sweep, a run in the runner's own process, an end
+ *  without a subreaper or with something left), so the run is marked first (markLeft). */
+export async function sweepScratch(harnesses: string, epoch: number, parents: readonly string[], recorded: Recorded, hold: ScratchHold, unseen = false): Promise<void> {
   const failures: unknown[] = [];
   let aside: string | undefined;
   await hold(async () => {
-    if (!(await laterClaimHolds(harnesses, epoch, recorded))) aside = await setAside(harnesses, epoch).catch((error: unknown) => { failures.push(error); return undefined; });
+    if (!(await laterClaimHolds(harnesses, epoch, recorded))) aside = await (unseen ? markLeft(harnesses) : Promise.resolve()).then(() => setAside(harnesses, epoch)).catch((error: unknown) => { failures.push(error); return undefined; });
     await rmEmptyParents(parents).catch((error: unknown) => { failures.push(error); });
   }).catch((error: unknown) => { failures.push(error); });
   // Outside the hold: the folder set aside is no claim's, and nothing else reaches it by name.
@@ -508,6 +586,32 @@ export async function runLoginOf(deps: Pick<CliSpecDeps, "store" | "data" | "env
   return handed && heldTokenLogin(handed, hold);
 }
 
+/** Each claim's computer notice (onceNotice), for every spec built for it. */
+const computerLines = new WeakMap<Claim, ReturnType<typeof onceNotice>>();
+
+/** The claim's model login its host supplies, asked of its runner (held.ts modelLogin) from this process alone: a run's
+ *  own process, a user of its own (claimRefusal refused it anywhere else). A runner that reached here with its seal key
+ *  holds the claim itself, where its private key would sit beside every other run's secrets: refused, never asked. */
+function hostLoginOf(deps: Pick<CliSpecDeps, "sealKey" | "env" | "testModelLoginBaseUrl">, access: NonNullable<RunLaunch["modelAccess"]>, claim: Claim, hold: (values: string[]) => void): HostModelLogin {
+  const seam = deps.sealKey === undefined ? runnerSeam() : undefined;
+  if (!seam) throw new ClaimRefused("This run is on a model login its host supplies, which only a run's own process asks for and opens, and this claim runs in its runner.", { failure: "harness_signin" });
+  // Read again here, where the CLI starts: a value the claim's check never saw starts none.
+  const egress = loginEgressOf(deps.env ?? {}, access.egress);
+  if (egress.mode === "misset") throw new ClaimRefused(`This run is on a model login its host supplies, and ${missetEgress(egress.value)}.`, { failure: "refused" });
+  const login = hostModelLogin({ ask: (ask) => seam.modelLogin(ask), claim, access, hold });
+  return { ...login, ...(egress.mode === "required" ? { egress: { jail: egress.jail } } : {}), ...(deps.testModelLoginBaseUrl ? { testBaseUrl: deps.testModelLoginBaseUrl } : {}) };
+}
+
+/** Who pays for the model requests of a run started on a ChatGPT login, as its Codex session is told it (CodexProvider
+ *  payer): its host's login at the generation it is on, or the key of its last move, named by the message that moved it. Each
+ *  may be another organization to OpenAI, two keys of two moves too, so a turn after a move sends none of the reasoning
+ *  sealed for another. Undefined for any other run: a key a later message replaces is taken for the same payer's, as there. */
+const codexPayerOf = (launch: RunLaunch): string | undefined => {
+  const access = launch.modelAccess;
+  if (access) return access.provider === "chatgpt" ? `login ${access.connectionId} ${access.generation}` : undefined;
+  return launch.modelAccessMoves ? `key ${launch.modelAccessMoves.moves.at(-1)?.messageId}` : undefined;
+};
+
 /**
  * One claimed CLI run's AdapterRunSpec, built from its launch record and its revision.
  *
@@ -522,13 +626,17 @@ export function cliRunSpecFromLaunch(launch: RunLaunch, run: AdapterRun, deps: C
 }
 
 async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, claim: Claim, holds: SpecHolds): Promise<AdapterRunSpec> {
+  if (strictProcesses(deps.env)) throw new Error(CLI_UNCONFINED);
   mustHold(run.redact, "A CLI run's spec");
   const context = BACKGROUND_CONTEXT;
-  // What this claim may reach on loopback, read once for its MCP servers and its calendar_events alike (mcpReachOf).
-  const reach = await mcpReachOf(deps);
   // The spec's log lines carry error text (a release, a computer, a workspace's end): cut of every secret the runner's env
   // holds.
   const cut = heldRedactor(secretRedactor(runnerSecrets(deps.env)));
+  // The run's own 1Password token (onepassword/run-token.ts), asked as the claim starts, before anything below awaits, as
+  // the pi spec's is: a message that replaces it while the claim is set up reaches the run's next claim.
+  const onepasswordAtClaim = launch.hold?.agent === false ? undefined : claimOnePasswordTokenAtStart(deps, claim, (values) => { cut.hold(values); run.redact.carry(claim.runId, values); });
+  // What this claim may reach on loopback, read once for its MCP servers and its calendar_events alike (mcpReachOf).
+  const reach = await mcpReachOf(deps);
   const log = (line: string) => (deps.log ?? (() => {}))(cut(line));
   holds.logTo(log);
   const runRow = await deps.store.runs.get(claim.runId);
@@ -554,7 +662,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const ownProcess = deps.sealKey === undefined && runnerSeam() !== undefined;
   const recorded = () => deps.store.runs.get(claim.runId);
   const scratchHeld = scratchHold(deps.data, claim.runId, deps.scratchHoldWaitMs);
-  if (!ownProcess) holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, scratchHeld) } });
+  // A link on the way to the scratch folder is asked about before the end sweep is held, so a start refused for one holds none.
+  if (!ownProcess) {
+    await refuseLinkedFolders(deps.data, scratch);
+    holds.hold({ scratch: { sweep: () => sweepScratch(harnesses, claim.epoch, [harnesses, scratch, dirname(scratch)], recorded, scratchHeld, true) } });
+  }
   // Every secret the server keeps sealed (store-secrets.ts) held by the runner's one redactor (the loop's) and this spec's
   // log cut, before any of the run's text is written: a run's text may quote one it was never handed.
   for (const redact of [run.redact, cut]) await holdStored(redact, deps.store, deps.sealKey, deps.data);
@@ -578,8 +690,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const runner = name === undefined ? undefined : resolveHarness(name, deps.env);
   if (!name || !entry?.facts || !entry.adapter || !runner) throw new Error(`run ${claim.runId}: ${JSON.stringify(name)} is not a CLI harness this runner runs`);
   const facts = entry.facts;
-  // The level the harness thinks at: the run's effort, else above its highest (codex stops at xhigh) its highest. The
-  // run's metrics name this level, the one it ran at, never a level the harness has not.
+  // The exact native reasoning level, when set; never silently promote an old unsupported setting.
   const thinking = launch.effort ? thinkingFor(facts, launch.effort) : undefined;
 
   // A harness that installs on first use (claude-agent, codex) and is not installed whole in this server's data: the claim
@@ -636,6 +747,20 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     if (ownProcess && (await baked()) === undefined) dataRoot = await realpath(dir).catch(() => dir);
     mark("spec.install", installAt);
   }
+  // A harness only an image installs (OpenCode): in a run's own process, the runner's look alone, held to as above, with no
+  // wait and no install. None there is handed on as that (noImageInstall), and the adapter says what it runs. In a runner
+  // the adapter looks itself. Whether its server is API-only is the store's word, which its runner reads for it: a runner
+  // apart from its server may not have the server's environment.
+  let apiOnly = false;
+  if (entry.bakes && entry.pins && !ownProcess) apiOnly = await hostsWorkspaces(deps.store);
+  else if (entry.bakes && entry.pins) {
+    const look = await runnerSeam()!.harnessLook();
+    apiOnly = look?.apiOnly === true;
+    const pinned = await entry.pins();
+    looked = Promise.resolve(heldHarnessLook(look, claim, entry.bakes, pinned, process.env));
+    const { found } = await looked;
+    if (found && "why" in found) throw new HarnessUnavailable(bakeRefusal(entry.bakes, installDirOf(deps.data, name), pinned, found.why).message, "install");
+  }
   // An owner-installed harness (agy's) in a run's own process: the runner's look for this claim, from its channel alone,
   // taken before its adapter's own check (harness-owned.ts missing). Where this process can't see owners it holds the
   // image's install to that look, and a refusal of it (no look, another claim's, an install that changed since) fails the
@@ -648,7 +773,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // run's own process with none baked, the data's install.
   const installed = looked ? await looked : undefined;
   const installRoot = installed?.found && "at" in installed.found ? installed.found.at : undefined;
-  const fromLook: Pick<AdapterNeeds, "installRoot" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : {};
+  const fromLook: Pick<AdapterNeeds, "installRoot" | "noImageInstall" | "cliVouch"> = installRoot ? { installRoot, ...(installed?.vouch ? { cliVouch: installed.vouch } : {}) } : dataRoot ? { installRoot: dataRoot } : entry.bakes && installed ? { noImageInstall: true } : {};
+  const serverOf: Pick<AdapterNeeds, "apiOnly"> = apiOnly ? { apiOnly } : {};
 
   // The run's mode is the server's: Mode 2 where its Archil settings are saved (archil-settings.ts), the run's folder then
   // on the claim's Archil disk (archil-claim.ts: its keys from the store's sealed rows, under the runner's seal key, in
@@ -658,8 +784,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const agentless = launch.hold?.agent === false;
   const archilSettings = await loadArchilSettings(deps.store, deps.env);
   const mode: 1 | 2 = archilSettings === undefined || agentless ? 1 : 2;
-  // Its region with no serverless exec, where it has none: a run with no computer that mounts its folder has no shell.
-  const noExec = agentless ? undefined : noExecRegionOf(archilSettings);
   // Whether the claim's computer is one a lost claim may leave for the runner's next claim, known once it is made: at a
   // loss the runner goes on from (claimLost), its mount keeps the claim's credential (archil-claim.ts leftAtLoss). As pi's.
   let leaves = false;
@@ -671,15 +795,18 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // computerForClaim (a mounting computer only), with the ttl the run's lifetime bound (not this fixed figure). As pi does.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimLost ? { leftAtLoss: () => leaves && run.claimLost?.() === true } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimGone ? { claimGone: run.claimGone } : {}), leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+  const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go. The claim's Archil keys go
   // from memory last, once nothing more reads the disk.
   holds.hold({ archil, keys: archil });
   // The run's Workspace at the claim, its uploaded files copied into work/inputs/ once and its opening message saved
   // there as inputs/message.md (uploads.ts placeRunInputs).
+  // What ends the wait for a disk that is out: the claim let go, or a stop of the run.
+  const letGo = run.stopped ?? run.signal;
   const ws = archil === undefined
     ? await openRunWorkspace({ mode: 1, agentId: runRow.agentId, runId: claim.runId, data: deps.data, log })
-    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log });
+    : await openRunWorkspace({ mode: 2, agentId: runRow.agentId, runId: claim.runId, archil, redact: run.redact, log, ...(letGo ? { firstWrite: { signal: letGo } } : {}) });
   holds.hold({ ws });
   // The run's MCP for this claim (mcp-run.ts mcpForClaim): its pin, the one its revision's save made, read, its
   // credentials opened under the runner's seal key (deps.sealKey) into this claim's memory, one gateway for the claim.
@@ -704,12 +831,27 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ passed: mcp });
   // The pull request's checkout, when the revision asks for one, as the pi spec makes it (pr-checkout.ts): on an Archil
   // region with no serverless exec, in the run's computer once it mounts the folder (below, checkoutWhereNoExec).
-  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, launch, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
+  // Advertise a push only when the shell can receive the operator token.
+  const bashPolicy = bashPolicyOf(body.toolSettings);
+  const commandGrants = deps.commandGrants ?? commandGrantsAllowed(deps.env, bashPolicy);
+  const pushing = { ...launch, push: launch.github === GITHUB_OPERATOR && commandGrants };
+  let checkout = body.checkout && noExec === undefined ? await prCheckoutForClaim(deps, claim.runId, ws.workspace, pushing, cut, run.stopped ?? run.signal, (part) => holds.hold({ checkout: part }), body.checkout) : undefined;
   holds.hold({ checkout });
   // A run's own process copies nothing: its runner placed them before the process started (run-child-host.ts).
-  // A computer held with no agent has none: nothing is written in its Workspace.
-  if (!agentless && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input));
-  if (!agentless) await seedEvalFiles(ws.workspace, fakes?.files);
+  // A computer held with no agent has none: nothing is written in its Workspace. Nor does a claim of a run whose
+  // computer was kept: its inputs are placed (kept-folder.ts), and the computer's mount would refuse the write.
+  const kept = await keptBefore(deps.store.settings, claim, runRow.startedAt);
+  if (!agentless && !kept && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input), false, letGo ? { signal: letGo } : {});
+  // A later claim's folder may still be mounted by a computer the last one kept: a lay (an eval case's file too) that
+  // has to write lets that computer go first (kept-folder.ts), its mount credential with it, as a claim whose computer
+  // was turned off does (turnedOff).
+  // One whose folder is synced refuses no write, and stays.
+  const overKept = archil === undefined || claim.epoch === 1 || !mayRefuseWrites(kept) ? ws.workspace : lettingKeptGo(ws.workspace, () => deps.computerForClaim(
+    { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
+    deps.store,
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, turnedOff: "computer", hadComputer: async () => true, ...(run.stopped ?? run.signal ? { signal: run.stopped ?? run.signal } : {}), revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) },
+  ));
+  if (!agentless) await seedEvalFiles(overKept, fakes?.files);
   // The run's skills and its learning seed laid before its computer exists, as the pi spec lays them (adapter-run-spec.ts):
   // on Archil the computer's mount takes the disk's write delegation, and a lay over the disk's file API after it is
   // refused (409) while the mount holds it.
@@ -719,9 +861,10 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // a phone (the revision's computer setting), in the harness's skill list beside the revision's, exactly: nothing else
   // stays there. The texts the harness gets are the revision's (a moved project's pinned snapshot's), never the run
   // folder's.
-  const skillTexts: Readonly<Record<string, string | Uint8Array>> = agentless ? {} : movedProject
-    ? await movedSkills(deps.store, runRow, launch, ws.workspace, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
-    : await layOwnSkills(ws.workspace, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
+  const laySkills = async (into: typeof ws.workspace): Promise<Readonly<Record<string, string | Uint8Array>>> => agentless ? {} : movedProject
+    ? await movedSkills(deps.store, runRow, launch, into, sourceOptions, settingOfDefinition(body)?.computer.kind, browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind))
+    : await layOwnSkills(into, (revisionRow.skills ?? {}) as Record<string, string>, { computer: settingOfDefinition(body)?.computer.kind, browser: browserSkillLaid(run.ledger, granted, settingOfDefinition(body)?.computer.kind) });
+  const skillTexts = await laySkills(overKept);
   const currentSkills = Object.keys(skillTexts);
   // A learning run's seed read as the pi spec reads it (runner/learning-seed.ts): its learned workflows, the ones
   // learned_workflow runs.
@@ -735,6 +878,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // An earlier claim's deny turned the run's computer off for the run (computerTurnedOff): this claim starts none, and
   // ends the one a park kept (turnedOff).
   const offAlready = await computerTurnedOff(deps.journal(claim), context);
+  // What a TUI's client is told once on its attach (RunFrontOptions.notice) when this claim's computer is the one kept for
+  // it or a new one in place of an earlier claim's: its ready words, set as it connects, and told to the front open then.
+  // Kept by the claim, not by this build: a pass run again after a fault builds the spec again.
+  const computerLine = computerLines.get(claim) ?? onceNotice();
+  computerLines.set(claim, computerLine);
+  // Told when the claim's sandbox is lost, as the pi spec is: its background commands end with it. Set once the tools are built.
+  let lost = () => {};
   // Made only before a held computer's lifetime cap, and cut at it while still coming up (held-run.ts startWithinCap).
   const computer = await startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
     // The runner holding the claim, as the pi spec hands it: a computer kept that only it can reach again is pinned to it.
@@ -750,7 +900,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archilSettings), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), mountDisk: () => archil.disk.id } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said)), onConnected: (said) => run.phase?.(computerReadyWords(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
+      run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said));
+      if (!said.kept && !said.replaced) return;
+      computerLine.say(computerReadyWords(said));
+    } },
   ));
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
@@ -763,16 +917,31 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // any other absolute path is refused (workspace/paths.ts portPath).
   // Before the CLI starts there: the whole scratch swept and this claim's folder laid (sweepAtStart), refused in words when
   // the sweep fails. A run in a process of its own finds its folder laid by its runner.
-  if (!ownProcess) await sweepAtStart(harnesses, claim.epoch, recorded, scratchHeld);
-  else await mkdir(dir, { recursive: true, mode: 0o700 });
+  const own = ownProcess ? (deps.harnessFolder ?? dir) : await sweepAtStart(harnesses, claim.epoch, recorded, scratchHeld);
+  if (ownProcess) await mkdir(own, { recursive: true, mode: 0o700 });
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
-  // Under the agent's bash policy, its shell's environment is the policy's too (bash-read-only.ts policyEnv), as the pi spec does.
-  const bashPolicy = bashPolicyOf(body.toolSettings);
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
   // path under .agents/skills/ from the claim's skills, as the pi spec's does.
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  // Hold the claim's credentials independently of whether a command may receive them.
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
+  holds.hold({ github });
+  const onepassword = await onepasswordAtClaim;
+  const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  lost = () => backgroundLost(tools.hands);
+  // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
+  const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
+  run.sandbox?.(runnerPolicy(deps.childIsolation, tools.shell, bashPolicy, commandEnv !== undefined && (github?.commandEnv !== undefined || tokenHanded), {
+    granted: github?.commandEnv !== undefined || onepassword !== undefined, computer: tools.computer, computerImages: tools.computerImages,
+  }));
   filedIn = tools.filed;
+  // Taking a kept computer back copies its synced folder over the disk, its own copy of each skill with it: lay them
+  // again, through the computer (the run's tools' own Workspace shuts .agents/), so both hold the revision's. A case
+  // file the run removed there goes from the disk again with that copy: written again too.
+  const inside = kept?.folder === "sync" ? await attachedIn(ws.workspace, computer.computer, run.stopped ?? run.signal) : undefined;
+  if (inside) await laySkills(inside);
+  if (inside && !agentless) await seedEvalFiles(inside, fakes?.files);
   // The ToolHost's tools (web_save, the browser's evidence and save_as) and monid write in the run's files where the MCP
   // files, for the same reason.
   const written = tools.filed;
@@ -782,7 +951,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ tools: { end: (options) => remoteProjectCapture ? Promise.resolve() : tools.end(options) }, ...(run.stillHolds ? { stillHolds: run.stillHolds } : {}), ...(run.claimLost ? { lost: run.claimLost } : {}) });
   // On an Archil region with no serverless exec, the checkout now, as the pi spec makes it (pr-checkout.ts).
   if (body.checkout && noExec !== undefined) {
-    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, launch, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
+    checkout = await checkoutWhereNoExec(deps, claim.runId, tools.shell === "computer" ? { workspace: tools.workspace, fresh: computer.fresh === true } : undefined, pushing, cut, claimSignal, (part) => holds.hold({ checkout: part }), body.checkout, (words) => run.phase?.(words));
     holds.hold({ checkout });
   }
   const root = runFolder(deps.data, runRow.agentId, claim.runId);
@@ -791,7 +960,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // the instructions with the agent's own skills through systemOf with the harness's own check (a harness that loads
   // skills itself keeps in the prompt only those it would refuse, and is handed the rest), the output schema it answers in
   // (answer-json.ts outputContract, as the pi spec gives it), what the agent learned (learning.ts learnedBlock, from the
-  // launch's learning start, so the runner reads no learning rows), then the effort guidance.
+  // launch's learning start, so the runner reads no learning rows).
   // A start whose seed failed tells the run nothing: it is never asked what to keep (learning-end.ts drops it). The
   // section is the one the launch hook's host kept (`served`, below, once learnedFirst has chosen).
   const seeded = (served: { readonly section: string | undefined } | undefined) => (start && !seedFailed(start) ? { section: served?.section ?? start.section } : undefined);
@@ -800,8 +969,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The browser's skill is named only where the browser is bound (browserHostTools, below, binds it on the same test).
   const kindSkills = computer.off ? withoutKindSkill(currentSkills, body.skills ?? {}, settingOfDefinition(body)?.computer.kind) : currentSkills;
   const skills = browserListed({ ledger: run.ledger, browserComputer: computer.computer?.kind === "browser" ? computer.computer.browser : undefined }, granted) ? kindSkills : withoutSkill(kindSkills, body.skills ?? {}, BROWSER_SKILL);
-  const { system: instructions, native } = systemOf((body.instructions ?? "").trim(), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
-  const guidance = effortGuidance(launch.effort);
+  const { system: baseInstructions, native } = systemOf(withDeviceSkill((body.instructions ?? "").trim(), computer.computer), skills, skillTexts, check, { onDemand: movedProject || readsSkills(granted) });
 
   // The run's model (the launch's, pinned at start, else the revision's) and its adapter, as main builds them, on the
   // environment main's server gives its runs: the server's data directory named (DATA_ENV), so the CLI's install is
@@ -810,7 +978,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // store's), held by the runner's one redactor and this spec's log cut before anything can echo one. Its model's key goes
   // to the model choice and the adapter's provider (withModelKeys, never enumerable), so a key saved in
   // Settings → Model keys runs the next run with no restart, as one set where AgentRun starts does.
-  const claimed = await claimSecrets({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
+  const claimed = await claimSecrets({ webResult: deps.webResult, store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: run.redact, handBack: run.handBack, signal: run.signal }, { ...revisionRow, body } as unknown as Parameters<typeof claimSecrets>[1], launch, claim.runId);
   // The run's own model key, when its caller handed one (model_key): opened at every claim, held by the redactors, read by
   // its model route alone; the CLI's process and its tools never carry it, nor any other model key then.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
@@ -831,8 +999,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // In a run's own process (no seal key) each login token its runner hands is carried too, as the runner carries it
   // (run-child-host.ts claudeLogin): the native journals of the run's sessions cut it before they name a record.
   const holdLogin = deps.sealKey ? hold : (values: string[]) => { hold(values); run.redact.carry(claim.runId, values); };
-  const login = sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
-  const env = withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login);
+  // A run on a model login its host supplies (model-access.ts, host-model-login.ts) asks for it in this process alone, on
+  // a key pair made here for the claim, and never reads this machine's own login: its claim read none.
+  const hostLogin = launch.modelAccess && !sendsNoModelKey(launch, deps.env ?? {}) ? hostLoginOf(deps, launch.modelAccess, claim, holdLogin) : undefined;
+  if (hostLogin) holds.hold({ hostLogin });
+  const login = hostLogin || launch.modelAccess || sendsNoModelKey(launch, deps.env ?? {}) ? undefined : await runLoginOf(deps, keyed, name, launch, holdLogin);
+  // A ChatGPT login is the run's plan reader, in place of any of this server's (chatgpt-plan.ts); a Claude login its CLI's.
+  const hostPlan = hostLogin && launch.modelAccess?.provider === "chatgpt" ? hostPlanOf(hostLogin, launch.model?.modelId ?? "") : undefined;
+  const env = withPlan(withHostModelLogin(withClaudeLogin(cliRunEnv(deps.env, deps.data, claimed, launch.plane, runKey, claim), login), hostPlan ? undefined : hostLogin), hostPlan);
   // A plan-billed recipe's keys saved for its harness alone (harness-keys.ts), opened at each claim for this run's harness
   // and no other (a run's own process asks its runner, which opens its claim's own: held.ts harnessKeys), held by the
   // redactors, and laid on the adapter's environment alone, never enumerable (layHarnessKeys): the tools' plane copies
@@ -868,9 +1042,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // key for its model, and a key saved since runs a new run, never this one.
   const chosen = heldRefusal !== undefined ? heldChoice(body.model) : await modelsOf(entry, env, modelAskOf(launch.model, body.model));
   // A held run starts no model, so it has no window to hold results to.
-  const window = heldRefusal === undefined ? chosenWindow(entry, env, chosen) : undefined;
+  const window = heldRefusal === undefined ? await chosenWindow(entry, env, chosen) : undefined;
   if (heldRefusal === undefined) {
-    await planBeforeRun(env, chosen.model);
+    // On its host's login: one ask before the run, so a host that refuses (or answers nothing, or an envelope that does
+    // not open here) fails the claim in its typed words before the CLI starts.
+    if (hostLogin) await hostLogin.token();
+    else await planBeforeRun(env, chosen.model);
     if (login && entry.priceModel(env, chosen.model).provider === CLAUDE_LOGIN_PROVIDER) {
       // On a token: one read before the run, refused in its words (signed out, near its end) as the CLI's own check is.
       if (loginByToken(login)) await login.token();
@@ -892,39 +1069,132 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
   const adapterAt = stepNow();
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
-  // asks; the runner answers a Codex claim alone).
-  const built = await entry.adapter(env, { zone, model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
+  // runner's own, as everything a client of its front is sent (openFront): in the runner they go to its stderr.
+  const codeModeHostJail = scriptJailOf(deps.env, await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING));
+  // Its own sub-agents, where the operator lets this harness run them and the run's setting says so: never on
+  // a login its host supplies (model-access.ts).
+  const children = launch.modelAccess === undefined && harnessSubagents(deps.env, name, entry.facts) ? claimSubagents(launch, (body as { subagents?: unknown }).subagents, deps.env) : undefined;
+  const payer = codexPayerOf(launch);
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth, ...(tools.cwd === COMPUTER_ROOT ? { startNote: subagentFolderNote(tools.cwd, scratch) } : {}), ...(computer.replaced ? { resumeNote: computerReplacedNote(computer.replaced) } : {}) } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...serverOf, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
-  // the CLI's own error names the harness first, as main words it (harness-app.ts: `<harness>: <error>`), so the run's
-  // error and its Timeline row say which CLI said it.
+  // a CLI error uses the harness name as a prefix (`<harness>: <error>`) in the run's error and Timeline row.
   // The run's models of other tiers, for its learned workflows' nodes of a tier (learnedTierRoutes, filled once the seed's
   // lay chose the workflows, below): each on a proxy of its own beside the CLI session's (openTierProxies, pi's), on the
   // session's booking, reached through the session's port with a `tier`. The CLI never sees them.
   const tierRoutes = new Map<Tier, ModelRoute>();
+  // The Codex TUI on a codex run's session, or Claude Code's on a claude-agent run's (codex-run-front.ts, RUN_ATTACH_CLIS):
+  // its front, once the session is open, and the hold it gives the loop between turns. One front a session; a session
+  // closed takes its front and hand-over with it.
+  let front: RunFront | undefined;
+  const attachCli = runAttachCliOf(name, revisionRow.body, launch.place);
+  let frontSession: AttachableSession | undefined;
+  const { pauses, woken, pausedOnce, options: pauseBounds } = await idlePauseOf(deps, claim, { checkout: body.checkout, summary: runRow.summary }, attachCli !== undefined);
+  let pausedIdle = false;
+  const attached = attachCli
+    ? { held: (now?: number) => front?.held(now) ?? false, used: () => front?.used(), promised: () => front?.promised(), idle: () => front?.idle() ?? false, pauses, busy: () => front?.busy() ?? false, pausing: () => void (pausedIdle = true), woken, tasks: (tasks: readonly { task_id: string; description: string }[]) => (frontSession?.background ? (frontSession.background(tasks), true) : false) }
+    : undefined;
+  const openFront = async (session: AttachableSession, interrupt: () => Promise<void>): Promise<() => Promise<void>> => {
+    const bounds = codexStandIn(env);
+    frontSession = session;
+    const redact = (text: string) => run.redact(cut(text));
+    const opened = await openRunFront(session, interrupt, {
+      cli: attachCli!,
+      ...(attachCli === CLAUDE_CLI ? { stopTask: (id: string) => stopBackground(tools.hands, id) } : {}),
+      claim,
+      deps,
+      redact,
+      layers: [cut, run.redact],
+      held: () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])],
+      // Held by both redactors, and carried for the run as its 1Password token is: the run's record is kept as the
+      // run wrote it, and a read of it cuts the server's secrets alone, so a token the run prints is cut as the record
+      // is written.
+      hold: (values) => { hold(values); run.redact.carry(claim.runId, values); },
+      pausedIdle: () => pausedIdle,
+      endedByPerson: () => (run.stopped?.aborted ? (run.stopped.reason as { kind?: unknown } | undefined)?.kind === "command" : false),
+      options: {
+        // A person's `!command` runs only where the run has a computer and is granted bash, each through the run's own gate as
+        // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
+        // Claude Code's TUI refuses a `!command` itself, and so do the commands behind Grok Build's and Muse Code's: their screens take none.
+        ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : followsRecord(attachCli) ? { screen: "pi" as const } : {}),
+        ...(attachCli !== CLAUDE_CLI && !followsRecord(attachCli) && tools.shell === "computer" && granted.includes("bash")
+          ? {
+              shell: computerShell(tools.hands, tools.cwd, async (command) => {
+                const callId = `user-shell-${randomUUID()}`;
+                const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
+                return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
+              }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+              // A command that ran, on the run's root as the person's row (USER_SHELL): the command and output the front
+              // hands over are the record's, already cut; cut once more here, as every entry a person wrote is.
+              shellRow: async (row) => {
+                const data = { command: redact(row.command), output: redact(row.output), ...(row.exitCode !== undefined ? { exit_code: row.exitCode } : {}), duration_ms: row.durationMs, at: Date.now() };
+                await run.harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: USER_SHELL, data })), context);
+              },
+            }
+          : {}),
+        ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
+        ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
+        // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
+        alive: () => backgroundWatched(tools.hands),
+        ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
+        ...pauseBounds(bounds),
+        notice: computerLine.notice,
+        ...(run.clientsAttached ? { onClients: run.clientsAttached } : {}),
+      },
+      log,
+    });
+    front = opened.front;
+    computerLine.bind(opened.front);
+    return async () => {
+      front = undefined;
+      computerLine.bind(undefined);
+      await opened.close();
+    };
+  };
   const adapter: typeof built = {
     ...built,
     open: async (spec, io) => {
-      const session = await built.open(spec, cliSessionIO(io, dir, scratch));
+      const session = await built.open(spec, cliSessionIO(io, own, scratch));
       let tiers: TierProxies;
       try {
-        tiers = await openTierProxies(tierRoutes, io.models, cut);
+        tiers = await openTierProxies(tierRoutes, io.models, cut, [], undefined, claim.runId);
       } catch (error) {
         await session.close().catch(() => undefined);
         throw error;
       }
       io.signal.addEventListener("abort", () => void tiers.close(), { once: true });
+      // A client's stop is the session's interrupt of its turn: the turn ends interrupted, and the run holds for its clients.
+      let closeFront: (() => Promise<void>) | undefined;
+      let hub: PiAttachHub | undefined;
+      try {
+        // Grok Build's session and Muse Code's have no attach point of their own: their clients follow the run's record.
+        if (attached && followsRecord(attachCli)) {
+          hub = await piAttachHub(await run.harness.root(context), context, undefined, { model: chosen.model.modelId });
+          Object.assign(session, { attach: hub.attach, background: hub.background });
+        }
+        closeFront = attached && attachable(session) ? await openFront(session, () => session.interrupt()) : undefined;
+      } catch (error) {
+        await hub?.close().catch(() => undefined);
+        await tiers.close().catch(() => undefined);
+        await session.close().catch(() => undefined);
+        throw error;
+      }
       const turnEnd = session.turnEnd.bind(session);
+      const owedTurn = session.owedTurn?.bind(session);
+      // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's. So is a host's login refused
+      // mid-turn, and its CLI's held network, their code first, and a turn nothing answers any more.
+      const named = (end: { status: TurnStatus; error?: string }) =>
+        end.error && end.error !== PLAN_LIMIT_WORDS && end.error !== TURN_UNANSWERED && !(hostLogin && (endedOnModelLogin(end.error) || endedOnLoginEgress(end.error))) ? { ...end, error: `${name}: ${end.error}` } : end;
       const close = session.close.bind(session);
       const port = session.port?.bind(session);
       return Object.assign(session, {
-        turnEnd: async () => {
-          const end = await turnEnd();
-          // A ChatGPT plan's limit reached is said as it is: it is the plan's, not the harness's.
-          return end.error && end.error !== PLAN_LIMIT_WORDS ? { ...end, error: `${name}: ${end.error}` } : end;
-        },
+        turnEnd: async () => named(await turnEnd()),
+        ...(owedTurn ? { owedTurn: () => owedTurn()?.then(named) } : {}),
         close: async () => {
+          await closeFront?.();
+          await hub?.close().catch(() => undefined);
           await close();
           await tiers.close();
         },
@@ -946,6 +1216,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // kernel runCap from these over the run's own sessions; the spec carries no beforeRequest of its own.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    drainReports: drainReportsFor(launch.features),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
     // (RunLaunch.capPricing); else at their worst case.
@@ -968,8 +1239,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(maxRequestsOf(body.maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf(body.maxRequests) }),
     // Its launch's per-provider allowances, each drawn first by its own provider's charges (a raise's are the loop's).
     ...launchAllowancesOf(launch, offKeyProviders(deps.env ?? {}), onClaimKey(runKey)),
+    ...turnAdmission(launch, deps.store, claim),
   };
-  const cap = capUsd === undefined
+  const cap = launch.features?.turn_budget_v1
+    ? { ...turnPolicy(launch, revisionRow.body), followUpOf }
+    : capUsd === undefined
     ? undefined
     : {
         capUsd,
@@ -977,6 +1251,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         park: (refusal: { message: string; forGood: boolean; figures?: CapRefused["figures"] }, capNow: number) => parkOf(refusal as CapRefused, capNow),
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
+        lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
@@ -1013,7 +1288,14 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // Less the endpoints the run's own web_search and web_fetch do the work of, where they are on (besideBuiltInWeb): a
   // harness's own search counts, as it searches in web_search's place.
   const webOn = builtInWebOn(granted, launch.plane, (tool) => gate.permissions.policy(tool));
-  const monid = monidWhereHeld(besideBuiltInWeb(revisionRow.monidPin ?? undefined, webOn), { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}) });
+  const direct = directFor(deps, launch, claim);
+  const visibleMonid = besideBuiltInWeb(pinLessLeftOut(revisionRow.monidPin ?? undefined, launch.toolsLeftOut), webOn);
+  if (launch.features?.tool_admission_v1 && visibleMonid && Object.keys(visibleMonid).length) {
+    throw new Error("Protected direct tool route is unavailable.");
+  }
+  const monid = monidWhereHeld(visibleMonid, { ...claimed }, () => written, { sealKey: deps.sealKey, runId: claim.runId, capped: () => launch.maxCostUsd !== undefined, ...(fakes?.monid ? { fake: fakes.monid } : {}),
+    ...(deps.sealKey ? { check: { mode: resultGuardFrom(deps.env), guard: () => resultGuardForClaim({ claim, store: deps.store, sealKey: deps.sealKey!, data: deps.data, media: { env: deps.env } }), redact: held } } : {}),
+    save: monidSaveOf(claimed, fakes?.web, deps.saveSlots) });
   const catalog = withMonid(mcp, monid && { ...monid, tools: monid.tools.map((tool) => answersCut(tool, held)) });
   // A run whose web_search is the harness's own search (ownSearchRuns: native on its plane, Claude's WebSearch, Codex's
   // live search) is not handed the host's web_search beside it.
@@ -1028,13 +1310,15 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   /** The browser's prompt text for the session's tool names (browserHostTools `section`): none without the browser. */
   let browserText: (tools: readonly string[]) => string | undefined = () => undefined;
   let life: ReturnType<typeof hostLifecycle> | undefined;
-  // The claim's computers' time booked up to now before the run's end or park is written (compute-cost.ts), so the end's
-  // cost holds it: the release that deletes them comes after the end.
-  const settleComputers = computer.settle;
-  if (settleComputers) {
+  // The claim's synced folder's final sync, then its computers' time booked up to now, before the run's end or park is
+  // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
+  // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
+  // release that deletes them comes after the end.
+  if (computer.finalSync || computer.settle) {
     life = hostLifecycle();
-    life.register.beforeRelease(() => settleComputers());
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log });
   }
+  const keep = keepOf(computer);
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
   // written, so the end's cost holds it (mcp-gateway.ts settleOpen); an answer in a later claim finds nothing open.
   if (mcp) {
@@ -1063,7 +1347,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them, as on pi: it settles no audit and starts no replay run, starts on no workflow, and its
   // tool runs none (so no learned tier is routed, below).
-  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
+  const laidFirst: LearnedFirst = audits ? await learnedFirstWhereHeld(deps, { agentId: runRow.agentId, runId: claim.runId, revisionId: runRow.revisionId, kind: revision.kind, outputSchema: (revision.body as { outputSchema?: unknown }).outputSchema, launch, context, log, shown, spendOff: audits.spendOff, keyed: audits.keyed, atEnd: audits.atEnd, admitAuxiliary, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)), ...fastModelOf(deps.env) }, seedLaid?.workflows ?? []) : { choice: { reason: "held" }, workflows: [] };
   // What the run is given of what its agent learned, put to the launch hook's host first (runner/learning-served.ts), as
   // pi's spec does: an item the host does not keep is withheld, from the # Learned section below and the tool.
   const served = start && !seedFailed(start) ? await servedLearning(deps.servedCheck ?? servedCheckOf(deps.store.settings, deps.data), { agentId: runRow.agentId, runId: claim.runId, labels: runRow.labels }, { section: start.section, workflows: laidFirst.workflows, choice: laidFirst.choice }, launch) : undefined;
@@ -1080,6 +1364,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // The claim's keys (above, already held by the redactors), a copy of its own for the tools' plane below: its tool and
     // decision keys alone, since its model keys are not enumerable (claimSecrets), so no spread or spawn of it carries one.
     const toolEnv: NodeJS.ProcessEnv = { ...claimed };
+    bindDirectWeb(toolEnv, direct);
     // The decision keys its learned workflows' typed questions need, as the pi spec reads them (claim-secrets.ts
     // learnedDecisionKeys): onto this copy alone, never the CLI's own environment or its model's (cliRunEnv, above), and
     // held by the redactors as the claim's keys are.
@@ -1100,7 +1385,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       const planeBrowsers = granted.includes(BROWSER_TOOL) && !claimBrowser
         ? await claimPlaneBrowsers({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: held }, { ...revisionRow, body } as unknown as Parameters<typeof claimPlaneBrowsers>[1], { runId: claim.runId, epoch: claim.epoch, startedAt: runRow.startedAt }, toolEnv)
         : undefined;
-      const host: ToolHost = { ...buildToolHost({ root, workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
+      const host: ToolHost = { ...buildToolHost({ root, ...(archil ? { archilRun: runRow } : {}), workspace: written, claim, env: toolEnv, run, store: deps.store, sealKey: deps.sealKey, life, redact: held, launch, toolSettings: body.toolSettings, ...(fakes ? { fakes } : {}), ...reach, ...(liveAt ? { liveAt } : {}), ...(deps.saveSlots ? { saveSlots: deps.saveSlots } : {}) }), ...(claimBrowser ? { browserComputer: claimBrowser } : planeBrowsers ? { planeBrowsers } : {}) };
       gate.askedOn(host);
       webTools = await webHostTools(host, webGranted, ctx);
       ({ tools: browserTools, section: browserText } = await browserHostTools(host, granted, launch.plane, ctx));
@@ -1125,7 +1410,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       // The gate asks a learned_workflow call about its workflow's MCP nodes (adapterRunGate); they run through the run's
       // own MCP as the loop wraps it. Its model nodes run on the session's one model: what each node's trace says it ran on.
       gate.learn(workflows);
-      learnedTool = await learnedWorkflowHostTool({ run, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
+      learnedTool = await learnedWorkflowHostTool({ run, operatorSystem: launch.operatorSystem, kind: revision.kind, granted, plane: launch.plane, env: toolEnv, work: root, workflows, permissions: gate.permissions, ctx, tiers, ...(catalog ? { mcp: catalog } : {}), workspace: written, modelName: () => chosen.model.modelId, ...(replay ? { replay } : {}) });
     }
   }
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call
@@ -1140,21 +1425,29 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
   // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
   const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
+  // A bash policy hands its commands no token (workspace/run-tools.ts), so its agent is told nothing of one.
+  // Nor does a bash at the disk get the 1Password token: its agent is told that 1Password needs a computer.
+  const instructions = withDiskTokenNote(
+    withRunTokenNote(withFalVoice(baseInstructions, written, sessionTools, keyed && gate.permissions.policy("fal") !== "deny"), commandGrants && tokenHanded ? onepassword : undefined),
+    commandGrants && tools.shell === "local" && granted.includes("bash") ? onepassword : undefined,
+  );
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, learned: seeded(served), guidance }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded(served) }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
     // A resume sends this claim's prompt, never a copy saved at an earlier claim, which may hold text since refused.
-    ...(seeded(undefined)?.section ? { systemEachClaim: true } : {}),
+    ...(seeded(undefined)?.section || conversationOf(launch) !== undefined ? { systemEachClaim: true } : {}),
     // A harness whose thread keeps the instructions and tools it started with (Codex, an ACP agent with no system prompt)
     // starts a new thread when an item it started with is missing from this claim's (`withdrawable`).
     ...(given ? { withdrawable: given } : {}),
+    // The run went on with another version of its agent: such a thread keeps the instructions and tools it started with.
+    ...(conversationOf(launch) !== undefined ? { conversation: conversationOf(launch)! } : {}),
     ...(thinking ? { thinking } : {}),
     // The run's model's window, from its catalog: the CLI adapter holds each tool result to its share (and Codex and
     // OpenCode are told it in place of their 272,000 guess).
@@ -1163,7 +1456,8 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
 
   // A typed input's other fields follow its content as one json block (inputMessage).
   // An agent with no tool that reads files is told its files are out of its reach (opensFiles).
-  const input = await firstMessage(inputMessage(launch.input), ws.workspace, undefined, opensFiles(revision.kind, granted, entry.promises?.tool_gate, (tool) => gate.permissions.policy(tool) === "deny"));
+  const readable = opensFiles(revision.kind, granted, entry.promises?.tool_gate, (tool) => gate.permissions.policy(tool) === "deny");
+  const input = await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, readable);
 
   // The run's end-of-run step, when it learns, the same as the pi spec's: the compile turn and the owner's correction over
   // the run's store, its draft checked against the seed in the agent's learning rows.
@@ -1183,12 +1477,20 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     handed: handedKeys,
     stored: () => storeSecrets(deps.store, deps.sealKey, deps.data),
     log,
-    // A workflow draft's decision nodes are checked against the host's decision providers, on its keys (LS-07).
-    decisionProviders: async () => decisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }),
-  }), { ...audits, launch, redact: run.redact });
+    // A workflow draft's decision nodes are checked against the host's decision providers runnable on this run (LS-07).
+    decisionProviders: async () => runnableDecisionProvidersIn({ ...(deps.env ?? {}), ...(await hostDecisionKeys({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, DECISION_PROVIDER_KEYS)) }, keyedNow(runKey)()),
+  }), { ...audits, launch, redact: run.redact, ...roomReadsOf(run.ledger, turnAdmission(launch, deps.store, claim).turnBudget, turnLedgerReads(launch, deps.store, claim)) });
+  const projectCheckpoint = movedProject ? projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
+    workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
+    secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
+    // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
+    holds,
+  }, () => { remoteProjectCapture = true; }) : undefined;
 
   return {
     adapter,
+    ...(attached ? { attached } : {}),
+    hands: tools.hands,
     facts: factsOn(ownerFacts, chosen.model),
     session,
     input,
@@ -1198,16 +1500,18 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     gate,
     runCap,
     // The answer's schema: a miss is asked again once (adapter-loop.ts, the output contract's retry), as on pi.
-    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema } : {}),
+    ...(body.outputSchema !== undefined ? { outputSchema: body.outputSchema, grantedTools: granted } : {}),
     ...(cap ? { cap } : {}),
     // Its model, as its GenAI trace names it (otel/genai.ts); its requests' host is its CLI's own to choose. And the agent
-    // the run is of (its id and name; the loop cuts them).
-    trace: { ...routeTrace({ named: `${chosen.model.provider}/${chosen.model.modelId}`, model: chosen.model.modelId }), agent: await agentOfRun(deps.store.agents, runRow.agentId) },
+    // the run is of (its id and name) and its launch's caller (the loop cuts them).
+    trace: { ...routeTrace({ named: `${chosen.model.provider}/${chosen.model.modelId}`, model: chosen.model.modelId }), agent: await agentOfRun(deps.store.agents, runRow.agentId), ...(launch.caller ? { caller: launch.caller } : {}) },
     // The run's MCP for a harness with its own client (mcp-run.ts), with its monid endpoints beside it (monid-run.ts):
     // the catalog tools the session mounts; absent when none.
     ...(catalog ? { mcp: catalog } : {}),
+    ...(direct !== undefined && { recoverDirectCuts: (steps, paid) => recoverDirectCuts(direct, paid, steps) }),
     // The run's own model key: a command row opens it again before the next model request (a message's new key).
     ...(runKey ? { modelKey: runKey } : {}),
+    ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
@@ -1224,15 +1528,18 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A plan-billed recipe's session its claim laid no key on: a trigger's message is refused in it (adapter-loop.ts).
     ...(personOnly ? { personOnly } : {}),
     // The run's computer and the person's hold on a desktop or phone, as the claim made them (as the pi spec gives them).
+    messageFiles: (command, stopped) => placeMessageFiles(messageFilesWhereHeld(deps, claim.runId, log), tools.filed, command, readable, log, stopped),
     ...(loopComputer ? { computer: loopComputer } : {}),
     // A desktop or a phone as a codemode script gets it: the script's `computer`, over the run's computer tools, its
     // declarations without the ops the gate refuses whatever their arguments.
     ...(tools.computer ? { scriptComputer: { ...tools.computer, opsRefused: gate.opsRefused() } } : {}),
+    // A run on its host's model login holds the login's token in this process: no script of the model's runs in it.
+    ...(launch.modelAccess ? { jailedOnly: true as const } : {}),
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
-    ...(computer.reach && computer.computer && computer.computer.kind !== "browser" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),
+    ...(computer.reach && computer.computer && computer.computer.kind !== "browser" && computer.computer.kind !== "embedded" ? { computerReachNote: computerReachNote({ kind: computer.computer.kind, reach: computer.reach }) } : {}),
     // A desktop or a phone that holds none of the run's files: the model is told once in the run where they are, or, where
     // the gate would refuse a save (RunGate.writeBar), that a screenshot can't be saved to them.
     ...(tools.apart ? { computerFilesNote: computerFilesNote({ ...tools.apart, writes: gate.writes(), outlives: computer.outlives === true }) } : {}),
@@ -1274,14 +1581,90 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // resume instead, its mount credential with it, as the pi spec's, said once its row is written; one the gate turned
     // off is not, nor said to be.
     keptWords: () => (computer.keeps === undefined || gate.computerOff() ? undefined : computerKeptWords(computer.keeps)),
-    ...(computer.keeps && computer.keepRow ? { keep: () => computer.keepRow!() } : {}),
-    release: async (how) => holds.reportRelease(await holds.release(how)),
-    ...(movedProject ? { projectCheckpoint: projectCheckpointForRun({ store: deps.store, agentId: runRow.agentId, claim, launch, tools, computer,
-      workspace: { data: deps.data, sealKey: deps.sealKey, env: deps.env, control: { ...deps.mountControl, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) } },
-      secrets: async () => runnerSecrets(deps.env, await storeSecrets(deps.store, deps.sealKey, deps.data)),
-      // Its settle sweeps the run's scratch only while the runner's fence (these holds') says the claim holds, asked at the sweep.
-      holds,
-    }, () => { remoteProjectCapture = true; }) } : {}),
+    ...(keep ? { keep } : {}),
+    release: async (how) => {
+      try { holds.reportRelease(await holds.release(how)); }
+      finally { await flushDirect(direct); }
+    },
+    ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
+    backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
+  };
+}
+
+/** Why the run's gate does not let a person's `!command` run, from its answer: undefined on a plain allow alone. An ask is
+ *  refused too: no one can approve a person's own command mid-run. */
+function gateWords(answer: unknown): string | undefined {
+  if (answer === "allow") return undefined;
+  if (answer && typeof answer === "object" && "deny" in answer && typeof (answer as { deny: unknown }).deny === "string") return `agentrun: the command was not run: ${(answer as { deny: string }).deny}`;
+  if (answer === "ask" || (answer && typeof answer === "object" && "ask" in answer)) return "agentrun: the command was not run: this run's bash asks for approval first, and a ! command can't be approved";
+  return "agentrun: the command was not run: this run's tool settings deny bash";
+}
+
+/** The most of a person's `!command`'s output kept: what is past it is said dropped, never held. */
+const SHELL_OUTPUT_MAX = 1 << 20;
+/** The least read past SHELL_OUTPUT_MAX, whatever the run holds when its read begins: room for a value first held while
+ *  the command runs (a token minted meanwhile), which the read-ahead then grows to as well. */
+const SHELL_READ_AHEAD_MIN = 64 << 10;
+
+/** The run's shell in its computer, for a person's `!command` (codex-run-front.ts RunShell): the run's own exec (`hands`,
+ *  in the run's folder there, with the environment the model's commands get), its time cut at what one exec may run. Each
+ *  command runs inside a call's booking, as the model's tool calls do (paid-calls.ts bookedIn), so a run's sandbox not
+ *  made yet is made by it as by the model's first call. Each of its streams is cut by the run's redactor (`redact`, the
+ *  values `held` holds) on its own before it is kept to SHELL_OUTPUT_MAX (keptOutput); its output is the standard output
+ *  then the error output, never the two interleaved, cut once more joined. */
+export function computerShell(hands: Hands, cwd: string, admit: RunShell["admit"], redact: (text: string) => string, held: () => readonly string[]): RunShell {
+  return {
+    cwd,
+    maxMs: hands.maxExecS * 1000,
+    admit,
+    run: async (command, { timeoutMs, signal }) => {
+      // The read-ahead: one held value's widest form, of the values held as each piece comes and once more at the cut,
+      // never less than SHELL_READ_AHEAD_MIN.
+      const carryNow = () => Math.max(SHELL_READ_AHEAD_MIN, widestForm(held()));
+      let carry = carryNow();
+      // Each stream read, capped and redacted on its own, never joined raw: the two come at once, and a value written to
+      // one in pieces with the other's text between would reach the redactor split.
+      const reads = { stdout: { raw: "", more: 0 }, stderr: { raw: "", more: 0 } };
+      const ran = await bookedIn({ call: `user-shell-${randomUUID()}` }, () => hands.exec(command, {
+        timeoutS: Math.max(1, Math.min(Math.ceil(timeoutMs / 1000), hands.maxExecS)),
+        onOutput: ({ stream, data }) => {
+          // Read to the cap and one held value's widest form past it: whatever begins before the cut is cut whole.
+          carry = Math.max(carry, carryNow());
+          const read = reads[stream === "stderr" ? "stderr" : "stdout"];
+          // Once anything was dropped, nothing more is read, however the read-ahead grows: what is read stays one run of
+          // the stream, with no gap a value could span. A wider read-ahead then moves the cut back instead (below).
+          if (read.more > 0) return void (read.more += data.length);
+          const room = SHELL_OUTPUT_MAX + carry - read.raw.length;
+          read.raw += data.slice(0, Math.max(room, 0));
+          read.more += Math.max(data.length - Math.max(room, 0), 0);
+        },
+      }, signal));
+      // A value held only once the read had stopped short of its widest form: what came past the read is gone, so the cut
+      // moves back to one such form before the read's end, where whatever begins before it was read whole.
+      carry = Math.max(carry, carryNow());
+      const keptOf = ({ raw, more }: { raw: string; more: number }, what: string): string => {
+        const cap = more > 0 ? Math.max(0, Math.min(SHELL_OUTPUT_MAX, raw.length - carry)) : SHELL_OUTPUT_MAX;
+        const kept = keptOutput(raw, cap, carry, redact);
+        const dropped = more + Math.max(raw.length - cap, 0);
+        return kept.cut ? `${kept.text}${kept.text.endsWith("\n") ? "" : "\n"}[${dropped} more characters of ${what} not kept]\n` : kept.text;
+      };
+      // Shown as the command's output: its standard output, then its error output, each as kept. Joined, the two are cut
+      // once more: a held value's form may run across lines, so one whose start ends the first and whose rest begins the
+      // second is whole again only here. A redactor that fails on it withholds the output.
+      const out = keptOf(reads.stdout, "output");
+      const errors = keptOf(reads.stderr, "error output");
+      const joined = out && errors && !out.endsWith("\n") ? `${out}\n${errors}` : `${out}${errors}`;
+      let output: string;
+      try {
+        output = redact(joined);
+      } catch {
+        output = "[redacted]\n";
+      }
+      // null says that a signal ended the command. One that ended with neither a code nor a signal known has undefined,
+      // which the front reads as "unknown", though RunShell's type does not name it.
+      const exitCode = exitCodeOf(ran) ?? (ran.signal === null ? undefined : null);
+      return { exitCode: exitCode as number | null, output, timedOut: ran.timedOut };
+    },
   };
 }

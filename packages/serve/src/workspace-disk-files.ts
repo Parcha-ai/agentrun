@@ -7,15 +7,14 @@
 //   wt/...                 each pane's folder is written by its own pane alone (its box holds the only write)
 //   repos/...              the server's bare mirrors, which only the server updates
 //   anything at the root   the disk's root holds its four folders only
+// and neither read, listed, written nor deleted
+//   .model-logins/...      a host's sealed model logins, which their own routes alone reach (model-login-store.ts):
+//                          refused by name, on the path as normalized and folded, so no spelling of it gets by
 // A path is checked as an agent home's is (home-path.ts): percent-decoded, plain segments, no dot segment, at most 1024
 // characters with no segment over 255 bytes, and a write no deeper than the list goes.
-import { checkedPath, decodedPath } from "./home-path.js";
+import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth, decodedPath, ownedBy } from "./home-path.js";
 import { ApiError } from "./errors.js";
-import { WALK_DEPTH } from "./workspace.js";
-import { WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
-
-const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
-const plain = (segment: string): boolean => segment === segment.normalize("NFC") && !IGNORABLE.test(segment);
+import { MODEL_LOGINS_FOLDER, WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
 
 /** The folders a list with no `under` walks, in the order it lists them (each sorted by path): what people write. */
 export const LISTED_BY_DEFAULT = ["desk", "agents"] as const;
@@ -38,12 +37,13 @@ export function diskWriteRefusal(rel: string): string | undefined {
  *  `verb`: what a refusal says is not done to the path. */
 export function diskFilePath(raw: string, write: boolean, { decoded = false, verb = "written" }: { decoded?: boolean; verb?: "written" | "removed" } = {}): string {
   const rel = decoded ? raw : decodedPath(raw);
-  if (!rel.split("/").every(plain)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
+  checkPlainSegments(rel);
+  if (ownedBy([MODEL_LOGINS_FOLDER], rel) !== undefined) throw new ApiError("system_file_forbidden", `${MODEL_LOGINS_FOLDER}/ holds sealed model logins, which are not files of the disk`, { details: { reason: "host_owned" } });
   checkedPath(rel, "not served here: a dot-name on the workspace disk is its owner's");
-  if (rel.length > 1024 || rel.split("/").some((part) => Buffer.byteLength(part) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");
+  checkPathLength(rel);
   if (!write) return rel;
   const refusal = diskWriteRefusal(rel);
   if (refusal !== undefined) throw new ApiError("system_file_forbidden", `${rel} is not ${verb} through the API: ${refusal}`, { details: { reason: "not_written_here" } });
-  if (rel.split("/").length - 1 > WALK_DEPTH) throw new ApiError("invalid_file_path", `a file is written at most ${WALK_DEPTH} directories deep, as deep as the list goes`);
+  checkWriteDepth(rel);
   return rel;
 }

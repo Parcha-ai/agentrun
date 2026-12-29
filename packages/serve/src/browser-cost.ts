@@ -192,9 +192,12 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     [...(state.active(tag) ?? [])].reduce((sum, { from, to }) => sum + usdOf(Math.max(0, Math.min(to, now) - Math.max(from, since)) / 1000), 0);
   /** Each call under way, by its id: its conversation, its hold, `givenBack` (settles once its hold on the run's ledger
    *  is given back) and `reserves`, the reserves of the sessions it opened, each asked on the ledger once that has landed
-   *  (the call returns only once they are held, or refused and acted on), and `returning`, set once its tool has run: its
-   *  hold is being given back, and its reserves asked in the room it kept for them (personTime waits for those). */
-  const calls = new Map<string, { cid: number; hold: Hold; givenBack: Promise<void>; reserves: Promise<void>[]; returning: boolean }>();
+   *  (the call returns only once they are held, or refused and acted on). */
+  const calls = new Map<string, { cid: number; hold: Hold; givenBack: Promise<void>; reserves: Promise<void>[] }>();
+  // A person's admission and a call's transfer of its hold to session reserves must not overlap. Only these
+  // ledger operations wait on one another. Neither a running tool nor a person's time itself blocks the other.
+  const checking = new Set<Promise<unknown>>();
+  const returning = new Set<Promise<void>>();
   const take = (hold: Hold | undefined, usd: number) => void (hold && (hold.usd = Math.max(0, hold.usd - usd)));
 
   /** Session `tag`'s reserve, one stretch, asked of the cap and not owed: a new session's, or one whose reserve the cap
@@ -233,19 +236,32 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: BROWSER_CHARGED, data });
   }
 
+  /** By tag, each session's final charge once its commit is in: whether the ledger booked it, and the time it is for (from
+   *  the session's charge before it, through its own). A tag names one session, so an entry stays true. */
+  const finals = new Map<string, { booked: Promise<boolean>; since: number; through: number }>();
+
   /** A charge on the run's one ledger, once its commit is in: one paid step of its own, owed (its time is spent at the
    *  provider, so the cap never refuses it, however the run's spend stands), settled at the charge, under its call (the
    *  one that ran it, else its session's last; none after a restart that lost it) and named by its session and time, so
    *  it is booked once whoever books it (this, or a reopen's: reopened). One that cannot be booked (its claim lost, a
-   *  write that failed) is said in the log, and booked by the next claim's reopen. */
-  function bookOnLedger(booking: PaidBooking, data: Booked): Promise<void> {
+   *  write that failed) is said in the log, and booked by the next claim's reopen. Answers whether it was booked, kept
+   *  for a session's final charge (finals), which a person's time that ends after it reads (carry). */
+  function bookOnLedger(booking: PaidBooking, data: Booked): Promise<boolean> {
     // Held at its charge (known: it was billed): a claim lost before its settle leaves it booked at that, never unknown
     // (the kernel's bookCut books an owed step at its hold). A charge of an unknown amount holds nothing.
     const owes = typeof data.usd === "number" && Number.isFinite(data.usd) && data.usd > 0 ? data.usd : 0;
     const step = paidStep(booking, data.call ?? undefined, { name: "this browser session's time", holdUsd: owes, basis: `${provider}'s session time, billed as it was charged`, by: data.charged_by, tool: BROWSER_TOOL, tag: data.tag, ...OWED.charge, ref: browserChargeRef(data) }, async () => undefined, () => data.usd).then(
-      (stepped) => void ("refused" in stepped && log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }))),
-      (error: unknown) => void log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" })),
+      (stepped) => {
+        if (!("refused" in stepped)) return true;
+        log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${stepped.refused.slice(0, 200)}): the next claim's reopen books it`, level: "warn" }));
+        return false;
+      },
+      (error: unknown) => {
+        log(logLine("browser_spend_unbooked", { said: `a browser charge of ${data.tag} was not booked on the run's ledger (${String((error as Error)?.message ?? error).slice(0, 200)}): the next claim's reopen books it`, level: "warn" }));
+        return false;
+      },
     );
+    if (data.final) finals.set(data.tag, { booked: step, since: state.open(data.tag)?.at ?? -Infinity, through: Date.parse(data.at) });
     pending.add(step);
     void step.finally(() => pending.delete(step));
     return step;
@@ -286,8 +302,16 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         state.move(data.tag, { kind: "reserve-status", hold: reserve, status: "reserved" });
         reserve = askReserve(data.tag, `${provider}'s next stretch of session time, asked again once the cap refused it`, data.call === null ? undefined : calls.get(data.call));
       } else if (session.reserve.usd !== stretch) {
-        const givenBack = session.reserve.drop();
-        reserve = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack }).hold;
+        // Keep the old reserve through any take already reading the ledger.
+        // Later takes must see its replacement, including one requested by
+        // the give-back's own settle callback.
+        const old = session.reserve;
+        const givenBack = checking.size ? Promise.all(checking).then(() => old.drop()) : old.drop();
+        const renewed = holdOf("this browser session's reserve", stretch, `${provider}'s next stretch of session time, held again once its charge booked the time before it`, { ...OWED.reserveAgain, tag: data.tag, after: givenBack });
+        reserve = renewed.hold;
+        const done = renewed.admitted.then(() => undefined);
+        returning.add(done);
+        void done.finally(() => returning.delete(done));
       }
       state.move(data.tag, { kind: "reserve", replacing: session, open: { ...session, kind: reserve === session.reserve ? session.kind : "reserved", reserve, at: through, call: data.call ?? session.call } });
     } else {
@@ -362,7 +386,7 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  `inventory`), once the commit is in: the charges first, so a release billed and ended in one commit is billed from
    *  its reserve before it goes. */
   function watch(harness: Pick<Session, "observeCommits" | "closed">, inventory = "browser.inventory"): void {
-    // pi 1.5 detaches an observer whose advance throws, for good: every later charge would then go unbooked, silently.
+    // pi-durable 1.12.0 detaches an observer whose advance throws, for good: every later charge would then go unbooked, silently.
     // So nothing leaves advance; a charge it fails to book is said in one line, and the next claim's reopen books it from
     // the root (bookRootCharges). pi ends a commit observer only when its Session closes (session.js close: a normal close
     // ends it `failed` with "session closed", a failed Session `failed` with its error), and the Session's own end
@@ -420,7 +444,9 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
         // One hold-only step, held at that figure and given back when the call returns (or its claim is lost): the call's
         // charges are each their own step (booked).
         let landed!: () => void;
-        const entry = { cid: api.conversationId, hold: { usd, drop: () => {} }, givenBack: new Promise<void>((resolve) => (landed = resolve)), reserves: [] as Promise<void>[], returning: false };
+        let returned!: () => void;
+        const done = new Promise<void>((resolve) => (returned = resolve));
+        const entry = { cid: api.conversationId, hold: { usd, drop: () => {} }, givenBack: new Promise<void>((resolve) => (landed = resolve)), reserves: [] as Promise<void>[] };
         calls.set(api.callId, entry);
         try {
           // A provider whose time has no price is held at no figure: the cap's rule refuses it for good, as main does.
@@ -435,16 +461,23 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
             try {
               return await tool.execute(args, api as never, context);
             } finally {
-              // Its hold is given back next, and its sessions' reserves asked after it: personTime waits for them.
-              entry.returning = true;
+              // Settle can give back a hold while an earlier admission is still reading sessions. Keep the
+              // hold until those reads finish, and make later admissions wait for the reserves instead.
+              returning.add(done);
+              if (checking.size) await Promise.all(checking);
             }
-          }, () => 0, ledger.pause, ledger.raises, ledger.refused).finally(async () => {
-            landed();
-            await Promise.all(entry.reserves);
-          });
+          }, () => 0, ledger.pause, ledger.raises, ledger.refused);
           return "refused" in stepped ? await refuse(stepped.refused, api, context) : stepped.result;
         } finally {
-          calls.delete(api.callId);
+          landed();
+          try {
+            // A commit can append a reserve while an earlier one is pending.
+            for (const reserve of entry.reserves) await reserve;
+          } finally {
+            calls.delete(api.callId);
+            returning.delete(done);
+            returned();
+          }
         }
       },
     } as ToolRegistration;
@@ -456,7 +489,11 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
    *  record. A write or a flush that fails throws, and pi-browser creates nothing. */
   const opening: BeforeCreate = async (open) => {
     const hold = [...calls.values()].find((c) => c.cid === open.conversationId)?.hold;
-    const data = { tag: open.tag, conversation: open.conversationId, provider, held_usd: hold ? hold.usd : null };
+    const data = {
+      tag: open.tag, opened_at: Date.now(), conversation: open.conversationId, provider, held_usd: hold ? hold.usd : null,
+      ...(open.createdAt !== undefined && { meter_started_at: Date.parse(open.createdAt) }),
+      price: { usdPerHour: rate, minimumS: price.minimumS },
+    };
     await open.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: BROWSER_SESSION_OPEN, data })));
     await ledger.flush?.();
   };
@@ -482,12 +519,19 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
     // first moments) would take that room: the reserve refused, the run paused at its cap for a step the agent never
     // took. So it is asked once the reserves of every call returning are held or refused; a call still running holds its
     // sessions itself, and the person's time is judged beside its hold.
-    await Promise.all([...calls.values()].flatMap((call) => (call.returning ? call.reserves : [])));
-    // Held on the run's one ledger up front, refused in the cap's words when it has no room (an unpriced provider's time
-    // held at no figure, which the rule refuses for good; with no ledger, refused); let go at its end, the time itself
-    // booked by the session's next charge.
-    const held = holdOf(what, rate === null ? Number.NaN : usd, basis);
-    const answer = await held.admitted;
+    let held, answer;
+    do {
+      while (returning.size) await Promise.all(returning);
+      held = holdOf(what, rate === null ? Number.NaN : usd, basis);
+      checking.add(held.admitted);
+      try {
+        answer = await held.admitted;
+      } finally {
+        checking.delete(held.admitted);
+      }
+      // If a call finished during the read, judge a room refusal again beside its smaller reserve.
+      // An admitted hold already counts on the ledger and must never be asked twice.
+    } while (answer.refusal && !answer.refusal.forGood && returning.size);
     if (answer.refused !== undefined) {
       // The agent's own step (an ask) refused at the cap pauses the run, as main's paidCall pause does: its pause is
       // journaled now and the run's next request is refused in its words. A person's take-over (pauses: false) pauses
@@ -511,16 +555,30 @@ export function browserSpend(provider: string, price: { usdPerHour: number | nul
 
   /** The person's time on session `tag` that just ended (`seconds` of it), held at the provider's price until the session's
    *  next charge books it: the time is spent at the provider, so it is held, never refused. A free or unpriced provider's
-   *  holds nothing (an unpriced one under a cap was refused before any of it started). */
+   *  holds nothing (an unpriced one under a cap was refused before any of it started). A session's final charge books all
+   *  its time, so time that ends after it (an ask open at the run's end) holds nothing; when the ledger did not book that
+   *  charge, what the person had of its time is held, until the next claim's reopen books it. */
   function carry(tag: string, seconds: number): void {
     if (!rate || !(seconds > 0)) return;
-    // Never further back than the session's last charge, which booked the time before it.
     const to = Date.now();
-    const from = Math.max(to - seconds * 1000, state.open(tag)?.at ?? -Infinity);
+    const began = to - seconds * 1000;
+    const final = finals.get(tag);
+    // Never further back than the session's last charge, which booked the time before it.
+    if (!final) return void carryStretch(tag, Math.max(began, state.open(tag)?.at ?? -Infinity), to);
+    const kept = final.booked.then(async (booked) => {
+      if (!booked) await carryStretch(tag, Math.max(began, final.since), Math.min(to, final.through));
+    });
+    pending.add(kept);
+    void kept.finally(() => pending.delete(kept));
+  }
+
+  /** Session `tag`'s time from `from` to `to`, a person's, held as carried; settled once the ledger answered. */
+  async function carryStretch(tag: string, from: number, to: number): Promise<void> {
     if (!(to > from)) return;
     // Spent at the provider already: held on the run's ledger until a charge books it.
-    const { hold } = holdOf("a person's time in the browser", microUsd(usdOf((to - from) / 1000)), `${provider}'s session time a person used, until the session's next charge books it`, { ...OWED.personTime, tag });
+    const { hold, admitted } = holdOf("a person's time in the browser", microUsd(usdOf((to - from) / 1000)), `${provider}'s session time a person used, until the session's next charge books it`, { ...OWED.personTime, tag });
     state.move(tag, { kind: "carry", stretch: { hold, from, to } });
+    await admitted;
   }
 
   /** Once every ledger step of a charge under no call is written. */

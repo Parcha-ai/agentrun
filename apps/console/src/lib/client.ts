@@ -20,7 +20,7 @@ import type { WorkflowCheck } from "@/workflow-ui/client";
 /** A failed request as a page says it: a refusal as the server's `code: message`, any other failure by its message. */
 export const problemOf = (e: unknown) => (e instanceof ClientError ? `${e.code}: ${e.message}` : e instanceof Error ? e.message : String(e));
 
-/** POST /v2/workflows/validate's answer, as the workflow views take it (workflow-ui/client.ts). */
+/** POST /v2/workflows/validate's answer, as the workflow views take it (packages/workflow-ui/src/client.ts). */
 export type { WorkflowCheck };
 
 /** A project the server found on its machine, for the owner to choose at setup: the id setup sends back, its folder, how
@@ -303,7 +303,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     unarchiveRun: (id: string) => call<Run>("POST", `${run(id)}/unarchive`, { body: {} }),
     /** Raises an agentic run's spend cap (only a raise: above its current cap, else 422). A run paused at its cap goes on
      *  (`resumed`); an ended run is 409 not_continuable. */
-    raiseCap: (id: string, maxCostUsd: number) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd } }),
+    raiseCap: (id: string, maxCostUsd: number, afterMessageId?: string | null) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd, ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }),
     /** Grades an ended run's answer right or wrong (PUT /v2/runs/{id}/grade): a later grade replaces it. The answer says
      *  the feedback round it opened the run again on (`feedback`), if any. */
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),
@@ -339,7 +339,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     pauseRun: (id: string) => call<{ paused: boolean }>("POST", `${run(id)}/pause`, { body: {} }),
     resumeRun: (id: string) => call<{ paused: boolean }>("POST", `${run(id)}/resume`, { body: {} }),
     /** The server's own check of a workflow (the DSL's validator, no code run, nothing stored). 404 on a server without it. */
-    validateWorkflow: (body: { workflow: unknown; tools?: string[] }, signal?: AbortSignal) => call<WorkflowCheck>("POST", "/workflows/validate", { body, signal }),
+    validateWorkflow: (body: { workflow: unknown; tools?: string[]; tool_settings?: Record<string, unknown>; approvals?: string }, signal?: AbortSignal) => call<WorkflowCheck>("POST", "/workflows/validate", { body, signal }),
     /** GET /v2/stats with its `analytics` bounded: runs started at or after `from`, of `agent`. Every other number is the
      *  whole store's. */
     statsOver: ({ from, agent: of }: { from?: string; agent?: string }) => {
@@ -598,6 +598,25 @@ export async function allPages<P extends { next_cursor: string | null }, T>(page
     cursor = p.next_cursor;
   }
   return out;
+}
+
+/** The most pages newestRuns reads: each page of runs gets at least one run further, so a server that keeps answering a
+ *  cursor ends here. */
+const RUN_PAGES_MOST = 40;
+
+/** The newest `want` runs of a list, each once, and whether the list has more. A page of runs can hold fewer than its
+ *  limit, or none, while more follow (the server ends a page early while it builds runs again), so this reads on by
+ *  `next_cursor` until it has them all. A run started between two reads shifts the next page onto one already read. */
+export async function newestRuns(page: (limit: number, cursor: string | null) => Promise<{ runs: Run[]; next_cursor: string | null }>, want: number): Promise<{ runs: Run[]; more: boolean }> {
+  const runs = new Map<string, Run>();
+  let cursor: string | null = null;
+  for (let i = 0; i < RUN_PAGES_MOST; i++) {
+    const read = await page(Math.min(want, 50), cursor);
+    for (const run of read.runs) if (!runs.has(run.run_id)) runs.set(run.run_id, run);
+    cursor = read.next_cursor;
+    if (!cursor || runs.size >= want) break;
+  }
+  return { runs: [...runs.values()].slice(0, want), more: !!cursor || runs.size > want };
 }
 
 /** Follows a run's timeline from its cursor until the server says the timeline is final and has no more rows (or

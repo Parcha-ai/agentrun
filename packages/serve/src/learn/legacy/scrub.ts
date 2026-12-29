@@ -1,13 +1,12 @@
 // Deleting a run also scrubs its text from the legacy learning data. Purge handles two places:
-//   - the agent's learning folder under the data directory (legacy/folder.ts, the git folder and its script): the run's
+//   - the agent's learning folder under the data directory (packages/serve/src/learn/legacy/folder.ts, the git folder and its script): the run's
 //     learned workflows put back as they stood before it, its corrections.md lines dropped, its diff files deleted
 //     (forgetRunText). Its merges stay in the folder's git history until the agent's purge deletes the
 //     folder whole.
 //   - the settings keys learning.grades.<agent> (its grades dropped) and learning.promotions.<agent> (its copies in the
 //     promotion records blanked).
-// On an Archil disk the run's launch named, the purge deletes the agent's folder there whole (archil-routes.ts
-// removeLearningFolder), and an agent's purge removes its folder here and both keys (server.ts forgetAgent), each as
-// before. Nothing else of it is removed, and no reader opens it.
+// On a caller's Archil disk a purge removes the legacy learning folder (archil-routes.ts removeLearningFolder).
+// The same path on a workspace disk belongs to the user. An agent's purge removes its local folder and both keys.
 import { join } from "node:path";
 import { ApiError } from "../../errors.js";
 import { purgedRows } from "../../purged-workflow.js";
@@ -22,6 +21,14 @@ import { DIFFS_DIR, folderAt, folderFailure, FolderBusy, FolderMerged, FolderUnr
 /** The legacy settings keys a purge scrubs: the agent's kept grades and its promotion records. */
 export const legacyGradesKey = (agentId: string): string => `learning.grades.${agentId}`;
 export const legacyPromotionsKey = (agentId: string): string => `learning.promotions.${agentId}`;
+
+/** The agent's two removals in purge order. Leave each write to the caller so a failed
+ *  grades removal stops the purge before it starts removing promotions. */
+export function legacyLearningRemovals(settings: Pick<Settings, "remove">, agentId: string) {
+  const grades = legacyGradesKey(agentId);
+  const promotions = legacyPromotionsKey(agentId);
+  return [() => settings.remove(grades), () => settings.remove(promotions)];
+}
 
 const queues = new Map<string, Promise<unknown>>();
 

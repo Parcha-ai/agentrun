@@ -11,8 +11,8 @@ An agent's shell commands run in a box. The box gets a fixed environment (`PATH`
 text, such as issues, logs and web pages, and that text can tell it to print or send whatever it can reach. A token
 kept in the box is a token the agent can leak.
 
-The network does not make a token safe either. A sandbox (Docker, Daytona, Modal, E2B, Agent37) reaches only package
-registries and GitHub by default (`AGENTRUN_BOX_ALLOW` replaces that list). A desktop and Local Chrome reach the public
+The network does not make a token safe either. A sandbox (Docker, Daytona, Modal, E2B, Agent37 and most others) reaches only package
+registries, GitHub and 1Password by default (`AGENTRUN_BOX_ALLOW` replaces that list). A desktop and Local Chrome reach the public
 internet unless the server sets `AGENTRUN_BOX_ALLOW`, and a phone or a hosted browser is on its vendor's network.
 Details: [Computers](../packages/serve/README.md#computers), under "What a computer reaches".
 
@@ -46,10 +46,10 @@ With no public address, use the **GitHub (token)** preset in **Settings → MCP 
 access token for the repositories it may use. AgentRun keeps that token, as it keeps any MCP server's credential, and it
 never enters the box.
 
-1. Open **Settings → GitHub** and create the App. GitHub asks you to confirm it and to pick the repositories it may use.
+1. Open **Settings → GitHub** and press **Connect GitHub** to create the App. GitHub asks you to confirm it and to pick the repositories it may use.
 2. Open **Settings → MCP servers**, add a server, and choose **GitHub App**. The address fills in as GitHub's hosted
    MCP server.
-3. Save it. The server stores no token.
+3. Enter a name, press **Preview**, then **Save**. The server stores no token.
 
 At each run's start, AgentRun makes a GitHub token that lasts an hour and covers only the run's repository: the one a
 GitHub trigger came from, or the first `https://github.com/<owner>/<repo>` in the run's input. A run that names no
@@ -72,7 +72,8 @@ on this machine.
 3. Start AgentRun with `AGENTRUN_MCP_ALLOW_LOOPBACK=1`. Without it, a `127.0.0.1` or `localhost` address is refused.
    Where AgentRun runs as a service, `agentrun service install --env AGENTRUN_MCP_ALLOW_LOOPBACK=1` saves it there and
    restarts it.
-4. Add the server in **Settings → MCP servers** with its `http://127.0.0.1:<port>/...` address and **Bearer token**.
+4. Add the server in **Settings → MCP servers**: enter a name and its `http://127.0.0.1:<port>/...` address, choose
+   **Bearer token** and enter the token from step 2, then press **Preview** and **Save**.
 
 The CLI's own credential then stays with your server, on this machine, and never enters the box.
 
@@ -87,12 +88,15 @@ The CLI's own credential then stays with your server, on this machine, and never
 
 Saving a server gives no agent its tools, and neither do the permission settings below.
 
-1. Open the agent and go to **Tools & skills**. Each saved server lists its tools there.
+1. Edit the agent and go to its **Tools** step. Each saved server lists its tools there.
 2. Tick the tools the agent needs, and save the agent. Its definition then names each one as `mcp:<server>/<tool>` in
    `tools`.
 
 The save keeps each tool as the server listed it then. If the server changes a tool, save the agent again to pick up
-the change. MCP tools run on agents on pi, claude-agent and codex. A workflow's nodes can't use them yet.
+the change. MCP tools run on agents on pi, claude-agent and codex, and in a workflow's `call` and `agent` nodes. For a
+workflow, ticking under **Tools** isn't the way: choose the tool in the workflow's node, then allow it in the workflow's
+editor under **App tools**. No one can approve a workflow's call, so a run is refused until its tools are allowed. A
+read-only tool needs no allow where the server's **Allow reads** is on.
 
 ## Let an unattended agent use the tools
 

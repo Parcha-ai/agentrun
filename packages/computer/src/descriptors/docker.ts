@@ -20,6 +20,9 @@ export const DOCKER = defineProvider({
 		{ ...SANDBOX, isolation: "container" },
 		{ ...LINUX_DESKTOP, isolation: "container", options: { desktop: {} } },
 	],
+	// A sandbox's own image by name, an agent's setting's: one of the operator's list alone (serve's computerSpecOf
+	// refuses any other), pulled at create when Docker has none. No build from a spec.
+	images: { names: "an image this server's operator lists in AGENTRUN_DOCKER_IMAGES (a registry ref or a local tag), sized as the operator lists it", builds: false },
 	// No default image: the server makes one from the provider's recipe (prepareImage) before the first create.
 	prepareImage: true,
 	local: true,

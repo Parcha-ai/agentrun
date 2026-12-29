@@ -100,6 +100,13 @@ test("a paid tool charge no one knows, or a call a crash cut, is a charge with n
   assert.deepEqual(usageOf([user("go"), started(), priced("one", 0.01), marked(), charged(0.2)]), { usd: 0.21, requests: 1 }, "a known charge is in the cost");
 });
 
+test("a batch counts one metered call and each unknown job, alongside its known costs", () => {
+  const charge = (usd) => custom(TOOL_COST, { tool: "fal.submit_jobs", charged_by: "fal", call: "c1", usd });
+  const entries = [user("go"), started(), priced("one", 0.01), charge(null), charge(0.03), charge(null)];
+  assert.deepEqual(usageOf(entries), { usd: null, requests: 1, so_far_usd: 0.04, unpriced: 2 });
+  assert.match(rowOf(entries).summary, /2 not priced, over 1 model request and 1 metered tool call/);
+});
+
 test("a run whose every cost is known has neither field", () => {
   const entries = [user("go"), started(), priced("one", 0.01), started(), priced("two", 0.02)];
   assert.deepEqual(usageOf(entries), { usd: 0.03, requests: 2 });

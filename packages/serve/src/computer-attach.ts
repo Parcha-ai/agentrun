@@ -32,28 +32,35 @@
 // still names that runner and incarnation; a stale one (its runner gone or restarted) is 503 in words, the route dropped
 // and its words kept on the row. The server's tick (every PAIRED_ROUTE_MS) compares each route with where the box's
 // socket is, and closes a socket that is in the wrong place with 1001: the box's own redial lands where its route says.
+import type { DialHandover } from "./dial-handover.js";
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
-import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_PATH, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, upgradeRefusal } from "@parcha/agentrun-computer";
+import { ATTACH_CLOSE, ATTACH_HEARTBEAT_MS, ATTACH_IDLE_MS, ATTACH_MACHINE_REDIAL_MAX_MS, ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, type AttachHub, attachSubprotocolOf, type AttachSocket, type ComputerKind, type ComputerOs, embeddedHelloProblem, type HelloResult, helloProblem, hostedDaemonPath, laterProtocol, MAX_LINE_BYTES, type MachineTokens, mintedComputer, newMachineToken, type PairedComputer, PAIRING_CODE_PATTERN, PAIRING_CODE_TTL_MS, RUN_LABEL, stoppedAtWords, upgradeRefusal } from "@parcha/agentrun-computer";
 import { WebSocket, WebSocketServer } from "ws";
+import { BODY_FIELDS, hasExactFields } from "./body-fields.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { dialHost, type LiveReach, RELAY_CONNECT_MS, RELAY_TOKEN_HEADER, relayProofHeaders } from "./live-reach.js";
 import { peerKey } from "./owner.js";
 import { registerNotSecretWrite } from "./secret-writes.js";
 import { liveRelays } from "./runner/presence.js";
 import { type MintedTokenRow, type MintedTokens, type PairedComputerRow, type PairedComputers, RUNNER_STALE_MS, type Runners } from "./store/index.js";
+import { type EmbeddedGrant, type EmbeddedGrants, embeddedPairingId, grantedDevice, matchesProfile, reservedPairing } from "./workspace/embedded-grant.js";
 import { pairedOf, PAIRED_ID_PREFIX, RUNNER_APART_WORDS, servesNoKind } from "./workspace/attached-computers.js";
-import { allRoutes, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
+import { allRoutes, clearedRoute, DROPPED_RUN_MS, droppedRunOf, EMPTY_ROUTE, notAttachedWords, PAIRED_BRING_MS, replaceRoute, ROUTE_COMES_BACK, type Route, type RouteSettings, routeKeyOf, routeRestartedWords, seeRoute } from "./workspace/paired-route.js";
+import type { PairedPresence } from "./workspace/paired-presence.js";
 
 // Where they were first defined, for the readers that import them from here.
 export { liveRelays, type RelayRow } from "./runner/presence.js";
 export { RELAY_CONNECT_MS } from "./live-reach.js";
 
-// Routes under /computers, where a provider's keys are a secret write (computers.ts): these three write none of the
-// owner's secrets, so the API token may call them as the console's session does.
+// Pairing and revocation never write an owner's secret. Each route checks its own credential.
+registerNotSecretWrite("createEmbeddedPairing", "The backend issues a single-use code for its reservation. Only its scoped hash is stored.");
 registerNotSecretWrite("createPairing", "A pairing code is shown once and kept as its hash: it is a one-time code, not a secret of the owner's.");
+registerNotSecretWrite("receiveBoardEvent", "The computer reports only a double-clap event using its own pairing credential.");
+registerNotSecretWrite("pairEmbeddedDevice", "The board redeems a scoped code for its own device token.");
 registerNotSecretWrite("pairComputer", "The driver trades a pairing code for its own computer's token; nothing of the owner's is written.");
+registerNotSecretWrite("deleteEmbeddedDevice", "The scoped backend revokes its assigned board's pairing.");
 registerNotSecretWrite("deleteComputer", "Removing a paired computer revokes its token and writes nothing.");
 
 /** The characters of a pairing code: no 0, O, 1 or I, so a person reads it off a screen without a doubt. */
@@ -148,9 +155,12 @@ const limited = (what: string, retryAfterMs: number): ApiError => {
   return new ApiError("rate_limited", `${what}; try again in ${seconds} s`, { retry_after_ms: retryAfterMs }, { "retry-after": String(seconds) });
 };
 
-const KINDS: ReadonlySet<string> = new Set(["linux", "desktop", "android", "ios", "browser"]);
-const OSES: ReadonlySet<string> = new Set(["linux", "windows", "macos", "android", "ios"]);
+const KINDS: ReadonlySet<string> = new Set(["linux", "desktop", "android", "ios", "browser", "embedded"]);
+const OSES: ReadonlySet<string> = new Set(["linux", "windows", "macos", "android", "ios", "esp-idf"]);
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Ordinary operator codes hash the normalized code alone. A board code is bound to its reservation. */
+const boardCodeHash = (id: string, code: string) => sha256Hex(id + ":" + code);
 
 /** POST /v2/computers/pair's body checked: its code in its one form, the name, and the driver's hello; or input_invalid
  *  naming each field that is wrong. The protocol version is the caller's next check (pairRefusal), not this one's. */
@@ -185,7 +195,7 @@ export function pairBodyOf(body: unknown): { code: string; name: string; hello: 
  *  update, and the code stays good, for the driver once it is updated. */
 export function pairRefusal(name: string, hello: HelloResult): string | undefined {
   const problem = helloProblem(hello.protocol, "server");
-  if (!problem) return undefined;
+  if (!problem) return embeddedHelloProblem(hello);
   const update = laterProtocol(hello.protocol) ? "the server is older, so once whoever runs it updates it, pair" : `update the driver on ${name}, then pair`;
   return `${name}'s driver ${hello.version} ${problem}: ${update} with the same code`;
 }
@@ -201,8 +211,7 @@ export type PairedView = {
   serves: string[];
   /** When it serves no kind, why, naming what its driver lacks (servesNoKind); null when it serves one. */
   unserved: string | null;
-  /** On a server whose runner runs in a process of its own and relays no computer's socket, why no run here can use it
-   *  and what to do instead (RUNNER_APART_WORDS); null where its runs can. */
+  /** Why the network policy or a runner without a relay prevents runs from using this computer, even online. */
   runs_refused: string | null;
   os: string;
   os_version: string | null;
@@ -345,9 +354,9 @@ export interface AttachRoutesOptions {
   /** Told each event worth a line: a computer paired, attached, refused at its hello, removed; a machine's token minted
    *  or revoked. Never a code or a token, nor a token's hash. */
   readonly log?: (event: string, fields: Record<string, string>) => void;
-  /** An API-only server's (api-only.ts): the socket takes a hosted machine's minted token alone, and a paired computer's
-   *  (the console's) is 401 as one it does not know. */
+  /** API-only accepts minted machines and, if granted, the one embedded driver's paired token. */
   readonly machinesOnly?: boolean;
+  readonly embeddedGrant?: EmbeddedGrants;
   /** No runner in this server's process (ServeOptions.runnerApart): while no runner relays (`relayed`), a pairing code
    *  and the pair answer say no run here can use a paired computer, and what to do so one can (RUNNER_APART_WORDS).
    *  Not runnerApart, the route tick stops at its read while no route row is there and no box is relayed. */
@@ -361,6 +370,10 @@ export interface AttachRoutesOptions {
   /** Told each socket taken, with its computer, before its hello: the binding's conformance run (attach-conformance.ts)
    *  watches the raw socket to see how a driver answers a close, a drop and a frame it must refuse. */
   readonly onSocket?: (computer: string, ws: WebSocket) => void;
+  /** On the server: stops `run` as a person's Stop on its page does, for the person who pressed Stop at the paired
+   *  computer it holds (ATTACH_CLOSE.stopped). `held` false: its runner went, and it had not taken the computer again, so
+   *  it is stopped only while at work. Tried again when it throws (STOP_TRIES). */
+  readonly onPersonStop?: (run: string, held: boolean) => Promise<unknown>;
   /** A runner in a process of its own (dial-relay.ts): the tokens it mints name it and this incarnation, and the socket
    *  takes a machine's token only where its row names both. */
   readonly owner?: { readonly runner: string; readonly incarnation: string };
@@ -371,15 +384,28 @@ export interface AttachRoutesOptions {
    *  paired box in this hub. A route that names it and its incarnation is this hub's: the upgrade takes the box here,
    *  and the tick moves it here (from a runner apart that still has it) and never away. */
   readonly beside?: { readonly runner: string; readonly incarnation: string };
+  /** On a server that serves its store beside others (shared-store.ts): which of them holds each paired computer. */
+  readonly presence?: PairedPresence;
 }
 
 /** A request's Bearer token, or undefined. */
 export const bearerOf = (authorization: string | undefined): string | undefined => /^Bearer (\S+)$/.exec(String(authorization ?? ""))?.[1];
 
+/** Write the same HTTP refusal on the server and the runner's attach listener. */
+export const denyAttach = (socket: Duplex, status: string, words = "", headers: Record<string, string> = {}) => {
+  const lines = Object.entries({ ...headers, "content-type": "text/plain; charset=utf-8", "content-length": String(Buffer.byteLength(words)) }).map(([name, value]) => `${name}: ${value}\r\n`).join("");
+  socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${lines}\r\n${words}`);
+};
+
 /** A close code one side of a relay may send the other: its own, or 1001 for one a peer may not send (1005, 1006). */
 const sendable = (code: number): number => ((code >= 1000 && code <= 1014 && code !== 1004 && code !== 1005 && code !== 1006) || (code >= 3000 && code <= 4999) ? code : ATTACH_CLOSE.going);
 
 const MIB = 1024 * 1024;
+/** How often a Stop pressed at a computer is written before it is given up, and the wait after the first try, longer by as
+ *  much after each. */
+const STOP_TRIES = 5;
+const STOP_RETRY_MS = 250;
+
 /** Bytes a relay may queue toward one side before it stops reading the other (joinSockets): four frames of the most. */
 export const RELAY_HIGH_WATER_BYTES = 4 * MAX_LINE_BYTES;
 /** Bytes queued toward a side at or below which the relay reads the other side again. */
@@ -483,8 +509,20 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   const tries = pairTries(now);
   const fetches = new MinuteLimit(DAEMON_FETCHES_PER_MINUTE, undefined, now);
   const sockets = new Set<WebSocket>();
+  /** The hosted machines whose socket is in this hub, by name: the socket `letGo` closes. */
+  const machineHome = new Map<string, WebSocket>();
+  /** The machines this runner let go for the run's next one (letGo): their redial is turned away here until a claim here
+   *  takes one back, though the token's row names this runner until the next claim moves it. */
+  const letGone = new Set<string>();
+  /** The stops a person pressed at their computer, still being written (personStopped): the close waits for them. */
+  const stopping = new Set<Promise<void>>();
   let closing = false;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_LINE_BYTES, clientTracking: false, handleProtocols: (asked) => attachSubprotocolOf([...asked]) ?? false });
+  /** The upgrades of hosted machines, made for a run or not: their answer says how long such a machine waits between two dials at most. */
+  const machineDials = new WeakSet<IncomingMessage>();
+  wss.on("headers", (headers, req) => {
+    if (machineDials.has(req)) headers.push(`${ATTACH_REDIAL_MAX_HEADER}: ${ATTACH_MACHINE_REDIAL_MAX_MS / 1000}`);
+  });
 
   // The server's side of the paired computers' routes (no owner: this is the server, not a runner's listener).
   /** Each paired computer whose socket is in this hub, by its id: the socket the tick closes for a move. */
@@ -504,6 +542,18 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  `known`. A read that starts after an answer's commit sees it, so an answer given while no read is pending needs no
    *  keeping, and a read that fails leaves the answers to the next one. */
   let early: Map<string, string | null> | undefined;
+  /** The servers' word of who holds each paired computer: kept only where several share the store. A write that fails is
+   *  logged, and the next renewal writes it again. Resolves to whether the others are told (or there are none). */
+  const presence = options.presence;
+  const told = async (id: string, write: Promise<unknown> | undefined): Promise<boolean> => {
+    try {
+      await write;
+      return true;
+    } catch (error) {
+      log("computer_presence_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" });
+      return false;
+    }
+  };
   /** Whether a tick is running: the interval does not wait on one, and a tick then does nothing. */
   let ticking = false;
 
@@ -516,6 +566,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
 
   /** The paired computers by id: `known`, or the first read, with the answers given meanwhile over its snapshot. */
   async function knownNow(): Promise<Map<string, string>> {
+    // Another server of the store pairs and removes too: read each time.
+    if (presence !== undefined) return new Map((await paired.list()).map((row) => [row.id, row.name]));
     if (known !== undefined) return known;
     early = new Map();
     try {
@@ -546,23 +598,47 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     return { id, code, expires_at: new Date(expiresAt).toISOString(), runs_refused: await runsRefused() };
   }
 
+  async function createEmbeddedPairing(grant: EmbeddedGrant): Promise<{ code: string; expires_at: string }> {
+    const id = embeddedPairingId(grant);
+    const code = newPairingCode();
+    const expiresAt = now() + PAIRING_CODE_TTL_MS;
+    if (!await paired.reserveCode(id, boardCodeHash(id, code), expiresAt, grant.computer)) {
+      throw new ApiError("name_taken", "This reservation has already paired. A new enrollment needs a fresh computer id.");
+    }
+    return { code, expires_at: new Date(expiresAt).toISOString() };
+  }
+
   /** POST /v2/computers/pair: the code traded for the computer's id and token, once; `address` the try's source. */
-  async function pair(body: unknown, address: string): Promise<{ computer: string; token: string; runs_refused: string | null }> {
+  async function pair(body: unknown, address: string, grants?: EmbeddedGrants): Promise<{ computer: string; token: string; runs_refused: string | null }> {
     const allowed = tries.allow(address);
     if (!allowed.ok) throw limited("too many pairing tries from this address", allowed.retryAfterMs);
     const { code, name, hello } = pairBodyOf(body);
+    let grant: EmbeddedGrant | undefined;
+    if (grants) {
+      if (!isObject(body) || !hasExactFields(body, BODY_FIELDS.pairEmbeddedDevice) ||
+          !grants.some((item) => matchesProfile(hello, item.profile))) {
+        throw new ApiError("input_invalid", "Send only code, name and the reserved device's protocol 0.3 hello.");
+      }
+      // Only the code selects a reservation. Even if two profiles could distinguish a collision,
+      // reject ambiguous live codes. The exchange below rechecks the scoped hash and its expiry.
+      const pairing = await paired.reservationFor(grants.map((item) => boardCodeHash(embeddedPairingId(item), code)));
+      grant = grants.find((item) => embeddedPairingId(item) === pairing);
+      if (!grant) throw new ApiError("not_found", "No such embedded pairing code.");
+      if (!matchesProfile(hello, grant.profile)) throw new ApiError("input_invalid", "The hello does not match the reserved device.");
+    }
     const refused = pairRefusal(name, hello);
     if (refused) throw invalid([{ field: "hello.protocol", reason: "invalid", message: refused }]);
     // A hello that serves no kind pairs a computer no agent could pick: refused, the code kept for the updated driver.
-    const unserved = servesNoKind(name, hello);
+    const unserved = grant?.profile === "thermometer.v1" ? undefined : servesNoKind(name, hello);
     if (unserved) throw invalid([{ field: "hello.groups", reason: "invalid", message: unserved }]);
-    const id = newPairedId();
+    const id = grant?.computer ?? newPairedId();
+    const codeHash = grant ? boardCodeHash(embeddedPairingId(grant), code) : sha256Hex(code);
     const token = newMachineToken();
-    const made = await paired.pair(sha256Hex(code), { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) });
-    if (!made) throw new ApiError("not_found", "no such pairing code: make a new one on the console's Computers page");
+    const made = await paired.pair(codeHash, { id, name, hello: hello as unknown as Record<string, unknown>, labels: {}, tokenSha256: sha256Hex(token) });
+    if (!made) throw new ApiError("not_found", grant ? "No such embedded pairing code." : "no such pairing code: make a new one on the console's Computers page");
     log("computer_paired", { computer: id, kind: hello.kind, os: hello.os, driver: hello.version });
     note(id, name);
-    return { computer: id, token, runs_refused: await runsRefused() };
+    return { computer: id, token, runs_refused: grant ? null : await runsRefused() };
   }
 
   /** DELETE /v2/computers/{id}: its token revoked, a run's hold on it ended, its socket closed with 4401 (a relayed one
@@ -605,6 +681,23 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     },
   };
 
+  /** The hand-over of a run's dialing machine between two runners (dial-handover.ts): a runner's listener alone. */
+  const handover: DialHandover | undefined = options.owner === undefined ? undefined : {
+    holder: options.owner,
+    letGo(machine) {
+      letGone.add(machine);
+      const ws = machineHome.get(machine);
+      if (ws !== undefined) closeAttach(ws, ATTACH_CLOSE.going, "its run moves to another runner");
+      log("machine_let_go", { machine });
+    },
+    async take(move, claim) {
+      if (!(await minted.move({ ...move, to: options.owner! }, claim))) return false;
+      letGone.delete(move.machine);
+      log("machine_taken_over", { run: claim.runId, machine: move.machine });
+      return true;
+    },
+  };
+
   /** Who dials the attach socket, as the hub takes it: a paired computer by its id, or a minted machine by its name (its
    *  hello must say the kind, os and arch it was minted for). `standing` reads its row again once the hub has the socket:
    *  `revoked` (its token is gone: closed with 4401 in `gone`, pair again) or, for a paired computer on a runner's
@@ -635,9 +728,12 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     field: "machine",
     event: "machine",
     gone: machineGone(row.machine),
-    // A minted machine has no route, so it never moves: good or revoked.
-    moved: machineGone(row.machine),
-    standing: async () => ((await minted.get(row.machine))?.revokedAt === null ? "good" : "revoked"),
+    moved: `${row.machine} moved to its run's next runner: its redial goes there`,
+    // Its row again: revoked, or handed to the run's next runner meanwhile (MintedTokens.move), which is a move.
+    standing: async () => {
+      const at = await minted.get(row.machine);
+      return at === undefined || at.revokedAt !== null ? "revoked" : options.owner !== undefined && (letGone.has(row.machine) || !takes(at)) ? "moved" : "good";
+    },
     seen: async () => undefined,
   });
 
@@ -699,7 +795,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         let was = seen;
         let current = route;
         for (let tried = 0; tried < 5; tried++) {
-          if (await replaceRoute(settings!, row.id, was, stale ? { ...EMPTY_ROUTE, refused: words } : { ...current, refused: words })) return true;
+          if (await replaceRoute(settings!, row.id, was, stale ? { ...EMPTY_ROUTE, run: route.run, until: now() + DROPPED_RUN_MS, refused: words } : { ...current, refused: words })) return true;
           const again = await seeRoute(settings!, row.id);
           if (again.route.runner !== route.runner || again.route.incarnation !== route.incarnation || again.route.run !== route.run) return false;
           ({ seen: was, route: current } = again);
@@ -709,9 +805,13 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       joined: (ws) => {
         dialing.delete(row.id);
         relayedPaired.set(row.id, { ws, runner, incarnation: route.incarnation! });
-        ws.once("close", () => {
-          if (relayedPaired.get(row.id)?.ws === ws) relayedPaired.delete(row.id);
+        ws.once("close", (code) => {
+          if (relayedPaired.get(row.id)?.ws !== ws) return;
+          relayedPaired.delete(row.id);
+          if (code === ATTACH_CLOSE.stopped) personStopped(row);
+          left(row.id);
         });
+        void told(row.id, presence?.attached(row.id, true, () => relayedPaired.get(row.id)?.ws === ws));
         // A note an earlier dial left on the route (not attached now) goes, now that the box is there.
         if (route.refused !== null) void replaceRoute(settings!, row.id, seen, { ...route, refused: null }).catch(() => undefined);
       },
@@ -781,10 +881,13 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** A paired computer's dial on the server, its route read (`seen`, `route`): relayed to the runner the route names,
    *  marked as dialing (the tick refuses no box mid-dial) until the relay is up or refused. */
   async function relayPaired(row: PairedComputerRow, route: Route, seen: unknown, bearer: string, req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string) => void): Promise<void> {
-    dialing.add(row.id);
     const done = () => void dialing.delete(row.id);
+    dialing.add(row.id);
     socket.once("close", done);
     try {
+      // Told before the dial: another server's tick calls no box missing while this one relays it.
+      await told(row.id, presence?.moving(row.id, PAIRED_BRING_MS));
+      if (socket.destroyed) return done();
       await relayDial(pairedTarget(row, route, seen, bearer), bearer, req, socket, head, (status, words) => (done(), deny(status, words)));
     } catch (error) {
       done();
@@ -809,15 +912,24 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
    *  subprotocol it asks for names a protocol this server takes, in words naming the side to update: upgradeRefusal). A
    *  minted machine's socket goes to the hub under its name.
    *
-   *  On a runner's listener (`owner`), a paired computer's token comes as `hop`, its SHA-256 alone as the server's
+   *  The embedded path accepts only the assigned board. On a runner's listener (`owner`), its token comes as `hop`, its SHA-256 alone as the server's
    *  relay hop names it (dial-relay.ts reads it off RELAY_TOKEN_HEADER, its proof checked): a paired token as a bearer
    *  is one it does not know, and a hash finds no minted machine (whose token comes as its bearer). */
-  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string, headers?: Record<string, string>) => void, hop?: { readonly tokenSha256: string }): void {
+  function upgrade(req: IncomingMessage, socket: Duplex, head: Buffer, deny: (status: string, words?: string, headers?: Record<string, string>) => void, hop?: { readonly tokenSha256: string } | "embedded"): void {
     void (async () => {
       if (closing) return deny("503 Service Unavailable", "this server is stopping");
       const bearer = bearerOf(req.headers.authorization);
-      const pairedSha256 = options.owner ? hop?.tokenSha256 : bearer?.startsWith(ATTACH_TOKEN_PREFIX) ? sha256Hex(bearer) : undefined;
-      const found = !options.machinesOnly && pairedSha256 !== undefined ? await paired.byToken(pairedSha256) : undefined;
+      const pairedSha256 = options.owner
+        ? (typeof hop === "object" ? hop.tokenSha256 : undefined)
+        : bearer?.startsWith(ATTACH_TOKEN_PREFIX) ? sha256Hex(bearer) : undefined;
+      const candidate = (!options.machinesOnly || options.embeddedGrant) && pairedSha256 !== undefined ? await paired.byToken(pairedSha256) : undefined;
+      // The dedicated endpoint never falls through to a hosted machine. A reserved pairing also keeps
+      // its original scope on a relay hop and when a driver uses the original attach address.
+      const boardOnly = hop === "embedded" || (candidate !== undefined && reservedPairing(candidate));
+      const needsGrant = options.machinesOnly || boardOnly;
+      const grant = grantedDevice(options.embeddedGrant, candidate);
+      const found = !needsGrant || grant ? candidate : undefined;
+      if (boardOnly && (!found || !matchesProfile(pairedOf(found).hello, grant?.profile))) return deny("401 Unauthorized", TOKEN_REFUSED, { "www-authenticate": "Bearer" });
       // On a runner's listener, a paired computer's token is taken only while its route names this runner and incarnation:
       // any other is one it does not know.
       const row = found !== undefined && options.owner !== undefined && !(await routedHere(found.id)) ? undefined : found;
@@ -827,12 +939,15 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const relayed = machine !== undefined && !options.owner && machine.runner !== null;
       const dialer = row !== undefined ? pairedDialer(row) : machine !== undefined && (relayed || takes(machine)) ? machineDialer(machine) : undefined;
       if (dialer === undefined) return deny("401 Unauthorized", options.machinesOnly ? MACHINE_TOKEN_REFUSED : TOKEN_REFUSED, { "www-authenticate": "Bearer" });
+      // Let go here, and its next runner has not taken it yet: 503, so its daemon dials again (a 401 would end it).
+      if (machine !== undefined && letGone.has(machine.machine)) return deny("503 Service Unavailable", `${dialOf(machine)} is moving to its run's next runner: dial again`);
       const asked = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((one) => one.trim()).filter(Boolean);
       if (attachSubprotocolOf(asked) === undefined) return deny("426 Upgrade Required", upgradeRefusal(dialer.computer, asked), { "sec-websocket-protocol": ATTACH_SUBPROTOCOL });
       // A paired computer on the server: its route says where its socket goes (no route, or a run's of the runner beside
       // this server: this hub).
       const routed = row !== undefined && !options.owner && settings !== undefined ? await seeRoute(settings, row.id) : undefined;
       if (socket.destroyed || closing) return void socket.destroy();
+      if (machine !== undefined) machineDials.add(req);
       if (relayed) return relayDial(machineTarget(machine, bearer!), bearer!, req, socket, head, deny);
       if (row !== undefined && routed !== undefined && routed.route.runner !== null && !besideRoute(routed.route)) return relayPaired(row, routed.route, routed.seen, bearer!, req, socket, head, deny);
       wss.handleUpgrade(req, socket, head, (ws) => {
@@ -841,13 +956,20 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
         const attach = attachSocketOf(ws, options.timing);
         const { computer, field, event } = dialer;
         options.onSocket?.(computer.id, ws);
+        if (machine !== undefined) {
+          machineHome.set(computer.id, ws);
+          ws.once("close", () => void (machineHome.get(computer.id) === ws && machineHome.delete(computer.id)));
+        }
         if (routed !== undefined) {
           home.set(computer.id, ws);
-          ws.once("close", () => {
-            if (home.get(computer.id) === ws) home.delete(computer.id);
+          ws.once("close", (code) => {
+            if (home.get(computer.id) !== ws) return;
+            home.delete(computer.id);
+            if (code === ATTACH_CLOSE.stopped) personStopped(row!);
+            left(computer.id);
           });
         }
-        void hub.accept(computer, attach).then(async (said) => {
+        void hub.accept(computer, attach, boardOnly ? (hello) => matchesProfile(hello, grant?.profile) : undefined).then(async (said) => {
           if (!said.ok) return log(`${event}_refused`, { [field]: computer.id, code: said.error.code, why: said.error.message });
           // The row read for the token may be older than a removal that committed, and its hub.revoke, while this socket
           // was still being accepted (a Postgres read and write are separate connections): read the row again, now that the
@@ -864,10 +986,19 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
             return log(`${event}_refused`, { [field]: computer.id, why: "its route left this runner while it attached" });
           }
           await dialer.seen(said.value);
+          if (routed !== undefined) await told(computer.id, presence?.attached(computer.id, false, () => home.get(computer.id) === ws));
           // The note a refused or dropped route left (routed.route.refused) goes, now that the box is here; a route of the
-          // runner beside this server stays, its note alone gone.
-          if (routed !== undefined && routed.route.refused !== null) await replaceRoute(settings!, computer.id, routed.seen, { ...routed.route, refused: null }).catch(() => undefined);
+          // runner beside this server stays, and the run a dropped route still names, the note alone gone.
+          // Read again: the note of a Stop before this dial may have landed since.
+          const noted = routed === undefined ? undefined : await seeRoute(settings!, computer.id).catch(() => undefined);
+          if (noted !== undefined && noted.route.refused !== null && home.get(computer.id) === ws) await replaceRoute(settings!, computer.id, noted.seen, clearedRoute(noted.route, now())).catch(() => undefined);
           log(`${event}_attached`, { [field]: computer.id, driver: said.value.version });
+          // Let virtual boards and thermometer bridges wait for admission. Unlike a WebSocket ping this reaches the driver across a relay.
+          if (said.value.kind === "embedded" && hub.hello(computer.id) === said.value &&
+              (said.value.features?.["wasm.simulated"] === true || said.value.features?.["events.temperature_f"] === true)) {
+            const connection = hub.connection(computer.id);
+            if (connection) await connection.client.call("ping", {}, { signal: AbortSignal.timeout(5000) }).finally(() => connection.close());
+          }
         }).catch((error: unknown) => {
           log(`${event}_refused`, { [field]: computer.id, why: error instanceof Error ? error.message : String(error), level: "error" });
           attach.close(ATTACH_CLOSE.going, "the server could not take this socket");
@@ -876,12 +1007,69 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     })().catch(() => deny("500 Internal Server Error"));
   }
 
+  /** The person at paired computer `row` pressed Stop there: its socket here, in this hub or relayed, closed with
+   *  ATTACH_CLOSE.stopped. The run that holds it is stopped in the store, so it ends whichever server or runner has it,
+   *  and the run's route says why, for a claim still waiting for the box. A route dropped as its
+   *  runner went names its run a little longer (droppedRunOf). A computer no run holds, nor held so, stops none. */
+  function personStopped(row: PairedComputerRow): void {
+    if (options.onPersonStop === undefined || reservedPairing(row)) return;
+    const claimed = hub.claimed(row.id)?.[RUN_LABEL];
+    const pressed = now();
+    const work = (async () => {
+      let run = claimed;
+      let held = true;
+      for (let tried = 1; ; tried++) {
+        try {
+          if (run === undefined) {
+            const route = settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route;
+            held = route.runner !== null;
+            run = (held ? route.run : droppedRunOf(route, pressed)) ?? undefined;
+          }
+          if (run !== undefined) await options.onPersonStop!(run, held);
+          break;
+        } catch (error) {
+          const last = tried === STOP_TRIES;
+          log("computer_stop_failed", { computer: row.id, ...(run !== undefined ? { run } : {}), tried: String(tried), error: error instanceof Error ? error.message : String(error), level: last ? "error" : "warn" });
+          if (last) return;
+          await new Promise((resolve) => setTimeout(resolve, STOP_RETRY_MS * tried));
+        }
+      }
+      log("computer_stopped_by_person", { computer: row.id, ...(run !== undefined ? { run } : {}) });
+      if (run === undefined || settings === undefined) return;
+      const { seen, route } = await seeRoute(settings, row.id);
+      if (route.run !== run) return;
+      await replaceRoute(settings, row.id, seen, { ...(route.runner === null ? EMPTY_ROUTE : route), refused: stoppedAtWords(row.name) });
+      // Let in again since the press, here or on another server: any socket but the pressed one is a later dial, and the
+      // driver dials again only once its person allows it. Then the note goes. Looked at once the note is written, as a
+      // dial reads the note once it is attached: whichever comes second finds the other.
+      const back = relayedPaired.has(row.id) || (hub.online(row.id) && !hub.stopped(row.id)) || (await elsewhere(row.id)) !== undefined;
+      if (!back) return;
+      const noted = await seeRoute(settings, row.id);
+      if (noted.route.refused === stoppedAtWords(row.name)) await replaceRoute(settings, row.id, noted.seen, clearedRoute(noted.route, now()));
+    })().catch((error: unknown) => log("computer_stop_unkept", { computer: row.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
+    stopping.add(work);
+    void work.finally(() => stopping.delete(work));
+  }
+
+  /** A paired computer's socket here closed: gone, or, closed for a move or by this server's stop, on its way back. */
+  function left(id: string): void {
+    void told(id, closing ? presence?.moving(id, PAIRED_BRING_MS) : presence?.gone(id));
+  }
+
+  /** Where paired computer `id` is attached on another server of this store: in its hub, relayed by it, or neither. */
+  const elsewhere = async (id: string): Promise<"hub" | "relayed" | undefined> => {
+    const at = await presence?.elsewhere(id);
+    return at?.state === "attached" ? (at.relayed ? "relayed" : "hub") : undefined;
+  };
+
   /** The runner paired computer `id`'s socket is relayed to now, or undefined (in this hub, or attached nowhere). */
   const relayedTo = (id: string): string | undefined => relayedPaired.get(id)?.runner;
 
   /** Closes a paired computer's socket with 1001 for a move, saying why, and notes it as moving: its driver redials, and
-   *  the upgrade sends it where its route says. */
-  const move = (id: string, ws: WebSocket, why: string): void => {
+   *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
+   *  they can't be, the socket stays, and the next tick moves it. */
+  const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
+    if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
     closeAttach(ws, ATTACH_CLOSE.going, why);
   };
@@ -910,23 +1098,27 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   async function judgeRoutes(): Promise<void> {
     if (options.owner !== undefined || settings === undefined || closing) return;
     const known = await knownNow();
+    if (presence !== undefined) await judgePresence(known);
     if (known.size === 0 && relayedPaired.size === 0) return;
     const rows = await allRoutes(settings);
     // With its runner beside it, only a runner apart on another host takes a route: the read says whether one did. A
     // box still relayed counts too, since the drop that ended its route (with no note) removed the row.
     if (options.runnerApart !== true && rows.length === 0 && relayedPaired.size === 0) return;
+    // Read after the routes: a server that takes a routed box's dial says so before it relays it.
+    const others = await presence?.allElsewhere();
     const at = now();
     for (const [id, since] of moving) if (at - since > PAIRED_BRING_MS) moving.delete(id);
     const routes = new Map(rows.map((row) => [row.id, row.route]));
     for (const [id, relayed] of relayedPaired) {
       const route = routes.get(id);
-      if (route === undefined || route.runner === null) move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
-      else if (besideRoute(route)) move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
-      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
+      if (route === undefined || route.runner === null) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
+      else if (besideRoute(route)) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
+      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
     }
     for (const { id, seen, route } of rows) {
-      const name = known.get(id);
-      if (name === undefined || (route.runner === null && route.refused === null)) {
+      // A box paired on another server since `known` was read is no stranger.
+      const name = known.get(id) ?? (presence === undefined ? undefined : await stillPaired(id));
+      if (name === undefined || (route.refused === null && route.runner === null && droppedRunOf(route, at) === null)) {
         await replaceRoute(settings, id, seen, EMPTY_ROUTE).catch(() => undefined);
         continue;
       }
@@ -934,10 +1126,32 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const here = home.get(id);
       // A box in this hub under a run of the runner beside this server is where its route says: it stays.
       if (here !== undefined && besideRoute(route)) continue;
-      if (here !== undefined) move(id, here, `${name} moved to the runner that holds run ${route.run}`);
-      else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && route.refused === null) {
+      if (here !== undefined) await move(id, here, `${name} moved to the runner that holds run ${route.run}`);
+      else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && !others?.has(id) && route.refused === null) {
         await replaceRoute(settings, id, seen, { ...route, refused: notAttachedWords(name) }).catch(() => undefined);
       }
+    }
+  }
+
+  /** Paired computer `id`'s name as the store has it now, or undefined once it is removed. */
+  async function stillPaired(id: string): Promise<string | undefined> {
+    const row = await paired.get(id);
+    return row === undefined || row.revokedAt !== null ? undefined : row.name;
+  }
+
+  /** The sockets here checked against the other servers' doings: a computer removed through another is closed with 4401,
+   *  as remove closes one here, and one whose newer socket another server holds is closed with 1001. */
+  async function judgePresence(known: Map<string, string>): Promise<void> {
+    for (const id of [...home.keys(), ...relayedPaired.keys()]) {
+      if (known.has(id) || (await stillPaired(id)) !== undefined) continue;
+      const gone = "this computer was removed from the server's console: pair it again to use it";
+      const relayed = relayedPaired.get(id);
+      hub.revoke(id, gone);
+      if (relayed !== undefined) closeAttach(relayed.ws, ATTACH_CLOSE.unauthorized, gone);
+    }
+    for (const id of await presence!.renew()) {
+      const ws = home.get(id) ?? relayedPaired.get(id)?.ws;
+      if (ws !== undefined) closeAttach(ws, ATTACH_CLOSE.going, `${known.get(id) ?? id} is attached to another server by a newer connection`);
     }
   }
 
@@ -950,9 +1164,11 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const cut = setTimeout(() => { for (const ws of sockets) ws.terminate(); }, 1000);
     await Promise.all(ended);
     clearTimeout(cut);
+    await Promise.all(stopping);
+    await presence?.settled();
   }
 
-  return { createPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, runsRefused };
+  return { createPairing, createEmbeddedPairing, pair, remove, upgrade, close, machineTokens, daemon, tick, relayedTo, elsewhere, runsRefused, ...(handover ? { handover } : {}) };
 }
 
 export type AttachRoutes = ReturnType<typeof createAttachRoutes>;

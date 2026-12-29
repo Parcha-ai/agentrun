@@ -11,7 +11,7 @@
 import type { InputIssue } from "./errors.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { isObject, type Json } from "./validate.js";
-import { servedProviderOfHost } from "./model-charger.js";
+import { servedProviderOn } from "./model-charger.js";
 
 /** One provider's allowance: the dollars only that provider's charges draw. */
 export type Allowance = { readonly provider: string; readonly usd: number };
@@ -156,14 +156,33 @@ export function limitsIssues(body: { readonly limits?: unknown; readonly max_cos
 
 /** Each issue of a body's `ceiling_usd` (a run create's, or a raise's, PATCH /runs/{run_id}), against `capUsd`, the cap
  *  the body leaves the run at (a start's max_cost_usd or what its limits add up to; a raise's raised cap): a number above
- *  0, beside a cap, and at or above it (within CAP_TOLERANCE). None when the body has none. */
-export function ceilingIssues(body: { readonly ceiling_usd?: unknown }, capUsd: number | undefined): InputIssue[] {
+ *  0, beside a cap, and at or above it. Allow for rounding in a run's budgets. A pane has a single, explicit cap,
+ *  so it takes no tolerance against its hard ceiling. */
+export function ceilingIssues(body: { readonly ceiling_usd?: unknown }, capUsd: number | undefined, tolerance = CAP_TOLERANCE): InputIssue[] {
   const ceiling = body.ceiling_usd;
   if (ceiling === undefined) return [];
   if (!(typeof ceiling === "number" && Number.isFinite(ceiling) && ceiling > 0)) return [{ field: "ceiling_usd", reason: "wrong_type", message: "ceiling_usd is a number above 0: how far the run's host may raise its cap" }];
   if (capUsd === undefined) return [{ field: "ceiling_usd", reason: "not_allowed", message: "ceiling_usd is how far a run's cap may be raised: it is named beside a cap (max_cost_usd or limits).", fix: "Send max_cost_usd too, or remove ceiling_usd." }];
-  if (ceiling < capUsd - CAP_TOLERANCE) return [{ field: "ceiling_usd", reason: "invalid", message: `ceiling_usd is how far the run's cap may be raised, so it is at or above the cap: ${money(ceiling)} is below ${money(capUsd)}.`, fix: `Send ${capUsd} or more, or leave ceiling_usd out.` }];
+  if (ceiling < capUsd - tolerance) {
+    const message = tolerance === 0
+      ? `The pane's ceiling_usd of $${ceiling} is below its max_cost_usd of $${capUsd}.`
+      : `ceiling_usd is how far the run's cap may be raised, so it is at or above the cap: ${money(ceiling)} is below ${money(capUsd)}.`;
+    return [{ field: "ceiling_usd", reason: "invalid", message, fix: `Send ${capUsd} or more, or leave ceiling_usd out.` }];
+  }
   return [];
+}
+
+/** A pane's ceiling bounds both the next cap and any new ceiling. Check it before queuing the raise and again in
+ *  the runner, where a command can arrive independently of HTTP. The kernel still checks that the cap goes up. */
+export function paneRaiseIssue(boundUsd: number, capUsd: number, ceilingUsd: unknown): InputIssue | undefined {
+  if (capUsd > boundUsd) {
+    return { field: "max_cost_usd", reason: "invalid", message: `The requested cap exceeds this pane's ceiling of $${boundUsd}.`, fix: `Raise max_cost_usd to at most ${boundUsd}.` };
+  }
+  const [issue] = ceilingIssues({ ceiling_usd: ceilingUsd }, capUsd, 0);
+  if (issue) return issue;
+  if (typeof ceilingUsd === "number" && ceilingUsd > boundUsd) {
+    return { field: "ceiling_usd", reason: "invalid", message: `A raise cannot increase this pane's ceiling of $${boundUsd}.`, fix: "Leave ceiling_usd out to keep the current ceiling." };
+  }
 }
 
 /** The issue of budgets each finite whose sum is not: kept, that cap would read back as none. */
@@ -229,8 +248,9 @@ export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly Rais
 /** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
  *  a run launched without any, whose cap is then the cap alone. A raise's are the adapter loop's (raisedAllowancesOf).
  *  With them, `servedBy`: on a run with allowances, a model request is booked to the provider of the deployment its
- *  gateway's answer named (model-charger.ts servedProviderOfHost), though it was held against its model's primary. */
-export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number; rateOf?: (provider: string | undefined) => number } => {
+ *  gateway's answer named (model-charger.ts servedProviderOn), though it was held against its model's primary; one
+ *  admitted against a provider the server absorbs stays that provider's. */
+export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offKey?: ReadonlySet<string>, holdsOwnKey?: () => boolean): { allowances?: () => readonly Allowance[]; servedBy: (host: string, admitted?: string) => string | undefined; modelKeyUsd?: () => number | undefined; offModelKey?: (provider: string) => boolean; keyOf?: (limits: RunLimits) => number; rateOf?: (provider: string | undefined) => number } => {
   const allowances = launch.limits?.allowances;
   // Its launch's rates (rateOfLimits), which a raise never changes: the cap, its allowances and its model key (all from
   // these limits) are the host's dollars, and each charge counts at its provider's rate.
@@ -239,7 +259,7 @@ export const launchAllowancesOf = (launch: { readonly limits?: RunLimits }, offK
   // The key's budget leaves out the allowances of providers billed off it, so its spend leaves out their charges too.
   // `keyOf`: what the key holds under raised budgets, by the same rule, for a raise whose host grew the key with it (one
   // that names a ceiling, adapter-loop.ts raisedKeyUsd).
-  return { servedBy: servedProviderOfHost, ...(rateOf ? { rateOf } : {}), ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
+  return { servedBy: servedProviderOn(process.env), ...(rateOf ? { rateOf } : {}), ...(allowances?.length ? { allowances: () => allowances } : {}), ...(keyUsd === undefined ? {} : { modelKeyUsd: () => (holdsOwnKey!() ? keyUsd : undefined), offModelKey: (provider: string) => offKey!.has(provider), keyOf: (limits: RunLimits) => modelKeyUsdOf(limits, offKey!) }) };
 };
 
 /** What a run launched with `limits` may spend on model requests: everything but its time budget and the allowances of

@@ -8,7 +8,9 @@
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
 import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
+import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
 /** A pane's turn (pane-loop.ts): `{busy: true}` when its session's work starts (a model request, a call in its sandbox, a
@@ -16,10 +18,27 @@ import type { FailureCause } from "./failure-cause.js";
  *  one of a live pane (store-view.ts): working while busy, between turns once idle. */
 export const PANE_TURN = "agentrun.pane.turn";
 
+/** A CLI run's turn is over and the run holds for a client attached to its session (adapter-loop.ts holdForClients): written
+ *  once as the hold starts, on the root, never for a run no client holds, and never before a client's first message. The run's
+ *  view serves the turn's answer as its result while no turn started and no end came since (store-view.ts). Data only
+ *  (`{at}`): neither a call nor a message, so readers pass over it. */
+export const HOLD_TURN = "agentrun.turn.held";
+
+/** The workspace disk's instruction layers an open-egress pane started with (pane-loop.ts): `{workspace?, agent?}` as
+ *  its first claim read them (workspace/pane-folder.ts instructionLayers). Every later claim of that pane (a wake, a move)
+ *  is told these, never the disk's files again, so nothing written there after its start reaches it. */
+export const PANE_LAYERS = "agentrun.pane.layers";
+
+/** A claim of an open-egress pane whose start could not read a workspace disk instruction layer, or not in time, or
+ *  could not read a key granted to its agent to cut from them (pane-loop.ts): `{unread, keys?}`, the folders and the keys
+ *  it missed. The pane keeps no layers and starts no CLI on that claim; its count bounds the claims handed back so
+ *  (LAYER_READ_RETRIES). */
+export const PANE_LAYERS_UNREAD = "agentrun.pane.layers_unread";
+
 /** The session (sessions.ts journalSessions) a workflow run's call nodes log their effects on (KINDS.nodeEffect). */
 export const NODE_LOG_SESSION = "node-log";
 
-/** The phase row before a message a CLI run sends again (adapter-loop.ts CliRecord.sending): its runner was lost after
+/** The phase row before a message a CLI run sends again (runner/loop/cli-record.ts CliRecord.sending): its runner was lost after
  *  sending it, before the message was recorded, so the model may read it twice, and the turn it starts is paid like any
  *  other. */
 export const MESSAGE_SENT_AGAIN = "Your message was sent again after the runner restarted: it may have reached the model before, and this turn is paid again.";
@@ -57,6 +76,10 @@ export const KINDS = {
   answer: "agentrun.answer",
   /** On the root conversation: a CLI adapter's session key and the conversation that holds its resume log. */
   sessionKey: "agentrun.session.key",
+  /** On the root conversation: a sub-agent a CLI harness started itself (ChildData), as it started and at each change of
+   *  its state, its newest entry standing. Its own messages and calls are entries of its own conversation, which this
+   *  names, so nothing it says or does reads as the run's own. Neither a call nor a message: the reader passes over it. */
+  child: "agentrun.child",
   /** The loop's end commit: how the run ended (ended, stopped, failed). Its commit carries the run row's patch and any
    *  command it takes; neither a call nor a message, so the reader passes over it. */
   end: "agentrun.end",
@@ -114,6 +137,10 @@ export const KINDS = {
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
    *  computerTurnedOff. Neither a call nor a message, and never on the Timeline. */
   computerOff: "agentrun.computer.off",
+  /** A person stopped a background command of the run's (`key`: which, background.ts BackgroundEnd; `ranMs`), written on
+   *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
+   *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
+  backgroundStopped: "agentrun.background.stopped",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
@@ -196,6 +223,18 @@ export interface RaiseData {
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
   readonly ceilingUsd?: number;
   readonly keyUsd?: number;
+  /** A LOWER cap a message carried: the id of that message's steer command. It takes no raise row. */
+  readonly lowers?: number;
+}
+
+/** The lower cap a message set (its steer row's `max_cost_usd`, marked `cap_fence`) that no entry has journaled yet. */
+export function loweringOf(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown }[], entries: readonly { readonly kind: string; readonly data?: unknown }[]): { readonly id: number; readonly capUsd: number } | undefined {
+  const message = commands.findLast((command) => {
+    const body = command.body as { cap_fence?: unknown; max_cost_usd?: unknown } | null | undefined;
+    return command.kind === "steer" && body?.cap_fence === true && typeof body.max_cost_usd === "number";
+  });
+  if (!message || entries.some((entry) => entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === message.id)) return undefined;
+  return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
 /** A KINDS.raise entry that raised the cap (above 0). */
@@ -212,10 +251,25 @@ export function ceilingNowOf(launchCeilingUsd: number | undefined, entries: read
   return figure(ceiling) ? ceiling : undefined;
 }
 
+/** A pane's runner and its run view restore the same funded cap. Only a launch can opt into a ceiling, and no
+ *  later entry can lift it, including a cap-only entry left by an older runner. */
+export function paneBudgetNowOf(launch: { readonly maxCostUsd?: number; readonly ceilingUsd?: number }, entries: readonly { readonly kind: string; readonly data?: unknown }[]) {
+  const capUsd = capNowOf(launch.maxCostUsd, entries);
+  let ceilingUsd = launch.ceilingUsd;
+  if (ceilingUsd === undefined) return { capUsd, ceilingUsd };
+  for (const entry of entries) {
+    if (!raisedEntry(entry)) continue;
+    const ceiling = (entry.data as RaiseData).ceilingUsd;
+    if (figure(ceiling)) ceilingUsd = Math.min(ceilingUsd, ceiling);
+  }
+  return { capUsd: capUsd === undefined ? undefined : Math.min(capUsd, ceilingUsd), ceilingUsd };
+}
+
 /** What the run's own model key holds from its journal: the newest raise whose host grew it (RaiseData.keyUsd), else none
  *  (its launch's figure holds). */
 export function keyNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): number | undefined {
-  const grown = entries.findLast((entry) => raisedEntry(entry) && figure((entry.data as RaiseData).keyUsd));
+  // A lowered cap drops what an earlier raise's host grew the key to.
+  const grown = entries.findLast((entry) => raisedEntry(entry) && (figure((entry.data as RaiseData).keyUsd) || (entry.data as RaiseData).lowers !== undefined));
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
@@ -240,7 +294,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number } };
+  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -248,8 +302,18 @@ export interface BudgetData {
   readonly node?: string | null;
 }
 
+/** A sub-agent of a CLI harness's own on the run's record (KINDS.child): the harness's id for it, the run's conversation
+ *  that holds what it said and did, and what the harness said of it (ChildEvent). */
+export interface ChildData extends Omit<ChildEvent, "type"> {
+  readonly conversation: number;
+  readonly at?: number;
+}
+
 export interface CallStartData {
   readonly callId: string;
+  /** The program's main request whose answer holds this call, by its turn in the run's booking: the calls of one request
+   *  are one round. Absent where the loop saw no such request, and on a sub-agent's call. */
+  readonly request?: number;
   /** A checked SDK workflow callback's owning learned_workflow invocation. */
   readonly parentCallId?: string;
   readonly tool: string;
@@ -328,9 +392,32 @@ export interface TurnRecordData {
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
+  /** With `cut`: what the cut answer used, when its adapter's turn_end said, and the run's cap when the cap's output limit
+   *  made the cut (turn_end's capCut), kept here since a turn cut before it said anything has no model message to carry
+   *  them. Absent otherwise. */
+  readonly outputTokens?: number;
+  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
+  /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
+   *  login): what the run's read serves as `plan_limit`. */
+  readonly planLimit?: PlanLimit;
+  /** On a `completed` turn: the background processes whose end an answer of one of its calls gave the model (HostTool's
+   *  `endsRead`), as keys. */
+  readonly endsRead?: readonly string[];
+  /** The gateway's refusal of the run's model key that this turn ended on, as the run's end keeps it (EndData.modelKeySpent):
+   *  here too, for a claim that finds this end and no end of the run. */
+  readonly keySpent?: { readonly said: string; readonly at: string };
+  /** The run's usage could not be read afresh while this turn, which did not complete, ran: the run pauses at its end.
+   *  Here too, for a claim that finds this end and no pause. */
+  readonly usageStale?: true;
 }
 
+/** The newest plan standing a turn's end on the run's own conversation kept (TurnRecordData.planLimit). */
+export const planLimitNowOf = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): PlanLimit | undefined =>
+  (entries.findLast((entry) => entry.kind === KINDS.turnEnd && (entry.data as TurnRecordData | undefined)?.planLimit !== undefined)?.data as TurnRecordData | undefined)?.planLimit;
+
 export interface MessageData {
+  /** The command that delivered a person message after the previous turn. */
+  readonly commandId?: number;
   readonly role: MessageRole;
   readonly text: string;
   /** Who wrote a message the person did not type (a trigger's): the steer row's body.origin. */
@@ -354,6 +441,8 @@ export type ApprovalPrice = number | "not metered" | "priced by usage";
 export interface AskData {
   readonly callId: string;
   readonly tool: string;
+  /** The sub-agent whose call it is, by its harness's id for it; absent, the run's own. */
+  readonly conversation?: string;
   /** The call's input as the gate saw it; null when it had none. */
   readonly args?: unknown;
   /** Why a call its setting allows asks a person anyway (a tool's own ask, tools.ts ToolEntry.asks): the gate's alone,
@@ -487,10 +576,20 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
+   *  cancel of a stopped turn. Older ends keep their original timeline. */
+  readonly cancelPhase?: true;
+  readonly mediaFailure?: import("./media-failure.js").MediaFailure;
   /** Immutable moved-project candidate or explicit uncertainty, committed atomically with this run end. */
   readonly projectCheckpoint?: import("../source-sync/checkpoints.js").ProjectCheckpoint;
   readonly state: FinalRunState;
   readonly summary?: string;
+  /** A stopped end that waits on the run's model key: the gateway refused it for a spent budget or a block, in these
+   *  words, at this time. The run reads `pending` kind model_key_spent until a message continues it. */
+  readonly modelKeySpent?: { readonly said: string; readonly at: string };
+  /** On a stopped end: the messages the run took that no answered request held (loop/unanswered.ts), by their command
+   *  rows' ids or their client's own. A cancel, this end's or one after it, names them (store nameUnanswered). */
+  readonly unanswered?: readonly (number | string)[];
   /** A failed end's class (failure-cause.ts FailureCause): which part of the run failed, beside its words (`summary`).
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
@@ -517,7 +616,8 @@ export interface EndData {
   /** A completed workflow run's output: the value at its workflow's output path (readWorkflowRun's `output`, null when it
    *  has none), kept at its end as main's server kept it on the run (runs.ts workflowEnd), and served as result.output. */
   readonly output?: unknown;
-  /** An escalated workflow run's review (outcome escalated): why it waits for a person, as its escalate node said it. */
+  /** Why the run waits for a person (outcome escalated; a failed end keeps one too), as a workflow's escalate node said it,
+   *  or an agentic run's output schema (landed.ts x-landed, kind `not_landed`). */
   readonly review?: EndReview;
 }
 
@@ -530,7 +630,7 @@ export interface JobEndData {
   readonly endedAt: number;
 }
 
-/** An escalated workflow run's review as its end keeps it: the escalation's kind, the escalate node's label (else the node
+/** An escalated run's review as its end keeps it. A workflow's: the escalation's kind, the escalate node's label (else the node
  *  it escalated at), and its summary (else the run's). Served as the run's `review`, `at` its end. */
 export interface EndReview {
   readonly kind: string | null;
@@ -546,3 +646,7 @@ export interface SessionKeyData {
 
 /** The session a workflow's model requests are booked under, in its run's journal. */
 export const WORKFLOW_SESSION = "workflow";
+
+/** The phase row (HOST_PHASE) a run's loop writes, just before the end of a turn that ended interrupted, when its attached
+ *  clients hold it (an Esc): until the next turn starts the run reads between turns (store-view heldForClients). */
+export const HELD_FOR_CLIENTS = "Held for its terminal: the turn was stopped";

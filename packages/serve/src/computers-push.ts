@@ -8,7 +8,7 @@
 // The files the archive does not name are left as they are in `to`: a push adds and replaces, never deletes.
 import { createHash, randomUUID } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { type ComputerClient, pushTar, type TarEntry, tarOf, untar, type WholeTarEntry } from "@parcha/agentrun-computer";
+import { type ComputerClient, pushTar, type TarEntry, tarOf, untar } from "@parcha/agentrun-computer";
 import { ApiError, invalid } from "./errors.js";
 import type { Settings } from "./store/index.js";
 import { isObject, type Json } from "./validate.js";
@@ -21,7 +21,7 @@ const MAX_PATTERN = 256;
 
 /** One entry of a push, as filesHash reads it: its name relative to `to`, its kind, its permission bits, and a file's
  *  bytes or a link's target. */
-type Pushed = { name: string; type: "file" | "dir" | "symlink"; mode: number; body?: Uint8Array; link?: string };
+type Pushed = { name: string; type: "file" | "dir" | "symlink"; mode: number; mtime?: number; body?: Uint8Array; link?: string };
 
 /**
  * A push's files_hash: sha256, hex, over its entries sorted by name (byte order), each written as its kind's letter (f a
@@ -123,11 +123,12 @@ function nameOf(entry: TarEntry): string | undefined {
 export function pushOf(body: Buffer, patterns: readonly Glob[]): { tar: Buffer; filesHash: string; files: number; bytes: number } {
   let entries: TarEntry[];
   try {
-    entries = untar(archiveOf(body));
+    entries = untar(archiveOf(body), { mtime: true });
   } catch (error) {
     if (error instanceof ApiError) throw error;
     throw new ApiError("bad_request", `the body is no tar archive this server reads: ${(error as Error).message}`);
   }
+  const pushedAt = Math.floor(Date.now() / 1000);
   const kept: Pushed[] = [];
   const named = new Map<string, string>();
   for (const entry of entries) {
@@ -138,10 +139,10 @@ export function pushOf(body: Buffer, patterns: readonly Glob[]): { tar: Buffer; 
     if (before !== undefined) throw new ApiError("bad_request", `the archive names ${name} twice (${JSON.stringify(before)} and ${JSON.stringify(entry.name)}): a push names each path once`);
     named.set(name, entry.name);
     if (entry.type === "other") throw new ApiError("bad_request", `the archive holds ${JSON.stringify(entry.name)}, which is no file, folder or symbolic link: a push takes those alone`);
-    kept.push({ name, type: entry.type, mode: entry.mode & 0o7777, ...(entry.type === "file" ? { body: entry.body ?? new Uint8Array() } : {}), ...(entry.type === "symlink" ? { link: entry.link ?? "" } : {}) });
+    kept.push({ name, type: entry.type, mtime: entry.mtime ?? pushedAt, mode: entry.mode & 0o7777, ...(entry.type === "file" ? { body: entry.body ?? new Uint8Array() } : {}), ...(entry.type === "symlink" ? { link: entry.link ?? "" } : {}) });
   }
   const files = kept.filter((one) => one.type === "file");
-  const tar = tarOf(kept.map((one): WholeTarEntry => ({ ...one, mtime: 0 })));
+  const tar = tarOf(kept);
   return { tar, filesHash: filesHash(kept), files: files.length, bytes: files.reduce((sum, one) => sum + one.body!.length, 0) };
 }
 

@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { calculateCost } from "@earendil-works/pi-ai";
 import { STAND_IN_WINDOW, type ThinkingLevelMap } from "../port-models.js";
 import type { ProxyWire, Wire } from "@parcha/agentrun-kernel";
-import { LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
+import { type ModelProxyOptions, LOCAL_MODEL_STALL_MS, onOpenRouter, openRouterAttribution, type AnsweredErrorRead, type ProviderAnsweredError, type ProviderHeard, type ProviderInputRead, ROUTE_ORIGIN, type StreamError, streamErrorOf } from "@parcha/agentrun-kernel/host";
 import type { ToolsAs } from "../local-models.js";
 import { chooseModel, FAUX_PROVIDER, gatewayBilledCost, MODEL_PROVIDER, type PinnedModel, runModels, type Tier, windowRaised } from "../model.js";
 import { PLAN_PROVIDER } from "../chatgpt-plan.js";
@@ -55,8 +55,9 @@ export interface ModelRoute {
    *  this route's own translation of one (ROUTE_ORIGIN). */
   /** `key`: the server's own key the route sends (model.ts MODEL_KEYS' id), never a run's model key or a gateway's: what
    *  its provider says of that key a run's proxy tells the runner (key-refusals.ts), through `watch` once the run's spec
-   *  gives it one (watchedRoute). */
-  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: (credential: string) => Promise<void>; readonly key?: string; readonly watch?: KeyWatch };
+   *  gives it one (watchedRoute). `maxOutputTokens`: the most output its proxy's policy lets a request ask, on a gateway
+   *  model's Responses route alone (its ceiling, model.ts gatewayOutputCeiling); absent, the policy's own (codex's 32,000). */
+  readonly provider: { readonly api: Wire; readonly origin: string; readonly credential: () => string | Promise<string>; readonly headers?: Readonly<Record<string, string>>; readonly gateway?: "litellm"; readonly auth?: "bearer" | "x-api-key"; readonly plan?: boolean; readonly refused?: ModelProxyOptions["credentialRefused"]; readonly key?: string; readonly watch?: KeyWatch; readonly maxOutputTokens?: number };
   readonly model: string;
   /** The model as the run names it (`provider/model-id`, chooseModel's): what the `llm` tool's answer says it ran on,
    *  never the session provider the runner reaches it through. */
@@ -74,11 +75,6 @@ export interface ModelRoute {
    *  session's window (SessionSpec.contextWindow), which each tool result is held to its share of. Absent when the
    *  catalog names none. */
   readonly contextWindow?: number;
-  /** Whether the model reasons, and the effort each of its thinking levels asks for, from the catalog entry, on every
-   *  wire: the model's own, where `like` says them only on a wire that carries them. A pi pane's session takes them where
-   *  `like` says none (pi-attach.ts piModels), so a person is offered the model's own thinking levels. */
-  readonly reasoning?: boolean;
-  readonly thinkingLevelMap?: ThinkingLevelMap;
   /** A request's price from its usage (the proxy's booking reads it): pi-ai's calculateCost, tiers included. */
   readonly price?: (model: string, usage: RouteUsage) => number | null;
   /** The upstream fetch: the route's own, for a model that does not speak Messages. Absent: the network. */
@@ -105,12 +101,12 @@ export interface ModelRoute {
 }
 
 
-type PiModel = { id: string; provider: string; api: string; baseUrl?: string; cost: RouteCost; maxTokens?: number; reasoning?: boolean; contextWindow?: number; input?: readonly string[]; inputLimits?: unknown; thinkingLevelMap?: ThinkingLevelMap; toolsAs?: ToolsAs };
+type PiModel = { id: string; provider: string; api: string; baseUrl?: string; cost: RouteCost; maxTokens?: number; reasoning?: boolean; contextWindow?: number; input?: readonly string[]; inputLimits?: unknown; thinkingLevelMap?: ThinkingLevelMap; toolsAs?: ToolsAs; compat?: { forceAdaptiveThinking?: boolean } };
 /** The wires a caller of routeOf speaks when it names none: Anthropic's Messages alone. */
 const MESSAGES_ONLY: readonly Wire[] = ["anthropic-messages"];
 type PiModels = { getModel(provider: string, id: string): unknown; streamSimple(model: never, context: never, options?: never): AsyncIterable<PiEvent> };
-type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number } }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
-type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; content?: { type: string; text?: string; thinking?: string }[] };
+type PiEvent = { type: string; contentIndex?: number; delta?: string; partial?: { content?: { type: string; id?: string; name?: string }[]; usage?: { input?: number; cacheRead?: number; cacheWrite?: number }; responseId?: string }; toolCall?: { id: string; name: string; arguments: unknown }; reason?: string; message?: PiMessage; error?: PiMessage };
+type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: string; errorMessage?: string; responseId?: string; content?: { type: string; text?: string; thinking?: string }[] };
 
 /** The route of `model` ("provider/model-id"; undefined for the host's model of `tier`; a claimed run's pin, sent as
  *  pinned: chooseModel's PinnedModel), resolved from `env` as main resolves a run's model, on a wire of `wires` (the
@@ -119,6 +115,26 @@ type PiMessage = { usage?: RouteUsage & { reasoning?: number }; stopReason?: str
  *  which the translation's error text passes through (absent, one over every secret `env` holds). Refuses, in main's
  *  words, a model this host cannot run. */
 export async function routeOf(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv = process.env, tier: Tier = "default", wires: readonly Wire[] = MESSAGES_ONLY, upstream?: typeof fetch, redact?: Redact): Promise<ModelRoute> {
+  return underPriceTier(await routeFor(model, env, tier, wires, upstream, redact));
+}
+
+/** `route` with its window held under its model's first price tier (the input size past which the catalog prices every
+ *  token higher, `cost.tiers`): the window pi's session reads (`like`, else STAND_IN_WINDOW) and the one each tool result
+ *  is held to its share of (`contextWindow`). pi compacts at the tier, so no request of a long conversation pays the higher
+ *  rate (Haiku 5.5's 100k, qwen3-coder-flash's 32k), on every route alike, as the gateway already holds gpt-6.1 to gpt-6.3
+ *  (model.ts catalogWindow). A window under the tier stays as it is: nothing goes up. A route with no price of its own
+ *  (`unpriced`: a ChatGPT plan's, a model serve has no price for) takes no tier. */
+function underPriceTier(route: ModelRoute): ModelRoute {
+  if (route.unpriced) return route;
+  const tiers = (route.cost?.tiers ?? []).map((tier) => tier.inputTokensAbove).filter((above) => Number.isSafeInteger(above) && above > 0);
+  if (!tiers.length) return route;
+  const first = Math.min(...tiers);
+  const said = route.like?.contextWindow ?? STAND_IN_WINDOW;
+  if (said <= first && (route.contextWindow === undefined || route.contextWindow <= first)) return route;
+  return { ...route, like: { ...route.like, contextWindow: Math.min(said, first) }, ...(route.contextWindow === undefined ? {} : { contextWindow: Math.min(route.contextWindow, first) }) };
+}
+
+async function routeFor(model: string | PinnedModel | undefined, env: NodeJS.ProcessEnv, tier: Tier, wires: readonly Wire[], upstream: typeof fetch | undefined, redact: Redact | undefined): Promise<ModelRoute> {
   const chosen = await chooseModel(env, model, tier);
   if ("why" in chosen) throw new Error(chosen.why);
   // A tier's own model, when one is named (a subagent's model_tiers), is the one registered, at the tier's price: a gateway
@@ -136,6 +152,9 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
   // The settings serve registered for a gateway model, carried on either wire, so pi's session reads the same model whether
   // it speaks Messages or Responses to the gateway.
   const settings = { ...sees, ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), ...(target.maxTokens ? { maxTokens: target.maxTokens } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}) };
+  // A Claude model that takes its effort by name is asked the run's level that way (`output_config.effort`), as Claude
+  // Code asks it: pi's session, not told, sends a fixed thinking budget and no effort.
+  const byName = target.api === "anthropic-messages" && target.compat?.forceAdaptiveThinking ? { adaptiveThinking: true } : {};
   const chosenId = `${chosen.model.provider}/${chosen.model.modelId}`;
   // Who its requests are held against before they are sent: the account of the route `to` they go on where providerFor
   // chose it (routeChargedBy: OpenRouter's where it sends them there), else the model's primary provider.
@@ -143,21 +162,22 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     const by = to ? routeChargedBy(to, chosenId) : primaryModelProvider(chosenId);
     return by === undefined ? {} : { chargedBy: by };
   };
-  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}), like: sees };
+  const route = { model: chosen.model.modelId, named: chosenId, price, cost: target.cost, ...(unpriced.has(chosen.model.modelId) ? { unpriced: true } : {}), outputCeiling: target.maxTokens ?? null, ...(target.contextWindow ? { contextWindow: target.contextWindow } : {}), like: sees };
   // An Anthropic model speaks Messages itself: the network, at its catalog origin, its key read by name per request.
   // Its requests name the claim's run, turn and attempt only where that origin is serve's own gateway (gatewayHeadersAt).
+  // Its session is told that the model reasons and at which levels, so the run's effort reaches it.
   if (chosen.model.provider === "anthropic") {
     const origin = target.baseUrl ?? "https://api.anthropic.com";
     const headers = gatewayHeadersAt(env, origin);
     // The server's own Anthropic key, unless the model gateway fills ANTHROPIC_API_KEY (a run's model key, or the gateway's).
     const own = env.ANTHROPIC_API_KEY && anthropicKeyIsServers(env) ? { key: "anthropic" } : {};
-    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own } };
+    return { ...route, ...heldOn(), provider: { api: "anthropic-messages", origin, credential: () => env.ANTHROPIC_API_KEY ?? env.ANTHROPIC_AUTH_TOKEN ?? "", ...(headers ? { headers } : {}), ...own }, like: { ...sees, ...byName, ...(target.reasoning !== undefined ? { reasoning: target.reasoning } : {}), ...(target.thinkingLevelMap ? { thinkingLevelMap: target.thinkingLevelMap } : {}) } };
   }
   // A Claude model of serve's gateway (model.ts gatewayWire), for a caller that speaks Messages: the gateway itself, on
   // Messages, so the prompt cache marks pi-ai puts on the request reach it (provider.ts).
   if (target.api === "anthropic-messages" && chosen.model.provider === MODEL_PROVIDER && wires.includes("anthropic-messages")) {
     const to = providerFor("anthropic-messages", env, chosen.model, "pi");
-    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}) }, like: settings };
+    return { ...route, ...heldOn(to), model: to.modelId, provider: { api: "anthropic-messages", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}) }, like: { ...settings, ...byName } };
   }
   // A model pi-ai speaks Responses to at OpenAI's API (OpenAI's own, through OpenRouter, a ChatGPT plan's, the gateway's),
   // for a caller that speaks it: that wire itself, where main sends it (provider.ts). Another vendor's Responses API
@@ -168,10 +188,15 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
     // developer message (the plan takes no system one).
     const onPlan = to.billing === "plan";
     const plan = onPlan ? { price: () => null, unpriced: true as const } : {};
+    // A gateway model's proxy lets a request ask its whole ceiling (gatewayOutputCeiling), which pi asks for: the codex
+    // policy the wire takes (pi.ts policyFor) would cut it to 32,000. Any other model's keeps the policy's own.
+    const most = chosen.model.provider === MODEL_PROVIDER && target.maxTokens ? { maxOutputTokens: target.maxTokens } : {};
     return {
       ...route, ...heldOn(to), model: to.modelId, ...plan,
-      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}) },
-      like: onPlan ? { ...settings, developerRole: true } : settings,
+      provider: { api: "openai-responses", origin: to.origin, credential: to.credential, auth: to.auth, ...(to.headers ? { headers: to.headers } : {}), ...(to.gateway ? { gateway: to.gateway } : {}), ...(onPlan ? { plan: true } : {}), ...(to.refused ? { refused: to.refused } : {}), ...most },
+      // A gateway model that takes its tools as text (local-models.ts gatewayToolsAs): pi's session writes them into each
+      // request and reads its calls back (text-tools-session.ts); the request still goes on this route.
+      like: { ...settings, ...(onPlan ? { developerRole: true } : {}), ...(target.toolsAs === "text" && chosen.model.provider === MODEL_PROVIDER ? { toolsAsText: true } : {}) },
     };
   }
   // The translation writes an answer's cost in its usage only where pi-ai read the provider's own (OpenRouter's): the
@@ -193,8 +218,9 @@ export async function routeOf(model: string | PinnedModel | undefined, env: Node
 
 /** The context window pi's session takes for `target`, a model the route translates (pi-ai's entry, its id `vendor/model`
  *  on OpenRouter): its own, never past the stand-in pi takes for one that names none (STAND_IN_WINDOW), so no conversation
- *  grows longer than before; a model the gateway raises (model.ts windowRaised: gpt-6.1, gpt-6.2) takes its own under its
- *  first price tier, as there (272k). None when the entry names none. */
+ *  grows longer than before; a model the gateway raises (model.ts windowRaised, RAISED_WINDOWS) takes its own under its
+ *  first price tier, as there (272k). None when the entry names none. routeOf then holds either under the model's first
+ *  price tier (underPriceTier). */
 function translatedWindow(target: PiModel): number | undefined {
   const whole = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
   if (!whole(target.contextWindow)) return undefined;
@@ -344,10 +370,13 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
     const tap = piOnOpenRouter(target) || particle ? tapped(network) : undefined;
     const sendWith = tap?.fetch ?? network;
     const level = levelOf(body);
+    // A caller that sizes its own requests (Claude Code) does not know a gateway model's ceiling: its ask is held to it
+    // (model.ts gatewayOutputCeiling), as the cap's hold is, so no provider behind the gateway is asked for more.
+    const maxTokens = body.max_tokens && target.provider === MODEL_PROVIDER && target.maxTokens ? Math.min(body.max_tokens, target.maxTokens) : body.max_tokens;
     // Particle's cache affinity: the session's id (the Messages hop's metadata.user_id), else this route's own; an
     // empty id is a caller that asked for no cache hint.
     const affinity = !particle ? {} : body.metadata?.user_id === "" ? { cacheRetention: "none" } : { sessionId: body.metadata?.user_id || cacheSession };
-    const streamOptions = { ...affinity, ...(body.max_tokens ? { maxTokens: body.max_tokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(ollama ? { timeoutMs: LOCAL_HEADERS_MS } : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
+    const streamOptions = { ...affinity, ...(maxTokens ? { maxTokens } : {}), ...(level ? { reasoning: level } : {}), ...(ollama && init.edgeAsks ? ollamaAsks(init.edgeAsks) : {}), ...(ollama ? { timeoutMs: LOCAL_HEADERS_MS } : {}), ...(init.signal ? { signal: init.signal } : {}), ...(sendWith ? { fetch: sendWith } : {}), ...(Object.keys(attribution).length ? { headers: attribution } : {}) };
     const events = models.streamSimple(target as never, context as never, streamOptions as never);
     const encoder = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -380,6 +409,20 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             send({ type: "message_delta", delta: { stop_reason: null, stop_sequence: null }, usage: { ...(tokens ?? { input_tokens: 0, output_tokens: 0 }), ...(cost === undefined ? {} : { cost }) } });
           }
           send({ type: "error", message: words, error: { type: errorTypeOf(failed), message: words } });
+        };
+        // The provider's own id for the answer (pi-ai's `responseId`: OpenRouter's generation id), in one `ping` as soon as
+        // pi-ai has it, which Messages clients skip. message_start keeps this translation's own `msg_` id; the model proxy
+        // reads the provider's from the start of the stream (openRouterGenerationOf), so a request a person stops can be
+        // booked at what OpenRouter's record of it says it cost, as a route that passes OpenRouter's stream on is. Only one
+        // request to the provider: a reply read whole (tools as text) may be asked again, each try its own generation, and
+        // one try's record is not what the request cost, so it sends none and stays booked at its bound.
+        let idSent = false;
+        const sendId = (event: PiEvent) => {
+          if (idSent) return;
+          const id = event.partial?.responseId ?? (event.type === "done" ? event.message : event.type === "error" ? event.error : undefined)?.responseId;
+          if (typeof id !== "string" || id === "") return;
+          idSent = true;
+          send({ type: "ping", responseId: id });
         };
         // Its own id, never the clock's: two answers started in the same millisecond (a stalled stream and the whole one asked
         // again, or two requests side by side) are two messages, and the claude-agent transcript tells them apart by it.
@@ -437,6 +480,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
           // provider's came, and a stop prices its input by what the provider reported, its cache reads at their rate.
           let inputTold = false;
           for await (const event of asText ? [] : events) {
+            sendId(event);
             const at = event.contentIndex;
             const started = inputTold ? undefined : event.partial?.usage;
             if (started && (started.input ?? 0) + (started.cacheRead ?? 0) + (started.cacheWrite ?? 0) > 0) {
@@ -505,10 +549,11 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
             // only out of what the cap held for this one request (reaskTokens): the re-ask's output limit is what is
             // left of it once the tries so far and the re-ask's own input, uncached, are paid.
             const tools = built.tools ?? [];
-            const used = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+            // Its reasoning tokens too, when a reply states them (Particle's), as the streamed branch reports them.
+            const used: { input: number; output: number; cacheRead: number; cacheWrite: number; reasoning?: number } = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
             // The provider's cost of every try, summed while each stated one; unknown once one did not.
             let reported: number | undefined = 0;
-            const outputHeld = body.max_tokens ?? target.maxTokens;
+            const outputHeld = maxTokens ?? target.maxTokens;
             let heldUsd = 0;
             let spentUsd = 0;
             let replies = events;
@@ -549,6 +594,8 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                 used.output += part.output;
                 used.cacheRead += part.cacheRead;
                 used.cacheWrite += part.cacheWrite;
+                const thinking = (message.usage as { reasoning?: number } | undefined)?.reasoning;
+                if (thinking !== undefined) used.reasoning = (used.reasoning ?? 0) + thinking;
                 const cost = reportedOf(message.usage);
                 reported = reported === undefined || cost === undefined ? undefined : reported + cost;
                 if (attempt === 1 && outputHeld !== undefined) heldUsd = priceOn(target, { ...part, output: outputHeld });
@@ -587,7 +634,7 @@ export function messagesFetch(models: PiModels, target: PiModel, redact: Redact 
                   send({ type: "content_block_stop", index });
                 }
                 const reason = read.calls.length ? "tool_use" : stopReasonOf(event.reason === "toolUse" ? "stop" : event.reason ?? message.stopReason);
-                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(reported === undefined ? {} : { cost: reported }) } });
+                send({ type: "message_delta", delta: { stop_reason: reason, stop_sequence: null }, usage: { input_tokens: used.input, output_tokens: used.output, cache_read_input_tokens: used.cacheRead, cache_creation_input_tokens: used.cacheWrite, ...(used.reasoning === undefined ? {} : { output_tokens_details: { thinking_tokens: used.reasoning } }), ...(reported === undefined ? {} : { cost: reported }) } });
                 send({ type: "message_stop" });
               }
               if (!again) break;

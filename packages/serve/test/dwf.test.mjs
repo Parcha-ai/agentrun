@@ -447,6 +447,10 @@ test("POST /workflows/validate answers every issue by path, writes nothing; a sa
   const unlisted = await api("POST", "/workflows/validate", { workflow: docsFlow(), tools: ["pdf_pages"] });
   assert.deepEqual([unlisted.body.ok, unlisted.body.issues], [true, []], JSON.stringify(unlisted.body));
   assert.deepEqual(unlisted.body.warnings.filter((w) => w.startsWith("TOOL_NOT_LISTED")), ['TOOL_NOT_LISTED at /root/steps/2/tool: call node "summary" uses the tool llm, which the revision\'s tools do not list; its run binds it anyway']);
+  const unnamed = docsFlow();
+  unnamed.root.steps[2].label = " ";
+  const checked = await api("POST", "/workflows/validate", { workflow: unnamed, tools: ["pdf_pages"] });
+  assert.ok(checked.body.warnings.some(w => w.startsWith("TOOL_NOT_LISTED at /root/steps/2/tool: call node uses the tool llm,")));
   const bad = docsFlow();
   bad.root.steps[0].itemsPath = "";
   const wrong = await api("POST", "/workflows/validate", { workflow: bad });

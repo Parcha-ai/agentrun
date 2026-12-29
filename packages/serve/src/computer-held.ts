@@ -97,7 +97,11 @@ export const NO_AGENT: HeldRefusal = { message: "This computer has no agent: it 
 /** A computer held with no agent, as POST /v2/computers/held's own create asks for it (in-process.ts AGENTLESS,
  *  runs-over-store.ts StartOptions.agentless): its lifetime cap, when its start gave `limits.max_seconds` (let go at
  *  `at`, ms, by its runner: runner/held-run.ts). */
-export type Agentless = { readonly cap?: { readonly at: number; readonly seconds: number } };
+export type Agentless = {
+  readonly cap?: { readonly at: number; readonly seconds: number };
+  /** Server-only binding, never part of a provider setting, label or agent revision. */
+  readonly heldUsage?: { readonly hostScope: import("./host-scope.js").HostScope; readonly digest: string };
+};
 
 /** Where a held computer is. */
 export type HeldState = "waiting" | "started" | "ended" | "released";

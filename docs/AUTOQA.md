@@ -414,49 +414,39 @@ pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, 
    account lists no session `provisioning` or `ready`: `GET https://api.phone-harness.com/sessions`, the key as a
    bearer); and no key is in any answer, the timeline or the server's log.
 
-### Panes (codex, pi, Claude Code, agy)
+### Codex panes
 
-A pane run is a live CLI session. Its loop runs on the runner and its tools and files are in the agent's sandbox. A
-person attaches with `agentrun codex|pi|claude|agy`. `scripts/autoqa/panes/` drives all four kinds through one set of
-scenarios. Each pane PR cites a run of it against the deploy the PR lands on. It is also the four-pane check before a
-release.
+A Codex pane runs a live CLI session on the runner. Tools and files stay in the agent's sandbox.
+Attach with `agentrun codex`. Each pane PR cites a run of `scripts/autoqa/panes/` against the target deploy.
+Run the same check before a release.
 
 ```sh
 node scripts/autoqa/panes/autoqa.mjs --base "$BASE" --token-env AGENTRUN_API_KEY \
-  --kinds codex,pi,claude,agy --cli packages/agentrun/bin/agentrun.mjs \
+  --kinds codex --cli packages/agentrun/bin/agentrun.mjs \
   --archil-key-env ARCHIL_API_KEY --record
 ```
 
-What it checks for each kind, on the kind's own wire:
+The harness drives the Codex app-server and the CLI.
 
-- Rows that apply to every kind:
-  - **start**: cold start up to the first attach, the time to the first frame, and that the pane works in
-    `/workspace` with egress.
-  - **join**: a second viewer on the same session.
-  - **reattach**.
-  - **prompt**: time to first token and turn time.
-  - **tools**: read, write, edit and bash through the model, each timed. The answers must hold the file's token, and
-    the edited file is read back through the person's shell.
-  - **stream** and **bigOutput**.
-  - **abort**: the ack, the turn ending, and the sandbox process gone.
-  - **webFetch**: six cases, including private hosts and spill files. On Claude Code and agy, whose screen shows only
-    the call's heading, each case is judged by the result the server journaled, and is a SKIP without one.
-  - **webSearch**.
-  - **paneTools**: the offered tools and MCP servers, and the push refusal.
-  - **agentMcp**: an agent's MCP server reaches its pane. The server is saved under a name of the run's own, never
-    over an existing one.
-  - **idle**, with `--idle-wait-s`: with every session closed, the pane parks, lets its claim go and holds no sandbox.
-  - **stop**.
-  - **tui**: the real CLI in tmux. Cold draw, a prompt, Esc, a resize, a second terminal, leave, `--run`.
-- Rows only some kinds support:
-  - **sessions**: the kind's own session switching. On pi, also that the pane's front refuses the RPC commands that
-    name a runner path (switch_session, export_html) and that get_state carries no session file path.
-  - **park/wake**: with `--park-run`.
+- **start**, **join** and **reattach** measure cold start, first frame and reconnection. A second viewer must be
+  able to list and resume the original thread.
+- **prompt** measures time to first token and turn time.
+- **tools** times read, write, edit and shell commands through the model. The read and edited file answers must
+  contain the expected token.
+- **stream** and **bigOutput** exercise incremental and large outputs.
+- **abort** checks that the server acknowledges the interrupt and the turn ends.
+- **webFetch** checks six tool results, including a private host refusal, and counts calls in the run timeline.
+- **webSearch** checks the search and its cost after the run ends.
+- **paneTools** checks the offered tools, MCP servers and push refusal.
+- **agentMcp** checks that an agent's MCP server reaches its pane. The harness saves it under a unique name.
+- **idle** with `--idle-wait-s` checks that after every client disconnects, the pane parks and releases its claim
+  and sandbox.
+- **stop** checks that the run ends and the server refuses another attach.
+- **tui** runs the real CLI in tmux. It checks cold draw, a prompt, Esc, a resize, a second terminal, exit and
+  `--run`. Supply `--park-run codex:RUN` to wake a parked pane.
 
-A check a kind cannot be driven through is a SKIP with the reason (`kinds/<kind>.mjs` `caps`). So is a kind the server
-doesn't offer. On Claude Code and agy, the harness reads turns, model requests and tool calls from the terminal host's
-session events (hello `events: true`), and the answer's text from the screen. With a host that sends no events it
-reads all of it from the screen, through markers calibrated on Claude Code 2.1.286 and agy 1.5.14.
+Unsupported capabilities, including the **sessions** picker and direct shell checks, are SKIPs with reasons in
+`kinds/codex.mjs`. The harness also skips the pane if the server doesn't offer it.
 
 Cleanup cancels every pane run first: an agent's DELETE is refused while any of its runs is live. Then it removes the
 agents, their Archil disks and the MCP servers. Anything it can't remove is a failed check, so the run exits 1. It also checks the server's own sandbox cleanup. A run's sandbox still
@@ -465,8 +455,8 @@ computers provider, which releases a run's sandbox when the run ends, and a WARN
 deleted them. Provider sandboxes are matched by the run ids the harness made. The harness then deletes the leftovers
 by id, after writing each id to the ledger.
 
-The screens go to the agentic grader with `scripts/autoqa/panes/GRADER.md`, one rubric per kind, after the run.
-Budget: about $1 to $3 of model spend per kind at `--reps 2`. Allow 10 to 15 minutes per kind on a quiet host.
+Send the screens to the agentic grader with `scripts/autoqa/panes/GRADER.md` after the run.
+Allow about $1 to $3 of model spend at `--reps 2` and 10 to 15 minutes on a quiet host.
 
 ### Console, import and analytics
 

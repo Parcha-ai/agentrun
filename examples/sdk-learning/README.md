@@ -2,7 +2,7 @@
 
 These opt-in live examples wrap an existing Claude Agent SDK query or Codex SDK client. Your backend still starts the job and runs its tools. AgentRun stores its result and supplies the owner's corrections (the agent's `corrections.md`, given whole) to the next fresh SDK session.
 
-Use the client and server from this reviewed development checkout. These wrapper entry points are not a claim about an already-published npm release.
+The published beta of `@parcha/agentrun-client` exports the wrappers. These examples use the client and server from the same reviewed checkout. [Build and start the server](../../docs/tutorials/platform-sdk-runs.md#start-a-matching-server) with Node 24.22.3 or newer, npm and pnpm 12.22.0. The example installs Claude Agent SDK 0.3.355 and Codex SDK 0.167.2.
 
 From the repository root, after installing and building the checkout:
 
@@ -11,7 +11,7 @@ pnpm --filter @parcha/agentrun-client run build
 npm install --prefix examples/sdk-learning --ignore-scripts --package-lock=false
 ```
 
-Run the matching AgentRun server with its runner enabled. Set up an API key under Settings. Set `AGENTRUN_BASE_URL` to its API URL ending in `/v2`, and `AGENTRUN_API_KEY` in your backend environment. Keep your existing Claude/Codex credentials in that backend. Do not paste either kind of key into a prompt.
+Export `AGENTRUN_BASE_URL` and `AGENTRUN_API_KEY` in the example terminal and configure the server model as above. Even the corrections example starts a learning-On agent. Keep your existing Claude/Codex credentials in that backend. Do not paste either kind of key into a prompt.
 
 Choose one example:
 

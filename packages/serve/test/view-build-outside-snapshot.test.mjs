@@ -14,9 +14,11 @@ import { test } from "node:test";
 import { inspect } from "node:util";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { spendsRead } from "../dist/store-reads/cap.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
-const { viewOverStore } = await import("../dist/store-view.js");
+const { healedOverStore, runCostOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { timelineRenders, Whole, WholeRefused } = await import("../dist/store-reads/journal.js");
 const { KeptAnswers } = await import("../dist/kept-answers.js");
@@ -188,7 +190,7 @@ async function corpusRun(t, name) {
   return store;
 }
 
-const { readAheadTest } = await import("../dist/read-ahead.js");
+const { buildsOutside, outsideSnapshot, readAheadFallbacks, ReadAheadMiss, readAheadOf, readAheadSaid, readAheadTest, readPathOf } = await import("../dist/read-ahead.js");
 
 /** What `build` gives built as it was before: reads and build in one snapshot (read-ahead.ts readAheadTest). */
 async function oldPath(build) {
@@ -360,8 +362,6 @@ test("no transaction is open while the Timeline's rows render", async (t) => {
   assert.ok(old.length >= 1 && old.every((open) => open === 1), `the old path renders under an open snapshot: ${old}`);
 });
 
-const { spendsRead } = await import("../dist/store-reads/cap.js");
-
 /** Each time a run's spend is summed over its journal while `run` runs (store-reads/cap.ts spendOverStore), the snapshots
  *  open as it was. */
 async function spendsOf(seen, run) {
@@ -403,9 +403,6 @@ test("the old path renders inside the snapshot: the counter tells the two apart"
 // A run's usage, its cost's parts and its cost's heal are read in one snapshot and built after it too: each over the
 // corpus is byte-equal to its old build (reads and build in one snapshot), with no read missed, and no snapshot is open
 // when its build starts.
-const { runUsageOverStore } = await import("../dist/run-usage.js");
-const { runCostOverStore, healedOverStore } = await import("../dist/store-view.js");
-const { buildsOutside } = await import("../dist/read-ahead.js");
 const OUTSIDE = {
   usage: (store) => runUsageOverStore(store, "run-1"),
   cost: (store) => runCostOverStore(store, "run-1", null),
@@ -507,8 +504,6 @@ test("a long run's rows render letting the event loop run, the same rows as time
   assert.notDeepEqual(rows, timelineOf(entries, {}), "the call left open is ended in the settled rows");
   assert.equal(TIMELINE_YIELD_EVERY, 256);
 });
-
-const { outsideSnapshot, readAheadOf, ReadAheadMiss, readAheadSaid, readAheadFallbacks, readPathOf } = await import("../dist/read-ahead.js");
 
 /** A store-shaped object whose reads count and answer with their arguments; `snapshot` hands it to its callback. */
 function fakeStore() {
@@ -770,4 +765,76 @@ test("a run read again unchanged: its view and its Timeline's rows are byte-equa
       assert.deepEqual(rowsAgain, [], `${name}: the rows read again render nothing`);
     });
   }
+});
+
+test("overlapping views borrow only a matching frozen journal and keep their own snapshot", async () => {
+  let head = 1, opens = 0, snapshots = 0;
+  const store = {
+    snapshot: async (read) => {
+      const at = head;
+      const command = ++snapshots;
+      return read({
+        runs: { timelineActivity: async () => [at, "running", 1, "runner", null] },
+        commands: async () => [command],
+        readJournal: () => {
+          opens++;
+          return { scanEntries: async () => [at], close: async () => {} };
+        },
+      });
+    },
+  };
+  const read = async (s) => [await s.readJournal("r").scanEntries(), await s.commands("r")];
+  const view = (build = read, since = 0) => outsideSnapshot(store, read, build, assert.fail, { runId: "r", since });
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const first = view(async (s) => {
+    started.resolve();
+    await gate.promise;
+    return read(s);
+  });
+  await started.promise;
+  try {
+    const answers = await Promise.all(Array.from({ length: 9 }, () => view()));
+    assert.equal(opens, 1);
+    assert.deepEqual(answers, Array.from({ length: 9 }, (_, i) => [[1], [i + 2]]));
+    await view(read, 1);
+    assert.equal(opens, 2, "forgotten between reads");
+    head++;
+    assert.deepEqual(await view(), [[2], [12]]);
+    assert.equal(opens, 3, "commit after the first snapshot");
+    await assert.rejects(view(() => { throw new Error("broken build"); }), /broken build/);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await first, [[1], [1]]);
+  await view();
+  assert.equal(opens, 5, "no journal retained after the build");
+});
+
+test("a follower that catches a missing journal scan retries only its own build", async () => {
+  const store = {
+    snapshot: (read) => read({
+      runs: { timelineActivity: async () => [1, "running", 1, null, null] },
+      readJournal: () => ({ scanEntries: async (n) => [n], close: async () => {} }),
+    }),
+  };
+  const options = { runId: "r", since: 0 };
+  const ahead = (s) => s.readJournal("r").scanEntries(1);
+  const gate = Promise.withResolvers();
+  const leader = outsideSnapshot(store, ahead, async (s) => {
+    await gate.promise;
+    return ahead(s);
+  }, assert.fail, options);
+  const misses = [];
+  try {
+    const result = await outsideSnapshot(store, ahead, async (s) => {
+      try { return await s.readJournal("r").scanEntries(2); }
+      catch { return []; }
+    }, (...args) => misses.push(args), options);
+    assert.deepEqual(result, [2]);
+    assert.deepEqual(misses, [["readJournal.scanEntries", "missed"]]);
+  } finally {
+    gate.resolve();
+  }
+  assert.deepEqual(await leader, [1]);
 });

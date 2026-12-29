@@ -11,6 +11,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
 import { ARCHIL_LABEL_VALUE, DISK, fakeArchil, KEY, REGION } from "./fake-archil-sandbox.mjs";
 import { fakeObjects } from "./fake-archil.mjs";
@@ -18,7 +19,10 @@ import { fakeObjects } from "./fake-archil.mjs";
 const load = () => import("../dist/archil.js");
 const descriptors = () => import("../dist/descriptors/index.js");
 const sandboxModule = () => import("../dist/conformance/archil-sandbox.js");
-const { runLabels } = await import("../dist/labels.js");
+const { ownerFilter, runLabels } = await import("../dist/labels.js");
+const { DEADLINE_LABEL } = await import("../dist/drift.js");
+const { packLabels, unpackLabels } = await import("../dist/hosted/values.js");
+const { releaseOlder } = await import("../dist/janitor.js");
 
 const dir = mkdtempSync(join(tmpdir(), "computer-archil-"));
 const DAEMON_PATH = join(dir, "computerd");
@@ -81,6 +85,8 @@ test("the archil descriptor: one key, the region from settings, metered and size
 	const { descriptorOf, descriptorProblems, isProviderId } = await import("../dist/index.js");
 	assert.ok(DESCRIPTORS.includes(ARCHIL), "registered with the built-in descriptors");
 	assert.deepEqual(descriptorProblems(ARCHIL), []);
+	assert.deepEqual(ARCHIL.capabilities[0].persistence, { keepsState: true, resume: true });
+	assert.deepEqual(ARCHIL.ledger, { option: "ledger" });
 	const region = ARCHIL.settings[0];
 	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, required: false }] }), ["a setting's required is true, on a setting with no default"]);
 	assert.deepEqual(descriptorProblems({ ...ARCHIL, settings: [{ ...region, default: "aws-us-east-1" }] }), ["a setting's required is true, on a setting with no default"], "a required setting has no default");
@@ -90,6 +96,27 @@ test("the archil descriptor: one key, the region from settings, metered and size
 	const prepared = await provider.prepareImage();
 	assert.equal(prepared.ok, true);
 	assert.match(prepared.value, /^ghcr\.io\/parcha-ai\/agentrun-box:[0-9a-f]{12}$/, "the public box image, by its recipe's tag");
+});
+
+test("image \"dev\" selects Archil's dev configuration, whose provider starts from the dev box image; any other box is refused in words", async () => {
+	const { ARCHIL } = await descriptors();
+	const { configurationOf, imagesOf } = await import("../dist/index.js");
+	const { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } = await import("../dist/box-image.js");
+	const { devRecipeHash, recipeHash } = await import("../box/recipe.mjs");
+	assert.equal(BOX_DEV_IMAGE, "dev");
+	assert.deepEqual(imagesOf(ARCHIL.capabilities, undefined), ["dev"], "the one image a setting may name");
+	const dev = configurationOf(ARCHIL.capabilities, "dev", undefined);
+	assert.deepEqual(dev.options, { box: "dev" }, "made with the create() option box dev");
+	assert.deepEqual(dev.persistence, ARCHIL.capabilities[0].persistence, "kept between runs like the box image's");
+	assert.equal(configurationOf(ARCHIL.capabilities, undefined, undefined), ARCHIL.capabilities[0], "no image: the box image's");
+	assert.equal(configurationOf(ARCHIL.capabilities, "devel", undefined), undefined, "another name selects nothing");
+	const { provider } = await setup(dev.options);
+	assert.deepEqual(await provider.prepareImage(), { ok: true, value: boxDevImageRef() });
+	assert.equal(boxDevImageRef(), `ghcr.io/parcha-ai/agentrun-box-dev:${devRecipeHash()}`);
+	assert.notEqual(devRecipeHash(), recipeHash());
+	assert.match(boxDevImageRef(), /^ghcr\.io\/parcha-ai\/agentrun-box-dev:[0-9a-f]{12}$/);
+	assert.deepEqual(await (await setup()).provider.prepareImage(), { ok: true, value: boxImageRef() }, "no box option: the box image");
+	await assert.rejects(async () => setup({ box: "gpu" }), /options\.box is "dev" \(the dev box image\) or absent \(the box image\), not "gpu"/);
 });
 
 test("an Archil sandbox is kind linux with daemon child in a microVM, ended by the janitor, parks by pause, and takes an Archil mount or a synced folder", async () => {
@@ -167,6 +194,60 @@ test("create with an Archil mount: the image's root helper mounts the folder wit
 	made(await provider.release(computer, "delete"));
 	assert.ok(vendor.fake.rootRuns.some(({ verb }) => verb === "checkin"), "release let the folder go: checkin as root");
 	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a folder's helper that never answers a sync fails the create as not_ready, the sandbox deleted: never exclusive, never told as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, { host: { box: { reached: [], syncSilent: true } } });
+	const refused = await create(provider, archilSpec());
+	assert.equal(refused.ok, false);
+	assert.equal(refused.error.code, "not_ready");
+	assert.match(refused.error.message, /the folder's helper in \S+ did not answer a sync within 0\.2s/);
+	assert.doesNotMatch(refused.error.message, /exclusive/);
+	assert.notEqual(refused.error.left, true, "nothing was left");
+	assert.ok(vendor.records.size > 0);
+	for (const record of vendor.records.values()) assert.equal(record.status, "deleted", "the sandbox was deleted before the failure was told");
+});
+
+test("a kept sandbox whose helper never answers a sync is not taken back, code not_ready; one whose helper answers no, or is gone, is refused as not exclusive", async () => {
+	const { vendor, provider } = await setup({ timeouts: { ...TIMEOUTS, helloMs: 200 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	const { box } = vendor.machineOf(computer.id);
+	box.syncSilent = true;
+	const silent = await provider.attach({ id: computer.id });
+	assert.equal(silent.ok, false);
+	assert.equal(silent.error.code, "not_ready");
+	box.syncSilent = false;
+	for (const change of [{ syncExit: 1 }, { syncExit: 0, served: false }]) {
+		Object.assign(box, change);
+		const said = await provider.attach({ id: computer.id });
+		assert.equal(said.ok, false, JSON.stringify(change));
+		assert.equal(said.error.code, "refused", JSON.stringify(change));
+		assert.match(said.error.message, /not exclusive/);
+	}
+	// A deadline label that reads as no time is told as it is, though the helper is silent too.
+	const get = provider.host.get.bind(provider.host);
+	Object.assign(box, { served: true, syncSilent: true });
+	provider.host.get = async (...args) => {
+		const read = await get(...args);
+		return { ...read, ...packLabels({ ...unpackLabels(read.labels), [DEADLINE_LABEL]: "soon" }, computer.name, provider.host.facts.labels) };
+	};
+	const undated = await provider.attach({ id: computer.id });
+	provider.host.get = get;
+	assert.equal(undated.ok, false);
+	assert.equal(undated.error.code, "refused", "a wrong label is a mismatch, not a slow helper");
+	assert.match(undated.error.message, /deadline: the label/);
+	// What is mounted there is told as it is, whatever the helper does.
+	Object.assign(box, { served: true, syncSilent: true, mounted: { ...box.mounted, folder: "another/folder" } });
+	const elsewhere = await provider.attach({ id: computer.id });
+	assert.equal(elsewhere.ok, false);
+	assert.equal(elsewhere.error.code, "refused", "another folder is a mismatch, not a slow helper");
+	assert.match(elsewhere.error.message, /another\/folder/);
+	assert.doesNotMatch(elsewhere.error.message, /not exclusive/);
+	assert.match(elsewhere.error.message, /read back [^;]*whether exclusive not answered/, "its hold is not told as read");
+	box.mounted = undefined;
+	const bare = await provider.attach({ id: computer.id });
+	assert.equal(bare.ok, false);
+	assert.equal(bare.error.code, "refused", "nothing mounted is a refusal, not a slow helper");
 });
 
 test("the wire: the real SDK's create sends no mounts, Archil's egress deny for network none, and labels Archil takes", async (t) => {
@@ -403,6 +484,175 @@ test("a process that ends with no marks (killed inside the sandbox) answers by w
 	assert.deepEqual(vendor.named("kill"), [], "the host killed nothing");
 });
 
+const OWNER = { agent: "a1", server: "here", idleTtlMs: 7 * 86_400_000 };
+const OWNED = { image: IMAGE, network: "none", owner: OWNER, labels: runLabels(RUN, 1, OWNER.server, 10) };
+
+test("Archil pauses an agent's computer at its backstop and deletes a run's, with no idle timer on either", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const run = made(await create(provider, SPEC));
+	const own = made(await create(provider, OWNED));
+	assert.deepEqual(vendor.named("create").map(([, request]) => [request.onTimeout, request.maxTtlSeconds, request.idleTtlSeconds]), [["delete", 86400, 0], ["pause", 86400, 0]]);
+	const [info] = made(await provider.list(ownerFilter(OWNER)));
+	assert.equal(info.ref.id, own.id);
+	assert.equal(info.deadline, undefined);
+	assert.deepEqual(info.owner, OWNER);
+	assert.equal(info.labels["agentrun.idle-ttl-ms"], String(OWNER.idleTtlMs));
+	assert.equal((await provider.attach(run, { claim: { run: RUN, epoch: 2 } })).error.code, "refused");
+	assert.equal((await provider.release(run, "delete", { claim: { run: RUN, epoch: 1 } })).error.code, "refused");
+	assert.equal(vendor.records.get(run.id).status, "running");
+	made(await provider.release(run, "delete"));
+	made(await provider.release(own, "delete"));
+});
+
+test("attach to an agent's computer the vendor is still deleting answers a confirmed deletion; one that failed does not", async () => {
+	const { provider } = await setup({}, QUIET);
+	const ref = made(await create(provider, OWNED));
+	const get = provider.host.get.bind(provider.host);
+	for (const [why, goneReason, standing] of [[undefined, "provider_deleted", undefined], ["the vendor's words", undefined, "failed"]]) {
+		provider.host.get = async (...asked) => ({ ...(await get(...asked)), state: "gone", ...(why ? { why } : {}) });
+		const { error } = await provider.attach({ id: ref.id }, { claim: { run: "next", epoch: 2 } });
+		assert.deepEqual([error?.code, error?.goneReason, error?.standing], ["gone", goneReason, standing]);
+	}
+	provider.host.get = get;
+	made(await provider.release(ref, "delete"));
+});
+
+test("detach pauses once and a later claim resumes the same sandbox past its old backstop, with time to run again", async (t) => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const ref = made(await create(provider, OWNED));
+	made(await provider.release(ref, "detach"));
+	const [info] = made(await provider.list(ownerFilter(OWNER)));
+	assert.ok(info.detachedAt instanceof Date);
+	assert.equal(info.state, "stopped");
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 2 * 86_400_000 });
+	made(await provider.release(ref, "detach"));
+	assert.deepEqual(made(await provider.list(ownerFilter(OWNER)))[0].detachedAt, info.detachedAt);
+	assert.deepEqual(vendor.named("pause"), [["pause", ref.id]]);
+	assert.deepEqual(vendor.named("delete"), []);
+	assert.ok(Date.parse(vendor.machineOf(ref.id).init.deadline) > Date.now(), "init outlives the pause");
+	const back = made(await provider.attach({ labels: ownerFilter(OWNER) }, { claim: { run: "next", epoch: 1 } }));
+	t.mock.timers.reset();
+	assert.equal(back.id, ref.id);
+	assert.deepEqual(back.spec.owner, OWNER);
+	assert.equal(back.spec.deadline, undefined);
+	assert.deepEqual(vendor.named("resume"), [["resume", ref.id]]);
+	assert.deepEqual(vendor.named("setTimeout"), [["setTimeout", ref.id, { timeoutSeconds: 86400, idleTtlSeconds: 0 }]]);
+	assert.deepEqual(made(await provider.list(runLabels(RUN, 1))), []);
+	const [held] = made(await provider.list(runLabels("next", 1)));
+	assert.equal(held.labels["agentrun.run.start"], undefined);
+	assert.equal(held.detachedAt, undefined);
+	made(await provider.release(ref, "delete"));
+});
+
+test("two providers share the claim: a busy attach, a higher epoch and a different start each fence the earlier delete", async () => {
+	const { orgoMemoryLedger } = await import("../dist/orgo-names.js");
+	const ledger = orgoMemoryLedger();
+	const { vendor, provider } = await setup({ ledger }, QUIET);
+	const { ArchilProvider } = await load();
+	const next = new ArchilProvider({ apiKey: KEY, region: REGION, Archil: vendor.Archil, ledger, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS });
+	const first = { run: RUN, epoch: 1, start: 10 };
+	const second = { ...first, epoch: 2 };
+	const later = { ...first, start: 20 };
+	const ref = made(await create(provider, OWNED));
+	made(await provider.release(ref, "detach"));
+	const resume = next.host.resume.bind(next.host);
+	next.host.resume = async (...args) => {
+		assert.match((await provider.release(ref, "delete", { claim: second })).error.message, /busy/);
+		return resume(...args);
+	};
+	made(await next.attach(ref, { claim: second }));
+	assert.match((await provider.release(ref, "delete", { claim: first })).error.message, /fenced/);
+	assert.match((await provider.attach(ref, { claim: first })).error.message, /fenced/);
+	made(await next.attach(ref, { claim: later }));
+	assert.match((await provider.release(ref, "delete", { claim: first })).error.message, /fenced/);
+	assert.deepEqual(vendor.named("delete"), []);
+	assert.equal(made(await provider.list(runLabels(RUN, 1, OWNER.server, 20)))[0].ref.id, ref.id);
+	made(await next.release(ref, "delete", { claim: later }));
+	assert.deepEqual(vendor.named("delete"), [["delete", ref.id]]);
+	assert.equal(ledger.get(ref.id), undefined);
+});
+
+test("a retry of create never takes the computer back from a later claim", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const request = { requestId: "first" };
+	const ref = made(await provider.create(OWNED, request));
+	assert.equal(made(await provider.create(OWNED, request)).id, ref.id);
+	made(await provider.attach(ref, { claim: { run: RUN, epoch: 2, start: 10 } }));
+	assert.equal((await provider.create(OWNED, request)).error?.code, "exists");
+	assert.equal(vendor.named("create").length, 1);
+	assert.equal(made(await provider.list(runLabels(RUN, 2)))[0].ref.id, ref.id);
+	made(await provider.release(ref, "delete"));
+});
+
+test("a failed backstop change puts the computer back to sleep and keeps its detach time", async (t) => {
+	t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+	const { vendor, provider } = await setup({ maxLifetimeMs: 600_000 }, QUIET);
+	const ref = made(await create(provider, OWNED));
+	made(await provider.release(ref, "detach"));
+	const [first] = made(await provider.list(ownerFilter(OWNER)));
+	const rec = vendor.records.get(ref.id);
+	rec.timeoutError = new Error("could not set timeout");
+	const claim = { run: RUN, epoch: 2 };
+	const failed = await provider.attach(ref, { claim });
+	assert.equal(failed.error?.vendor, "archil");
+	assert.match(failed.error.message, /could not set timeout/);
+	assert.equal(rec.status, "paused");
+	assert.deepEqual(made(await provider.list(ownerFilter(OWNER)))[0].detachedAt, first.detachedAt);
+	delete rec.timeoutError;
+	made(await provider.attach(ref, { claim }));
+	t.mock.timers.reset();
+	assert.equal(vendor.named("setTimeout").at(-1)[2].timeoutSeconds, 900, "the provider's cap plus its five minute margin");
+	made(await provider.release(ref, "delete"));
+});
+
+test("a failed network check ends an agent's computer before any claim can detach it", async () => {
+	const { provider, vendor } = await setup({}, { host: { box: { tripwire: "error" } } });
+	const result = await create(provider, OWNED);
+	assert.match(result.error?.message ?? "", /tripwire/);
+	assert.equal(vendor.named("delete").length, 1);
+	assert.deepEqual(made(await provider.list(ownerFilter(OWNER))), []);
+});
+
+test("a takeover detaches the agent's computer and the janitor counts its idle time from there", async () => {
+	const { releaseOlder, sweep } = await import("../dist/janitor.js");
+	const { provider, vendor } = await setup({}, QUIET);
+	const ref = made(await create(provider, OWNED));
+	made(await provider.attach(ref, { claim: { run: "next", epoch: 2, start: 20 } }));
+	const older = made(await releaseOlder(provider, "next", 3, { serverId: OWNER.server }));
+	assert.deepEqual(older.released, []);
+	assert.deepEqual(older.detached.map(({ id }) => id), [ref.id]);
+	const [info] = made(await provider.list(ownerFilter(OWNER)));
+	const expires = info.detachedAt.getTime() + OWNER.idleTtlMs;
+	assert.equal(made(await sweep(provider, { now: new Date(expires - 1) })).kept, 1);
+	assert.equal(vendor.records.get(ref.id).status, "paused");
+	assert.deepEqual(made(await sweep(provider, { now: new Date(expires) })).deleted, [ref.name]);
+});
+
+test("without the ledger entry a sandbox still lists by owner and its first claim never gets it back", async () => {
+	const { orgoMemoryLedger } = await import("../dist/orgo-names.js");
+	const ledger = orgoMemoryLedger();
+	const { vendor, provider } = await setup({ ledger }, QUIET);
+	const ref = made(await create(provider, OWNED));
+	made(await provider.release(ref, "detach"));
+	ledger.remove(ref.id);
+	const claim = { run: RUN, epoch: 1, start: 10 };
+	assert.equal(made(await provider.list(ownerFilter(OWNER)))[0].ref.id, ref.id);
+	assert.deepEqual(made(await provider.list(runLabels(RUN, 1))), []);
+	assert.match((await provider.attach(ref, { claim })).error.message, /ledger/);
+	assert.match((await provider.release(ref, "delete", { claim })).error.message, /ledger/);
+	assert.equal(vendor.records.get(ref.id).status, "paused");
+	made(await provider.release(ref, "delete"));
+});
+
+test("an owner comes from the spec alone and keeps no run's mount", async () => {
+	const { vendor, provider } = await setup();
+	assert.deepEqual(provider.check(OWNED), []);
+	assert.ok(provider.check({ ...SPEC, labels: ownerFilter(OWNER) }).some(({ field }) => field === "labels"));
+	assert.ok(provider.check({ ...OWNED, mount: ARCHIL_MOUNT }).some(({ field }) => field === "mount"));
+	assert.ok(provider.check({ ...OWNED, owner: {} }).some(({ field }) => field === "owner"));
+	assert.deepEqual(vendorCalls(vendor), []);
+});
+
 test("a run's park: release stop pauses an Archil sandbox, its processes and mount kept; attach resumes it and reads it back running with its mount; capabilities say it parks by pause", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	assert.equal(provider.capabilities().parks, "pause", "the provider says a stop parks by pause");
@@ -423,6 +673,129 @@ test("a run's park: release stop pauses an Archil sandbox, its processes and mou
 	assert.equal(made(await again.client.call("process.wait", { id: started.id })).running, true, "the process started before the park still runs");
 	await again.close();
 	made(await provider.release(computer, "delete"));
+});
+
+/** The verbs `computer`'s root helper was run with, and what Archil was asked of its sandbox, both in order. */
+const letGoSteps = (vendor, computer) => ({
+	helper: vendor.fake.rootRuns.filter(({ machine }) => machine === vendor.machineOf(computer.id).id).map(({ verb }) => verb).filter((verb) => ["end-programs", "sync", "checkin"].includes(verb)),
+	asked: vendor.calls.filter(([name, id]) => ["resume", "stop", "delete"].includes(name) && id === computer.id).map(([name]) => name),
+});
+
+test("a paused Archil sandbox that is deleted runs again first and lets its folder go, before the delete", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	const held = [];
+	vendor.onResume = () => held.push(vendor.machineOf(computer.id).box.mounted !== undefined);
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(held, [true], "its mount was still there when it ran again");
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: ["end-programs", "sync", "checkin"], asked: ["resume", "stop", "delete"] }, "its programs ended first");
+	assert.equal(vendor.machineOf(computer.id).box.mounted, undefined, "the folder let go");
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a paused Archil sandbox whose programs can't all be ended lets nothing go and is deleted at once, and that is said", async () => {
+	const notes = [];
+	const { vendor, provider } = await setup({ onNote: ({ note }) => void notes.push(note) }, { host: { ...QUIET.host, archil: { "end-programs": { exitCode: 4, output: "still running: 41" } } } });
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	notes.length = 0;
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: ["end-programs"], asked: ["resume", "stop", "delete"] });
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.equal(notes.length, 1, notes.join("\n"));
+	assert.match(notes[0], /programs were not all ended .*still running: 41/);
+});
+
+test("a paused Archil sandbox whose delete fails after it ran again is deleted by the next release", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	vendor.fail("stop", { status: 503 });
+	const first = await provider.release(computer, "delete");
+	assert.equal(first.ok, false);
+	assert.equal(vendor.records.get(computer.id).status, "running", "awake where it slept");
+	assert.deepEqual(letGoSteps(vendor, computer).helper, ["end-programs", "sync", "checkin"], "with no program of the run's, and its folder let go");
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.deepEqual(letGoSteps(vendor, computer).asked.filter((asked) => asked === "resume"), ["resume"], "run again once");
+});
+
+test("a paused sandbox with a synced folder is deleted as it is, never run again", async () => {
+	const { vendor, provider } = await setup({}, QUIET);
+	const computer = made(await create(provider, archilSpec({ mount: { kind: "sync" } })));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	made(await provider.release(computer, "delete"));
+	assert.deepEqual(letGoSteps(vendor, computer), { helper: [], asked: ["stop", "delete"] });
+});
+
+test("a paused Archil sandbox that does not run again is deleted after 30 s all the same, and what its folder's let-go lacked is said", async (t) => {
+	const notes = [];
+	const { vendor, provider } = await setup({ onNote: ({ note }) => void notes.push(note) }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	made(await computer.tripwire);
+	made(await provider.release(computer, "stop"));
+	notes.length = 0;
+	// The provider's own bounds are seconds here, so only the 30 s bound is made to pass at once.
+	const real = globalThis.setTimeout;
+	t.mock.method(globalThis, "setTimeout", (run, ms, ...rest) => real(run, ms === 30_000 ? 50 : ms, ...rest));
+	let wake;
+	vendor.slowResume = new Promise((done) => (wake = done));
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+	assert.deepEqual(letGoSteps(vendor, computer).helper, [], "nothing let go");
+	assert.equal(notes.length, 1, notes.join("\n"));
+	assert.match(notes[0], /was deleted, and .*not let go within 30 s/);
+	wake();
+});
+
+test("a pause that outlasts its request is read again and counts as parked; attach during it says so, waits, and resumes the same sandbox", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	assert.equal(vendor.records.get(computer.id).status, "pausing", "the pause goes on past the request");
+	const said = [];
+	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status) });
+	await delay(400);
+	assert.deepEqual(vendor.named("resume"), [], "no resume while it is being paused");
+	vendor.endPause(computer.id);
+	assert.equal(made(await back).id, computer.id);
+	assert.deepEqual(said, ["pausing"]);
+	assert.equal(vendor.records.get(computer.id).status, "running");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a sandbox still being paused is neither stopped nor deleted: the delete fails as parking, and takes once the pause ends", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const refused = await provider.release(computer, "delete");
+	assert.deepEqual([refused.ok, refused.error?.parking], [false, true], refused.error?.message);
+	assert.deepEqual([...vendor.named("stop"), ...vendor.named("delete")], [], "nothing asked of it that Archil refuses");
+	vendor.endPause(computer.id);
+	made(await provider.release(computer, "delete"));
+	assert.equal(vendor.records.get(computer.id).status, "deleted");
+});
+
+test("a pause that outlasts attach's wait fails as parking, and a new claim's release of older computers leaves it for the janitor when asked to", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, parkedMs: 200 } }, QUIET);
+	const computer = made(await create(provider, { ...archilSpec(), labels: runLabels(RUN, 1) }));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const late = await provider.attach({ id: computer.id });
+	assert.deepEqual([late.ok, late.error?.parking], [false, true], late.error?.message);
+	const failed = await releaseOlder(provider, RUN, 2);
+	assert.equal(failed.ok, false, "a caller that asks nothing is told it is still there");
+	const left = made(await releaseOlder(provider, RUN, 2, { leaveParking: true }));
+	assert.deepEqual([left.released, left.parking.map((ref) => ref.id)], [[], [computer.id]]);
+	assert.equal(vendor.records.get(computer.id).status, "pausing");
+	vendor.endPause(computer.id);
 });
 
 test("a paused Archil sandbox past its deadline is not resumed by attach: refused, and left as it is for the janitor", async (t) => {
@@ -640,17 +1013,20 @@ async function casesOf(ids) {
 	return found;
 }
 
-test("on the fake, the module's own cases, the provider group's Core cases and the undeclared kinds' case pass, and nothing is left", async () => {
+test("on the fake, the module's own cases, the provider group's Core cases, persistence and the undeclared kinds' case pass, and nothing is left", async () => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
 	const { cases } = await sandboxModule();
 	const { vendor, provider } = await setup();
 	const core = conformanceCases.filter((one) => one.group === "provider" && one.level === "core" && one.id !== "provider.deadline");
-	const undeclared = await casesOf(["mount.undeclared-kind"]);
-	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...undeclared, ...cases], caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
+	const more = await casesOf(["mount.undeclared-kind", "provider.persistence"]);
+	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...more, ...cases], caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.deepEqual(
 		report.results.filter(({ status }) => status !== "pass").map(({ id, status, reason }) => `${id} ${status}: ${reason}`),
 		[],
 	);
+	for (const name of ["provider.owner", "provider.detach", "provider.persistence"]) {
+		assert.equal(report.results.find(({ id }) => id === name)?.status, "pass", name);
+	}
 	assert.deepEqual(report.cleanup.sweep.stillThere, []);
 	assert.deepEqual([...vendor.records.values()].filter((rec) => rec.status !== "deleted").map((rec) => rec.name), [], "every sandbox made was deleted");
 });
@@ -751,3 +1127,25 @@ test("create with an agent's workspace on a workspace disk (view): the helper mo
 	assert.match(refused.error.message, /held by another client, and nothing here may take it over/);
 	assert.ok(!v2.fake.rootRuns.some(({ verb }) => verb === "revoke"), "never a revoke");
 });
+
+for (const [status, opens] of [["running", false], ["paused", false], ["stopping", false], ["pending", false], ["deleting", false], ["failed", true], ["exited", true], ["deleted", true]]) {
+	test(`a folder's takeover asks for every state: its last computer ${status} ${opens ? "lets the folder go" : "keeps it"}`, async () => {
+		const PANE = { ...ARCHIL_MOUNT, folder: "agents/a1/workspace", view: true, viewToken: "tok-archil-view-ro-fedcba9876543210" };
+		let tries = 0;
+		const { vendor, provider } = await setup({}, { goneMs: 300, host: { ...QUIET.host, archil: { mount: () => (tries++ === 1 ? { exitCode: 1, output: `mount failed: ${DISK}:/agents/a1/workspace has an outstanding delegation` } : { exitCode: 0, output: "" }) } } });
+		const { view: _view, viewToken: _viewToken, ...bare } = PANE;
+		const older = made(await provider.create(archilSpec({ mount: bare, labels: runLabels("r9876543210", 1) }), { requestId: `req-${++requests}` }));
+		vendor.records.get(older.id).status = status;
+		const seen = [];
+		const next = await provider.create(archilSpec({ mount: PANE }), {
+			requestId: `req-${++requests}`,
+			archilTakeOver: async ({ boxGone }) => (seen.push(await boxGone()), seen[0] ? { ok: true, value: undefined } : { ok: false, error: { code: "refused", message: "not taken" } }),
+		});
+		assert.deepEqual(seen, [opens]);
+		assert.equal(next.ok, opens);
+		if (!opens) assert.ok(next.error.message.includes(older.id), next.error.message);
+		assert.equal(vendor.records.get(older.id)?.status ?? "deleted", opens ? "deleted" : status, "only one that ended is deleted");
+		const listed = made(await provider.list({}));
+		assert.equal(listed.some(({ ref }) => ref.id === older.id), ["running", "paused", "stopping"].includes(status), "list() answers as before");
+	});
+}

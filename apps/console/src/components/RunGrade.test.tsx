@@ -129,8 +129,8 @@ describe("a run's page, the Grade control", () => {
     expect(t.button("Grade again")).toBeTruthy();
   });
 
-  // Review on #2858 (round 2): `graded_at` is the API server's clock, `ended_at` the runner's. The round's end is the
-  // server's word (`feedback_status`, read from the run's journal), never the two clocks compared.
+  // The API server timestamps the grade and the runner timestamps the end. The UI takes
+  // the round's outcome from `feedback_status`, so the order of those timestamps cannot hide it.
   it("shows a finished round's outcome when the runner's clock trails the server's: the run's end dated before the grade", async () => {
     const t = await open(run());
     await t.click("Wrong");
@@ -308,8 +308,7 @@ describe("a run's page, the Grade control", () => {
     expect(t.button("Grade again")).toBeTruthy();
   });
 
-  // Review on #2858 (round 3): a reopened run can end before its runner takes the grade's words (its claim refused: an end
-  // with nothing sent). The server reads that round settled, not run (`not_run`): one plain sentence, and a new grade.
+  // A claim can be refused before the runner takes the grade. A settled `not_run` round offers another grade.
   it("says a round that could not run in one sentence, with Grade again, live and after a reload", async () => {
     const refused = run({ status: "failed", ended_at: "2026-11-14T10:06:00Z", result: null, error: { code: "run_failed", message: "The MCP server crm can't be used. Nothing was sent.", retryable: false } });
     const t = await open(run());
@@ -334,8 +333,6 @@ describe("a run's page, the Grade control", () => {
     expect(again.button("Grade again")).toBeTruthy();
   });
 
-  // Review on #2858 (round 3): the learning read after the round's end failed. While the grade's round is unsettled, the
-  // page reads it again on a backoff, and stops once a read says the round settled.
   it("reads the learning again after a failed read while the round is unsettled, then shows it ended and stops", async () => {
     const t = await open(run());
     await t.click("Wrong");

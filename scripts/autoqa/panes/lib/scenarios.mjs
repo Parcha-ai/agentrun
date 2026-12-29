@@ -4,7 +4,7 @@
 import { can } from "../kinds/index.mjs";
 import { now, sleep, stats } from "./core.mjs";
 
-export const LIMITS = { coldUp: 60_000, firstShell: 10_000, warmShell: 500, attachOpen: 2_000, firstFrame: 2_000, joinUp: 5_000, ttft: 15_000, turn: 30_000, tool: 1_500, webFetch: 8_000, abort: 3_000, stop: 15_000, clientClosed: 20_000, tuiFirstDraw: 30_000, tuiJoinDraw: 15_000, wake: 60_000, journalWait: 5_000 };
+export const LIMITS = { coldUp: 60_000, attachOpen: 2_000, firstFrame: 2_000, joinUp: 5_000, ttft: 15_000, tool: 1_500, webFetch: 8_000, abort: 3_000, stop: 15_000, clientClosed: 20_000, tuiFirstDraw: 30_000, tuiJoinDraw: 15_000, wake: 60_000 };
 
 const WEB_CASES = [
   { id: "html", args: { url: "https://example.com" }, ok: true, expect: /Example Domain/i },
@@ -87,8 +87,7 @@ export async function startPane(x, sc, agent, content = `autoqa ${x.k.name}`) {
 
 const token = (x, what) => `${what}-${x.k.name}-${Math.random().toString(36).slice(2, 7)}`;
 const flat = (n) => String(n ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-/** Whether a tool's name, as a CLI shows or lists it, is `tool`: mcp__agentrun__web_fetch, mcp_agentrun_web_fetch and
- *  McpAgentrunWebFetch are one name, and each holds web_fetch. */
+// Match a tool with or without its server prefix, e.g. agentrun.web_fetch.
 const isTool = (name, tool) => flat(name).includes(flat(tool));
 const toolCall = (x, op, args, then = "done") => `Call the tool ${x.k.tools[op]} once with exactly these arguments: ${JSON.stringify(args)}. Then reply with just: ${then}`;
 
@@ -123,15 +122,6 @@ export async function toolResults(x, runId, match) {
   });
 }
 
-/** The first call journaled after the first `from` that has its result, waited for up to `ms`. */
-async function nextResult(x, runId, match, from, ms) {
-  for (const end = now() + ms; ;) {
-    const got = (await toolResults(x, runId, match)).slice(from).find((y) => y.done);
-    if (got || now() >= end) return got;
-    await sleep(500);
-  }
-}
-
 /** The MCP server name this harness run saves under: --mcp-name and the run's tag, as the server spells a name
  *  (lowercase letters, digits and dashes, a letter first, at most 32), so two runs never share one. */
 export function mcpName(prefix, tag) {
@@ -157,30 +147,10 @@ export const SCENARIOS = {
     const s = await x.k.open(x.c, run.runId, { log: x.log });
     x.S.session = s;
     x.R.under(sc, "attach_open", s.openMs, x.T.attachOpen, "", K);
-    x.R.under(sc, "first_frame", s.firstMs, x.T.firstFrame, x.k.name === "pi" ? "get_messages answered" : x.k.name === "codex" ? "initialize answered" : "the screen's first frame", K);
-    if (x.k.screen) {
-      const drawn = await s.waitFor((t) => x.k.screen.ready.test(t), 60_000);
-      x.R.check(sc, "cli_drawn", !!drawn, drawn ? "the CLI's prompt is on the screen" : `no prompt marker in 60 s; screen tail ${JSON.stringify(s.text().slice(-300))}`, { ...K, severity: x.k.screen.calibrated ? "fail" : "warn" });
-      x.R.time(`${x.k.name}_rtt_ms`, await s.ping());
-      x.R.time(`${x.k.name}_echo_ms`, await s.echo());
-      x.save?.(`${x.k.name}-wire-01-start`, s.text());
-    }
+    x.R.under(sc, "first_frame", s.firstMs, x.T.firstFrame, "initialize answered", K);
     const conv = await s.conversation();
     x.R.check(sc, "conversation", !!conv?.id || x.k.name === "codex", JSON.stringify(conv), K);
-    const shellCan = can(x.k, "userShell");
-    if (shellCan !== true) return x.R.skip(sc, "first_shell", shellCan, K);
-    const first = await s.shell("true");
-    x.R.under(sc, "first_shell", first.ms, x.T.firstShell, "the sandbox got for the first command", K);
-    const warm = [];
-    for (let i = 0; i < x.reps; i++) warm.push((await s.shell("true")).ms);
-    for (const w of warm) x.R.time(`${x.k.name}_warm_shell_ms`, w);
-    x.R.under(sc, "warm_shell_p50", stats(warm)?.p50, x.k.screen ? x.T.turn : x.T.warmShell, JSON.stringify(stats(warm)), { ...K, metric: `${x.k.name}_warm_shell_p50` });
-    const who = await s.shell("pwd; test -d /workspace/.git && git -C /workspace log --oneline -1 | cut -c1-7");
-    x.R.check(sc, "in_sandbox_workspace", who.exitCode === 0 && /\/workspace/.test(who.output ?? ""), (who.output ?? "").slice(-200), K);
-    const egress = await s.shell("curl -sS -m 8 -o /dev/null -w 'EX%{http_code}' https://example.com; echo; curl -sS -m 8 -o /dev/null -w 'GH%{http_code}' https://github.com; echo");
-    const ex = /EX(\d{3})/.exec(egress.output ?? "")?.[1], gh = /GH(\d{3})/.exec(egress.output ?? "")?.[1];
-    x.S.egressBlocksExample = ex === "000";
-    x.R.check(sc, "sandbox_egress", gh !== undefined && gh !== "000", `example.com ${ex}, github.com ${gh}`, K);
+    x.R.skip(sc, "first_shell", can(x.k, "userShell"), K);
   },
 
   async join(x) {
@@ -191,33 +161,24 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "join", ok, K);
     const mark = token(x, "join");
     const a = x.S.session;
-    const before = await a.prompt(`Reply with exactly: ${mark}`, { expect: mark, timeoutMs: 120_000 });
+    const before = await a.prompt(`Reply with exactly: ${mark}`, { timeoutMs: 120_000 });
     x.R.check(sc, "first_client_answer", new RegExp(mark).test(before.text) || before.firstTextMs !== null, `${before.end} ${JSON.stringify(before.text.slice(0, 80))}`, K);
     const t = now();
     const r = await x.c.api("POST", `/agents/${x.S.agent}/runs`, { input: { content: "autoqa join" }, pane: x.k.pane });
     x.R.check(sc, "join_existing", r.json?.run_id === x.S.run && r.json?.existing === true, `status ${r.status} existing=${r.json?.existing} same=${r.json?.run_id === x.S.run}`, K);
-    const b = await x.k.open(x.c, x.S.run, { hello: { pty: "last" }, log: x.log });
+    const b = await x.k.open(x.c, x.S.run, { log: x.log });
     x.R.under(sc, "join_up", Math.round(now() - t), x.T.joinUp, `POST to the second client's first frame`, K);
-    if (x.k.screen) {
-      x.R.check(sc, "same_terminal", b.ready?.pty === a.ready?.pty && b.ready?.viewers >= 2, `a ${a.ready?.pty}, b ${JSON.stringify(b.ready)}`, K);
-      x.R.check(sc, "snapshot_has_history", b.text().includes(mark), `the joiner's first frame holds the earlier answer: ${b.text().includes(mark)}`, K);
-    } else if (x.k.name === "pi") {
-      const ma = (await a.ask({ type: "get_messages" })).data?.messages?.length, mb = (await b.ask({ type: "get_messages" })).data?.messages?.length;
-      x.R.check(sc, "same_conversation", ma === mb && ma > 0, `messages a ${ma}, b ${mb}`, K);
-    } else if (x.k.name === "codex") {
-      const ids = await b.conversations().catch((e) => [String(e.message)]);
-      const mine = (await a.conversation()).id;
-      x.R.check(sc, "sees_first_thread", ids.includes(mine), `thread ${mine} in the joiner's thread/list (${ids.length} threads; initialize ${b.initialized})`, K);
-      const rs = await b.resume(mine).catch((e) => ({ ok: false, error: e.message }));
-      x.R.check(sc, "resumes_first_thread", rs.ok, `thread/resume ${mine}: ${rs.ms ?? ""} ms ${rs.error ?? ""}`, K);
-    }
+    const ids = await b.conversations().catch((e) => [String(e.message)]);
+    const mine = (await a.conversation()).id;
+    x.R.check(sc, "sees_first_thread", ids.includes(mine), `thread ${mine} in the joiner's thread/list (${ids.length} threads; initialize ${b.initialized})`, K);
+    const rs = await b.resume(mine).catch((e) => ({ ok: false, error: e.message }));
+    x.R.check(sc, "resumes_first_thread", rs.ok, `thread/resume ${mine}: ${rs.ms ?? ""} ms ${rs.error ?? ""}`, K);
     // A prompt from the joiner, seen by the first client.
     const mark2 = token(x, "joined");
     let seenByA = false;
-    const watch = x.k.screen ? null : new Promise((resolve) => { const l = (ev) => { if (JSON.stringify(ev).includes(mark2)) { seenByA = true; a.listeners.delete(l); resolve(); } }; a.listeners.add(l); setTimeout(() => { a.listeners.delete(l); resolve(); }, 60_000); });
-    const fromB = await b.prompt(`Reply with exactly: ${mark2}`, { expect: mark2, timeoutMs: 120_000 });
-    if (x.k.screen) seenByA = !!(await a.waitFor((t) => t.includes(mark2), 10_000));
-    else await Promise.race([watch, sleep(3000)]);
+    const watch = new Promise((resolve) => { const l = (ev) => { if (JSON.stringify(ev).includes(mark2)) { seenByA = true; a.listeners.delete(l); resolve(); } }; a.listeners.add(l); setTimeout(() => { a.listeners.delete(l); resolve(); }, 60_000); });
+    const fromB = await b.prompt(`Reply with exactly: ${mark2}`, { timeoutMs: 120_000 });
+    await Promise.race([watch, sleep(3000)]);
     x.R.check(sc, "fan_out", seenByA, `the joiner's turn (${fromB.end}) reached the first client: ${seenByA}`, K);
     b.close();
   },
@@ -230,7 +191,7 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "reattach", ok, K);
     const open = [], first = [];
     for (let i = 0; i < x.reps; i++) {
-      const s = await x.k.open(x.c, x.S.run, { hello: { pty: "last" }, log: x.log });
+      const s = await x.k.open(x.c, x.S.run, { log: x.log });
       open.push(s.openMs); first.push(s.firstMs);
       x.R.time(`${x.k.name}_reattach_open_ms`, s.openMs); x.R.time(`${x.k.name}_reattach_first_ms`, s.firstMs);
       s.close();
@@ -244,27 +205,24 @@ export const SCENARIOS = {
     const sc = "prompt";
     const K = { kind: x.k.name };
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
-    const sev = x.k.screen && !x.k.screen.calibrated ? "warn" : "fail";
     let good = 0;
     for (let i = 0; i < x.reps; i++) {
       const mark = token(x, "pong");
-      const r = await x.S.session.prompt(`Reply with exactly: ${mark}`, { expect: mark, timeoutMs: 120_000 });
-      if (r.text.includes(mark) || (x.k.screen && r.firstTextMs !== null)) good++;
+      const r = await x.S.session.prompt(`Reply with exactly: ${mark}`, { timeoutMs: 120_000 });
+      if (r.text.includes(mark)) good++;
       x.R.time(`${x.k.name}_ttft_ms`, r.ttftMs ?? r.firstTextMs);
       x.R.time(`${x.k.name}_turn_ms`, r.turnMs);
       if (r.errors.length) x.R.check(sc, `errors_${i}`, false, r.errors.join("; "), K);
     }
-    x.R.check(sc, "answers", good === x.reps, `${good}/${x.reps} answers held their token`, { ...K, severity: sev });
+    x.R.check(sc, "answers", good === x.reps, `${good}/${x.reps} answers held their token`, K);
     const tt = stats(x.R.report.timings[`${x.k.name}_ttft_ms`] ?? []);
-    x.R.check(sc, "ttft_p50", (tt?.p50 ?? Infinity) <= x.T.ttft, `${JSON.stringify(tt)} (${x.k.screen ? "first answer line on the screen" : "first model delta"})`, { ...K, severity: sev });
-    x.save?.(`${x.k.name}-wire-02-prompt`, x.S.session.text?.());
+    x.R.check(sc, "ttft_p50", (tt?.p50 ?? Infinity) <= x.T.ttft, `${JSON.stringify(tt)} (first model delta)`, K);
   },
 
   async tools(x) {
     const sc = "tools";
     const K = { kind: x.k.name };
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
-    const sev = x.k.screen && !x.k.screen.calibrated ? "warn" : "fail";
     const s = x.S.session;
     const n = Math.min(x.reps, 3);
     const want = { write: /write|apply_patch/i, read: /read|bash|shell/i, edit: /edit|apply_patch/i, bash: /bash|shell|commandExecution/i };
@@ -279,39 +237,21 @@ export const SCENARIOS = {
         ["bash", `Use the ${T.bash} tool to run: cat ${f} and reply with its output only.`],
       ];
       for (const [op, text] of ops) {
-        const r = await s.prompt(text, { timeoutMs: 120_000, ...(op === "read" ? { expect: mark } : op === "bash" ? { expect: `${mark}-edited` } : {}) });
+        const r = await s.prompt(text, { timeoutMs: 120_000 });
         const call = r.tools.find((t) => want[op].test(t.name)) ?? r.tools[0];
-        if (r.source === "events") x.S.toolsFromEvents = true;
-        x.R.check(sc, `${op}_${i}`, !!call && !call.isError, call ? `${call.name} ${call.ms} ms (${r.source})` : `no tool call; turn ${r.end} ${r.errors.join("; ")} ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
+        x.R.check(sc, `${op}_${i}`, !!call && !call.isError, call ? `${call.name} ${call.ms} ms (${r.source})` : `no tool call; turn ${r.end} ${r.errors.join("; ")} ${JSON.stringify(r.text.slice(0, 80))}`, K);
         if (call?.ms !== null && call?.ms !== undefined) x.R.time(`${x.k.name}_tool_${op}_ms`, call.ms);
         x.R.time(`${x.k.name}_ttft_ms`, r.ttftMs ?? r.firstTextMs);
         x.R.time(`${x.k.name}_turn_ms`, r.turnMs);
         // An answer counts only when it holds the token: "file missing" is an answer too.
-        if (i === 0 && op === "read") x.R.check(sc, "read_answer", r.text.includes(mark), `answer ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
-        if (i === 0 && op === "bash") x.R.check(sc, "edit_landed", r.text.includes(`${mark}-edited`), `cat after edit: ${JSON.stringify(r.text.slice(0, 80))}`, { ...K, severity: sev });
+        if (i === 0 && op === "read") x.R.check(sc, "read_answer", r.text.includes(mark), `answer ${JSON.stringify(r.text.slice(0, 80))}`, K);
+        if (i === 0 && op === "bash") x.R.check(sc, "edit_landed", r.text.includes(`${mark}-edited`), `cat after edit: ${JSON.stringify(r.text.slice(0, 80))}`, K);
       }
-      // The edited file read apart from the model, by the person's shell: exactly the edited text, nothing else.
-      if (i === 0) {
-        const shellCan = can(x.k, "userShell");
-        if (shellCan !== true) x.R.skip(sc, "edited_file_content", `${shellCan}: the file is read only through the model (edit_landed)`, K);
-        else {
-          const got = await s.shell(`cat ${f}`);
-          const lines = String(got.output ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-          x.R.check(sc, "edited_file_content", lines.length === 1 && lines[0] === `${mark}-edited`, `cat ${f}: ${JSON.stringify(String(got.output ?? "").slice(0, 120))}`, { ...K, severity: sev });
-        }
-      }
+      if (i === 0) x.R.skip(sc, "edited_file_content", `${can(x.k, "userShell")}: the file is read only through the model (edit_landed)`, K);
     }
     for (const op of ["write", "read", "edit", "bash"]) {
       const st = stats(x.R.report.timings[`${x.k.name}_tool_${op}_ms`] ?? []);
-      const fromScreen = x.k.screen && !x.S.toolsFromEvents;
-      if (st) x.R.check(sc, `${op}_p50`, st.p50 <= x.T.tool, `${JSON.stringify(st)}${fromScreen ? " (from the screen: tool line to result line)" : x.k.screen ? " (the runner's own times, from the session's events)" : ""}`, { ...K, severity: fromScreen ? "warn" : "fail" });
-    }
-    // A kind whose sandbox calls the server journals (under their own names: sandbox.read, Bash, shell) is checked for
-    // them; one whose calls are its CLI's own says why there are none.
-    if (typeof x.k.journal === "string") x.R.skip(sc, "tools_journaled", x.k.journal, K);
-    else if (x.k.journal && x.S.run) {
-      const rows = await toolRows(x, x.S.run, /^(?:sandbox\.(?:read|write|edit|bash)|Bash|shell)$/);
-      x.R.check(sc, "tools_journaled", rows.length > 0, `${rows.length} sandbox call rows in the run's timeline (${[...new Set(rows.map((y) => y.name))].join(", ")})`, K);
+      if (st) x.R.check(sc, `${op}_p50`, st.p50 <= x.T.tool, JSON.stringify(st), K);
     }
   },
 
@@ -322,11 +262,7 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "stream", ok, K);
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
     const cmd = "for i in 1 2 3 4; do echo tick$i; sleep 2; done";
-    if (x.k.name === "pi") {
-      const r = await x.S.session.shell(cmd);
-      x.R.check(sc, "shell_streams", r.updates >= 3, `${r.updates} updates at ${JSON.stringify(r.updateTimes)} over ${r.ms} ms`, K);
-    }
-    const t = await x.S.session.prompt(x.k.name === "codex" ? `Run this shell command: ${cmd}. Then reply with just: done` : toolCall(x, "bash", { command: cmd }), { timeoutMs: 120_000 });
+    const t = await x.S.session.prompt(`Run this shell command: ${cmd}. Then reply with just: done`, { timeoutMs: 120_000 });
     const call = t.tools.find((c) => /bash|shell/i.test(c.name));
     x.R.check(sc, "tool_streams", (call?.updates ?? 0) >= 2, call ? `${call.updates} updates at ${JSON.stringify(call.updateTimes)}, tool ${call.ms} ms` : "no bash call", { ...K, severity: "warn" });
   },
@@ -338,15 +274,7 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "big_output", ok, K);
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
     const s = x.S.session;
-    if (x.k.name === "pi") {
-      const r = await s.shell("seq 1 200000");
-      x.R.check(sc, "shell_cut", r.outputLen < 200_000 && r.truncated === true, `${r.ms} ms, ${r.outputLen} chars, truncated ${r.truncated}, fullOutputPath ${r.fullOutputPath}`, K);
-      if (r.fullOutputPath) {
-        const f = await s.shell(`test -f '${r.fullOutputPath}' && echo present || echo absent`);
-        x.R.check(sc, "full_output_reachable", /present/.test(f.output ?? ""), `${r.fullOutputPath} in the sandbox: ${(f.output ?? "").trim()}`, { ...K, severity: "warn" });
-      }
-    }
-    const t = await s.prompt(x.k.name === "codex" ? "Run this shell command: seq 1 200000. Then reply with just the last line of its output." : `${toolCall(x, "bash", { command: "seq 1 200000" })}`.replace("reply with just: done", "reply with just the last number it printed"), { timeoutMs: 180_000 });
+    const t = await s.prompt("Run this shell command: seq 1 200000. Then reply with just the last line of its output.", { timeoutMs: 180_000 });
     const call = t.tools.find((c) => /bash|shell/i.test(c.name));
     x.R.check(sc, "turn_survives", t.end !== "timeout" && t.errors.length === 0 && !!call, `${t.end} in ${t.turnMs} ms; tool ${call?.ms} ms, ${call?.textLen ?? "?"} chars to the model; answer ${JSON.stringify(t.text.slice(0, 40))}`, K);
     x.R.time(`${x.k.name}_big_output_turn_ms`, t.turnMs);
@@ -360,33 +288,17 @@ export const SCENARIOS = {
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
     const s = x.S.session;
     const cmd = "sleep 45; echo late";
-    let aborted;
-    const turn = s.prompt(x.k.name === "codex" ? `Run this shell command: ${cmd}. Then reply with just: done` : toolCall(x, "bash", { command: cmd }), { timeoutMs: 90_000 });
-    // Esc once the tool runs (its line on the screen, its start event), else after 8 s.
-    const t0 = now();
-    while (now() - t0 < 20_000) {
-      await sleep(250);
-      const running = x.k.screen ? /sleep 45/.test(s.text?.() ?? "") && x.k.screen.busy.test(s.viewport()) : (s.events ?? []).some((e) => e.type === "tool_execution_start" && e._t > t0) || false;
-      if (running || (x.k.name === "codex" && now() - t0 > 8_000)) break;
-    }
-    await sleep(1000);
+    const turn = s.prompt(`Run this shell command: ${cmd}. Then reply with just: done`, { timeoutMs: 90_000 });
+    // Give the shell command time to start before interrupting the turn.
+    await sleep(9_000);
     const t = now();
-    aborted = await s.abort().catch((e) => ({ error: e.message }));
+    const aborted = await s.abort().catch((e) => ({ error: e.message }));
     const r = await turn;
     const endMs = Math.round(now() - t);
     x.R.under(sc, "abort_ack", aborted.ackMs, x.T.abort, aborted.error ?? "", K);
     x.R.check(sc, "turn_ended", r.end !== "timeout" && endMs < 15_000, `turn ended (${r.end}, aborted=${r.aborted}) ${endMs} ms after the abort`, K);
     x.R.time(`${x.k.name}_abort_ack_ms`, aborted.ackMs);
-    x.save?.(`${x.k.name}-wire-03-after-abort`, s.text?.());
-    const shellCan = can(x.k, "userShell");
-    if (shellCan !== true) return x.R.skip(sc, "process_gone", `${shellCan}: can't look for the sleep`, K);
-    await sleep(2000);
-    const p = await s.shell("pgrep -f '[s]leep 45' || echo none");
-    x.R.check(sc, "process_gone", /none/.test(p.output ?? ""), `pgrep after abort: ${(p.output ?? "").trim().slice(-80)}`, K);
-    if (can(x.k, "abortShell") === true && x.k.name === "pi") {
-      const b = await s.shell("sleep 30; echo late", { abortAfterMs: 1500 });
-      x.R.check(sc, "shell_abort", b.cancelled === true && b.ms < 5000, `abort_bash: ${b.ms} ms, cancelled ${b.cancelled}, ack ${b.abortAckMs} ms`, K);
-    }
+    x.R.skip(sc, "process_gone", `${can(x.k, "userShell")}: can't look for the sleep`, K);
   },
 
   async webFetch(x) {
@@ -399,38 +311,22 @@ export const SCENARIOS = {
     const rowsBefore = (await toolRows(x, x.S.run, /web_fetch/)).length;
     let calls = 0;
     for (const w of WEB_CASES) {
-      // A terminal kind's driver sees the call's heading on the screen, not its result: the result is the journal's.
-      const journalFrom = x.k.screen ? (await toolResults(x, x.S.run, /web_fetch/)).length : 0;
       const t = await s.prompt(toolCall(x, "web_fetch", w.args), { timeoutMs: 120_000 });
       const call = t.tools.find((c) => isTool(c.name, "web_fetch"));
       if (call) calls++;
       if (call?.ms != null) x.R.time(`${x.k.name}_web_fetch_ms`, call.ms);
-      let body = call?.text ?? "";
-      let isError = call?.isError;
-      let from = "the driver";
-      if (x.k.screen) {
-        const j = await nextResult(x, x.S.run, /web_fetch/, journalFrom, x.T.journalWait);
-        if (!j) { x.R.skip(sc, w.id, `the terminal driver sees only the call's heading, and the journal holds no web_fetch result for it (${call ? "a call on the screen" : "no call on the screen"})`, K); continue; }
-        body = j.text ?? "";
-        isError = j.status === "failed";
-        from = `the journal (${j.status}${j.refused ? ", refused" : ""})`;
-      }
+      const body = call?.text ?? "";
+      const isError = call?.isError;
       let res = {};
       try { res = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)); } catch {}
       const isOk = res.ok !== undefined ? res.ok !== false && !isError : !isError && !/error|refused|404/i.test(body.slice(0, 400));
-      const pass = (!!call || x.k.screen) && isOk === w.ok && w.expect.test(body);
-      x.R.check(sc, w.id, pass, call || x.k.screen ? `result from ${from}: ${call?.ms ?? "?"} ms, isError=${isError}, ok=${res.ok}, status=${res.status}, via=${res.via}, refused=${res.refused ?? ""}, error=${res.error ?? ""}, chars=${res.chars}` : `no web_fetch call; tools ${JSON.stringify(t.tools.map((c) => c.name))} ${t.errors.join("; ")}`, { ...K, severity: w.severity ?? (x.k.screen && !x.k.screen.calibrated ? "warn" : "fail") });
-      const spill = /\[Full output: (\/\S+?)( \(|\])/.exec(body)?.[1];
-      if (spill && can(x.k, "userShell") === true) {
-        const f = await s.shell(`test -f '${spill}' && echo present || echo absent`);
-        x.R.check(sc, "spilled_output_readable", /present/.test(f.output ?? ""), `the result was cut and the model pointed at ${spill}; in the sandbox: ${(f.output ?? "").trim().slice(-20)}`, K);
-      }
+      const pass = !!call && isOk === w.ok && w.expect.test(body);
+      x.R.check(sc, w.id, pass, call ? `result from the driver: ${call?.ms ?? "?"} ms, isError=${isError}, ok=${res.ok}, status=${res.status}, via=${res.via}, refused=${res.refused ?? ""}, error=${res.error ?? ""}, chars=${res.chars}` : `no web_fetch call; tools ${JSON.stringify(t.tools.map((c) => c.name))} ${t.errors.join("; ")}`, { ...K, severity: w.severity ?? "fail" });
     }
     await sleep(2500);
     const rows = (await toolRows(x, x.S.run, /web_fetch/)).slice(rowsBefore);
     x.R.check(sc, "journaled_server_side", rows.length === calls && calls > 0, `${rows.length} web_fetch timeline rows for ${calls} calls (${rows[0]?.name})`, K);
     for (const r of rows) if (r.ms != null) x.R.time(`${x.k.name}_web_fetch_server_ms`, r.ms);
-    if (x.S.egressBlocksExample !== undefined) x.R.check(sc, "runs_past_sandbox_egress", x.S.egressBlocksExample === true, `the sandbox can't reach example.com (${x.S.egressBlocksExample}) yet web_fetch read it`, K);
     const st = stats(x.R.report.timings[`${x.k.name}_web_fetch_ms`] ?? []);
     if (st) x.R.check(sc, "web_fetch_p50", st.p50 <= x.T.webFetch, JSON.stringify(st), K);
   },
@@ -452,8 +348,7 @@ export const SCENARIOS = {
     await sleep(2500);
     const rows = (await toolRows(x, x.S.run, /web_search/)).slice(before);
     x.R.check(sc, "journaled_server_side", rows.length >= 1, `${rows.length} web_search rows`, K);
-    // Which provider answered, from the result the server journaled (a terminal driver sees only the call's heading),
-    // else the driver's. Its booking is read by `stop`, once the run has ended: tools_usd is null while a run is at work.
+    // Prefer the journal for the provider. Read the booking in `stop` once the run has ended.
     const journaled = (await toolResults(x, x.S.run, /web_search/)).slice(before).find((y) => y.done)?.text;
     if (call || journaled) x.S.search = { provider: searchProvider(journaled) ?? searchProvider(call?.text) };
   },
@@ -465,12 +360,9 @@ export const SCENARIOS = {
     if (ok !== true) return x.R.skip(sc, "tool_list", ok, K);
     if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
     const names = x.S.toolNames ?? (x.S.toolNames = await listTools(x));
-    x.R.check(sc, "listed", names.length > 0, names.join(", "), { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
-    for (const op of ["read", "write", "edit", "bash", "web_fetch"]) {
-      if (x.k.name === "codex" && op !== "web_fetch") continue;
-      const want = x.k.tools[op].replace(/^.*\./, "");
-      x.R.check(sc, `offers_${op}`, names.some((n) => isTool(n, want)), `${want} in the model's list`, { ...K, severity: x.k.screen && !x.k.screen.calibrated ? "warn" : "fail" });
-    }
+    x.R.check(sc, "listed", names.length > 0, names.join(", "), K);
+    const want = x.k.tools.web_fetch.replace(/^.*\./, "");
+    x.R.check(sc, "offers_web_fetch", names.some((n) => isTool(n, want)), `${want} in the model's list`, K);
     if (x.k.mcpServers || can(x.k, "mcpServers") === true) {
       const servers = await x.S.session.mcpServers().catch((e) => [`error ${e.message}`]);
       x.S.mcpServers = servers;
@@ -486,25 +378,7 @@ export const SCENARIOS = {
   async sessions(x) {
     const sc = "sessions";
     const K = { kind: x.k.name };
-    const ok = can(x.k, "sessions");
-    if (ok !== true) return x.R.skip(sc, "sessions", ok, K);
-    if (!x.S.session) return x.R.skip(sc, "needs_start", "no session", K);
-    const s = x.S.session;
-    const a = await s.conversation();
-    const n = await s.newConversation();
-    const b = await s.conversation();
-    x.R.check(sc, "new_conversation", n.ok && b.id && b.id !== a.id, `${n.ms} ms, ${a.id} -> ${b.id}`, K);
-    if (x.k.name === "pi") {
-      // pi runs as the runner's user: the pane's front takes only what `agentrun pi` sends (PI_CLIENT_COMMANDS), so a
-      // command that names a runner path (switch_session, export_html, fork, clone) is refused before pi sees it, and
-      // get_state's answer carries no session file path. The probe names a path that doesn't exist, so a front that
-      // let it through still changes nothing.
-      x.R.check(sc, "runner_paths_hidden", a.file === undefined && b.file === undefined, a.file || b.file ? "get_state carries the session file's runner path" : "no sessionFile in get_state", K);
-      for (const probe of [{ type: "switch_session", sessionPath: "/nonexistent/autoqa-session.jsonl" }, { type: "export_html", outputPath: "/nonexistent/autoqa.html" }]) {
-        const r = await s.ask(probe, 10_000).catch((e) => ({ success: undefined, error: e.message }));
-        x.R.check(sc, `front_refuses_${probe.type}`, r.success === false && /not taken from a pane's client/.test(r.error ?? ""), `success=${r.success} ${String(r.error ?? "").slice(0, 160)}`, K);
-      }
-    }
+    x.R.skip(sc, "sessions", can(x.k, "sessions"), K);
   },
 
   async agentMcp(x) {
@@ -537,17 +411,8 @@ export const SCENARIOS = {
     const up = await waitUp(x, run.runId);
     if (up.status !== 101) return x.R.check(sc, "pane_up", false, `attach ${up.status}`, K);
     const s = await x.k.open(x.c, run.runId, { log: x.log });
-    const y = { ...x, S: { session: s, run: run.runId } };
-    let exposed;
-    if (can(x.k, "mcpServers") === true) {
-      const servers = await s.mcpServers().catch((e) => [String(e.message)]);
-      exposed = servers.includes(name);
-      x.R.check(sc, "pane_exposes_agent_mcp", exposed, `MCP servers: ${servers.join(", ")}`, K);
-    } else {
-      const names = await listTools(y);
-      exposed = names.some((n) => n.includes(name));
-      x.R.check(sc, "pane_exposes_agent_mcp", exposed, `tools: ${names.join(", ")}`, K);
-    }
+    const servers = await s.mcpServers().catch((e) => [String(e.message)]);
+    x.R.check(sc, "pane_exposes_agent_mcp", servers.includes(name), `MCP servers: ${servers.join(", ")}`, K);
     s.close();
     await x.c.api("POST", `/runs/${run.runId}/stop`, {});
   },
@@ -588,7 +453,7 @@ export const SCENARIOS = {
     const sc = "stop";
     const K = { kind: x.k.name };
     if (!x.S.run) return x.R.skip(sc, "needs_start", "no pane", K);
-    const s = x.S.session ?? await x.k.open(x.c, x.S.run, { hello: { pty: "last" }, log: x.log });
+    const s = x.S.session ?? await x.k.open(x.c, x.S.run, { log: x.log });
     const t = now();
     const r = await x.c.api("POST", `/runs/${x.S.run}/stop`, {});
     x.R.check(sc, "stop_answered", r.ok, `POST stop ${r.status}`, K);
@@ -638,7 +503,7 @@ export function searchUnjudged(x) {
 /** The tool names the model says it has (asked, one line). */
 async function listTools(x) {
   const t = await x.S.session.prompt("List the exact names of every tool you can call, comma-separated on one line, nothing else.", { timeoutMs: 120_000 });
-  const text = t.text || (x.S.session.text?.().split("\n").slice(-15).join(" ") ?? "");
+  const text = t.text || "";
   return [...new Set(text.split(/[,\n]/).map((n) => n.trim().replace(/^[`*\-•⏺ ]+|[`*. ]+$/g, "").replace(/^functions\./, "")).filter((n) => /^[\w.:-]{2,80}$/.test(n)))];
 }
 

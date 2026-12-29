@@ -4,13 +4,12 @@ import { ApiError } from "../errors.js";
 import { canonical } from "../store/agent-body.js";
 import type { Store } from "../store/store.js";
 import { projectCheckpointStatuses } from "./checkpoints.js";
-import { readCheckpointAck, writeCheckpointAck } from "./store.js";
+import { checkpointReceiptId, readCheckpointAck, transitionCheckpointAcks } from "./store.js";
 
 export { checkpointAckPrefix } from "./store.js";
 type Reader = typeof projectCheckpointStatuses;
 export type ProjectReceipt = { run_id: string; entry_id: number; attempt_epoch?: never } | { run_id: string; entry_id: null; attempt_epoch: number };
 export type ProjectIssue = ProjectReceipt & { status: "pending" | "conflict" | "uncertain"; reason?: string };
-const identity = (row: ProjectReceipt): string => canonical([row.run_id, row.entry_id, row.attempt_epoch ?? null]);
 export async function unresolvedProjects(store: Store, agentId: string, read: Reader = projectCheckpointStatuses): Promise<ProjectIssue[]> {
   const latest = new Map<string, Awaited<ReturnType<Reader>>[number]>();
   for (const row of await read(store, agentId)) {
@@ -24,7 +23,8 @@ export async function unresolvedProjects(store: Store, agentId: string, read: Re
     if (row.entryId === null && (!Number.isSafeInteger(row.attemptEpoch) || row.attemptEpoch! < 1)) throw new Error("The missing project checkpoint has no claim identity.");
     const receipt: ProjectReceipt = row.entryId === null ? { run_id: row.runId, entry_id: null, attempt_epoch: row.attemptEpoch! } : { run_id: row.runId, entry_id: row.entryId };
     const issue: ProjectIssue = { ...receipt, status: row.status, ...(row.reason ? { reason: row.reason } : {}) };
-    if (canonical(await readCheckpointAck(store.settings, agentId, row.runId) ?? null) !== canonical(issue)) unresolved.push(issue);
+    const acknowledgement = await readCheckpointAck(store.settings, agentId, row.runId);
+    if (acknowledgement.status !== "valid" || canonical(acknowledgement.raw) !== canonical(issue)) unresolved.push(issue);
   }
   return unresolved.sort((a, b) => a.run_id.localeCompare(b.run_id));
 }
@@ -36,12 +36,10 @@ export async function acknowledgeProjects(store: Store, agentId: string, receipt
       : !Number.isSafeInteger(row.entry_id) || row.entry_id < 1 || row.attempt_epoch !== undefined))) {
     throw new ApiError("input_invalid", "Choose the unresolved run receipts you reviewed.");
   }
-  const wanted = new Set(receipts.map(identity));
+  const wanted = new Set(receipts.map(checkpointReceiptId));
   if (wanted.size !== receipts.length) throw new ApiError("input_invalid", "Choose each run receipt once.");
   const issues = await unresolvedProjects(store, agentId, read);
-  const selected = issues.filter(row => wanted.has(identity(row)));
-  if (selected.length !== wanted.size || selected.some(row => row.status === "pending")) throw new ApiError("precondition_failed", "The project receipts changed. Refresh and review them before continuing.");
-  for (const issue of selected) await writeCheckpointAck(store.settings, agentId, issue);
+  await transitionCheckpointAcks(store.settings, agentId, wanted, issues);
 }
 
 export async function requireSavedProject(store: Store, agentId: string): Promise<void> {

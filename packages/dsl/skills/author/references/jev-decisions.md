@@ -41,9 +41,8 @@ large contexts at meaningful boundaries while retaining their qualifiers.
 The adapter has no default byte ceiling. A host may explicitly configure
 `maxStateBytes`; local size errors then report the measured UTF-8 JSON bytes and
 that host's limit before any HTTP request is sent. Provider context limits are
-separate and token-based. Jev 1.13's and 1.14's documented contract, checked on
-2026-11-16, allows 32k tokens for state plus the longest question and 64k for
-state plus all questions combined, and 262k for both with long context. The Jev
+separate and token-based. Jev 1.13, 1.14 and 1.16 allow 32k tokens for state plus the longest
+question and 64k for state plus all questions combined, and 262k for both with long context. The Jev
 adapter never sends a request over it: one that may not fit the default goes
 whole with long context, which is slower and less accurate; one that may not fit
 that either has its longest state values cut, each ending ` [cut]`, and the
@@ -116,8 +115,9 @@ predicate) may say five things about the provider that answers it. Each is optio
   `parallel` or `openrouter`. Absent, the host's default answers. An `openrouter`
   node names its OpenRouter Decisions model in `model` (such as `liquid/d1`).
 - `model`: a model or version to pin, so a run asks the same model next month. A
-  changed pin is a different decision: its answer is never replayed from another
-  model's receipt. A provider that declares the models it serves refuses any
+  changed pin is a different decision. Its answer is never replayed from another
+  model's receipt. Jev on TypeSafe defaults to `jev-1.16.0` unless you name a
+  model. A provider that declares the models it serves refuses any
   other pin before the run starts; Parallel serves `parallel-fast` only.
 - `evidence`: `"off"` keeps none; `"if_supported"` keeps what the provider gives;
   `"required"` needs some. A provider whose capabilities declare no evidence is
@@ -135,8 +135,8 @@ predicate) may say five things about the provider that answers it. Each is optio
   state the judge saw. On `openrouter` with a model other than Jev (such as
   `liquid/d1`), the token must stand alone as a top-level `state` value
   (`"page": "<page1>"`), never inside text or a question: those models read an image
-  only as a whole state item. Jev on TypeSafe pins `jev-1.14.0`; through OpenRouter,
-  `typesafe/jev-1.14`. Jev takes an image of at most 1568 px on each side (a letter
+  only as a whole state item. Jev on TypeSafe supports images by default. For
+  OpenRouter Decisions, name `typesafe/jev-1.16`. Jev takes an image of at most 1568 px on each side (a letter
   page renders at 140 dpi to 1190x1540); a larger one is refused before it is sent.
 
 The host checks each decision node against its providers before any node runs: a

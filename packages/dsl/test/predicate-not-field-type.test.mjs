@@ -112,6 +112,20 @@ test('a poll under not on a path outside the declared result is refused as the b
   assert.deepEqual(errors, refusals(at(bare)));
 });
 
+test('a poll reads into a list by position and into what the schema leaves open; only a path no result can hold is refused', () => {
+  const missing = (path) => {
+    const flow = pollUntil({ predicate: 'field_true', path });
+    flow.schemas.Page = { type: 'object', properties: { ok: { type: 'boolean' } } };
+    flow.schemas.Job = { type: 'object', properties: {
+      state: { type: 'string' }, pages: { type: 'array', items: { type: 'object', properties: { ready: { type: 'boolean' } } } }, tags: { type: ['array', 'null'] },
+      meta: { type: 'object' }, page: { $ref: '#/definitions/Page' },
+    } };
+    return refusals(flow).some((message) => message.includes(`poll.until path "${path}" is not in the declared result shape (state, pages, tags, meta, page)`));
+  };
+  for (const path of ['state', 'pages', 'pages.0', 'pages.0.ready', 'pages.12.ready', 'tags.0', 'meta.done', 'page.ok']) assert.equal(missing(path), false, path);
+  for (const path of ['nope', 'state.done', 'pages.ready', 'pages.00.ready', 'pages.0.nope', 'pages.0.ready.x', 'tags.first', 'toString']) assert.equal(missing(path), true, path);
+});
+
 // A malformed poll predicate is refused by name; it never throws. A shape error stops the checks that read inside it.
 const pollUntil = (until) => {
   const flow = guarded(notNumber);

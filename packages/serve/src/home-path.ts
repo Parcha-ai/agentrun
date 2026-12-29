@@ -27,6 +27,21 @@ const IGNORABLE = /\p{Default_Ignorable_Code_Point}/u;
  *  spellings that differ only in such code points for one name; a plain segment is the one spelling. */
 const plainSegment = (segment: string): boolean => segment === segment.normalize("NFC") && !IGNORABLE.test(segment);
 
+/** Require the plain spelling of each segment before checking who owns the path. */
+export function checkPlainSegments(rel: string): void {
+  if (!rel.split("/").every(plainSegment)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
+}
+
+/** Measure the whole path in UTF-16 code units and each name in UTF-8 bytes. */
+export function checkPathLength(rel: string): void {
+  if (rel.length > 1024 || rel.split("/").some((p) => Buffer.byteLength(p) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");
+}
+
+/** Keep writes within the depth the file list can reach. */
+export function checkWriteDepth(rel: string): void {
+  if (rel.split("/").length - 1 > WALK_DEPTH) throw new ApiError("invalid_file_path", `a file is written at most ${WALK_DEPTH} directories deep, as deep as the list goes`);
+}
+
 const MARKS = /\p{M}/gu;
 const IGNORABLES = /\p{Default_Ignorable_Code_Point}/gu;
 /** `name` as a disk that folds names could take it: its compatibility form, upper then lower case, without combining
@@ -62,11 +77,11 @@ export function hostOwnedRefusal(owned: string, agentId: string, write: boolean,
  *  list does. */
 export function homePath(raw: string, agentId: string, write: boolean, readAt?: OwnedReadAt): string {
   const rel = decodedPath(raw);
-  if (!rel.split("/").every(plainSegment)) throw new ApiError("invalid_file_path", "a path segment must be plain text (NFC, no invisible characters)");
+  checkPlainSegments(rel);
   const owned = hostOwnedOf(rel);
   if (owned) throw hostOwnedRefusal(owned, agentId, write, readAt);
   checkedPath(rel, "the server's own, not a file of the home");
-  if (rel.length > 1024 || rel.split("/").some((p) => Buffer.byteLength(p) > 255)) throw new ApiError("invalid_file_path", "the path is over 1024 characters, or a segment of it over 255 bytes");
-  if (write && rel.split("/").length - 1 > WALK_DEPTH) throw new ApiError("invalid_file_path", `a file is written at most ${WALK_DEPTH} directories deep, as deep as the list goes`);
+  checkPathLength(rel);
+  if (write) checkWriteDepth(rel);
   return rel;
 }

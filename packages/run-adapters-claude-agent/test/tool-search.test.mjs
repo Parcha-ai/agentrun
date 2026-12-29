@@ -7,10 +7,10 @@
 // The real-CLI cases skip without the pinned CLI; with AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY=1 (CI) a missing or different
 // one fails. No network: the provider is a scripted Anthropic API on the loopback interface.
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { ProxyRefusal } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, claudeAgentAdapter, verifyClaudeAgent } from '@parcha/agentrun-harness-claude';
@@ -25,6 +25,7 @@ try { verifyClaudeAgent({}); } catch (error) { problem = `${error.name}: ${error
 const skip = problem && !required ? problem : false;
 const MODEL = 'claude-sonnet-5-5';
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-tool-search-'));
+after(() => rmSync(ROOT, { recursive: true, force: true }));
 const MESSAGES = { method: 'POST', path: '/v1/messages', query: ['beta=true'] };
 
 const refused = (fn, status, words) => assert.throws(fn, (error) => error instanceof ProxyRefusal && error.status === status && words.test(error.message));

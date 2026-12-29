@@ -63,6 +63,7 @@ inductive StateReason where
   | routeMissing
   | routeUnknown
   | routeType
+  | invalidRuntimeChoice
   deriving Repr, DecidableEq
 
 inductive Err where
@@ -229,6 +230,15 @@ def promptState (label : String) (s : State) : Option Tmpl → Except Err Value
     | .ok v => .ok v
     | .error p => .error (.state .missingInterpolation label p)
   | none => .ok (.obj s)
+
+/-- A judge's `choicesFrom` (`bindRuntimeQuestions`): its placeholder resolves, to a non-empty object. What each
+question in that object must be is schema content, which the model does not hold. -/
+def choicesOk (label : String) (s : State) : Option Tmpl → Except Err Unit
+  | none => .ok ()
+  | some t => match interp s t with
+    | .error p => .error (.state .missingInterpolation label p)
+    | .ok (.obj (_ :: _)) => .ok ()
+    | .ok _ => .error (.state .invalidRuntimeChoice label (match t with | .ref p => p | _ => []))
 
 /-! ## Predicates -/
 
@@ -677,16 +687,18 @@ def eval (O : Oracle) : Node → ExecPath → Addr → String → State → Run
     | .ok fired =>
       let ev := [evt path s!"escalate.evaluated:{lp ++ label}:{fired}"]
       if fired then (.escalated ⟨kind, stage, summary, label, s, path⟩, ev) else (.ok s, ev)
-  | .judge label st _ as requires, path, addr, lp, s =>
+  | .judge label st _ as requires cf, path, addr, lp, s =>
     let ctx : Ctx := ⟨path, lp ++ label⟩
     stepWrap O true ctx <|
       match checkRequires label addr s requires with
       | .error e => (.failed e, [])
-      | .ok () => match promptState label s (some st) with
+      | .ok () => match choicesOk label s cf with
         | .error e => (.failed e, [])
-        | .ok asked => match O.judge ctx asked with
-          | .error m => (.failed (.adapter ctx.label m), [])
-          | .ok (v, sidecar) => (.ok ((s.set as v).set (as ++ "$answers") sidecar), [])
+        | .ok () => match promptState label s (some st) with
+          | .error e => (.failed e, [])
+          | .ok asked => match O.judge ctx asked with
+            | .error m => (.failed (.adapter ctx.label m), [])
+            | .ok (v, sidecar) => (.ok ((s.set as v).set (as ++ "$answers") sidecar), [])
   | .pick label itemsPath describe allowNone st as requires, path, addr, lp, s =>
     let ctx : Ctx := ⟨path, lp ++ label⟩
     stepWrap O true ctx <|

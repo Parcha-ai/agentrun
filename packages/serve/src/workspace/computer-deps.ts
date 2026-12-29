@@ -14,31 +14,38 @@
 //
 // A key goes into the server-side provider call alone (the provider's create() options): the spec a computer is made
 // with names no key, no account key and no database or Redis credential, and carries no environment at all.
+import type { RunnerDial } from "../dial-handover.js";
+import type { HostStep } from "../timeline/index.js";
 import { isIP } from "node:net";
 import { posix } from "node:path";
-import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, type HostedDial, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
+import { type AttachHub, type ComputerSpec, DEFAULT_DOCKER_IMAGE, DEFAULT_MAX_TUNNELS, DOCKER_RECIPE, DOCKER_RECIPE_HAS, type DockerVolume, MAX_TUNNELS_CEILING, maxTunnelsOf, PROVIDERS, providerFor, readBackOf, servingRefusals, SETTING_KINDS } from "@parcha/agentrun-computer";
 // The local container engine's provider, for its check() of the operator's size settings at the start (dockerLimitsOf).
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
 import type { DockerPaths } from "../box-paths.js";
 import { dockerDaemonCheck } from "../docker-daemon.js";
 import { type HostRead, unionOf } from "../docker-host-addresses.js";
 import { KEY_TABLE, type ProviderFactories } from "../computer-keys.js";
+import { archilRegionsEnabled } from "../archil-settings.js";
 import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
-import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV } from "../start-switches.js";
+import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV } from "../start-switches.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { serverIdOf } from "./agent-computer.js";
 import type { PairedRelay } from "./attached-computers.js";
+import type { EmbeddedGrants } from "./embedded-grant.js";
 import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerForClaimDeps, type ComputerRun, type ComputerSaid, type KeptKind, type OpenComputerView, type Reach, type Replaced } from "./computer-for-claim.js";
-import { computerHeldWords, computerLapsedWords, computerLostWords, computerRefusedWords, KEEP_WORDS } from "./computer-kept.js";
+import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
+import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
-import { aLabel, type ComputerSettingKind, type KindRegistry, needsNetwork, noNetworkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
+import { claimNetwork, NetworkRefused } from "../computer-network.js";
+import { egressUnread, RUN_EGRESS_OPEN } from "../run-egress.js";
+import { aLabel, type ComputerSettingKind, type KindRegistry, networkRefusal, type ProviderEntry, vendorNetworkOnly } from "./resolve-computer.js";
 
 type ComputerKindOf = Exclude<ComputerSettingKind, "none">;
 
@@ -85,17 +92,32 @@ let checker: DockerProvider | undefined;
  *  none, so the provider's defaults hold. A value the Docker provider would refuse at every create throws, in its own
  *  words, naming the setting and what it takes: the server's start reads them (startServe), so no run meets one. */
 export function dockerLimitsOf(env: KeyEnv): DockerLimits {
-  const limits: Record<string, number> = {};
+  const values: Partial<Record<LimitField, string>> = {};
   for (const { name, field } of LIMIT_SETTINGS) {
     const value = envValue(env, name)?.trim();
-    if (value !== undefined) limits[field] = LIMIT_VALUE[field](value);
+    if (value !== undefined) values[field] = value;
   }
+  const setting = (field: LimitField): string => LIMIT_SETTINGS.find((one) => one.field === field)!.name;
+  return limitsFrom(values, (field, value) => [`${setting(field)} ${JSON.stringify(value)}`, setting(field)]);
+}
+
+type LimitField = (typeof LIMIT_SETTINGS)[number]["field"];
+
+/** `values` (each a setting's text, by spec field) as a Docker computer's size, each refused as the Docker provider
+ *  would refuse it at every create, in its words: `named` gives where the value came from, and the name its form is
+ *  told under. */
+function limitsFrom(values: Partial<Record<LimitField, string>>, named: (field: LimitField, value: string) => [string, string]): DockerLimits {
+  const limits: Record<string, number> = {};
+  for (const [field, value] of Object.entries(values) as [LimitField, string][]) limits[field] = LIMIT_VALUE[field](value);
   if (Object.keys(limits).length === 0) return {};
   checker ??= new DockerProvider({ daemonPath: "computerd" });
   const refusals = checker.check({ image: DEFAULT_DOCKER_IMAGE, lifetimeMs: COMPUTER_LIFETIME_MS, network: "none", ...limits });
-  for (const { name, field, form } of LIMIT_SETTINGS) {
+  for (const { field, form } of LIMIT_SETTINGS) {
     const refusal = refusals.find((one) => one.field === field);
-    if (refusal) throw new Error(`${name} ${JSON.stringify(envValue(env, name)!.trim())} is refused by the Docker provider: ${refusal.message} (${name} is ${form})`);
+    if (refusal && values[field] !== undefined) {
+      const [where, name] = named(field, values[field]!);
+      throw new Error(`${where} is refused by the Docker provider: ${refusal.message} (${name} is ${form})`);
+    }
   }
   return limits as DockerLimits;
 }
@@ -146,6 +168,7 @@ export function dockerVolumeOf(paths: DockerPaths): DockerComputerOptions | unde
 export type ComputerDeps = Omit<ComputerForClaimDeps, "mode" | "noExec" | "workspace" | "sealKey" | "revokeMount" | "signal">;
 
 export interface ComputerDepsOptions {
+  readonly embeddedGrant?: EmbeddedGrants;
   /** The server's environment: a provider key named here wins over its saved one; AGENTRUN_DOCKER_IMAGE names Docker's
    *  image. Passed in, never read here. */
   readonly env: KeyEnv;
@@ -154,7 +177,7 @@ export interface ComputerDepsOptions {
   readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
-  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
+  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
    *  socket is there. Absent: a runner of its own process, which reaches a paired computer through its relay
    *  (`pairedRelay`), or refuses one in words where it keeps none. */
@@ -165,7 +188,9 @@ export interface ComputerDepsOptions {
   /** The server's dial (Serve.dial), where this runner shares the server's process: every remote provider's create
    *  takes it, and one whose host dials the server (facts.connect "dial") mints its machine's token there. Absent: a
    *  runner of its own process, where such a provider's create refuses in words. */
-  readonly dial?: HostedDial;
+  readonly dial?: RunnerDial;
+  /** This runner's name, given with each phone call it asks the server for (phone-calls.ts). */
+  readonly runner?: string;
   /** The server's seal key: absent, no saved key is opened (a key from the environment still is). */
   readonly sealKey: Buffer | undefined;
   /** The kind registry: the computer package's unless given (a test's fixture). */
@@ -193,6 +218,37 @@ export interface ComputerDepsOptions {
    *  keys and factories with the package's, and their launch for their own providers. */
   readonly faux?: FauxComputers;
 }
+
+/** One entry of AGENTRUN_DOCKER_IMAGES: an image an agent's own setting may name, and the size a computer started from
+ *  it takes over this server's (AGENTRUN_BOX_CPUS, _MEMORY, _PIDS), field by field. */
+export type ListedImage = { readonly image: string; readonly limits: DockerLimits };
+
+/** A size word of an entry, as the entry writes it, and its spec field. */
+const SIZE_WORDS: Readonly<Record<string, LimitField>> = { cpus: "cpus", memory: "memoryMb", pids: "pids" };
+
+/** The operator's AGENTRUN_DOCKER_IMAGES: comma-separated entries, each an image (a registry ref or a local tag), then
+ *  optionally its size as space-separated words, `cpus=8 memory=24g pids=8192` (each as AGENTRUN_BOX_CPUS, _MEMORY and
+ *  _PIDS take it), so an agent that names the image is sized for it. None when unset or blank. An entry the Docker
+ *  provider would refuse, or a word it doesn't know, throws, naming it: the server's start reads the setting. */
+export function listedImagesOf(env: KeyEnv): readonly ListedImage[] {
+  return (envValue(env, DOCKER_IMAGES_ENV) ?? "").split(",").map((one) => one.trim()).filter((one) => one !== "").map((entry) => {
+    const [image, ...words] = entry.split(/\s+/);
+    const values: Partial<Record<LimitField, string>> = {};
+    for (const word of words) {
+      const [key, value, ...rest] = word.split("=");
+      // Own keys alone: `constructor` or `__proto__` would read Object's, pass as a size word, and fail later unnamed.
+      const name = key!.toLowerCase();
+      const field = Object.hasOwn(SIZE_WORDS, name) ? SIZE_WORDS[name] : undefined;
+      if (field === undefined || value === undefined || value === "" || rest.length > 0) throw new Error(`${DOCKER_IMAGES_ENV}: ${JSON.stringify(word)} in ${JSON.stringify(entry)} is not a size: an image's size is words such as cpus=8 memory=24g pids=8192`);
+      values[field] = value;
+    }
+    const word = (field: LimitField): string => Object.keys(SIZE_WORDS).find((k) => SIZE_WORDS[k] === field)!;
+    return { image: image!, limits: limitsFrom(values, (field, value) => [`${DOCKER_IMAGES_ENV}'s ${word(field)}=${value} for ${image}`, word(field)]) };
+  });
+}
+
+/** The images an agent's own setting may name for a computer on this machine's container engine (listedImagesOf). */
+export const dockerImagesOf = (env: KeyEnv): readonly string[] => listedImagesOf(env).map((one) => one.image);
 
 /** The spec a computer of `kind` on `entry` is made with, besides its labels and its mount: its image (a computer on
  *  this machine's container engine, its descriptor's `local`, Docker's: the owner's AGENTRUN_DOCKER_IMAGE when set, else
@@ -229,47 +285,51 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     throw refused(`${entry.label} has no image for a ${kind} computer here: pick another provider for this agent's computer in Settings → Computers.`);
   };
   const limits = dockerLimitsOf(env);
+  const entries = listedImagesOf(env);
+  const listed = entries.map((one) => one.image);
   return (entry, kind, run, configured) => {
+    // Check this before creation-only options. A returning computer can reuse its image, never a refused network.
+    const network = networkOf(entry, kind, run, current, currentSet);
+    // A computer on this machine's container engine names no image in its configurations: one given is an agent's own
+    // (kinds.ts imageChoice), started only when the operator lists it (AGENTRUN_DOCKER_IMAGES), by exact match. The
+    // refusal never names the listed images: anyone who can author a run reads it, and a list may hold private registry
+    // references.
+    if (entry.local && configured !== undefined && !listed.includes(configured)) {
+      throw refused(listed.length === 0
+        ? `${aLabel(entry.label, true)} sandbox starts from this server's image alone: its operator lists the images an agent may name in ${DOCKER_IMAGES_ENV}, and lists none.`
+        : `${aLabel(entry.label, true)} sandbox may not start from ${configured}: this server's operator does not allow that image (${DOCKER_IMAGES_ENV}).`);
+    }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
     return {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
       lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
-      network: networkOf(entry, kind, run, current, currentSet),
-      // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf); a vendor's sizes itself.
-      ...(entry.local ? limits : {}),
+      network,
+      // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
+      // listed image's size over it (listedImagesOf); a vendor's sizes itself.
+      ...(entry.local ? { ...limits, ...(entries.find((one) => one.image === configured)?.limits ?? {}) } : {}),
     };
   };
 }
 
-/** The network a computer of `kind` on `entry` asks for: what the run allows (its box_allow), narrowed to "none" when its
- *  provider makes "none" but not what the run allows. A launch that names no box_allow (a row from before every launch
- *  was stamped with it) allows what this server allows now (`current`); a sandbox with none still has no
- *  network, as it always had. A hosted computer (Agent37's, E2B's, Modal's, Daytona's) takes the list as Docker's does,
- *  through the egress proxy its init starts; one whose capabilities' network is ["none"] alone (Orgo's) runs its
- *  programs in a network of their own with no way out, so it gets "none", which reaches less than the run allows, never
- *  more, and Settings says so (computers.ts NO_NETWORK_WORDS). Under "none", the operator's word for no network at all, a computer whose
- *  provider makes no "none" (a cloud phone, a hosted browser, Local Chrome) is refused in words (noNetworkRefusal), as
- *  the run's start refuses it (resolve-computer.ts computerReadiness). A vendor-hosted computer that runs only on the
- *  vendor's own network (its capabilities' network is ["open"]) is "open" under a list, the default or the operator's,
- *  since this server's list can't reach it, and Settings says so (computers.ts networkWords). A browser whose provider
- *  makes both "open" and "allow" (Local Chrome, behind its own egress proxy) is held to the operator's list
- *  (`boxAllowSet`, the launch's, or this server's now for a launch that names no box_allow) and is "open" under the
- *  default list, which is a sandbox's package-install list and no browsing policy. A desktop, whose browser is one, is
- *  "open" under the default list too, where its provider makes "open" (Docker's, Agent37's, E2B's, Modal's, Daytona's). */
+/** Keep the launch's network, including the offline default for an unstamped sandbox. A provider with only
+ *  an open network must satisfy both the saved request and the current operator setting, even on resume. */
 function networkOf(entry: ProviderEntry, kind: ComputerKindOf, run: ComputerRun, current: () => readonly string[] | "none", currentSet: () => boolean): ComputerSpec["network"] {
-  const boxAllow = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
-  const set = run.boxAllow !== undefined ? run.boxAllowSet === true : currentSet();
-  if (boxAllow === "none" && needsNetwork(run.networks)) throw refused(noNetworkRefusal(entry.label, kind));
-  if (vendorNetworkOnly(run.networks)) return "open";
-  if (kind === "browser" && boxAllow !== "none" && run.networks?.includes("open") && run.networks.includes("allow")) return set ? { allow: [...boxAllow] } : "open";
-  // A desktop's browser is a browser: under the default list it is "open" where its provider makes open (public internet
-  // only, through the egress proxy). The operator's or the launch's list and none apply to it as they are, below.
-  if (kind === "desktop" && !set && boxAllow !== "none" && run.networks?.includes("open")) return "open";
-  const allowed: ComputerSpec["network"] = boxAllow === "none" ? "none" : { allow: [...boxAllow] };
-  const form = allowed === "none" ? "none" : "allow";
-  return run.networks && !run.networks.includes(form) && run.networks.includes("none") ? "none" : allowed;
+  // Either the descriptor or the live provider can rule out a host list. The provider may omit its forms.
+  const forms = vendorNetworkOnly(entry.network) ? entry.network : run.networks;
+  const vendorOnly = vendorNetworkOnly(forms);
+  const saved = run.boxAllow ?? (kind === "sandbox" ? "none" : current());
+  const allow = vendorOnly && current() === "none" ? "none" : saved;
+  const explicit = run.boxAllowSet === true || ((run.boxAllow === undefined || vendorOnly) && currentSet());
+  const network = claimNetwork(kind, forms, allow, explicit);
+  if (network === undefined) {
+    run.networkRequired?.();
+    throw new NetworkRefused(networkRefusal(entry.label, kind, allow));
+  }
+  // A server-authorized open run can widen a proxy list, never override a refusal or an offline computer.
+  if (allow !== "none" && run.egress === RUN_EGRESS_OPEN && forms?.includes("open")) return "open";
+  return network;
 }
 
 /** The run's timeline phase while its claim waits on its computer's image (computerForClaim's onImageWait): main's box
@@ -282,7 +342,8 @@ const OS_NAMES: Readonly<Record<string, string>> = { linux: "Linux", windows: "W
 
 /** The run's timeline phase as its claim starts making its computer (computerForClaim's onStarting): a phone takes
  *  tens of seconds to boot, and until it is up the run's timeline has nothing else to say. */
-export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string => `Starting a ${kind} from ${provider}…`;
+export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string =>
+  kind === "embedded" ? `Connecting to ${provider}…` : `Starting a ${kind} from ${provider}…`;
 
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
@@ -297,6 +358,7 @@ export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "pr
  *  could reach the machine took the run. Where that runner is still there, the one before runs until its end, so the
  *  words say only that nothing on it comes with the new one, never that it is gone. */
 export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: ComputerSaid): string => {
+  if (kind === "embedded") return `${provider} is ready to run WebAssembly.`;
   const ready = `The ${kind} is ready: ${[OS_NAMES[hello.os] ?? hello.os, hello.osVersion].filter(Boolean).join(" ")} (${hello.arch}), from ${provider}.`;
   if (kept) return `${ready} It's the same ${kind}, as the wait left it.`;
   if (!replaced) return ready;
@@ -307,16 +369,21 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
       : replaced.refused
         ? ` ${computerRefusedWords(kind)}`
         : replaced.lapsed
-          ? ` ${computerLapsedWords(kind)}`
+          ? ` ${keptExpiredWords(kind)}`
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
   return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
 };
 
+/** What computerReadyWords' row tells (HostStep): the computer is ready; where the words say more, that it is the one kept,
+ *  or replaced an earlier one, with or without the run's folder. */
+export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =>
+  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
+
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
- *  for 10 minutes while you decide." */
-export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for ${KEEP_WORDS} while you decide.`;
+ *  for up to 10 minutes while the run waits.": true of every park, and of a run ended early. */
+export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kept for up to ${KEEP_WORDS} while the run waits.`;
 
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
@@ -341,15 +408,10 @@ export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => 
 export const computerFilesNote = ({ kind, screenshot, writes, outlives }: { readonly kind: "desktop" | "phone"; readonly screenshot: boolean; readonly writes: boolean; readonly outlives?: boolean }): string =>
   `${SERVER_NOTE_LABEL}this ${kind}'s own disk is not this run's files: nothing saved on the ${kind} reaches the user, and ${outlives ? `it stays on the ${kind} after the run ends` : "it is deleted when the run ends"}. ${filesKeepWords({ screenshot, writes })}`;
 
-/** What the run's model is told, once in its run, when its computer reaches less than the internet (ClaimComputer.reach),
- *  labelled as the server's (SERVER_NOTE_LABEL), so it never spends its steps retrying what is refused there: with
- *  "none", that nothing on it reaches the internet; with a list, the hosts it reaches, on ports 80 and 443 alone (the
- *  egress proxy's rule, hosted/network.ts), and that anything else is refused. Tools that run outside the computer (the
- *  server's own) are not held to it. */
+/** The requested limit, even before a lazy computer starts. Never put the operator's host list in the prompt. */
 export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | "desktop" | "phone"; readonly reach: Reach }): string => {
-  const after = `Don't retry what fails for that; say in your answer what needed it. Tools of yours that don't run on the ${kind} aren't affected.`;
-  if (reach === "none") return `${SERVER_NOTE_LABEL}this ${kind} has no internet access: nothing on it reaches a website or a server outside it, so a page, a download or a package install from the internet fails there. ${after}`;
-  return `${SERVER_NOTE_LABEL}this ${kind} reaches only these hosts on the internet, on ports 80 and 443: ${reach.allow.join(", ")}. Anything else from it is refused. ${after}`;
+  const limit = reach === "none" ? "no internet access" : "internet access limited to approved hosts on ports 80 and 443";
+  return `${SERVER_NOTE_LABEL}this ${kind} is configured for ${limit}. If blocked, report what access you need instead of retrying. Tools outside the ${kind} have their own policies.`;
 };
 
 /** The claim's computer as the runner's specs call it: whose run it is read from the store (this server's id, serverIdOf,
@@ -364,9 +426,15 @@ export const claimComputer = async (
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
-  const body = readLaunchBody((await store.runs.launch(launch.runId)).body);
+  const kept = (await store.runs.launch(launch.runId)).body;
+  // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
+  // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
+  if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
+  const body = readLaunchBody(kept);
   const boxAllow = body?.boxAllow;
-  return computerForClaim(boxAllow === undefined ? identified : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}) }, store, deps);
+  // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
+  const egress = body?.egress ? { egress: body.egress } : {};
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer
@@ -435,21 +503,42 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   };
   const load = options.load ?? (providerFor as unknown as ProviderLoad);
   // The claim and Settings → Computers' test alike.
-  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
+  // Where the server makes a provider's calls (its descriptor's `calls`, phone-calls.ts), by its row read at each use: the
+  // provider is given a fetch that asks the server, and a placeholder for its key, whatever key this runner holds.
+  const calling = kinds.PROVIDERS.filter((one) => one.calls !== undefined);
+  const serverMakes = async (): Promise<boolean> => {
+    const row = calling.length === 0 || !store.settings ? "off" : await readPhoneCalls(store.settings);
+    if (row === "unreadable") throw refused("whether this server makes a phone's calls could not be read, so no phone was started or ended");
+    return row === "on";
+  };
+  const through = async (id: string, claim?: { readonly runId: string; readonly epoch: number }): Promise<typeof fetch | undefined> => {
+    if (!(await serverMakes())) return undefined;
+    if (!sealKey) throw refused("this runner has no seal key to open the server's answers to a phone's calls with");
+    return phoneFetchOf({ settings: store.settings!, sealKey, provider: id, calls: calling.find((one) => one.id === id)!.calls!, ...(claim ? { claim } : {}), ...(options.runner ? { runner: options.runner } : {}) });
+  };
+  const providers = computerProviderMakers({ env: env as NodeJS.ProcessEnv, through, load: async (id, given, claim) => load(id, { ...given, ...(await declaredOptions(id, claim?.boxAllow)) }) });
   const computerDeps: ComputerDeps = {
+    embeddedGrant: options.embeddedGrant,
     kinds,
     providers,
     spec: computerSpecOf(env),
     check: { readBackOf },
-    keyOf: keyReader(store, sealKey, env),
+    keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
+    archilCleanup: () => ({ env }),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
-      keyTable: { keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys }, labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels } },
+      keyTable: {
+        keys: { ...KEY_TABLE.keys, ...faux.keyTable.keys },
+        labels: { ...KEY_TABLE.labels, ...faux.keyTable.labels },
+        // The original faux table has no settings. A regional box needs the disk's account.
+        ...(archilRegionsEnabled(env) ? { settings: { ...KEY_TABLE.settings, ...faux.keyTable.settings } } : {}),
+      },
       launch: (entry, spec) => faux.launch(entry as never, spec, options.dial ? { dial: options.dial } : {}),
       launches: (provider) => faux.owns(provider),
     } satisfies Pick<ComputerDeps, "keyTable" | "launch" | "launches"> : {}),
     ...(options.answers ? { answers: options.answers } : {}),
+    ...(options.dial?.handover ? { dialHandover: options.dial.handover } : {}),
     ...(options.serverFacts ? { servesOwner: async () => !(await servesOthers(options.serverFacts!())) } : {}),
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),
@@ -459,3 +548,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
   const factories = { ...computerProviderFactories(providers, (id) => storeLedger(store.computerLedger, id)), ...faux?.factories };
   return { computerForClaim: claimComputer, computerDeps, factories };
 }
+
+/** `keyOf` where the server makes a provider's calls: that provider's key reads as the placeholder (no secret), whatever this runner holds. */
+const callingKeyOf = (keyOf: (name: string) => Promise<string | undefined>, names: ReadonlySet<string>, serverMakes: () => Promise<boolean>) => async (name: string): Promise<string | undefined> =>
+  names.has(name) && (await serverMakes()) ? PHONE_KEY_PLACEHOLDER : keyOf(name);

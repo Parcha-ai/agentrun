@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { migrate, migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION, StoreAwaitsServer } from "../dist/store/index.js";
-import { client, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
+import { client, dropSchema, freshSchema, PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const ONLY = postgresOnly("native command migration lineage");
 const commandKey = "native.remote.command.preserved";
@@ -32,18 +32,26 @@ for (const missing of missingMetadata) {
       id: "revision", kind: "agentic", body: JSON.parse(body), mcpPin: pin, monidPin,
     });
     await store.close(); store = undefined;
-    let db = new DatabaseSync(file);
+    const db = new DatabaseSync(file);
     if (missing.includes("connector_id")) db.exec("DROP INDEX settings_native_commands; ALTER TABLE settings DROP COLUMN connector_id");
     for (const column of ["mcp_pin", "monid_pin"]) if (missing.includes(column)) db.exec(`ALTER TABLE revisions DROP COLUMN ${column}`);
     db.prepare("UPDATE revisions SET body=? WHERE id='revision'").run(body);
     db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,?,456)").run(commandKey, payload);
-    const snapshot = () => ({
-      schema: db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all(),
-      settings: db.prepare("SELECT * FROM settings ORDER BY key").all(),
-      revisions: db.prepare("SELECT * FROM revisions ORDER BY id").all(),
-      meta: db.prepare("SELECT * FROM store_meta").all(),
-    });
-    const before = snapshot(); db.close();
+    db.close();
+    const snapshot = async () => {
+      const reader = await raw(file, { readOnly: true });
+      try {
+        return {
+          schema: await reader.all("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"),
+          settings: await reader.all("SELECT * FROM settings ORDER BY key"),
+          revisions: await reader.all("SELECT * FROM revisions ORDER BY id"),
+          meta: await reader.all("SELECT * FROM store_meta"),
+        };
+      } finally {
+        await reader.close();
+      }
+    };
+    const before = await snapshot();
     if (missing.length) {
       const refusal = missing.some(column => column !== "connector_id") ? /Start the AgentRun server to install MCP and Monid revision metadata/ : /Start the AgentRun server to add native command ownership metadata/;
       await assert.rejects(openSqliteStore({ file, role: "runner" }), refusal);
@@ -51,9 +59,7 @@ for (const missing of missingMetadata) {
       runner = await openSqliteStore({ file, role: "runner" });
       await runner.close(); runner = undefined;
     }
-    db = new DatabaseSync(file);
-    assert.deepEqual(snapshot(), before, "runner open or refusal performs no DDL, backfill or data change");
-    db.close();
+    assert.deepEqual(await snapshot(), before, "runner open or refusal performs no DDL, backfill or data change");
     store = await openSqliteStore({ file });
     runner = await openSqliteStore({ file, role: "runner" });
     const revision = await runner.agents.revision("revision");
@@ -61,22 +67,18 @@ for (const missing of missingMetadata) {
     assert.deepEqual(revision.mcpPin, missing.includes("mcp_pin") ? null : pin);
     assert.deepEqual(revision.monidPin, missing.includes("monid_pin") ? null : monidPin, "a new column never trusts a historical body pin");
     assert.deepEqual((await runner.settings.all({ prefix: "native.remote.command.", connectorId: "chosen" })).map(row => row.value), [JSON.parse(payload)]);
-    db = new DatabaseSync(file);
-    const after = snapshot();
-    assert.deepEqual(db.prepare("SELECT key,value,updated_at FROM settings ORDER BY key").all(),
-      before.settings.map(({ key, value, updated_at }) => Object.assign(Object.create(null), { key, value, updated_at })));
+    const after = await snapshot();
+    const settings = rows => rows.map(({ key, value, updated_at }) => ({ key, value, updated_at }));
+    assert.deepEqual(settings(after.settings), settings(before.settings));
     const existingColumns = Object.keys(before.revisions[0]);
-    assert.deepEqual(after.revisions.map(row => Object.assign(Object.create(null), Object.fromEntries(existingColumns.map(key => [key, row[key]])))), before.revisions);
-    assert.equal(db.prepare("SELECT connector_id FROM settings WHERE key=?").get(commandKey).connector_id, "chosen");
-    assert.equal(db.prepare("SELECT schema_version FROM store_meta").get().schema_version, SCHEMA_VERSION);
-    assert.equal(db.prepare("SELECT count(*) n FROM sqlite_schema WHERE name='settings_native_commands'").get().n, 1);
-    db.close();
+    assert.deepEqual(after.revisions.map(row => Object.fromEntries(existingColumns.map(key => [key, row[key]]))), before.revisions);
+    assert.equal(after.settings.find(row => row.key === commandKey).connector_id, "chosen");
+    assert.equal(after.meta[0].schema_version, SCHEMA_VERSION);
+    assert.equal(after.schema.filter(row => row.name === "settings_native_commands").length, 1);
     await runner.close(); runner = undefined;
     await store.close(); store = undefined;
     store = await openSqliteStore({ file });
-    db = new DatabaseSync(file);
-    try { assert.deepEqual(snapshot(), after, "a second server open is idempotent"); }
-    finally { db.close(); }
+    assert.deepEqual(await snapshot(), after, "a second server open is idempotent");
   });
 }
 
@@ -155,8 +157,13 @@ for (const version of [11, 12]) {
     const sqlText = version === 11 ? oldNativeSql : oldNativeSql.replace("schema_version = 11", "schema_version = 12");
     const digest = createHash("sha256").update(sqlText).digest("hex");
     assert.equal(digest, version === 11 ? "aca434858b2e4d7ec4dfa260f1a66b5dca432c83c96c9eb25314154916a45dab" : "8315e5ba089c4e7ac51178e1572c152a880fc9d7c6671a6aff87d9810b94fa38");
-    const migrations = [...migrationsIn().slice(0, version - 1), { version, name: "native_command_owner", sql: sqlText, sha256: digest }];
-    const { sql, open } = await fixture(t, migrations);
+    const { sql, schema, open } = await fixture(t, migrationsIn().slice(0, version - 1));
+    // The unpublished branch built a blocking index. Confirm today's policy refuses it, then restore its
+    // exact SQL and ledger row as historical input to open(), without exempting that SQL in production.
+    const native = { version, name: "native_command_owner", sql: sqlText, sha256: digest };
+    await assert.rejects(migrate(sql, schema, 123, [...migrationsIn().slice(0, version - 1), native]), /BLOCKING_INDEX/);
+    await sql.query(sqlText);
+    await sql.query("INSERT INTO schema_migrations (version, name, sha256, applied_at) VALUES ($1, $2, $3, 123)", [version, native.name, digest]);
     const snapshot = async () => ({
       history: (await sql.query("SELECT * FROM schema_migrations ORDER BY version")).rows,
       settings: (await sql.query("SELECT * FROM settings ORDER BY key")).rows,

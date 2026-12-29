@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { answerOffMachine } from "./fixtures/off-machine.mjs";
 import { specFor } from "./runner-spec-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 
@@ -28,6 +29,8 @@ const BROWSERBASE = { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_
 const LEDGER = { paid: { admit: async () => {}, settle: async () => {} }, pause: async () => {} };
 /** The section's first line, as browserSection writes it. */
 const OPENS = "You control one remote browser:";
+/** The claim's sweep of older sessions asks Browserbase's API on the test keys: answered here as unreachable, never sent. */
+const offMachine = answerOffMachine(["api.browserbase.com"]);
 
 // Each CLI harness's model on a dead loopback port: the spec is built, never run, so no model request is made.
 const DEAD = "http://127.0.0.1:9";
@@ -144,3 +147,9 @@ for (const [name, given] of [["pi", PI], ["Codex", CODEX], ["Claude Agents", CLA
     }
   });
 }
+
+// Last: every fetch above to a vendor's API was answered here (answerOffMachine), so the rows ran with no network and
+// no real key, and none went anywhere else.
+test("no test here leaves this machine", () => {
+  assert.deepEqual(offMachine.refused, [], "every fetch off this machine is one answered here");
+});

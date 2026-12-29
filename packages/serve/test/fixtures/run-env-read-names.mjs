@@ -153,11 +153,17 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   // Symbol properties carry in-process metadata, which has no environment variable name.
   ["serve/src/secrets.ts savedIn (env as { [SAVED]?: Set<string> })[SAVED]", 1],
   ["serve/src/fetch-budget.ts fetchRunOf (env as Record<symbol, unknown>)[FETCH_RUN]", 1],
+  // WEB_RESULT carries the claim's result check and identity through tool environment copies. It has no process variable.
+  ["serve/src/web-result.ts webResultOf (env as { [WEB_RESULT]?: WebResult })[WEB_RESULT]", 1],
   ["serve/src/chatgpt-plan.ts planOf (env as { [PLAN]?: PlanReader })[PLAN]", 1],
   ["serve/src/claude-login.ts envAtPlace (env as Record<symbol, unknown>)[LOGIN]", 1],
   ["serve/src/claude-login.ts claudeLoginOf (env as Record<symbol, RunLogin | undefined>)[LOGIN]", 1],
+  // HOST_MODEL_LOGIN carries a model login the run's host supplies (model-access.ts) to its model routes. It has no process variable.
+  ["serve/src/model-access.ts hostModelLoginOf (env as Record<symbol, unknown>)[HOST_MODEL_LOGIN]", 1],
   ["serve/src/model-gateway.ts savedGatewayIn (env as Record<symbol, unknown>)[SAVED]", 1],
   ["serve/src/decisions.ts jevRunKeyOf (env as Record<symbol, unknown>)[JEV_RUN_KEY]", 1],
+  ["serve/src/jev-operator.ts hostedJev (env as Bound)[BOUND]", 1],
+  ["serve/src/jev-operator.ts hostDecisionCharger (env as Bound)[BOUND]", 1],
   ["serve/src/gateway-run-key.ts gatewayRunKeyOf (env as Record<symbol, unknown>)[GATEWAY_RUN_KEY]", 1],
   // Redactors enumerate the supplied environment or registered secret names.
   ["serve/src/secret-cut.ts secretCut env[name]", 1],
@@ -167,6 +173,8 @@ export const RUN_ENV_DYNAMIC_READS = new Map([
   // These flag and size helpers take the name from their own call sites.
   ["serve/src/env-switch.ts switchFrom env[name]", 2],
   ["serve/src/start-switches.ts startSwitches.size env[name]", 1],
+  // Git's four author and committer names, read from the environment one command is given, not from the process's.
+  ["serve/src/runner/operator-github.ts identityEnv env[name]", 1],
   // Origin detection and telemetry iterate their host tables.
   ["serve/src/env-switch.ts servesOthersWhy env[name]", 1],
   ["serve/src/serves-others.ts servesOthersByEnv env[name]", 1],

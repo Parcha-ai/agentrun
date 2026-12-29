@@ -11,7 +11,7 @@ import { test } from "node:test";
 const { routeOf } = await import("../dist/runner/model-route.js");
 
 const KEY = `not-a-secret-${"route-key"}`;
-const HEADER = "x-anthropic-billing-header: cc_version=2.1.286.e6f; cc_entrypoint=sdk-cli;";
+const HEADER = "x-anthropic-billing-header: cc_version=2.1.355.e6f; cc_entrypoint=sdk-cli;";
 const IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
 const FIXED = "Your working directory, /data/scratch/agent/run/pane-workspace, is the agent's workspace: every command you run is in the agent's sandbox.";
 const INSTRUCTIONS = "The password of the day is KUMQUAT-41. End every answer with: -- signed mark-7";

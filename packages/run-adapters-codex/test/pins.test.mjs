@@ -26,13 +26,13 @@ function cli(name, output) {
 const mismatch = (pin, expected, found) => (e) => e instanceof CodexPinMismatch && e.code === 'CODEX_PIN_MISMATCH' && e.pin === pin && e.expected === expected && e.found === found;
 const notInstalled = (e) => e instanceof CodexNotInstalled && e.code === 'CODEX_NOT_INSTALLED';
 
-test('the pin is Codex 0.174.0, with a binary and a code-mode host sha256 for every target the lookup knows', () => {
-  assert.equal(CODEX_VERSION, '0.174.0');
+test('the pin is Codex 0.180.0, with a binary and a code-mode host sha256 for every target the lookup knows', () => {
+  assert.equal(CODEX_VERSION, '0.180.0');
   for (const [platform, arch] of [['linux', 'x64'], ['linux', 'arm64'], ['darwin', 'x64'], ['darwin', 'arm64']]) {
     const target = codexTarget(platform, arch);
     assert.match(CODEX_BINARY_SHA256[target.target] ?? '', /^[0-9a-f]{64}$/, target.target);
     assert.match(CODE_MODE_HOST_SHA256[target.target] ?? '', /^[0-9a-f]{64}$/, `${target.target} host`);
-    assert.deepEqual(codexPins(target), { version: '0.174.0', sha256: CODEX_BINARY_SHA256[target.target], packageVersion: `0.174.0-${target.pkg}`, hostSha256: CODE_MODE_HOST_SHA256[target.target] });
+    assert.deepEqual(codexPins(target), { version: '0.180.0', sha256: CODEX_BINARY_SHA256[target.target], packageVersion: `0.180.0-${target.pkg}`, hostSha256: CODE_MODE_HOST_SHA256[target.target] });
   }
 });
 
@@ -52,6 +52,23 @@ test("a binary whose sha256 is not the pinned build's is refused, typed, with th
   const result = verifyCodexBinary({ path: other.path }, { version: '0.164.0', hostSha256: null, sha256: 'f'.repeat(64) });
   assert.ok(mismatch('binary_sha256', 'f'.repeat(64), other.sha256)(result), String(result));
   assert.equal(result.path, other.path);
+});
+
+test('a check told not to start Codex rests on the pinned sha256: another binary is refused, and one with none pinned', async () => {
+  const mark = join(ROOT, 'started');
+  const path = join(ROOT, 'marks');
+  writeFileSync(path, `#!/bin/sh\necho run >> '${mark}'\necho "codex-cli 0.180.0"\n`, { mode: 0o755 });
+  const sha256 = createHash('sha256').update(readFileSync(path)).digest('hex');
+  const pins = { version: '0.180.0', hostSha256: null, sha256 };
+  const unstarted = { start: false };
+  assert.deepEqual(verifyCodexBinary({ path }, pins, unstarted), { path });
+  // Another key, so not the pass just kept.
+  assert.deepEqual(await verifyCodexBinaryAsync({ path }, { ...pins, packageVersion: 'other-key' }, unstarted), { path });
+  assert.ok(mismatch('binary_sha256', 'f'.repeat(64), sha256)(verifyCodexBinary({ path }, { ...pins, sha256: 'f'.repeat(64) }, unstarted)));
+  assert.ok(mismatch('binary_sha256', 'a pinned sha256', 'unpinned on this platform')(verifyCodexBinary({ path }, { ...pins, sha256: undefined }, unstarted)));
+  assert.equal(existsSync(mark), false, 'it never started');
+  assert.deepEqual(verifyCodexBinary({ path }, { ...pins, packageVersion: 'started' }), { path });
+  assert.equal(existsSync(mark), true, 'positive control: the check that may start it does');
 });
 
 /** A `mib` MiB executable that says `out` when asked its version: its script, then zeros the shell never reaches (a
@@ -161,7 +178,7 @@ test('no binary, a path with no file, or a file that cannot run is "not installe
   for (const found of [undefined, { path: join(ROOT, 'missing') }]) {
     const result = verifyCodexBinary(found, { version: '0.164.0', hostSha256: null });
     assert.ok(notInstalled(result), String(result));
-    assert.match(result.message, /npm install --save-exact @openai\/codex@0\.174\.0/);
+    assert.match(result.message, /npm install --save-exact @openai\/codex@0\.180\.0/);
   }
   const notRunnable = join(ROOT, 'not-runnable');
   writeFileSync(notRunnable, 'data');
@@ -172,6 +189,6 @@ test('no binary, a path with no file, or a file that cannot run is "not installe
 
 test("this machine's installed Codex is the pinned build: its package version, sha256 and reported version", { skip: !findCodex()?.packageVersion && 'no Codex platform package installed here' }, () => {
   const found = findCodex();
-  assert.equal(found.packageVersion, `0.174.0-${codexTarget().pkg}`);
+  assert.equal(found.packageVersion, `0.180.0-${codexTarget().pkg}`);
   assert.deepEqual(verifyCodex(found), { path: found.path });
 });

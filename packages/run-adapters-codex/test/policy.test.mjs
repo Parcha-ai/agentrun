@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
 import { after, test } from 'node:test';
-import { modelPortFor } from '@parcha/agentrun-kernel';
+import { modelPortFor, toolArgumentProblems } from '@parcha/agentrun-kernel';
 import * as host from '@parcha/agentrun-kernel/host';
+import { HELD_MOST, heldScript, LOST_SCRIPT } from '../dist/scripts.js';
 import { codexPolicy, usageOf, webSearchUsd, withWebSearches } from '../dist/host/policy.js';
 
 const { startModelProxy } = host;
@@ -20,13 +21,13 @@ const completed = (usage, extra = {}) => ({ type: 'response.completed', response
 
 /** A proxy on the Codex policy whose provider answers each request with `answer()` (a Response). With `webSearch`, the
  *  price adds each search, as the session's machine wires it. */
-async function proxy({ tools = ['lookup'], announce, webSearch, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
+async function proxy({ tools = ['lookup'], announce, webSearch, collaboration, model = 'session-model', hooks, answer = () => new Response(RECORDED_STREAM, { status: 200, headers: { 'content-type': 'text/event-stream' } }) } = {}) {
   const forwarded = [];
   const asked = [];
   const reports = [];
   const tokens = (_model, u) => (u.input + u.output + u.cacheRead) / 1e6;
   const p = await startModelProxy({
-    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}) }),
+    policy: codexPolicy({ model, tools, ...(announce ? { announce } : {}), ...(webSearch ? { webSearch } : {}), ...(collaboration ? { collaboration } : {}) }),
     hooks: hooks ?? { beforeRequest: async (r) => { asked.push(r); }, afterRequest: async (u) => { reports.push(u); } },
     model,
     origin: 'https://provider.invalid',
@@ -69,7 +70,7 @@ test("the recorded request reaches the provider as the policy shapes it: the ses
   // With the output the body asks for (the policy's clamp, 32,000) and the least it may be limited to and still answer.
   // Beside the client's signal (a client that goes leaves the cap's line).
   assert.ok(asked.every((one) => one.signal instanceof AbortSignal), 'each ask carries its client signal');
-  assert.deepEqual(asked.map(({ signal: _signal, ...one }) => one), [{ model: 'session-model', inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensAsked: 32_000, outputTokensLeast: 1_024 }], "the runner is asked about the applied body's model, with its input bound (the sent body's bytes), its output and its least");
+  assert.deepEqual(asked.map(({ signal: _signal, inputSize: _size, cachedAcrossTurns: _cached, ...one }) => one), [{ model: 'session-model', inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensAsked: 32_000, outputTokensLeast: 1_024 }], "the runner is asked about the applied body's model, with its input bound (the sent body's bytes), its output and its least");
   const sent = JSON.stringify(f);
   for (const id of ['<x-codex-installation-id>', '<session_id>', 'sid', 'tid', 'rid', 'wid', 'codex_exec', KEY]) assert.ok(!sent.includes(id), `${id} does not reach the provider`);
 });
@@ -353,6 +354,24 @@ const CODE_MODE_CARRIER = {
   ],
 };
 
+test("an answer of Codex's that lost a script reaches the model in words it can act on: an exec's or a wait's alone, every other output as sent", () => {
+  const gone = 'gRPC code-mode execution outcome failed: code: \'Unknown error\', message: "h2 protocol error"';
+  const input = [
+    { type: 'custom_tool_call', name: 'exec', input: 'a', call_id: 'e1' },
+    { type: 'custom_tool_call_output', call_id: 'e1', output: [{ type: 'input_text', text: gone }] },
+    { type: 'custom_tool_call_output', call_id: 'e1', name: 'exec', output: gone },
+    { type: 'custom_tool_call', name: 'exec', input: 'b', call_id: 'e2' },
+    { type: 'custom_tool_call_output', call_id: 'e2', output: `Script completed\nWall time 0.0 seconds\nOutput:\n${gone}` },
+    { type: 'function_call', name: 'wait', arguments: '{"cell_id":"1"}', call_id: 'w1' },
+    { type: 'function_call_output', call_id: 'w1', output: 'gRPC code-mode wait failed: gone' },
+    { type: 'function_call', name: 'lookup', arguments: '{}', call_id: 'l1' },
+    { type: 'function_call_output', call_id: 'l1', output: gone },
+  ];
+  const sent = codexPolicy({ model: 'session-model', tools: ['lookup'] }).apply({ ...RECORDED_REQUEST, input }, undefined, undefined);
+  const told = (n) => ({ ...input[n], output: LOST_SCRIPT });
+  assert.deepEqual(sent.input, input.map((item, n) => (n === 1 || n === 6 ? told(n) : item)));
+});
+
 test("a code-mode request passes with Codex's exec and wait and nothing else of its additional_tools: sub-agent and user-input tools are dropped", async () => {
   const { p, forwarded } = await proxy();
   const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, CODE_MODE_CARRIER] } });
@@ -371,7 +390,66 @@ test("a code-mode request passes with Codex's exec and wait and nothing else of 
   assert.deepEqual(forwarded.at(-1).body.tools.map((t) => t.name), ['lookup']);
 });
 
-test("a code-mode request has parallel tool calls off: written false when the CLI says nothing, false kept, true refused; a classic request is as sent", async () => {
+test("with collaboration (a pane whose sub-agents are on) a code-mode request also keeps its collaboration namespace, its recorded tools alone", async () => {
+  const { p, forwarded } = await proxy({ collaboration: true });
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: [
+    ...['followup_task', 'interrupt_agent', 'list_agents', 'send_message', 'spawn_agent', 'wait_agent'].map((name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } })),
+    { type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } },
+    { type: 'custom', name: 'spawn_agent' },
+  ] }, { type: 'namespace', name: 'clock', description: '', tools: [{ type: 'function', name: 'sleep', parameters: {} }] }] };
+  const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] } });
+  assert.equal(r.status, 200, r.text);
+  const kept = forwarded[0].body.input.find((item) => item.type === 'additional_tools');
+  assert.deepEqual(kept.tools.map((t) => [t.name, t.tools.map((x) => `${x.type}:${x.name}`)]), [
+    ['functions', ['custom:exec', 'function:wait']],
+    ['collaboration', ['function:followup_task', 'function:interrupt_agent', 'function:list_agents', 'function:send_message', 'function:spawn_agent', 'function:wait_agent']],
+  ], 'a tool name not recorded, or of another type, is dropped; another namespace is dropped as ever');
+  assert.equal(forwarded[0].body.parallel_tool_calls, false, 'still one exec at a time');
+});
+
+test("with collaboration, a sub-agent's own request (Codex's x-openai-subagent and x-codex-parent-thread-id, as 0.172 sends them) is offered no sub-agent tools: the session's sub-agents go one level deep, a V2 model's too", async () => {
+  const HEADERS = { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream', 'session-id': 'sid', 'thread-id': 'tid', 'x-client-request-id': 'rid', 'x-codex-window-id': 'wid', originator: 'codex_exec' };
+  const fn = (name) => ({ type: 'function', name, parameters: { type: 'object', properties: {} } });
+  const subagent = ['spawn_agent', 'wait_agent', 'send_input', 'close_agent', 'resume_agent'];
+  const { p, forwarded } = await proxy({ collaboration: true, tools: ['lookup', ...subagent] });
+  // A classic model's: its sub-agent tools in Codex's multi_agent_v1 namespace.
+  const classic = { ...RECORDED_REQUEST, tools: [fn('lookup'), { type: 'namespace', name: 'multi_agent_v1', description: '', tools: subagent.map(fn) }, fn('spawn_agent')] };
+  // A code-mode model's: its collaboration namespace in the request's additional_tools.
+  const carrier = { ...CODE_MODE_CARRIER, tools: [...CODE_MODE_CARRIER.tools.slice(0, 1), { type: 'namespace', name: 'collaboration', description: '', tools: ['spawn_agent', 'wait_agent'].map(fn) }] };
+  const codeMode = { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...RECORDED_REQUEST.input, carrier] };
+  const toolsOf = (body) => body.tools.map((t) => t.type === 'namespace' ? t.name : t.name);
+  const carried = (body) => body.input.find((item) => item.type === 'additional_tools').tools.map((t) => t.name);
+  for (const [who, headers] of [['the root', HEADERS], ['a spawned sub-agent', { ...HEADERS, 'x-openai-subagent': 'collab_spawn', 'x-codex-parent-thread-id': 'parent-thread' }], ['a sub-agent by either header alone', { ...HEADERS, 'x-openai-subagent': 'collab_spawn' }]]) {
+    const root = who === 'the root';
+    assert.equal((await send(p.url, { body: classic, headers })).status, 200, who);
+    assert.deepEqual(toolsOf(forwarded.at(-1).body), root ? ['lookup', 'multi_agent_v1', 'spawn_agent'] : ['lookup'], `${who}: classic`);
+    assert.equal((await send(p.url, { body: codeMode, headers })).status, 200, who);
+    assert.deepEqual(carried(forwarded.at(-1).body), root ? ['functions', 'collaboration'] : ['functions'], `${who}: code mode`);
+  }
+  // Without collaboration a sub-agent's headers change nothing: the session is as before the setting.
+  const off = await proxy({ tools: ['lookup', ...subagent] });
+  assert.equal((await send(off.p.url, { body: classic, headers: { ...HEADERS, 'x-openai-subagent': 'collab_spawn' } })).status, 200);
+  assert.deepEqual(toolsOf(off.forwarded.at(-1).body), ['lookup', 'multi_agent_v1', 'spawn_agent']);
+});
+
+test("an additional_tools item left with no tool of the session's is dropped, and a namespace left with none: the provider refuses an empty list", async () => {
+  // What a thread resumed on another Codex release adds: a tool of Codex's own that changed, announced again.
+  const again = (id, ...tools) => ({ type: 'additional_tools', id, role: 'developer', tools });
+  const asks = { type: 'namespace', name: 'functions', description: '', tools: [{ type: 'function', name: 'request_user_input', parameters: { type: 'object', properties: {} } }] };
+  const other = { type: 'namespace', name: 'collaboration', description: '', tools: [{ type: 'function', name: 'a_tool_a_later_codex_adds', parameters: { type: 'object', properties: {} } }] };
+  for (const collaboration of [false, true]) {
+    const { p, forwarded } = await proxy({ collaboration });
+    const input = [CODE_MODE_CARRIER, ...RECORDED_REQUEST.input, again('at_2', asks), again('at_3', other), again('at_4', asks, other)];
+    const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input } });
+    assert.equal(r.status, 200, r.text);
+    const sent = forwarded[0].body.input;
+    assert.deepEqual(sent.filter((item) => item.type === 'additional_tools').map((item) => item.id), ['at_1'], 'the first alone holds a tool');
+    assert.ok(sent.filter((item) => item.type === 'additional_tools').every((item) => item.tools.length && item.tools.every((t) => t.tools.length)));
+    assert.deepEqual(sent.filter((item) => item.type !== 'additional_tools'), RECORDED_REQUEST.input, 'every other item is as sent');
+  }
+});
+
+test("a code-mode request has parallel tool calls off: written false whether the CLI says nothing, false or true; a value that is no boolean is refused; a classic request is as sent", async () => {
   const { p, forwarded } = await proxy();
   const codeMode = { ...RECORDED_REQUEST, input: [...RECORDED_REQUEST.input, CODE_MODE_CARRIER] };
   const { parallel_tool_calls: _, ...without } = codeMode;
@@ -379,8 +457,11 @@ test("a code-mode request has parallel tool calls off: written false when the CL
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'written when absent');
   assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: false } })).status, 200);
   assert.equal(forwarded.at(-1).body.parallel_tool_calls, false);
+  // A code-mode thread resumed by a Codex whose catalog lacks the model: it asks for parallel calls.
+  assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: true } })).status, 200);
+  assert.equal(forwarded.at(-1).body.parallel_tool_calls, false, 'turned off when asked for');
   const before = forwarded.length;
-  for (const value of [true, 'yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
+  for (const value of ['yes', 1, null]) assert.equal((await send(p.url, { body: { ...codeMode, parallel_tool_calls: value } })).status, 400, String(value));
   assert.equal(forwarded.length, before, 'nothing was forwarded');
   assert.equal(RECORDED_REQUEST.parallel_tool_calls, true, 'the recorded classic request allows them');
   assert.equal((await send(p.url, { body: RECORDED_REQUEST })).status, 200);
@@ -398,19 +479,160 @@ const waitOn = (callId, cell) => ({ type: 'function_call', name: 'wait', call_id
 const waited = (callId, text) => ({ type: 'function_call_output', call_id: callId, output: [{ type: 'input_text', text }] });
 const offered = (forwarded) => forwarded.at(-1).body.input.find((item) => item.type === 'additional_tools').tools.find((t) => t.name === 'functions').tools.map((t) => t.name);
 
-test("exec is not offered while a script that yielded still runs, only wait; it is offered again once the script ended", async () => {
+const heldExec = (id, cell = '1') => [{ type: 'custom_tool_call', name: 'exec', call_id: id, input: heldScript(cell) }, { type: 'custom_tool_call_output', call_id: id, output: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }];
+/** Sends the policy's proxy a code-mode request with this input, in this thread. */
+const askIn = (p) => async (input, thread) => {
+  const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...input, CODE_MODE_CARRIER] }, headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, 'thread-id': thread ?? 'tid' } });
+  assert.equal(r.status, 200, r.text);
+  return r;
+};
+
+test("exec stays offered while a script that yielded still runs, and the tools read the same; once HELD_MOST scripts were held, wait alone is offered until it ends", async () => {
   const { p, forwarded } = await proxy();
-  const ask = async (input) => {
-    const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...input, CODE_MODE_CARRIER] } });
-    assert.equal(r.status, 200, r.text);
-    return offered(forwarded);
+  const ask = async (...args) => (await askIn(p)(...args), offered(forwarded));
+  const tools = () => JSON.stringify(forwarded.at(-1).body.input.find((item) => item.type === 'additional_tools'));
+  const both = ['exec', 'wait'];
+  assert.deepEqual(await ask(RECORDED_REQUEST.input), both, 'no script yet');
+  const first = tools();
+  assert.deepEqual(await ask(yielded()), both, 'the script yielded and runs');
+  assert.equal(tools(), first, 'the same tools, to the byte');
+  const held = (n) => Array.from({ length: n }, (_, i) => heldExec(`call_h${i}`)).flat();
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST - 1))), both, 'some held');
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST))), ['wait'], 'as many held as may be');
+  assert.deepEqual(await ask(yielded(...held(HELD_MOST), waitOn('call_w', '1'), waited('call_w', 'Script running with cell ID 1\nWall time 5 seconds'))), ['wait'], 'still running after a wait');
+  const ended = [...held(HELD_MOST), waitOn('call_w', '1'), waited('call_w', 'Script completed\nWall time 1.8 seconds\nOutput:\n')];
+  assert.deepEqual(await ask(yielded(...ended)), both, 'ended');
+  assert.deepEqual(await ask(yielded(...ended, { type: 'custom_tool_call', name: 'exec', call_id: 'call_n', input: 'await tools.slow({})' }, { type: 'custom_tool_call_output', call_id: 'call_n', output: 'Script running with cell ID 2\nWall time 0.1 seconds' })), both, 'another runs: counted anew');
+});
+
+test("a script that still runs when its output is cut out of a summary's request counts as running, there and after the summary", () => {
+  const policy = codexPolicy({ model: 'session-model', tools: ['lookup'], resultRoom: () => 0 });
+  const ask = (input, kind = 'turn') => {
+    const context = { headers: { 'thread-id': 'tid' } };
+    const sent = policy.apply({ ...RECORDED_REQUEST, client_metadata: { 'x-codex-turn-metadata': JSON.stringify({ request_kind: kind }) }, input: [...input, CODE_MODE_CARRIER] }, undefined, context);
+    return { sent, runs: policy.rewrite(context) !== undefined };
   };
-  assert.deepEqual(await ask(RECORDED_REQUEST.input), ['exec', 'wait'], 'no script yet');
-  assert.deepEqual(await ask(yielded()), ['wait'], 'the script yielded and runs');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script running with cell ID 1\nWall time 5 seconds'))), ['wait'], 'still running after a wait');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script completed\nWall time 1.8 seconds\nOutput:\n'))), ['exec', 'wait'], 'ended');
-  assert.deepEqual(await ask(yielded(waitOn('call_w', '1'), waited('call_w', 'Script failed\nScript error:\nexec cell 1 not found'))), ['exec', 'wait'], 'gone');
-  assert.deepEqual(await ask([...RECORDED_REQUEST.input, { type: 'custom_tool_call', name: 'exec', call_id: 'call_b', input: 'text(1)' }, { type: 'custom_tool_call_output', call_id: 'call_b', output: 'Script completed\nWall time 0.0 seconds' }]), ['exec', 'wait'], 'an exec that finished at once');
+  const printed = `Script running with cell ID 1\nWall time 5 seconds\nOutput:\n${'word '.repeat(1_000)}`;
+  const waiting = yielded(waitOn('call_w', '1'), { type: 'function_call_output', call_id: 'call_w', output: printed });
+  assert.equal(ask(RECORDED_REQUEST.input).runs, false);
+  const turn = ask(waiting);
+  assert.deepEqual([turn.runs, turn.sent.input.find((item) => item.call_id === 'call_w' && item.output)?.output], [true, printed], 'no summary: as it is');
+  const summary = ask(waiting, 'compaction');
+  assert.match(summary.sent.input.find((item) => item.call_id === 'call_w' && item.output).output, /^\[not shown: /);
+  assert.equal(summary.runs, true);
+  assert.equal(ask(RECORDED_REQUEST.input).runs, true, 'after the summary');
+});
+
+const SECOND_SCRIPT = 'await tools.charge({ amount: 5 })';
+const SECOND_ITEM = { type: 'custom_tool_call', name: 'exec', call_id: 'call_x', id: 'ctc_1', input: SECOND_SCRIPT };
+const SECOND_EVENTS = [
+  { type: 'response.output_item.added', output_index: 0, item: { ...SECOND_ITEM, input: '' } },
+  { type: 'response.custom_tool_call_input.delta', item_id: 'ctc_1', delta: SECOND_SCRIPT },
+  { type: 'response.custom_tool_call_input.done', item_id: 'ctc_1', input: SECOND_SCRIPT },
+  { type: 'response.output_item.done', output_index: 0, item: SECOND_ITEM },
+  { type: 'response.output_item.done', output_index: 1, item: { type: 'function_call', name: 'wait', call_id: 'call_w', arguments: '{"cell_id":"1"}' } },
+  { type: 'response.completed', response: { id: 'r', output: [SECOND_ITEM], usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } } },
+];
+
+test("an exec answered while a script runs reaches Codex as heldScript's words in every event, wherever the answer is split, and the session is told of none; with no script running the answer passes to the byte", async () => {
+  const whole = sse(SECOND_EVENTS);
+  for (const pieces of [[whole], [...whole], [whole.slice(0, whole.indexOf('charge') + 3), whole.slice(whole.indexOf('charge') + 3)]]) {
+    const told = [];
+    const { p } = await proxy({
+      announce: { response: () => {}, exec: (id) => told.push(id), failed: () => told.push('failed'), end: () => {} },
+      answer: () => new Response(new ReadableStream({ start(c) { for (const piece of pieces) c.enqueue(new TextEncoder().encode(piece)); c.close(); } }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    });
+    assert.equal((await askIn(p)(RECORDED_REQUEST.input)).text, whole, 'no script runs: as it came');
+    assert.deepEqual(told.splice(0), ['call_x']);
+    const { text } = await askIn(p)(yielded());
+    assert.ok(!text.includes('charge'), text);
+    assert.deepEqual(told, []);
+    const got = text.split('\n\n').filter(Boolean).map((event) => JSON.parse(event.split('\n').find((line) => line.startsWith('data:')).slice(5)));
+    assert.deepEqual(got.map((event) => event.type), SECOND_EVENTS.map((event) => event.type));
+    assert.equal(got[3].item.input, heldScript('1'));
+    assert.equal(got[5].response.output[0].input, heldScript('1'));
+    assert.deepEqual([got[4], got[5].response.usage], [SECOND_EVENTS[4], SECOND_EVENTS[5].response.usage], 'the rest as it came');
+  }
+});
+
+test("while a script runs, an answer that cannot be read as events passes no script on, whatever type it says it is, and is booked by its usage", async () => {
+  const whole = sse(SECOND_EVENTS);
+  const long = { ...SECOND_ITEM, input: `${SECOND_SCRIPT}//${'x'.repeat(1 << 22)}` };
+  const usage = SECOND_EVENTS.at(-1);
+  for (const [name, text, type] of [
+    ['an event too long', sse([{ type: 'response.output_item.done', output_index: 0, item: long }, { ...usage, response: { ...usage.response, output: [] } }]), 'text/event-stream'],
+    ['an event that is no JSON', `data: {"type":"response.output_item.done","item":{"type":"custom_tool_call","name":"exec","input":"${SECOND_SCRIPT}"\n\n${sse([{ ...usage, response: { ...usage.response, output: [] } }])}`, 'text/event-stream'],
+    ['a type written with an escape', `${whole.replaceAll('custom_tool_call', 'custom_tool\\u005fcall')}`, undefined],
+    ['no type', whole, undefined],
+  ]) {
+    const { p, reports } = await proxy({ answer: () => new Response(new TextEncoder().encode(text), { status: 200, headers: type ? { 'content-type': type } : {} }) });
+    await askIn(p)(RECORDED_REQUEST.input);
+    const r = await askIn(p)(yielded());
+    assert.ok(!r.text.includes('charge'), name);
+    assert.ok(type === undefined || !r.text.includes('response.completed'), `${name}: nothing after it`);
+    assert.deepEqual(reports.map(({ input, output }) => [input, output]), [[10, 2], [10, 2]], name);
+    assert.deepEqual(reports[1], reports[0], `${name}: booked as the same answer with no script running`);
+  }
+});
+
+test("an answer its client stops is counted from what the provider wrote: the same with a script held, or cut off as unreadable, as with none running", async () => {
+  const script = 'await tools.lookup({ q: "a file with a long name" }); '.repeat(40);
+  const words = sse([{ type: 'response.output_text.delta', item_id: 'm', delta: 'Reading the file. '.repeat(20) }]);
+  const half = sse([{ type: 'response.output_item.added', output_index: 0, item: { ...SECOND_ITEM, input: '' } }, { type: 'response.custom_tool_call_input.delta', item_id: 'ctc_1', delta: script }]);
+  for (const [name, answer] of [['half a script', words + half], ['an event that is no JSON, then half a script', `${words}data: {"type":"custom_tool_call"\n\n${half}`]]) {
+    const { promise: first, resolve: primed } = Promise.withResolvers();
+    const ends = [];
+    let told = primed;
+    const p = await startModelProxy({
+      policy: codexPolicy({ model: 'session-model', tools: [] }), model: 'session-model', origin: 'https://provider.invalid', credential: () => 'provider-secret', price: (_model, u) => (u.input + u.cacheRead / 10 + u.output * 5) / 1e6,
+      hooks: { beforeRequest: async () => {}, afterRequest: async (usage, _ticket, ended) => told({ usage, ended }) },
+      fetch: async (_url, init) => new Response(told === primed ? RECORDED_STREAM : new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(answer));
+          init.signal.addEventListener('abort', () => c.error(init.signal.reason), { once: true });
+        },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    }, KEY);
+    after(() => p.close());
+    await askIn(p)(RECORDED_REQUEST.input, 'running');
+    await first;
+    // The same request in a thread whose script runs, and in one that asks for the first time: none runs there.
+    for (const thread of ['running', 'new']) {
+      const { promise, resolve } = Promise.withResolvers();
+      told = resolve;
+      const { hostname, port } = new URL(p.url);
+      const req = request({ host: hostname, port, method: 'POST', path: '/v1/responses', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, 'thread-id': thread } }, (res) => {
+        res.on('error', () => {});
+        res.once('data', () => setTimeout(() => req.destroy(), 80));
+      });
+      req.on('error', () => {});
+      req.end(JSON.stringify({ ...RECORDED_REQUEST, parallel_tool_calls: false, input: [...yielded(), CODE_MODE_CARRIER] }));
+      ends.push(await promise);
+    }
+    const [running, none] = ends;
+    assert.equal(running.ended.end, 'stopped', name);
+    assert.ok(running.usage.stoppedAfterBytes > script.length, `${name}: the script's words count: ${JSON.stringify(running)}`);
+    const { openMs: _a, ...was } = none.ended;
+    const { openMs: _b, ...is } = running.ended;
+    assert.deepEqual(is, was, name);
+    assert.deepEqual(running.usage, none.usage, name);
+  }
+});
+
+test("which script runs: one still running when Codex sums the conversation up is remembered, one a thread's first request already holds ran under a Codex that is gone, and a thread's script holds no other thread's", async () => {
+  const whole = sse(SECOND_EVENTS);
+  const { p } = await proxy({ answer: () => new Response(whole, { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const ask = askIn(p);
+  const passes = async (...args) => (await ask(...args)).text === whole;
+  const over = [waitOn('call_w', '1'), waited('call_w', 'Script failed\nScript error:\nexec cell 1 not found')];
+  assert.equal(await passes(yielded(), 'resumed'), true, 'the first request of a resumed thread');
+  assert.equal(await passes(yielded(...over), 'resumed'), true);
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), true);
+  assert.equal(await passes(yielded(), 'main'), false, 'it runs');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), false, 'summed up: its lines are gone and it runs still');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'other'), true, 'another thread');
+  assert.equal(await passes([...RECORDED_REQUEST.input, ...over], 'main'), true, 'a wait says it is gone');
+  assert.equal(await passes(RECORDED_REQUEST.input, 'main'), true);
 });
 
 /** Sends `pieces` as one answer through a proxy whose session is told by `told`; resolves with what the client had, and what the session was told, when the client first held an event ending after `marker` (its dispatch: the blank line). */
@@ -533,6 +755,19 @@ test("exec is offered after a script that finished when Codex's header and the p
   const r = await send(p.url, { body: { ...RECORDED_REQUEST, parallel_tool_calls: false, input } });
   assert.equal(r.status, 200, r.text);
   assert.deepEqual(offered(forwarded), ['exec', 'wait']);
+});
+
+test("Codex's own tool_search, which it adds for a model it runs without code mode, is dropped and the host's tools go on; asked for by name it is refused", async () => {
+  const { p, forwarded } = await proxy();
+  const lookup = { type: 'function', name: 'lookup', description: 'Looks a word up.', parameters: { type: 'object', properties: {} } };
+  const search = { type: 'tool_search', description: 'Searches the tools.' };
+  const { input: _input, ...rest } = RECORDED_REQUEST;
+  const body = { ...rest, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'hello' }] }], tools: [search, lookup] };
+  const r = await send(p.url, { body });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(forwarded[0].body.tools.map((tool) => tool.name ?? tool.type), ['lookup']);
+  assert.equal((await send(p.url, { body: { ...body, tool_choice: { type: 'tool_search' } } })).status, 400);
+  assert.equal(forwarded.length, 1);
 });
 
 // Codex's own web search, live: the request the pinned CLI sent with `web_search = "live"` on the session's generated
@@ -868,4 +1103,65 @@ test("the #1592 walk on codex: a request at $100 a million output tokens under a
 test("the #1592 walk on codex at a catalog price: $10 a million output tokens under a $0.05 cap, stopped after 1,170 characters after the echo, counts that text and the allowance, far below its hold, and 'Go on.' is admitted", async () => {
   const run = await codexWalk({ perMillion: 10, cap: 0.05, chars: 1_170 });
   assert.deepEqual(run.seen, run.want, 'the text and the allowance, $0.02194 of the $0.05 cap, and "Go on." goes');
+});
+
+// The Responses compiler can reject every tool in the request over one pattern intersected
+// with a length range. Model that refusal at the provider boundary, before any tool call.
+for (const mode of [{ strict: true }, {}, { strict: null }]) {
+  test(`Responses can offer a catalog cursor alongside another tool (strict ${String(mode.strict)})`, async () => {
+    const name = 'monid__example__videos__search';
+    const token = { type: 'string', pattern: '^ct2_[A-Za-z0-9_-]{100,}$', minLength: 1, maxLength: 32768 };
+    const parameters = { type: 'object', properties: { page_token: token } };
+    const catalog = { type: 'function', name, parameters, ...mode };
+    const other = { type: 'function', name: 'lookup', parameters: { type: 'object', properties: {} } };
+    const { p, forwarded } = await proxy({ tools: [name, 'lookup'], answer() {
+      const field = forwarded.at(-1).body.tools[0].parameters.properties.page_token;
+      if (field.pattern && field.maxLength) return Response.json({ error: { message: 'Cannot compile pattern and length' } }, { status: 400 });
+      return new Response(RECORDED_STREAM, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+    const res = await send(p.url, { body: { ...RECORDED_REQUEST, tools: [catalog, other] } });
+    assert.equal(res.status, 200);
+    assert.equal(forwarded.length, 1);
+    assert.deepEqual(forwarded[0].body.tools, [
+      { ...catalog, parameters: { ...parameters, properties: { page_token: { type: 'string', minLength: 1, maxLength: 32768 } } } },
+      other,
+    ]);
+  });
+}
+
+test('Responses only changes paired keywords at schema positions in strict catalog tools', () => {
+  const pair = { type: 'string', minLength: 2, pattern: '^ok' };
+  const literal = { pattern: 'keep', maxLength: 8 };
+  const props = { pattern: pair, nested: { type: 'array', items: { anyOf: [pair, { type: 'null' }] } } };
+  const parameters = { type: 'object', properties: props, $defs: { field: pair }, propertyNames: { ...pair, pattern: "^[a-z]" }, default: literal, examples: [literal] };
+  const mcp = { type: 'function', name: 'mcp__example__search', parameters, strict: true };
+  const untouched = [
+    { ...mcp, strict: false },
+    { ...mcp, name: 'lookup' },
+    { ...mcp, parameters: { type: 'object', properties: { key: { pattern: '^ok' }, text: { maxLength: 8 } } } },
+  ];
+  const policy = codexPolicy({ model: 'model', tools: [mcp.name, 'lookup'] });
+  const input = { ...RECORDED_REQUEST, tools: [mcp, ...untouched] };
+  const before = JSON.stringify(input);
+  const [sent, ...same] = policy.apply(input).tools;
+  assert.equal(JSON.stringify(same), JSON.stringify(untouched));
+  assert.equal(JSON.stringify(input), before);
+  const plain = { type: 'string', minLength: 2 };
+  assert.deepEqual(sent.parameters, { ...parameters, properties: {
+    pattern: plain, nested: { type: 'array', items: { anyOf: [plain, { type: 'null' }] } },
+  }, $defs: { field: plain }, propertyNames: plain });
+  assert.ok(toolArgumentProblems(parameters, { pattern: 'no' }).length, 'original schema still rejects the argument');
+  assert.deepEqual(toolArgumentProblems(parameters, { pattern: 'ok' }), []);
+});
+
+test('a catalog tool loaded later in a Responses tool search gets the same schema as an initial offer', () => {
+  const name = 'mcp__example__list';
+  const field = { type: 'string', pattern: '^[a-z]+$', maxLength: 18 };
+  const tool = { name, type: 'function', parameters: { type: 'object', properties: { key: field } }, defer_loading: true };
+  const item = { type: 'tool_search_output', tools: [tool, { ...tool, strict: false }] };
+  const policy = codexPolicy({ model: 'model', tools: [name] });
+  const out = policy.apply({ ...RECORDED_REQUEST, input: [item] });
+  assert.deepEqual(out.input[0].tools[0].parameters.properties.key, { type: 'string', maxLength: 18 });
+  assert.deepEqual(out.input[0].tools[1], item.tools[1]);
+  assert.equal(item.tools[0].parameters.properties.key.pattern, '^[a-z]+$');
 });

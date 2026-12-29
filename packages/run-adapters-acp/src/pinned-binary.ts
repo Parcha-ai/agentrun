@@ -21,8 +21,8 @@ export type AcpPlatform = "darwin-aarch64" | "darwin-x86_64" | "linux-aarch64" |
 export interface AcpArchivePin {
   /** The archive's URL, as the registry lists it. */
   readonly url: string;
-  /** How it is packed. */
-  readonly format: "tar.bz2" | "tar.gz" | "zip";
+  /** How it is packed. `binary`: not packed, the download is the binary itself (Muse's), put at `cmd`. */
+  readonly format: "tar.bz2" | "tar.gz" | "zip" | "binary";
   /** The archive's sha256, as the registry lists it. */
   readonly sha256: string;
   /** The binary's path inside the archive (the registry's `cmd`). */
@@ -106,6 +106,31 @@ export const AGY_PIN: AcpBinaryPin = Object.freeze({
       sha256: "b01bdd4591e13ddfcb0e049bea74ae9f83e80829adcf64aaa58f5bfb1a425a54",
       cmd: "./antigravity",
       binarySha256: "e8c2959bf4744580d0e5b8f938ec2dc3918a942b620a6262e53856400f14e5fb",
+    }),
+  }),
+});
+
+/** Muse Code 1.5.1 (build R11278.1), as Meta's release manifest for it lists it (`source`): one binary per platform,
+ *  not packed, so its sha256 is the download's. Both Linux downloads matched the manifest's sha256 and size when read,
+ *  and the x86_64 one was run over ACP. A drift is refused. */
+export const MUSE_PIN: AcpBinaryPin = Object.freeze({
+  id: "muse",
+  version: "1.5.1-R11278.1",
+  source: Object.freeze({ url: "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.1-R11278.1&file=manifest.json", readAt: "2026-12-21T09:11:00Z" }),
+  archives: Object.freeze({
+    "linux-x86_64": Object.freeze({
+      url: "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.1-R11278.1&file=muse-x86-linux",
+      format: "binary" as const,
+      sha256: "2b1058e2aff3ed9e5d80c07a9e293ba90f27409efae0b1d9dff728c32197fbec",
+      cmd: "./muse",
+      binarySha256: "2b1058e2aff3ed9e5d80c07a9e293ba90f27409efae0b1d9dff728c32197fbec",
+    }),
+    "linux-aarch64": Object.freeze({
+      url: "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=1.5.1-R11278.1&file=muse-aarch64-linux",
+      format: "binary" as const,
+      sha256: "132420aa4fc4fc53adfea24443274bc62fe5648a44987854096803fc47e9f0de",
+      cmd: "./muse",
+      binarySha256: "132420aa4fc4fc53adfea24443274bc62fe5648a44987854096803fc47e9f0de",
     }),
   }),
 });
@@ -200,13 +225,15 @@ export async function verifyPinnedBinaryAsync(path: string, sha256: string): Pro
  *  (`/`-separated): `<path>\0file\0<sha256>\n` for a file, `<path>\0link\0<target>\n` for a symbolic link, and
  *  `<path>\0dir\n` for a directory. Modes and times are not in it. Each file's sha256 is the kernel's, kept once per
  *  file identity in this process, so a tree checked before is read again only where a file changed. Off the event loop;
- *  rejects on anything else under `root` (a socket, a device). */
-export async function treeDigest(root: string): Promise<string> {
+ *  rejects on anything else under `root` (a socket, a device). The paths in `skip` are left out, each checked apart by
+ *  its caller. */
+export async function treeDigest(root: string, skip: ReadonlySet<string> = new Set()): Promise<string> {
   const lines: string[] = [];
   const walk = async (dir: string, prefix: string): Promise<void> => {
     for (const name of (await readdir(dir)).sort()) {
       const path = join(dir, name);
       const rel = prefix ? `${prefix}/${name}` : name;
+      if (skip.has(rel)) continue;
       const entry = await lstat(path);
       if (entry.isSymbolicLink()) lines.push(`${rel}\0link\0${await readlink(path)}\n`);
       else if (entry.isDirectory()) {

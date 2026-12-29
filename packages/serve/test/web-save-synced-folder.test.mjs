@@ -9,12 +9,13 @@
 // syncs as a tar.
 //
 // The computer is the computer package's fake computerd (computer/test/fake-computerd.mjs), in this process, its
-// /workspace a host folder; it has no tar calls, so the client here answers tar.pull of one file as computerd does (the
-// file looked up at tar.pull.begin, opened at the first tar.pull.read: one gone by then answers not_found). A remote
+// /workspace a host folder; it has no tar calls, so the client here answers tar.pull as computerd does (a
+// file or a directory looked up at tar.pull.begin; a directory's names taken at the first tar.pull.read, then each file
+// opened as the archive comes to it: one gone by then ends the archive with not_found, what that read had dropped). A remote
 // computer answers each call after a round trip, so a sync's listing and its read of a file it listed are apart in time,
 // and a move lands between them; in one process the fs calls are too quick for that to happen on its own, so the client
 // here holds a move of a temporary file until a listing that names it has answered (or GATE_MS), and a read of a
-// temporary file whose move is under way until that move is done (or GATE_MS). The network is a table (no socket).
+// temporary file whose move is under way until that move is done (or GATE_MS), a directory's archive that comes to one included. The network is a table (no socket).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -54,13 +55,13 @@ const deferred = () => {
 /** An fs error as the protocol's failure. */
 const fsFailure = (error) => ({ ok: false, error: { code: error.code === "ENOENT" ? "not_found" : "invalid", message: error.message } });
 
-/** The fake computerd over host folder `box` at /workspace, as a ComputerClient, with tar.pull of one file and the
+/** The fake computerd over host folder `box` at /workspace, as a ComputerClient, with tar.pull and the
  *  round-trip gates above. */
 function computerClient(box, own) {
   const daemon = computerd({ mounts: [{ src: box, dst: "/workspace" }], root: own });
   /** Each temporary file being moved: `seen` once a listing named it, `done` once it moved. */
   const moving = new Map();
-  /** Each open tar.pull: the host file, its name and mode, then its archive and how much of it was read. */
+  /** Each open tar.pull: the host path, a directory's names not come to yet (undefined before its first read; a file's own alone), and the bytes made and not read. */
   const pulls = new Map();
   let pullIds = 0;
   const answer = async (method, params, signal) => {
@@ -70,7 +71,16 @@ function computerClient(box, own) {
       return { ok: false, error: { code: error.kind ?? "invalid", message: error.message } };
     }
   };
-  const tar = (method, params) => {
+  /** An archive's closing blocks. */
+  const END = tarOf([]);
+  /** The blocks of the one entry `name`, at host path `real`. */
+  const entryOf = (real, name) => {
+    const info = lstatSync(real);
+    const mode = info.mode & 0o7777;
+    const one = info.isDirectory() ? { name: `${name}/`, type: "dir", mode } : { name, type: "file", mode, body: readFileSync(real) };
+    return tarOf([one]).subarray(0, -END.length);
+  };
+  const tar = async (method, params) => {
     if (method === "tar.pull.begin") {
       const real = join(box, relative("/workspace", params.path));
       let info;
@@ -79,26 +89,30 @@ function computerClient(box, own) {
       } catch (error) {
         return fsFailure(error);
       }
-      if (!info.isFile()) return { ok: false, error: { code: "unsupported", message: "this client pulls one file" } };
       const id = `pull-${++pullIds}`;
-      pulls.set(id, { real, name: basename(real), mode: info.mode & 0o7777, archive: undefined, at: 0 });
+      pulls.set(id, { real, dir: info.isDirectory(), names: info.isDirectory() ? undefined : [basename(real)], made: Buffer.alloc(0), ended: false });
       return { ok: true, value: { id } };
     }
     if (method === "tar.pull.read") {
       const pull = pulls.get(params.id);
       if (!pull) return { ok: false, error: { code: "not_found", message: `no pull ${params.id}` } };
-      if (pull.archive === undefined) {
-        let body;
-        try {
-          body = readFileSync(pull.real);
-        } catch (error) {
-          return fsFailure(error);
+      const most = Math.min(params.maxBytes ?? MAX_CHUNK_BYTES, MAX_CHUNK_BYTES);
+      try {
+        pull.names ??= readdirSync(pull.real, { recursive: true }).sort();
+        while (pull.made.length < most && !pull.ended) {
+          const name = pull.names.shift();
+          const real = pull.dir && name !== undefined ? join(pull.real, name) : pull.real;
+          const gate = moving.get(`/workspace/${relative(box, real)}`);
+          if (gate) await Promise.race([gate.done.promise, delay(GATE_MS)]);
+          pull.made = Buffer.concat([pull.made, name === undefined ? END : entryOf(real, name)]);
+          pull.ended = name === undefined;
         }
-        pull.archive = tarOf([{ name: pull.name, type: "file", mode: pull.mode, body }]);
+      } catch (error) {
+        return fsFailure(error);
       }
-      const data = pull.archive.subarray(pull.at, pull.at + Math.min(params.maxBytes ?? MAX_CHUNK_BYTES, MAX_CHUNK_BYTES));
-      pull.at += data.length;
-      return { ok: true, value: { data: data.toString("base64"), eof: pull.at >= pull.archive.length } };
+      const data = pull.made.subarray(0, most);
+      pull.made = pull.made.subarray(data.length);
+      return { ok: true, value: { data: data.toString("base64"), eof: pull.ended && pull.made.length === 0 } };
     }
     pulls.delete(params.id);
     return { ok: true, value: {} };
@@ -106,6 +120,8 @@ function computerClient(box, own) {
   return {
     moved: 0,
     pulled: 0,
+    pulledDirs: 0,
+    stopped: 0,
     async call(method, params, options) {
       if (method === "files.move" && TEMP.test(params.from)) {
         const gate = { seen: deferred(), done: deferred() };
@@ -119,8 +135,11 @@ function computerClient(box, own) {
       }
       if ((method === "files.read" || method === "tar.pull.begin") && moving.has(params.path)) await Promise.race([moving.get(params.path).done.promise, delay(GATE_MS)]);
       if (method.startsWith("tar.pull.")) {
+        const answered = await tar(method, params);
         if (method === "tar.pull.begin") this.pulled++;
-        return tar(method, params);
+        if (method === "tar.pull.begin" && answered.ok && pulls.get(answered.value.id).dir) this.pulledDirs++;
+        if (method === "tar.pull.read" && !answered.ok && pulls.get(params.id)?.dir) this.stopped++;
+        return answered;
       }
       const result = await answer(method, params, options?.signal);
       if (method === "files.list" && result.ok) for (const entry of result.value.entries) moving.get(entry.path)?.seen.resolve();
@@ -150,7 +169,7 @@ const network = (answers) => ({
 });
 const png = (size) => Buffer.concat([Buffer.from("\x89PNG\r\n\x1a\n", "latin1"), randomBytes(size - 8)]);
 
-test(`${SMALL + BIG.length} web_saves at once into a synced folder, ${BIG.length} of them pieced, all land: a temporary file moved into place while a sync reads it fails none of them, and the computer's folder and the runner's copy end with every file, byte for byte, and no temporary one`, async () => {
+test(`${SMALL + BIG.length} web_saves at once into a synced folder, ${BIG.length} of them pieced, all land: a temporary file moved into place while a sync reads it fails none of them, and the computer's folder and the runner's copy end with every file, byte for byte, and no temporary one`, async (t) => {
   const box = scratch();
   // The folder already holds media/, so each changed file is pulled on its own (files.read, or a tar.pull for one over a
   // chunk); a new folder's tar pull of its tree is the computer package's sync-folder tests'.
@@ -181,6 +200,8 @@ test(`${SMALL + BIG.length} web_saves at once into a synced folder, ${BIG.length
   assert.deepEqual(answers, bodies.map((body, i) => ({ ok: true, path: `media/f${i}.png`, bytes: body.length, content_type: "image/png", url: `https://cdn.example/f${i}.png` })));
   assert.deepEqual(pieced.sort(), bodies.flatMap((body, i) => (body.length > PIECE_BYTES ? [`media/f${i}.png`] : [])).sort(), "the bodies over a piece went through the pieced create");
   assert.equal(raw.moved, bodies.length);
+  t.diagnostic(`${raw.pulled} tars, ${raw.pulledDirs} of the directory, ${raw.stopped} of them stopped at a file that had gone`);
+  assert.ok(raw.pulledDirs > 0, "a sync read the directory as one tar while files moved in it");
   assert.ok(raw.pulled >= BIG.length, `the syncs pulled the big files as tars (${raw.pulled} pulls)`);
   // In the computer: each file, byte for byte, and no temporary one left.
   assert.deepEqual(readdirSync(join(box, "media")).sort(), bodies.map((_, i) => `f${i}.png`).sort());

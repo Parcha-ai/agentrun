@@ -46,13 +46,14 @@ async function rig(turns, host = {}, extensions = []) {
   return { harness, nodes, requests, opened, ...nodes.on(hostScope(harness), ctx) };
 }
 
-test('a node\'s first request carries its system text, its task with the delivery contract, and submit as its own record\'s tool', async () => {
+test('a node\'s first request carries its system text, its task with the delivery contract, and submit as its own record\'s tool', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T03:00:00Z') });
   const { harness, runNode, requests, opened } = await rig([submit({ verdict: 'buy' }), say('never asked')],
-    { stance: (node, offered) => `Stance for ${node.kind} with ${offered.tools.length} tools.` });
+    { zone: 'UTC', stance: (node, offered) => `Stance for ${node.kind} with ${offered.tools.length} tools.` });
   assert.deepEqual(await runNode(verdict()), { verdict: 'buy' });
   assert.equal(requests.length, 1, 'the record ends the node\'s run');
   const [first] = requests;
-  assert.deepEqual(systemOf(first).sections, { task: 'The procedure, section 2.\n\nDecide buy or pass.\n\nStance for decide with 0 tools.' });
+  assert.deepEqual(systemOf(first).sections, { task: 'Today is Monday 16 November 2026 (UTC).\n\nThe procedure, section 2.\n\nDecide buy or pass.\n\nStance for decide with 0 tools.' });
   assert.equal(first.find((message) => message.role === 'user').content, ['{"claim":"x"}',
     'When you are done, call the `submit` tool ONCE with the Verdict record as its arguments. The arguments are validated against the required schema; if validation fails you get the problems back and may fix and resubmit.',
     `Required JSON Schema (authoritative): ${JSON.stringify(VERDICT)}`,
@@ -63,16 +64,17 @@ test('a node\'s first request carries its system text, its task with the deliver
   await harness.close(ctx);
 });
 
-test('two nodes with different records run at once on the one extension, and each sees and is held to its own', async () => {
+test('two nodes with different records run at once on the one extension, and each sees and is held to its own', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T03:00:00Z') });
   const answer = (context) => submitOf(context.messages).description.includes('Score') ? submit({ score: '7' }) : submit({ verdict: 'pass' });
-  const { harness, nodes, runNode, requests } = await rig([answer, answer]);
+  const { harness, nodes, runNode, requests } = await rig([answer, answer], { zone: 'UTC' });
   const [a, b] = await Promise.all([
     runNode(verdict()),
     runNode({ kind: 'extract', label: 'Score', executionPath: '/root/steps/1', system: ['Score it.'], user: '{}', schema: SCORE, step: step(0, 1) }),
   ]);
   assert.deepEqual([a, b], [{ verdict: 'pass' }, { score: 7 }], 'each record repaired and held against its own schema');
   assert.deepEqual(requests.map((messages) => Object.keys(submitOf(messages).parameters.properties)).sort(), [['score'], ['verdict']]);
-  assert.deepEqual(requests.map((messages) => systemOf(messages).sections.task).sort(), ['Score it.', 'The procedure, section 2.\n\nDecide buy or pass.']);
+  assert.deepEqual(requests.map((messages) => systemOf(messages).sections.task).sort(), ['Score it.', 'The procedure, section 2.\n\nDecide buy or pass.'].map(text => 'Today is Monday 16 November 2026 (UTC).\n\n' + text));
   assert.deepEqual(nodes.extension.tools.map((tool) => tool.name), ['submit']);
   await harness.close(ctx);
 });
@@ -343,23 +345,26 @@ test('a fork of a node\'s conversation is no node: it answers on its own, its su
   await harness.close(ctx);
 });
 
-test('under the recovery driver a failed attempt is closed and the second is a new conversation that delivers', async () => {
+test('under the recovery driver a failed attempt is closed and the second is a new conversation that delivers', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-16T23:59:00Z') });
   const asked = [];
   const written = [];
   const { harness, runNode, closeStepSession, requests, opened } = await rig(
     [fauxAssistantMessage([fauxToolCall('halt', {})], { stopReason: 'toolUse' }), submit({ verdict: 'buy' }), say('never asked')],
-    { agent: (node) => { asked.push({ sessionId: node.sessionId, attempt: node.attempt, earlierSessionIds: node.earlierSessionIds }); return { model: MODEL, extensions: [tools] }; },
+    { zone: 'UTC', agent: (node) => { asked.push({ sessionId: node.sessionId, attempt: node.attempt, earlierSessionIds: node.earlierSessionIds }); return { model: MODEL, extensions: [tools] }; },
       init: async (node, tx, id) => { written.push([node.attempt, Number(id), (await tx.doc(NodeDoc, id)).label]); } }, [tools]);
   const workflow = { v: 2, name: 'one-node', schemas: { Verdict: VERDICT, Out: { type: 'object', required: ['verdict'], properties: { verdict: { type: 'string' } } } },
     output: { schemaId: 'Out', path: 'decision' }, root: { node: 'chain', steps: [{ node: 'decide', label: 'Verdict', instructions: 'Decide buy or pass.', out: 'Verdict', as: 'decision' }] } };
   const store = memoryStore();
   const closed = [];
-  const driver = await openRecovery(store, workflow, { key: 'run-1', closeStepSession: async (sessionId) => { closed.push(sessionId); await closeStepSession(sessionId); } });
+  const driver = await openRecovery(store, workflow, { key: 'run-1', closeStepSession: async (sessionId) => { closed.push(sessionId); await closeStepSession(sessionId); t.mock.timers.tick(60_000); } });
   let result;
   try { result = await runWorkflow(workflow, { claim: 'x' }, withRecovery(driver, { runNode }, { durableNodes: true })); } finally { await driver.close(); }
   assert.deepEqual(result.output, { verdict: 'buy' });
   assert.deepEqual(opened.map((at) => [at.attempt, at.resumed]), [[0, false], [1, false]]);
   assert.notEqual(opened[0].conversation, opened[1].conversation);
+  assert.deepEqual(requests.map(messages => systemOf(messages).sections.task.split('\n')[0]),
+    ['Today is Monday 16 November 2026 (UTC).', 'Today is Tuesday 17 November 2026 (UTC).']);
   assert.equal(requests.length, 2);
   assert.equal(closed.length, 1);
   assert.deepEqual(asked.map((node) => [node.attempt, node.earlierSessionIds]), [[0, []], [1, [asked[0].sessionId]]], 'the host is told each attempt and the sessions before it');

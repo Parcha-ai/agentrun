@@ -2,7 +2,7 @@
 // provider's. A provider's error text can carry a host path, a vendor's JSON, a request id or a key-shaped string; none of
 // it is anything a person can act on, and some of it is this machine's. So every site where a provider's failure reaches
 // a person (a run's failure words at its claim, a tool result that reports its computer's failure, the console's read of a
-// run's files) says it through this one mapper: the error is sorted into one of seven classes, each with one fixed
+// run's files) says it through this one mapper: the error is sorted into one of eight classes, each with one fixed
 // sentence that names the provider by its product name and what the person can do, and the provider's own words go to
 // one runner log line, with the run's id and the site. The secrets redaction stays as a second layer on that line, and
 // the run's own redactor still cuts the words.
@@ -15,14 +15,14 @@
 // A tool's own result is not a provider error: a shell's stdout and stderr, a file read's error about the agent's own
 // path, a program's exit. Those are the agent's working material and pass as they are.
 import type { ComputerErrorCode } from "@parcha/agentrun-computer";
-import { redactSecrets } from "../learn/secrets.js";
+import { redactSecrets } from "../redact/secrets.js";
 
-/** The seven things a provider's failure can be, for a person: its key refused; its account out of quota or credit;
+/** The eight things a provider's failure can be, for a person: its key refused; its account out of quota or credit;
  *  the provider down or not reached; the machine refused or gone; this server's own computerd build missing, which the
  *  provider reads to start every computer (code no_daemon, never its text); this server's parts on different releases,
- *  so the daemon a machine fetched is not the one this release expects (code daemon_mismatch, never its text); anything
- *  else. */
-export type ProviderErrorClass = "key" | "quota" | "down" | "machine" | "daemon" | "release" | "other";
+ *  so the daemon a machine fetched is not the one this release expects (code daemon_mismatch, never its text); the
+ *  computer made, but not ready in time (code not_ready, never its text); anything else. */
+export type ProviderErrorClass = "key" | "quota" | "down" | "machine" | "daemon" | "release" | "unready" | "other";
 
 /** Where a provider's failure is said: the provider by its product name (its descriptor's label: "Docker", "E2B",
  *  "Archil"), the kind of thing it failed to give ("sandbox", "desktop", "disk"), and the site (a short tag the runner
@@ -41,6 +41,8 @@ export type ProviderSaid = { readonly class: ProviderErrorClass; readonly words:
  *  on pi's retries, so none of the sentences here holds them (provider-answered-5xx.test.mjs checks each). */
 export const DOWN_UNREACHED = " couldn't be reached. Try again, or pick another place in Settings.";
 export const DOWN_ANSWERED = " answered with an error on its side. Try again, or pick another place in Settings.";
+/** How class unready's sentence ends: a run's end is read back by it (computer-capacity.ts UNREACHED_TAILS). */
+export const NOT_READY = " did not get ready in time. Try again.";
 
 /** The one fixed sentence per class, in serve's voice: what happened, then what the person can do. Class down has two
  *  (DOWN_UNREACHED, DOWN_ANSWERED); its WORDS entry is the not-reached one. */
@@ -57,6 +59,9 @@ const WORDS: Readonly<Record<ProviderErrorClass, (provider: string, kind: string
   // hosted server's run can act on nothing of its install, so the words name no part, address or setting: the log line
   // has both sha256s and the address the daemon came from.
   release: (_provider, kind) => `this server's parts are on different AgentRun releases (usually an update still rolling out), so the daemon every ${kind} computer runs didn't match and nothing started. Starting the run again won't help until they're on one release.`,
+  // Nobody refused it and nothing answered with an error: it was only slow. A run's own agent
+  // reads this too, when the computer that replaces a lost one is slow, so the words name no new run.
+  unready: (_provider, kind) => `the ${kind}${NOT_READY}`,
   other: (provider) => `${provider} answered with an error. The server log has the details.`,
 };
 
@@ -81,6 +86,7 @@ const CODE_CLASS: Readonly<Record<string, ProviderErrorClass>> = {
   stale: "machine",
   no_daemon: "daemon",
   daemon_mismatch: "release",
+  not_ready: "unready",
 };
 
 /** The class an HTTP status reads as, or undefined. */
@@ -165,7 +171,7 @@ export const redactedProviderText = (error: unknown, secrets: readonly string[] 
 
 /** The one runner log line a provider's failure leaves: `run <id> <site>: <class>: <provider's words>`, the words cut of
  *  every secret shape and of `secrets` (the provider's keys, where the site holds them). `held`: a folder another client
- *  held past the wait, said in serve's own words (archil.ts FolderHeld), not one of the seven classes. */
+ *  held past the wait, said in serve's own words (archil.ts FolderHeld), not one of the eight classes. */
 export function providerErrorLine(runId: string, site: string, sorted: ProviderErrorClass | "held", error: unknown, secrets: readonly string[] = []): string {
   return `run ${runId} ${site}: ${sorted}: ${redactedProviderText(error, secrets)}`;
 }
@@ -206,7 +212,7 @@ export const saidAlready = (answer: unknown): boolean => typeof answer === "obje
 
 /** The computer package's code that says each class again (a Result a store answers, the class sorted already), so a
  *  later site sorts it the same. */
-export const CLASS_CODE: Readonly<Record<ProviderErrorClass, ComputerErrorCode>> ={ key: "denied", quota: "limit", down: "unreachable", machine: "gone", daemon: "no_daemon", release: "daemon_mismatch", other: "vendor" };
+export const CLASS_CODE: Readonly<Record<ProviderErrorClass, ComputerErrorCode>> ={ key: "denied", quota: "limit", down: "unreachable", machine: "gone", daemon: "no_daemon", release: "daemon_mismatch", unready: "not_ready", other: "vendor" };
 
 /** Whether `error`'s words are serve's own (ownWords, or one of serve's own codes), not a provider's. */
 export const isOwnWords = (error: unknown): error is Error =>
@@ -217,8 +223,8 @@ export const isOwnWords = (error: unknown): error is Error =>
 const PROVIDER = Symbol.for("agentrun.serve.providerFailure");
 
 /** A provider's failure (a Result's error) as an error: its words and its code, marked as the provider's. */
-export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number }): Error {
-  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {});
+export function providerError(error: { readonly code: string; readonly message: string; readonly status?: number; readonly rateLimited?: true }): Error {
+  const thrown = Object.assign(new Error(error.message), { code: error.code }, typeof error.status === "number" ? { status: error.status } : {}, error.rateLimited === true ? { rateLimited: true } : {});
   Object.defineProperty(thrown, PROVIDER, { value: true });
   return thrown;
 }
@@ -226,7 +232,7 @@ export function providerError(error: { readonly code: string; readonly message: 
 /** Whether `error` is a provider's failure (providerError). */
 export const isProviderError = (error: unknown): boolean => error instanceof Error && (error as unknown as Record<symbol, unknown>)[PROVIDER] === true;
 
-/** `error` in new words (`words`): its code and HTTP status kept, and whether its words are serve's own or a provider's, so the new
+/** `error` in new words (`words`): its code, HTTP status and rate limit (rateLimited) kept, and whether its words are serve's own or a provider's, so the new
  *  error is sorted and said as `error` would be. `ownUnlessProvider`: an error neither marks (serve's store, a hold) is
  *  taken as serve's own, where the step that failed holds only serve's calls and the provider's (marked). */
 export function reworded(error: unknown, words: string, ownUnlessProvider = false): Error {
@@ -237,5 +243,5 @@ export function reworded(error: unknown, words: string, ownUnlessProvider = fals
   if (provider) Object.defineProperty(again, PROVIDER, { value: true });
   const code = fieldOf(error, "code");
   const status = fieldOf(error, "status");
-  return Object.assign(again, code === undefined ? {} : { code }, typeof status === "number" ? { status } : {});
+  return Object.assign(again, code === undefined ? {} : { code }, typeof status === "number" ? { status } : {}, fieldOf(error, "rateLimited") === true ? { rateLimited: true } : {});
 }

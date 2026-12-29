@@ -3,7 +3,7 @@
 // tool as its settings key asks it, and the call's arguments (learning-judge.ts). The call runs only on the host's
 // allow; a refusal is said in the host's words, and any other answer, or none, refuses the call as unchecked. A refused
 // call frees its slot. A call parked for a person is put to the host only once they approve it, so the host never hears
-// of a call that does not run. A call no quota checks never reaches the host. A server with no launch hook has no host
+// of a call that does not run. A call no quota checks sends no tool_check. A server with no launch hook has no host
 // to ask: it refuses `check` at the start and says so in its capabilities. pi on the faux model against the fake MCP
 // server, the host a server on 127.0.0.1 that checks the signature; the gate alone through adapterRunGate on a real
 // store. No key, no network.
@@ -34,6 +34,8 @@ const TOKEN = `not-a-secret-${"tool-quota-check-0001"}`;
 const json = { "content-type": "application/json" };
 const note = (text) => ["mcp__fake__note", { text }];
 const add = (a, b) => ["mcp__fake__add", { a, b }];
+// The hook also receives result checks after a tool runs. Quotas count only the checks before it runs.
+const toolChecks = hook => hook.got.filter(({ sent }) => sent.kind === "tool_check");
 const answer = (res, status, body) => res.writeHead(status, json).end(JSON.stringify(body));
 
 async function read(api, path) {
@@ -100,11 +102,12 @@ for (const [where, split] of [["", false], [" (a run in a process of its own, as
   assert.equal(saw[2], "3", "the read-only add no quota covers ran");
   assert.equal(view.tool_quotas[0].used, 2);
   assert.equal(view.tool_quotas[0].check, true, "the run read serves the quota as given");
-  const asked = hook.got.map((one) => one.sent);
+  const asked = toolChecks(hook).map((one) => one.sent);
   assert.deepEqual(asked.map((one) => one.arguments), [{ text: "ok1" }, { text: "bad" }, { text: "ok2" }], "only the covered calls were put to the host, the add never");
   for (const one of hook.got) {
     assert.equal(verify(secret, one.headers, one.body, Date.now()), undefined, "signed with the hook's secret");
     assert.equal(one.headers["webhook-id"], one.sent.event_id);
+    if (one.sent.kind === "connector_result") continue;
     assert.deepEqual({ ...one.sent, event_id: undefined, arguments: undefined }, { kind: "tool_check", agent_id: "checked", run_id: runId, labels: { job: "job-7" }, tool: "mcp:fake/note", event_id: undefined, arguments: undefined });
   }
 });
@@ -134,7 +137,7 @@ test("check with ask: a call parked for a person is not put to the host; approve
   assert.equal(answered.status, 204, JSON.stringify(answered.json));
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
-  assert.equal(hook.got.length, 1, "approved, the call was put to the host once");
+  assert.equal(toolChecks(hook).length, 1, "approved, the call was put to the host once");
   assert.deepEqual(notes, ["hi"]);
 });
 
@@ -222,9 +225,12 @@ test("check: a call's attachment is put to the host as its name, type and size, 
   });
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.deepEqual(saw, ["mailed"], "the call ran on the host's allow");
-  assert.equal(hook.got.length, 1, "the call was put to the host, not refused as too large");
+  assert.equal(toolChecks(hook).length, 1, "the call was put to the host, not refused as too large");
   assert.deepEqual(hook.got[0].sent.arguments, { to: "ana@example.com", subject: "The deck", attachments: [{ name: "deck.pdf", type: "application/pdf", content: `[${ATTACHMENT_BYTES} bytes of encoded content, left out of the check]` }] });
-  assert.ok(hook.got[0].body.length < quotas.MAX_CHECKED_ARGUMENT_BYTES, "the host is sent no bytes of the attachment");
+  for (const one of hook.got) {
+    assert.deepEqual(one.sent.arguments, hook.got[0].sent.arguments, "the same attachment metadata for the call and its result");
+    assert.ok(one.body.length < quotas.MAX_CHECKED_ARGUMENT_BYTES, "the host is sent no bytes of the attachment");
+  }
   assert.equal(Buffer.from(mailed[0].attachments[0].content, "base64").length, ATTACHMENT_BYTES, "the mail went with the whole attachment");
 });
 

@@ -1,0 +1,11 @@
+(module
+  (import "board" "emit" (func $emit (param i32 i32)))
+  (func (export "run") (result i32)
+    (call $emit (i32.const 1) (i32.const 255))
+    (call $emit (i32.const 2) (i32.const -45))
+    (call $emit (i32.const 2) (i32.const 45))
+    (call $emit (i32.const 2) (i32.const -45))
+    (call $emit (i32.const 2) (i32.const 45))
+    (call $emit (i32.const 2) (i32.const 0))
+    (call $emit (i32.const 3) (i32.const 2))
+    (i32.const 1)))

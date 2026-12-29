@@ -98,7 +98,143 @@ test("S2: after the claim's end sweep, a follow-up claim's start finds only its 
   const next = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
   await sweepAtStart(harnesses, next.epoch, recordedOf(store), hold);
   assert.deepEqual(await readdir(scratch), ["harness"], "the follow-up claim's cwd carries nothing planted");
-  assert.deepEqual(await readdir(harnesses), [String(next.epoch)], "only its own folder");
+  assert.deepEqual(await readdir(harnesses), [String(next.epoch), "run"], "only its own folders");
+  assert.deepEqual(await readdir(join(harnesses, "run")), [], "laid empty");
+});
+
+/** Each claim of the run as a follow-up starts it: the run ended and reopened, claimed, and its start's sweep. */
+async function followUp(store, harnesses, hold, last) {
+  if (last) {
+    await store.runs.update(last, { state: "ended", summary: "done" });
+    // A message no claim took yet has the store open the run again by itself.
+    if ((await store.runs.get("run-1")).state === "ended") await store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
+  }
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const folder = await sweepAtStart(harnesses, claim.epoch, recordedOf(store), hold);
+  return { claim, folder: basename(folder) };
+}
+
+test("a run's harness gets a folder of the same name at each claim, empty each time, while every claim before it ended and was swept", async (t) => {
+  const { store } = await storeOn(t);
+  const { data, harnesses, parents, hold } = await laid(t);
+  await queued(store, "run-1");
+  let last;
+  for (let n = 0; n < 3; n += 1) {
+    const { claim, folder } = await followUp(store, harnesses, hold, last);
+    assert.equal(folder, "run");
+    assert.deepEqual(await readdir(join(harnesses, folder)), []);
+    assert.equal((await stat(join(harnesses, folder))).mode & 0o777, 0o700);
+    await writeFile(join(harnesses, folder, "auth.json"), "inert");
+    await sweepScratch(harnesses, claim.epoch, parents, recordedOf(store), hold);
+    assert.equal(existsSync(harnesses), false, "nothing outlives the claim");
+    last = claim;
+  }
+  assert.equal(existsSync(join(data, "scratch-left")), false, "a run whose claims all ended is never marked");
+});
+
+test("the shared name laid by someone else just before a claim lays it: the claim goes on in its numbered folder, and so do the run's later ones", async (t) => {
+  const { store } = await storeOn(t);
+  const { data, harnesses, parents, hold } = await laid(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  // Laid between the claim's rename and its own mkdir of the name.
+  const real = fsPromises.mkdir;
+  fsPromises.mkdir = async (path, ...rest) => {
+    if (path === join(harnesses, "run")) await real(path);
+    return real(path, ...rest);
+  };
+  syncBuiltinESMExports();
+  let folder;
+  try {
+    folder = await sweepAtStart(harnesses, claim.epoch, recordedOf(store), hold);
+  } finally {
+    fsPromises.mkdir = real;
+    syncBuiltinESMExports();
+  }
+  assert.equal(basename(folder), String(claim.epoch));
+  await sweepScratch(harnesses, claim.epoch, parents, recordedOf(store), hold);
+  const next = await followUp(store, harnesses, hold, claim);
+  assert.equal(next.folder, String(next.claim.epoch), "marked for the run's life");
+  assert.ok(existsSync(join(data, "scratch-left")));
+});
+
+// The first claim's program lives through two later claims and writes by the full path it was started with.
+for (const again of [false, true]) test(`three claims, the first one's program alive all along${again ? ", its folder made again by it" : ""}: neither later claim gets its folder's name, and what it writes lands in neither`, async (t) => {
+  let program;
+  // Registered before the rig's own clean-up, which it runs ahead of: a program still at work would make its folder again
+  // as the rig removes it, and a clean-up that fails leaves the later ones unrun.
+  t.after(async () => {
+    if (program === undefined || program.exitCode !== null || program.signalCode !== null) return;
+    const gone = once(program, "exit");
+    program.kill("SIGKILL");
+    await gone;
+  });
+  const { store } = await storeOn(t);
+  const { harnesses, parents, hold } = await laid(t);
+  await queued(store, "run-1");
+  const first = await followUp(store, harnesses, hold);
+  assert.equal(first.folder, "run");
+  const old = join(harnesses, first.folder);
+  program = spawn(process.execPath, ["-e", `const fs = require("node:fs"); setInterval(() => { try { ${again ? `fs.mkdirSync(${JSON.stringify(old)}, { recursive: true });` : ""} fs.writeFileSync(${JSON.stringify(join(old, "late.txt"))}, "late"); } catch {} }, 5); console.log("on")`], { stdio: ["ignore", "pipe", "inherit"] });
+  await once(program.stdout, "data");
+  let last = first.claim;
+  for (const at of ["second", "third"]) {
+    const { claim, folder } = await followUp(store, harnesses, hold, last);
+    assert.equal(folder, String(claim.epoch), `the ${at} claim's folder is its own number`);
+    await sleep(60);
+    assert.deepEqual(await readdir(join(harnesses, folder)), [], `nothing of the first claim's is in the ${at}'s`);
+    if (again) {
+      for (const until = Date.now() + 10_000; !existsSync(old) && Date.now() < until; ) await sleep(5);
+      assert.equal(existsSync(old), true, "the first claim's program made its folder again within 10 s");
+    } else assert.equal(existsSync(old), false, "the first claim's folder is not there");
+    // The program may make its folder again while the end removes the parents.
+    await sweepScratch(harnesses, claim.epoch, parents, recordedOf(store), hold);
+    last = claim;
+  }
+  assert.equal(program.exitCode, null, "the first claim's program lived all along");
+});
+
+test("an ended run's folder taken by a runner's start sweep, its claim's end never seen: the next claim gets its number", async (t) => {
+  const { store } = await storeOn(t);
+  const { data, harnesses, hold } = await laid(t);
+  await queued(store, "run-1");
+  const first = await followUp(store, harnesses, hold);
+  await store.runs.update(first.claim, { state: "ended", summary: "done" });
+  assert.equal((await sweepEndedScratch(store, data, {})).swept, 1);
+  assert.equal(existsSync(harnesses), false);
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
+  const { claim, folder } = await followUp(store, harnesses, hold);
+  assert.equal(folder, String(claim.epoch));
+});
+
+test("a link or a file at the folder's name is moved aside with the rest and never followed: the claim gets its number", async (t) => {
+  for (const kind of ["link", "file"]) {
+    const { store } = await storeOn(t);
+    const { top, harnesses, hold } = await laid(t);
+    const elsewhere = join(top, "elsewhere");
+    await mkdir(elsewhere);
+    await writeFile(join(elsewhere, "kept.txt"), "kept");
+    await mkdir(harnesses, { recursive: true });
+    if (kind === "link") await symlink(elsewhere, join(harnesses, "run"));
+    else await writeFile(join(harnesses, "run"), "planted");
+    await queued(store, "run-1");
+    const { claim, folder } = await followUp(store, harnesses, hold);
+    assert.equal(folder, String(claim.epoch), kind);
+    assert.deepEqual(await readdir(harnesses), [String(claim.epoch)]);
+    assert.deepEqual(await readdir(elsewhere), ["kept.txt"], "what the link points at is untouched");
+  }
+});
+
+test("two starts at once on one disk: one gets the folder's name, the other finds it there and gets its number or is refused", async (t) => {
+  const { store } = await storeOn(t);
+  const { harnesses, hold } = await laid(t);
+  await queued(store, "run-1");
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  const ends = await Promise.allSettled([sweepAtStart(harnesses, claim.epoch, recordedOf(store), hold), sweepAtStart(harnesses, claim.epoch + 1, async () => ({ epoch: claim.epoch + 1, runner: "runner-b" }), hold)]);
+  assert.ok(ends.some((end) => end.status === "fulfilled"));
+  const names = await readdir(harnesses);
+  assert.equal(names.length, 1 + Number(names.includes("run")), "one claim's folders alone");
+  if (ends.every((end) => end.status === "fulfilled")) assert.ok(!names.includes("run"), "the later of two got its number");
 });
 
 // S2b: a claim whose runner died never ran its end sweep: the follow-up's start takes what it left, a folder already

@@ -6,6 +6,8 @@ import json
 import re
 import unicodedata
 
+from .harnesses import HARNESS_NAMES
+
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://", re.IGNORECASE | re.ASCII)
@@ -136,5 +138,5 @@ def native_labels(row, harness, identity, cwd):
             name = label(nickname + (" · " + role if role else ""))
     if not name:
         name = " · ".join(part for part in (
-            "Codex" if harness == "codex" else "Claude Code", project, identity[-8:]) if part)
+            HARNESS_NAMES.get(harness, harness.title()), project, identity[-8:]) if part)
     return name, project

@@ -10,12 +10,12 @@ import { agent, follow, serve } from "./support.mjs";
 import { launchOf } from "../dist/handed-values.js";
 
 const { readLaunchBody, launchBody } = await import("../dist/run-launch.js");
-const { ceilingNowOf, keyNowOf, KINDS } = await import("../dist/runner/journal-kinds.js");
+const { ceilingNowOf, keyNowOf, KINDS, paneBudgetNowOf } = await import("../dist/runner/journal-kinds.js");
 const { launchAllowancesOf } = await import("../dist/run-limits.js");
 
 const WRAPUP = new URL("./fixtures/faux-wrapup.mjs", import.meta.url).pathname;
 const fields = (answer) => (answer.body.error?.fields ?? []).map((f) => [f.field, f.reason]);
-const WORDS = /^AgentRun: (?:About \$\d+(?:\.\d\d)? left of this run's budget: finish now with your answer|This run's budget is about \$\d+(?:\.\d\d)?, enough for little work: answer as soon as you can)\.$/;
+const WORDS = /^AgentRun: (?:About \$\d+(?:\.\d\d)? left of this run's budget: finish now with your answer|This run's budget is about \$\d+(?:\.\d\d)?, enough for little work: answer as soon as you can)\. Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add\.$/;
 const wrapUps = async (api, runId) => (await api("GET", `/runs/${runId}/timeline`)).body.rows.filter((row) => row.kind === "phase" && WORDS.test(row.summary ?? ""));
 
 test("the launch keeps ceiling_usd and reads it back; one that is no figure reads as none", () => {
@@ -23,6 +23,18 @@ test("the launch keeps ceiling_usd and reads it back; one that is no figure read
   assert.equal(readLaunchBody(launchBody({ ...base, ceilingUsd: 5 })).ceilingUsd, 5);
   assert.equal(readLaunchBody(launchBody(base)).ceilingUsd, undefined);
   assert.equal(readLaunchBody({ ...launchBody(base), ceiling_usd: "5" }).ceilingUsd, undefined);
+});
+
+test("a pane's lowered ceiling survives a cap-only journal entry from an older runner", () => {
+  const launch = { maxCostUsd: 1, ceilingUsd: 5 };
+  const entries = [
+    { kind: KINDS.raise, data: { capUsd: 2, ceilingUsd: 3 } },
+    { kind: KINDS.raise, data: { capUsd: 2.5 } },
+  ];
+  assert.deepEqual(paneBudgetNowOf(launch, entries), { capUsd: 2.5, ceilingUsd: 3 });
+  entries.push({ kind: KINDS.raise, data: { capUsd: 4 } });
+  assert.deepEqual(paneBudgetNowOf(launch, entries), { capUsd: 3, ceilingUsd: 3 });
+  assert.deepEqual(paneBudgetNowOf({ maxCostUsd: 1 }, entries), { capUsd: 4, ceilingUsd: undefined });
 });
 
 test("the ceiling a run goes on under: its newest raise's, none when that raise named none, else its launch's", () => {

@@ -12,6 +12,10 @@ import { fakeOllama, SYNTH_MODELS } from "./fixtures/fake-ollama.mjs";
 import { ephemeralLow, freePort } from "./fixtures/ports.mjs";
 import { messagesModule, MESSAGES_MODULE } from "./fixtures/messages-module.mjs";
 import { agent, follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
+import { offlineOpenRouter } from "./fixtures/offline-openrouter.mjs";
+
+// OpenRouter's public catalog, which a server started without --faux reads, is answered here, off the network.
+const openrouter = offlineOpenRouter();
 
 const { chooseModel, hostModel, providerModels, runModels } = await import("../dist/model.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
@@ -685,4 +689,8 @@ test("a save resolves its tools on the Ollama default its run takes, as capabili
   const blockers = await blockersOf(env, { kind: "agentic", instructions: "Answer.", harness: "pi", tools: ["web_search"] }, { web_search: { provider: "native" } });
   const search = blockers.find((blocker) => blocker.message.includes("web_search"));
   assert.match(search?.message ?? "", new RegExp(`no native search for ollama/${TOOLS}`), JSON.stringify(blockers));
+});
+
+test("nothing above reached openrouter.ai: its catalog was answered here", () => {
+  assert.deepEqual(openrouter.refused, []);
 });

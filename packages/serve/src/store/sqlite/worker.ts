@@ -22,6 +22,7 @@
 //                                         reader or writer, not the connection's own busy wait: the requests queued behind
 //                                         it never wait on it longer. Its result row (busy, log, checkpointed)
 //   close
+import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync } from "node:fs";
 import { parentPort } from "node:worker_threads";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
@@ -224,9 +225,11 @@ function handle(request: Request): unknown {
       db.exec("PRAGMA foreign_keys = ON");
       // Every byte a write of this connection frees (a deleted row, an overwritten value, a freed page) is zeroed in the
       // page it writes, so a purge (or any delete) leaves no copy in the file's free space once the WAL is checkpointed
-      // (sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
+      // (packages/serve/src/store/sqlite/store.ts #purged). Per connection: the server's and each runner's, every one that writes, set here.
       db.exec("PRAGMA secure_delete = ON");
       db.exec(`PRAGMA journal_size_limit = ${WAL_KEPT_BYTES}`);
+      // SQLITE.sha256Hex (dialect.ts): run here, so a text read for its digest never crosses to the caller's thread.
+      db.function("agentrun_sha256_hex", { deterministic: true }, (text) => (text === null ? null : createHash("sha256").update(String(text), "utf8").digest("hex")));
       return null;
     }
     case "exec":

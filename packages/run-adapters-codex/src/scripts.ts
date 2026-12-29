@@ -9,8 +9,9 @@
 //    What the script's `notify()` puts under the exec's call id (NOTIFIED) is the script's own words, never Codex's answer;
 //  - the model proxy: the `exec` the latest answer carried, which it read before Codex had that part of the answer, so
 //    before the `exec`'s line could be in the rollout.
-// The proxy offers no `exec` while a cell runs and no parallel calls, so one script is live at a time. A model that writes an
-// `exec` anyway makes two live, and then a nested call cannot be told from the other's.
+// One script is live at a time: the proxy asks for no parallel calls, and an `exec` the model writes while a cell still runs
+// reaches Codex as heldScript's words alone, so the script the model wrote never starts. Were two live all the same, a nested
+// call could not be told from the other's.
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import type { DriveContext } from "@parcha/agentrun-kernel/kernel";
 import { boundResult, resultMaxChars, type ResultBudget } from "./host/process.js";
@@ -30,12 +31,13 @@ export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string 
 /** What a rollout line says of a script: its `exec` line opened it (`input`, the script; `yieldMs`, how long Codex waits on
  *  it before it yields); it yielded (`cell`: its exec's output, or a `wait`'s, said "Script running with cell ID N"); a `wait`
  *  on its cell began (`yieldMs`, that wait's); or an output finished it (`output`, that output's text; `failed`, the script
- *  failed, as its status header says; `unrun`, Codex's own words when no script status came back, SCRIPT_STATUS). */
+ *  failed, as its status header says, or was lost with its runtime, LOST_SCRIPT; `unrun`, Codex's own words when no script
+ *  status came back, SCRIPT_STATUS, and the script is not one lost that the model is told of). */
 export type ScriptEvent =
   | { kind: "opened"; exec: string; input: string; yieldMs: number }
   | { kind: "yielded"; exec: string; cell: string }
   | { kind: "waiting"; exec: string; cell: string; yieldMs: number }
-  | { kind: "finished"; exec: string; output: string; failed: boolean; unrun?: string };
+  | { kind: "finished"; exec: string; output: string; failed: boolean; unrun?: string; /** Its words are UNCLEAR_END's, and nothing is known yet of its host: the call id of Codex's answer. */ unclear?: string };
 
 /** Codex's status header of an exec's or a wait's output: the text it starts with (its first part), never what the script printed after it. */
 const statusOf = (output: unknown): string =>
@@ -88,6 +90,31 @@ export const EXEC_MISTAKES: readonly string[] = Object.freeze([
 export const scriptStatusSaid = (status: string): boolean =>
   SCRIPT_STATUS.some((header) => status.startsWith(header) && /^(?:\s|$)/.test(status.slice(header.length))) || EXEC_MISTAKES.some((words) => status.startsWith(words));
 
+/** Codex's answers when the host's process ended once its session was open, to the exec or to a wait on its cell: Codex reads the
+ *  host on several streams at once, and the one that breaks first words it. One that never opened its session is none of them,
+ *  and one that answers that it will not run the script is none. */
+const HOST_ENDED = /^(?:gRPC code-mode (?:execution(?: starting event)? failed: .*(?:transport|h2 protocol|connection)|(?:execution outcome|wait|session lease|tool subscription) failed: |(?:session lease|tool subscription) closed unexpectedly|session closed)|exec runtime ended unexpectedly)/;
+/** Codex's answer to the first exec or wait after the host's process ended: nothing of it ran, and the next exec has a new host. */
+const HOST_REPLACED = /^The exec runtime was replaced\./;
+/** Codex's answers to an exec whose stream ended before the host said anything of it: a host that exited right there, or one that
+ *  runs on and answered badly. The words are the same, so they count as a lost script only once the host is known to be gone
+ *  (CodeModeDeps' machine, SessionMachine.hostGone). */
+const UNCLEAR_END = /^gRPC code-mode execution omitted its (?:initial outcome|starting event)/;
+/** Whether Codex's answer leaves open if the host's process ended (UNCLEAR_END). */
+export const unclearEnd = (answer: string): boolean => UNCLEAR_END.test(answer);
+/** What the model reads for HOST_ENDED, in place of a transport error it can do nothing with (host/policy.ts). */
+export const LOST_SCRIPT = [
+  "The script did not finish: its runtime ended first, most often because the script held too much data in memory at once (about 1 GB is the most).",
+  "Stored values are gone. Tool calls the script had made may have completed: check their results before you make them again.",
+  "To go on, send a new exec that works through the data in smaller parts and keeps only what it needs. The first exec after this may answer that the runtime was replaced: send it again.",
+].join(" ");
+/** The words the model reads for an answer of Codex's to an exec, or to a wait on one's cell, whose script was lost with its
+ *  runtime: its own for the runtime it replaced, LOST_SCRIPT for the one that ended. Undefined for every other answer. */
+export const lostScript = (answer: string): string | undefined => (HOST_ENDED.test(answer) ? LOST_SCRIPT : HOST_REPLACED.test(answer) ? answer : undefined);
+/** The most of those answers in a row, with no script in between that the host ran to a status: the model is told each and goes
+ *  on, and one more is a host that runs nothing (CodeModeDeps.hostFailed). Two scripts lost, each with the answer after it. */
+export const LOST_IN_A_ROW = 4;
+
 /** How long Codex waits on an `exec` before it yields when the script's first-line pragma names no `yield_time_ms` (the pinned
  *  Codex's default: a script that never ends yields at about 30 s), and on a `wait` that names none (its tool's description:
  *  10000 ms). */
@@ -107,19 +134,39 @@ const yieldOf = (args: unknown, fallback: number): number => {
   return typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? ms : fallback;
 };
 
+/** What Codex is given in place of a script the model wrote while the one in `cell` still runs (host/policy.ts): a script that
+ *  calls nothing and answers these words. */
+export const heldScript = (cell: string): string =>
+  `text(${JSON.stringify(`Not run: the script in cell ${cell} is still running, and one script runs at a time. Nothing of this script happened. Call wait with cell_id ${JSON.stringify(cell).slice(1, -1)} until that script ends, then send this one again if it is still needed.`)});`;
+const HELD_CELL = /^text\("Not run: the script in cell ([\w-]+) is still running, /;
+/** Whether an exec's input is heldScript's, whole: no script of the model's. */
+export const isHeld = (input: unknown): boolean => {
+  const cell = typeof input === "string" ? HELD_CELL.exec(input)?.[1] : undefined;
+  return cell !== undefined && input === heldScript(cell);
+};
+/** How many scripts are held while one runs before the model is offered `wait` alone until it ends. */
+export const HELD_MOST = 3;
+
 const textOf = (output: unknown): string =>
   typeof output === "string" ? output : Array.isArray(output) ? output.map((part: { text?: unknown }) => (typeof part?.text === "string" ? part.text : "")).join("\n") : "";
 
 export class Scripts {
-  private readonly open: { exec: string; cell?: string; input: string }[] = [];
+  private readonly open: { exec: string; cell?: string; input: string; gone?: true }[] = [];
   /** The `exec` calls whose script finished. */
   private readonly done = new Set<string>();
   /** The cell each `wait` call in the rollout resumes. */
   private readonly waitsOn = new Map<string, string>();
 
+  /** `gone`: whether the host of the answer with this call id is known to have exited (UNCLEAR_END); undefined, not looked at yet. */
+  constructor(private readonly gone: (answer: string) => boolean | undefined = () => false) {}
+
+  /** The answers of lostScript since a script last had a status, or a Codex turn began. */
+  private lost = 0;
+
   /** Reads one rollout line: what it says of a script, if anything. A script opened (its `exec` line, with its input, the
    *  script) or finished (Codex's answer that ended it: its own, or the `wait`'s on its cell). What it notified says nothing. */
   note(line: string): ScriptEvent | undefined {
+    if (line.includes("task_started") && parseLine(line)?.payload?.type === "task_started") this.lost = 0;
     if (!line.includes("call_id")) return undefined;
     const p = parseLine(line)?.payload;
     if (!p || typeof p.call_id !== "string") return undefined;
@@ -128,13 +175,14 @@ export class Scripts {
     if (p.type === "custom_tool_call" && p.name === "exec") {
       if (this.open.some((x) => x.exec === id)) return undefined;
       const input = typeof p.input === "string" ? p.input : "";
+      if (isHeld(input)) return undefined;
       this.open.push({ exec: id, input });
       return { kind: "opened", exec: id, input, yieldMs: execYieldMs(input) };
     } else if (p.type === "custom_tool_call_output") {
       if (NOTIFIED(p)) return undefined;
       const at = this.open.findIndex((x) => x.exec === id);
       if (at < 0) return undefined;
-      if (!running) return this.finish(at, p.output);
+      if (!running) return this.finish(at, p.output, id);
       this.open[at]!.cell = running[1]!;
       return { kind: "yielded", exec: id, cell: running[1]! };
     } else if (p.type === "function_call" && p.name === "wait") {
@@ -147,25 +195,49 @@ export class Scripts {
         if (exec !== undefined) return { kind: "waiting", exec, cell, yieldMs: yieldOf(args, WAIT_YIELD_MS) };
       } catch {}
     } else if (p.type === "function_call_output" && this.waitsOn.has(id)) {
-      const at = this.open.findIndex((x) => x.cell === this.waitsOn.get(id));
+      const at = this.open.findLastIndex((x) => x.cell === this.waitsOn.get(id));
       if (at < 0) return undefined;
-      if (!running) return this.finish(at, p.output);
+      if (!running) return this.finish(at, p.output, id);
       this.open[at]!.cell = running[1]!;
       return { kind: "yielded", exec: this.open[at]!.exec, cell: running[1]! };
     }
     return undefined;
   }
 
-  private finish(at: number, output: unknown): ScriptEvent {
+  private finish(at: number, output: unknown, answer: string): ScriptEvent {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
     const status = statusOf(output);
-    return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status), ...(scriptStatusSaid(status) ? {} : { unrun: status }) };
+    if (scriptStatusSaid(status)) {
+      if (SCRIPT_STATUS.some((header) => status.startsWith(header))) this.lost = 0;
+      return { kind: "finished", exec, output: textOf(output), failed: FAILED.test(status) };
+    }
+    const known = unclearEnd(status) ? this.gone(answer) : undefined;
+    const words = known ? LOST_SCRIPT : lostScript(status);
+    if (words !== undefined && this.lostOne()) return { kind: "finished", exec, output: words, failed: true };
+    return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status, ...(unclearEnd(status) && known === undefined ? { unclear: answer } : {}) };
   }
 
-  /** The unfinished `exec` that yielded on cell `cell`, if any. */
+  /** One more script lost with its host: whether the turn may go on (LOST_IN_A_ROW). */
+  lostOne(): boolean {
+    return (this.lost += 1) <= LOST_IN_A_ROW;
+  }
+
+  /** The lines read so far are an earlier Codex's: a script that yielded there runs no more, so no nested call is its, though
+   *  its end is still to be told (a `wait` finds its cell gone). One that never yielded is answered by the recovery. */
+  restored(): void {
+    for (const script of this.open) if (script.cell !== undefined) script.gone = true;
+  }
+
+  /** The scripts that yielded under an earlier Codex and were never answered since: they went with it, and the thread still
+   *  says that each is running. */
+  cutOff(): { exec: string; cell: string }[] {
+    return this.open.flatMap(({ exec, cell, gone }) => (gone && cell !== undefined ? [{ exec, cell }] : []));
+  }
+
+  /** The unfinished `exec` that yielded on cell `cell`, if any: the last one, as each Codex counts its cells from 1. */
   execOn(cell: string): string | undefined {
-    return this.open.find((x) => x.cell === cell)?.exec;
+    return this.open.findLast((x) => x.cell === cell)?.exec;
   }
 
   /** The script of an unfinished `exec` whose line the rollout holds; none for any other. */
@@ -176,7 +248,7 @@ export class Scripts {
   /** The scripts that may call a host tool now: the rollout's unfinished ones, and the `exec` the proxy's latest answer carried
    *  if it is not among them and has not finished (its line may not be in the rollout yet). */
   live(announced?: string): string[] {
-    const live = this.open.map((x) => x.exec);
+    const live = this.open.filter((x) => !x.gone).map((x) => x.exec);
     if (announced && !this.done.has(announced) && !live.includes(announced)) live.push(announced);
     return live;
   }
@@ -213,13 +285,26 @@ export function completedNested(lines: readonly string[]): Map<string, RolloutNe
   return out;
 }
 
+/** The calls whose output the conversation of these rollout lines still holds: those answered since its last summary. */
+export function answeredCalls(lines: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  for (const raw of lines) {
+    if (!raw.includes("_call_output") && !raw.includes('"compacted"')) continue;
+    const line = parseLine(raw);
+    if (line?.type === "compacted") out.clear();
+    const p = line?.payload as { type?: unknown; call_id?: unknown } | undefined;
+    if (line?.type === "response_item" && (p?.type === "function_call_output" || p?.type === "custom_tool_call_output") && typeof p.call_id === "string") out.add(p.call_id);
+  }
+  return out;
+}
+
 /** One nested call of a cut-off `exec`, as the two sources have it. */
 export interface NestedFact {
   callId: string;
   tool: string;
   /** The session's own record (the effect of `tool:<id>`): none when the call never started. */
-  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number } };
-  /** What the harness's recovery note of the same turn calls it (the kernel's one rule, process/recovery.ts): `retryable` is a
+  store?: { status: "completed" | "failed" | "started"; text?: string; interrupted?: boolean; /** What a script's nested call was sent for a tool with a value (scriptAnswer: the value as JSON, its images' data in it), which the rollout holds instead of `text`. */ sent?: string; /** How the bridge cut the result it handed Codex (its record, `boundKey`): the characters kept and the whole length. */ bound?: { kept: number; whole: number; end?: true } };
+  /** What the harness's recovery note of the same turn calls it (the kernel's one rule, packages/run-adapters/src/process/recovery.ts): `retryable` is a
    *  safe tool's call that a crash cut off, which the note tells the model is safe to repeat. */
   told?: "completed" | "failed" | "interrupted" | "retryable" | "running";
   rollout?: RolloutNested;
@@ -253,15 +338,16 @@ export function settle(fact: NestedFact): Settled {
   if (fact.parked) return { kind: "parked" };
   const { store, rollout } = fact;
   const stored = store?.status === "completed" ? ({ kind: "completed", text: store.text ?? "" } as const) : store?.status === "failed" && !store.interrupted ? ({ kind: "failed", text: store.text ?? "" } as const) : undefined;
-  const rolled = rollout ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
+  // Codex ends a call it no longer waits for as failed, with no words: that says nothing of what the call came to.
+  const rolled = rollout && (rollout.ok || rollout.text !== "") ? ({ kind: rollout.ok ? "completed" : "failed", text: rollout.text } as const) : undefined;
   if (stored && rolled) return stored.kind === rolled.kind && (rolled.text === stored.text || cutOf(rolled.text, stored.text, store?.bound) || rolled.text === boundResult(stored.text).text || (store?.sent !== undefined && rolled.text === store.sent)) ? stored : { kind: "interrupted" };
   return stored ?? rolled ?? { kind: "interrupted" };
 }
 
 /** Whether `text` is the cut of `whole` the bridge recorded (`bound`): `whole` as long as the record says, and `text`
- *  starting with its kept characters. */
-const cutOf = (text: string, whole: string, bound: { kept: number; whole: number } | undefined): boolean =>
-  bound !== undefined && whole.length === bound.whole && bound.kept <= whole.length && text.startsWith(whole.slice(0, bound.kept));
+ *  starting, or for a cut that keeps the end ending, with its kept characters. */
+const cutOf = (text: string, whole: string, bound: { kept: number; whole: number; end?: true } | undefined): boolean =>
+  bound !== undefined && whole.length === bound.whole && bound.kept <= whole.length && (bound.end ? text.endsWith(whole.slice(whole.length - bound.kept)) : text.startsWith(whole.slice(0, bound.kept)));
 
 /** The most a recovered script's output holds (a cut-off `exec`'s, or the `wait` on its cell): one result at the host's bound, as
  *  the script was handed it, and the words that tell each call's outcome around it. It stands in for the script's own output,
@@ -435,7 +521,7 @@ export function recoveredRowText(output: string, failed: boolean): string {
 }
 
 /** Whether a cut-off `exec` answered with its recovered output (execRecovery) failed, by the rule a codemode script stopped
- *  and run again follows on every other harness (serve's runner/meta-tools.ts endedWith): it failed when its last call did
+ *  and run again follows on every other harness (serve's packages/serve/src/runner/meta-tools.ts endedWith): it failed when its last call did
  *  not run (a person refused it, or a park was never answered), was cut off before it reported, or failed; or when it made
  *  no call of its own. A script whose last call ran and answered (one that parked and was allowed, too) was stopped and
  *  resumed, not failed. `own`: its calls, in order. */
@@ -462,6 +548,20 @@ export function execRecovery(facts: readonly NestedFact[], loose: readonly Neste
     if (own.length === 0) return `The exec was cut short, and no call of its own was recorded; the calls below ran, though which script made them could not be told, so do not run it again to find out.${apart}${declinedTail(loose)}`;
     return `${facts.some((fact) => fact.resumed) ? EXEC_ANSWERED_OPENER : EXEC_CUT_OPENER}${own.map((t) => lineOf(t, cap)).join("\n")}${apart}${declinedTail([...facts, ...loose])}`;
   }, budget);
+}
+
+/** A told call's line without the result or the error it quotes. */
+const withoutText = ({ head, text, tail }: Told): Told => ({ head: text === undefined ? head : head.replace(/: $/, ""), tail });
+
+/** What the model is told, before its next turn, of the scripts it left running (Scripts.cutOff): each ended with its Codex, with
+ *  how every call it had made ended. A call it had not come to by then was never made, and nothing else says so. In the harness's own
+ *  words, as recoverySystemNote's: what a call answered, or its error, is data the agent asked for, not something the harness may speak for. */
+export function cutOffText(scripts: readonly { cell: string; facts: readonly NestedFact[] }[], budget?: ResultBudget): string {
+  const each = scripts.map(({ cell, facts }) => ({ cell, told: facts.map((fact, i) => withoutText(describeCall(fact, `${i + 1}. ${fact.tool}`))) }));
+  return fitted(each.flatMap((one) => one.told), (cap) => [
+    ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
+    "What those calls answered is not shown here. If something of the work is still to be done, send a new exec for that part alone, and never make a completed call again that changed something.",
+  ].join("\n\n"), budget).output;
 }
 
 /** The text of a tool's recorded output (a string, or `{ text }` with images). */

@@ -27,7 +27,7 @@ const VERSION = "1.0.0";
 const PINS = { version: VERSION, platform: "linux-x64" };
 const CLAIM = { runId: "run-look", epoch: 3 };
 const SEALED = "its files are not the ones its seal names";
-const NOT_HELD = "something in it can be written by someone other than root or this server's user, or links out of it";
+const MODE_CHANGED = "Permissions changed after the image build sealed the install. The group or others can now write to 1 file or directory. A volume permission rewrite may have followed a link into the image.";
 /** The fixture file's times, a whole second: utimes takes a time as a double, which puts a whole second back to the
  *  nanosecond (a time read with nanoseconds it rounds), so a test can put a file's modification time back exactly. */
 const WHOLE = 1_700_000_000;
@@ -184,7 +184,7 @@ test("a file made group-writable since the runner's look is refused in the run's
   const fx = await fixture(t);
   const { look } = await runnerLook(fx);
   chmodSync(fx.file, 0o664);
-  assert.deepEqual(processCheck(fx, look).found, { why: NOT_HELD });
+  assert.deepEqual(processCheck(fx, look).found, { why: MODE_CHANGED });
 });
 
 test("a write between two claims on one runner: the second claim's look is refused at the runner, reading only the file that changed", { skip }, async (t) => {
@@ -268,9 +268,9 @@ function layCli(root, platform, { fails = false } = {}) {
   mkdirSync(dirname(path), { recursive: true });
   const runs = join(root, "runs");
   writeFileSync(runs, "");
-  const text = `#!/bin/sh\necho run >> '${runs}'\n${fails ? "exit 3" : 'echo "2.1.286 (Claude Code)"'}\n`;
+  const text = `#!/bin/sh\necho run >> '${runs}'\n${fails ? "exit 3" : 'echo "2.1.355 (Claude Code)"'}\n`;
   writeFileSync(path, text, { mode: 0o755 });
-  return { path, runs: () => readFileSync(runs, "utf8").split("\n").filter(Boolean).length, pins: { sha256: createHash("sha256").update(text).digest("hex"), version: "2.1.286" } };
+  return { path, runs: () => readFileSync(runs, "utf8").split("\n").filter(Boolean).length, pins: { sha256: createHash("sha256").update(text).digest("hex"), version: "2.1.355" } };
 }
 
 /** The claude-agent package as claudeOf loads it, its CLI checked against `pins` (a test CLI's), its adapter's own check
@@ -314,7 +314,7 @@ test("a CLI that fails --version at the runner's check: the runner vouches for n
   const sdk = async (version) => ({ sdk: { query() {} }, sdkVersion: version, cliPath: bad.path, mcp: { server: {}, types: {} } });
   await assert.rejects(claudeOf(KEYED, { ...NEEDS, ...(vouch ? { cliVouch: vouch } : {}) }, load, sdk), (error) => {
     assert.ok(error instanceof HarnessUnavailable, String(error));
-    assert.match(error.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\([\\s\\S]*\\), not 2\\.1\\.286\\. Install @anthropic-ai/claude-agent-sdk@\\S+ again with: `));
+    assert.match(error.message, new RegExp(`^agentrun-harness-claude: the Claude Agent CLI at ${bad.path} is not the pinned build: its cli version is unreadable \\([\\s\\S]*\\), not 2\\.1\\.355\\. Install @anthropic-ai/claude-agent-sdk@\\S+ again with: `));
     return true;
   });
   // A CLI that passes is vouched for once, and the claim made with that pass runs no --version of its own.

@@ -1,0 +1,48 @@
+{
+  "description": "Validation rejects a choicesFrom that reads a state path nothing produces.",
+  "workflow": {
+    "v": 2,
+    "name": "refund-pick",
+    "schemas": {
+      "Any": {
+        "type": "object"
+      },
+      "Asked": {
+        "type": "object"
+      }
+    },
+    "output": {
+      "schemaId": "Any",
+      "path": "picked"
+    },
+    "root": {
+      "node": "judge",
+      "label": "pickRefund",
+      "state": {
+        "note": "{note}"
+      },
+      "out": "Asked",
+      "as": "picked",
+      "choicesFrom": "{draft.questions}"
+    }
+  },
+  "input": {
+    "note": "Refund the April desk.",
+    "plan": {
+      "questions": {
+        "invoice": {
+          "type": "choice",
+          "instructions": "Which invoice does the customer want refunded?",
+          "criteria": {
+            "inv_1042": "March order, 3 chairs",
+            "inv_1057": "April order, 1 desk"
+          }
+        }
+      }
+    }
+  },
+  "script": {},
+  "expected": {
+    "valid": false
+  }
+}

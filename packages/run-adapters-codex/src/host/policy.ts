@@ -20,7 +20,8 @@
 // tools among them: host tools like any other); an MCP server's namespace of Codex's own (`mcp__<server>`) never passes.
 // A code-mode model's request carries Codex's own `exec` and `wait` in an `additional_tools` item; those pass, and nothing else in
 // the item does (the sub-agent and user-input tools it also lists are dropped), so the model is offered exactly the
-// host's tools, called from `exec` as nested ones.
+// host's tools, called from `exec` as nested ones. A session that runs Codex's sub-agents itself (`collaboration`: a pane,
+// whose every thread's tools run in its sandbox) also keeps the item's `collaboration` namespace, its recorded tools alone.
 //
 // Usage is read from the stream's `response.completed` (or `response.incomplete`, a paid response cut at its output
 // limit), each `data:` line parsed as JSON on its own, never matched as text. OpenAI counts cached and cache-write tokens
@@ -31,9 +32,12 @@
 // or the kernel's local o200k_base count with its margin when that is lower (`responsesLocalInputTokens`), on every
 // route: nothing is asked of OpenAI before a request. A later request of the session that only appends items to the last
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
+import { withoutOthers } from "../payer.js";
 import type { IncomingHttpHeaders } from "node:http";
-import { PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { catalogParameters } from "../schema.js";
+import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
+import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, type PlanLimit } from "@parcha/agentrun-kernel";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -55,7 +59,7 @@ const INCLUDE = new Set(["reasoning.encrypted_content"]);
 const SIDE_KEYS = new Set(["max_tool_calls"]);
 const SIDE_INCLUDE = new Set(["web_search_call.action.sources"]);
 /** Provider-hosted tools the CLI adds to every request whatever its config says: dropped, never offered. */
-const DROPPED_TOOLS = new Set(["web_search", "web_search_preview"]);
+const DROPPED_TOOLS = new Set(["web_search", "web_search_preview", "tool_search"]);
 /** The web search tools the pinned CLI sends with `web_search = "live"` through the session's provider, recorded: its keys
  *  and their values, and nothing else. On a model its catalog does not list, the first
  *  (test/fixtures/responses-request-web-search-live.json); on a classic model it lists (gpt-5.5), the same with the
@@ -108,6 +112,22 @@ export function withWebSearches(price: NonNullable<ModelProxyOptions["price"]>):
   };
 }
 
+/** What a session is told of its model's answers as they pass (CodexPolicyOptions.announce). */
+export interface Announce {
+  response(): void;
+  /** A message with words the answer holds, by the id Codex's own message item carries too. */
+  words?(id: string): void;
+  exec(callId: string, input?: string): void;
+  failed(): void;
+  end(): void;
+  /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
+   *  answered each of those calls before it asked again, so the model's words that follow them are not said yet. */
+  answered?(callIds: readonly string[]): void;
+  /** Whether the host of the script this answer of Codex's (its call id) is for is known to have exited: asked, before the
+   *  request goes on, of an answer whose words leave it open (scripts.ts unclearEnd). */
+  lost?(answer: string): Promise<boolean>;
+}
+
 export interface CodexPolicyOptions {
   /** The session's model: the body's model is set to it. */
   model: string;
@@ -115,6 +135,14 @@ export interface CodexPolicyOptions {
   tools: readonly string[];
   /** The most output tokens one request may ask for. Default 32 000. */
   maxOutputTokens?: number;
+  /** Codex's own sub-agents, run by the session itself: a code-mode request keeps its `collaboration` namespace
+   *  (COLLABORATION_TOOLS). Only where every thread's tools run where the parent's do (a pane's sandbox), never headless,
+   *  whose harness mirrors one thread alone. Default off: the namespace is dropped. */
+  collaboration?: boolean;
+  /** Codex's own sub-agents in a session whose harness keeps each thread (children.ts): both kinds of request keep the
+   *  `collaboration` namespace, a sub-agent's too (how deep they go is Codex's), and a sub-agent's request is named by its
+   *  thread. Default off. */
+  subagents?: boolean;
   /** Codex's own web search, live: the live search tool the pinned CLI sends passes, and a `tool_choice` naming it. Each
    *  response's usage then carries the searches it ran (`webSearches`), which `withWebSearches` prices. Default off. */
   webSearch?: "live";
@@ -126,20 +154,20 @@ export interface CodexPolicyOptions {
   /** Told, before Codex has the piece of an answer, what the answer carries: `response()` when an answer starts, and
    *  `exec(callId, input)` for each code-mode `exec` call it holds, with its script. The session ties a script's nested
    *  calls to the `exec` of the latest answer, which is known here before Codex can run anything of it. */
-  announce?: {
-    response(): void;
-    exec(callId: string, input?: string): void;
-    failed(): void;
-    end(): void;
-    /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
-     *  answered each of those calls before it asked again, so the model's words that follow them are not said yet. */
-    answered?(callIds: readonly string[]): void;
-  };
+  announce?: Announce;
+  /** With `subagents`: the same for the answers of one sub-agent's thread. */
+  announceIn?(threadId: string): Announce;
+  /** The characters the model's window has left for the results since its last answer (TurnBudget.room); undefined where
+   *  that is not known. The request for a summary of the session's own thread carries no more of them (isSummary). */
+  resultRoom?: () => number | undefined;
   /** The route is a person's ChatGPT plan (its access token the credential), whose Responses API keeps rules of its own:
    *  no `max_output_tokens` is sent (none is clamped or added: the proxy limits no output and counts no input on it), the
    *  keys it does not take are dropped (PLAN_DROPPED_KEYS), a system-role message is refused in words, each request names
    *  its originator (`agentrun`), and its usage is booked as the plan's (`billing: "plan"`). */
   plan?: boolean;
+  /** The hashes of the reasoning made under another payer than the one the session's requests go on now, which each of
+   *  them leaves out (../payer.ts); read at each request. */
+  sealedByOthers?: ReadonlySet<string>;
 }
 
 /** What a ChatGPT plan's Responses API does not take: dropped from a request on it. */
@@ -147,9 +175,17 @@ const PLAN_DROPPED_KEYS = new Set(["max_output_tokens", "temperature", "top_p", 
 
 const isPlain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
+// Responses can apply strict compilation when the client leaves strict unspecified.
+function catalogOffer(tool: unknown): unknown {
+  if (!isPlain(tool) || tool.type !== "function" || tool.strict === false ||
+      typeof tool.name !== "string" || !isCatalogWire(tool.name)) return tool;
+  const parameters = catalogParameters(tool.parameters);
+  return parameters === tool.parameters ? tool : { ...tool, parameters };
+}
+
 /** A list of tool definitions with no provider-hosted tool but the live web search when `search` is on, less any not the
  *  session's own (`allowed`, by name). */
-function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false): unknown[] {
+function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false, collaboration = false): unknown[] {
   if (!Array.isArray(tools)) throw new ProxyRefusal(400, "tools is not a list");
   const out: unknown[] = [];
   for (const tool of tools) {
@@ -163,6 +199,11 @@ function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false):
     }
     if (DROPPED_TOOLS.has(type)) continue;
     if (type === "namespace") {
+      if (collaboration && name === "collaboration") {
+        const agents = agentTools(tool.tools);
+        if (agents.length) out.push({ ...tool, tools: agents });
+        continue;
+      }
       // A namespace holds the tools of a built-in family: only the session's own ones stay, and an empty one goes. One of
       // an MCP server's (`mcp__<server>`) holds none of the session's: Codex binds no MCP server of its own.
       const kept = ownTools(tool.tools, name.startsWith("mcp__") ? new Set() : allowed);
@@ -170,7 +211,7 @@ function ownTools(tools: unknown, allowed: ReadonlySet<string>, search = false):
       continue;
     }
     if (type !== "function" && type !== "custom") throw new ProxyRefusal(403, "a provider-hosted or unknown kind of tool is not offered to this session's model");
-    if (allowed.has(name)) out.push(tool);
+    if (allowed.has(name)) out.push(catalogOffer(tool));
   }
   return out;
 }
@@ -234,18 +275,9 @@ function cutEnd(text: string): string | undefined {
   return last === undefined || last.startsWith("data:") ? undefined : last;
 }
 
-/**
- * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
- * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
- * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
- * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
- * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
- * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
- * 0 as the response starts). No completed event, or no `key` in it, is undefined.
- */
-function endValue(text: string, key: "usage" | "tool_usage"): unknown {
-  let found: unknown;
-  let ended = false;
+/** The last `response.completed` (or `response.incomplete`) event among the text's whole `data:` lines, or undefined. */
+function paidEnd(text: string): Record<string, unknown> | undefined {
+  let end: Record<string, unknown> | undefined;
   for (const line of text.split("\n")) {
     if (!line.startsWith("data:")) continue;
     const data = line.slice(5).trim();
@@ -256,12 +288,31 @@ function endValue(text: string, key: "usage" | "tool_usage"): unknown {
     } catch {
       continue; // a line the window cut
     }
-    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) {
-      ended = true;
-      found = isPlain(event.response) ? event.response[key] : undefined;
-    }
+    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) end = event;
   }
-  if (ended) return found;
+  return end;
+}
+
+/** Whether a stream's text holds the event that ends it: read whole, or, for one the window cut, by the usage in its own
+ *  cut end, which no other event carries. */
+export function ended(text: string): boolean {
+  if (paidEnd(text)) return true;
+  const cut = cutEnd(text);
+  return cut !== undefined && lastObjectOf(cut, "usage") !== undefined;
+}
+
+/**
+ * The value of `key` in the response an answer ends with: a stream's `response.completed` (or `response.incomplete`),
+ * each `data:` line parsed on its own, or a whole JSON body's. The proxy keeps only the first and last 64 KiB of a long
+ * answer, and the completed event carries the whole response (its tools and encrypted reasoning), so its line can be cut
+ * at the window's start: then the last `"<key>": {` in the text, whatever its spacing (the kernel's `lastObjectOf`: the
+ * response's, which a JSON string cannot contain unescaped), is read as one JSON object. The usage is looked for in all the text kept; `tool_usage` only in the cut end
+ * of the last event (`cutEnd`), since the events before the terminal one carry a `tool_usage` of their own (a count of
+ * 0 as the response starts). No completed event, or no `key` in it, is undefined.
+ */
+function endValue(text: string, key: "usage" | "tool_usage"): unknown {
+  const end = paidEnd(text);
+  if (end) return isPlain(end.response) ? end.response[key] : undefined;
   const whole = text.trimStart();
   if (whole.startsWith("{")) {
     try {
@@ -315,42 +366,173 @@ function statusText(item: Record<string, unknown>): string {
   return isPlain(first) && typeof first.text === "string" ? first.text : "";
 }
 
-/** Whether a script of code mode is still running, from the request's input alone: an `exec` whose output said "Script running
- *  with cell ID N" (it yielded and went on), and no later `wait` on N whose output says the script ended. */
-function cellRunning(input: readonly unknown[]): boolean {
+/** What a session's proxy keeps of one thread's scripts: `lost`, the execs that yielded under an earlier Codex, and `live`,
+ *  the cells that ran when the thread last asked. */
+type ThreadScripts = { lost: ReadonlySet<string>; live: ReadonlySet<string> };
+/** The cell of a script still running, and how many scripts were held (heldScript) since a script began to run. */
+type Running = { cell: string; held: number };
+
+/** The execs of the input whose output said "Script running with cell ID N" (they yielded and went on), each with its cell. */
+function yieldedExecs(input: readonly unknown[]): Map<string, string> {
   const execs = new Set<string>();
-  const waits = new Map<string, string>();
-  const cells = new Set<string>();
+  const cells = new Map<string, string>();
   for (const item of input) {
     if (!isPlain(item) || typeof item.call_id !== "string") continue;
-    const running = /^Script running with cell ID (\S+)/.exec(statusText(item));
     if (item.type === "custom_tool_call" && item.name === "exec") execs.add(item.call_id);
-    else if (item.type === "custom_tool_call_output" && execs.has(item.call_id) && running) cells.add(running[1]!);
+    const cell = item.type === "custom_tool_call_output" && execs.has(item.call_id) ? RUNNING_CELL.exec(statusText(item))?.[1] : undefined;
+    if (cell !== undefined) cells.set(item.call_id, cell);
+  }
+  return cells;
+}
+const RUNNING_CELL = /^Script running with cell ID (\S+)/;
+
+/** The code-mode script of a thread that still runs: one that yielded, with no later `wait` on its cell whose output says it
+ *  ended. Read from the request's input and from what the thread's requests before it showed (`before`): a script that
+ *  yielded in the first of them ran under a Codex that is gone (one proxy serves one Codex) and runs no more, and one whose
+ *  lines Codex summed up meanwhile is in the input no longer and runs still. */
+function cellRunning(input: readonly unknown[], before: ThreadScripts | undefined): { running: Running | undefined; now: ThreadScripts } {
+  const yielded = yieldedExecs(input);
+  if (!before) return { running: undefined, now: { lost: new Set(yielded.keys()), live: new Set() } };
+  for (const exec of before.lost) yielded.delete(exec);
+  const shown = new Set(yielded.values());
+  const cells = new Set([...before.live].filter((cell) => !shown.has(cell)));
+  const waits = new Map<string, string>();
+  let held = 0;
+  for (const item of input) {
+    if (!isPlain(item) || typeof item.call_id !== "string") continue;
+    if (cells.size === 0) held = 0;
+    if (item.type === "custom_tool_call" && item.name === "exec" && isHeld(item.input)) held += 1;
+    else if (item.type === "custom_tool_call_output" && yielded.has(item.call_id) && item.name === undefined) cells.add(yielded.get(item.call_id)!);
     else if (item.type === "function_call" && item.name === "wait" && typeof item.arguments === "string") {
       try {
         const cell = (JSON.parse(item.arguments) as { cell_id?: unknown }).cell_id;
         if (cell !== undefined) waits.set(item.call_id, String(cell));
       } catch {}
-    } else if (item.type === "function_call_output" && waits.has(item.call_id) && !running) cells.delete(waits.get(item.call_id)!);
+    } else if (item.type === "function_call_output" && waits.has(item.call_id) && !RUNNING_CELL.test(statusText(item))) cells.delete(waits.get(item.call_id)!);
   }
-  return cells.size > 0;
+  const cell = [...cells].at(-1);
+  return { running: cell === undefined ? undefined : { cell, held }, now: { lost: before.lost, live: cells } };
+}
+
+/** Changes an answer given while the script in `cell` runs: each `exec` of the model's carries heldScript's words in place of
+ *  its script, in every event that holds one, before Codex has any of it. An event that names a script and cannot be read
+ *  throws, which ends the answer. */
+function holdScripts(cell: string): (data: string) => string | undefined {
+  const words = heldScript(cell);
+  const hold = (item: unknown): unknown => (isPlain(item) && item.type === "custom_tool_call" && item.name === "exec" ? { ...item, input: words } : item);
+  return (data) => {
+    // Most events are words: one with no script's type, nor a letter written as an escape, is passed unread.
+    if (!/custom_tool_call|\\u/.test(data)) return undefined;
+    const event = JSON.parse(data) as unknown;
+    if (!isPlain(event)) return undefined;
+    // A piece of a script's text, and its text whole: Codex reads the script from its item. No custom tool but exec is offered.
+    if (event.type === "response.custom_tool_call_input.delta") return JSON.stringify({ ...event, delta: "" });
+    if (event.type === "response.custom_tool_call_input.done") return JSON.stringify({ ...event, input: words });
+    if (isPlain(event.item)) return JSON.stringify({ ...event, item: hold(event.item) });
+    if (isPlain(event.response) && Array.isArray(event.response.output)) return JSON.stringify({ ...event, response: { ...event.response, output: event.response.output.map(hold) } });
+    return undefined;
+  };
+}
+
+const NONE_LOST: ReadonlySet<string> = new Set();
+/** Codex's own answers to an exec, or to a wait, in a request's input. */
+function scriptAnswers(input: readonly unknown[]): Set<unknown> {
+  const waits = new Set(input.flatMap((item) => (isPlain(item) && item.type === "function_call" && item.name === "wait" && typeof item.call_id === "string" ? [item.call_id] : [])));
+  return new Set(input.filter((item) => isPlain(item) && item.name === undefined
+    && (item.type === "custom_tool_call_output" || (item.type === "function_call_output" && typeof item.call_id === "string" && waits.has(item.call_id)))));
+}
+
+/** The request's input with the answers of Codex's that lost a script (scripts.ts lostScript: its runtime ended while it ran) in
+ *  words the model can act on. An exec's answer or a wait's alone: never what a script notified (it carries a name) or another
+ *  tool's output. The same answer reads the same in every request, so the history a provider caches stays as it was. */
+function lostScriptsTold(input: readonly unknown[], lost: ReadonlySet<string>): unknown[] {
+  const answers = scriptAnswers(input);
+  return input.map((item) => {
+    if (!isPlain(item) || !answers.has(item)) return item;
+    const said = statusText(item);
+    const words = unclearEnd(said) && lost.has(String(item.call_id)) ? LOST_SCRIPT : lostScript(said);
+    return words === undefined || words === said ? item : { ...item, output: words };
+  });
 }
 
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
- *  refused. Other input items pass as they are. */
+ *  refused. A namespace left with no tool goes, and an item left with none (undefined): a thread resumed on another Codex
+ *  release announces again a tool of Codex's own that changed, dropped here, and the provider refuses an empty list.
+ *  Other input items pass as they are. */
 const CODE_MODE_TOOLS = new Map([["exec", "custom"], ["wait", "function"]]);
-function codeModeCarrier(item: unknown, offerExec: boolean): unknown {
+function codeModeCarrier(item: unknown, offerExec: boolean, collaboration = false): unknown {
   if (!isPlain(item) || item.type !== "additional_tools") return item;
   if (!Array.isArray(item.tools)) throw new ProxyRefusal(400, "an additional_tools item has no tools list");
   const kept: unknown[] = [];
   for (const namespace of item.tools) {
     if (!isPlain(namespace) || namespace.type !== "namespace" || !Array.isArray(namespace.tools)) throw new ProxyRefusal(400, "an additional_tools item holds something other than a namespace");
+    if (collaboration && namespace.name === "collaboration") {
+      const agents = agentTools(namespace.tools);
+      if (agents.length) kept.push({ ...namespace, tools: agents });
+      continue;
+    }
     if (namespace.name !== "functions") continue;
     const own = namespace.tools.filter((tool) => isPlain(tool) && typeof tool.name === "string" && CODE_MODE_TOOLS.get(tool.name) === tool.type && (offerExec || tool.name !== "exec"));
-    kept.push({ ...namespace, tools: own });
+    if (own.length) kept.push({ ...namespace, tools: own });
   }
-  return { ...item, tools: kept };
+  return kept.length ? { ...item, tools: kept } : undefined;
+}
+
+/** Whether a request came from one of a session's sub-agents, as Codex's client says on each (x-openai-subagent, and
+ *  x-codex-parent-thread-id on a spawned thread's, as Codex 0.172 sends them). */
+export function subagentRequest(context: ProxyRequestContext | undefined): boolean {
+  const headers = context?.headers;
+  return headers !== undefined && (headers["x-openai-subagent"] !== undefined || headers["x-codex-parent-thread-id"] !== undefined);
+}
+
+/** The namespaces Codex offers its sub-agent tools in: a code-mode model's `collaboration`, a classic one's
+ *  `multi_agent_v1` (0.172). */
+const SUBAGENT_NAMESPACES: ReadonlySet<string> = new Set(["collaboration", "multi_agent_v1"]);
+
+/** Whether a request's tool is one that starts or steers a sub-agent: a namespace of them, or one by its own name. */
+const subagentTool = (tool: unknown): boolean =>
+  isPlain(tool) && typeof tool.name === "string" && ((tool.type === "namespace" && SUBAGENT_NAMESPACES.has(tool.name)) || (tool.type === "function" && (COLLABORATION_TOOLS as readonly string[]).includes(tool.name)));
+
+/** Codex's sub-agent tools in a code-mode request's `collaboration` namespace, as the pinned pane CLI (0.172.0) offers them
+ *  to a multi-agent V2 model with `[agents] enabled = true` (recorded with `codex debug prompt-input`), and the V1 names a
+ *  classic model's request carries as plain tools (test/tool-off.test.mjs). Kept only with `collaboration`. */
+export const COLLABORATION_TOOLS: readonly string[] = Object.freeze(["followup_task", "interrupt_agent", "list_agents", "send_message", "spawn_agent", "wait_agent", "send_input", "close_agent", "resume_agent"]);
+
+/** The sub-agent tools of a `collaboration` namespace, and nothing else it holds. */
+const agentTools = (tools: unknown): unknown[] =>
+  Array.isArray(tools) ? tools.filter((tool) => isPlain(tool) && tool.type === "function" && typeof tool.name === "string" && COLLABORATION_TOOLS.includes(tool.name)) : [];
+
+/** The thread a spawned sub-agent's request is asked in, as Codex's client names it; undefined for the main thread's. One
+ *  that says it is a sub-agent's and names no thread is refused: it is never taken for the main one's. */
+function childThread(context: ProxyRequestContext | undefined): string | undefined {
+  if (context?.headers?.["x-codex-parent-thread-id"] === undefined) return undefined;
+  const id = context.headers["thread-id"];
+  if (typeof id !== "string" || id === "") throw new ProxyRefusal(400, "a sub-agent's request names no thread");
+  return id;
+}
+
+/** The turn a request is asked in, as Codex's client names it. A sub-agent has a new one for each task it is given. */
+function turnOf(context: ProxyRequestContext): string | undefined {
+  try {
+    const { turn_id } = JSON.parse(String(context.headers?.["x-codex-turn-metadata"])) as { turn_id?: unknown };
+    return typeof turn_id === "string" ? turn_id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether a request asks for the summary Codex goes on from, as its client says of each request it sends
+ *  (`client_metadata`, 0.180: the turn's metadata, JSON, whose `request_kind` is `compaction`). */
+export function isSummary(body: Record<string, unknown>): boolean {
+  const said = isPlain(body.client_metadata) ? body.client_metadata["x-codex-turn-metadata"] : undefined;
+  if (typeof said !== "string") return false;
+  try {
+    const turn: unknown = JSON.parse(said);
+    return isPlain(turn) && turn.request_kind === "compaction";
+  } catch {
+    return false;
+  }
 }
 
 /** An event that is not whole by this many characters is not read: the answer is then reported as not watched. */
@@ -375,7 +557,7 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
     const text = data.join("\n");
     data = [];
     size = 0;
-    if (!text.includes("custom_tool_call")) return;
+    if (!text.includes("response.output_item.done")) return;
     let event: unknown;
     try {
       event = JSON.parse(text);
@@ -383,7 +565,9 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
       return;
     }
     const item = isPlain(event) && event.type === "response.output_item.done" && isPlain(event.item) ? event.item : undefined;
-    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string") announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
+    if (item?.type === "message" && typeof item.id === "string" && Array.isArray(item.content) && item.content.some((part) => isPlain(part) && typeof part.text === "string" && part.text !== "")) announce.words?.(item.id);
+    // A script held (holdScripts) is none of the model's that runs: no nested call is ever its.
+    if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string" && !isHeld(item.input)) announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
   };
   const endLine = () => {
     const done = line;
@@ -423,12 +607,21 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
 
 export { ANSWER_TOKENS_LEAST, REASONING_TOKENS_ALLOWED, addResponsesNote, limitResponsesOutput, responsesContentBytes, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden } from "@parcha/agentrun-kernel/host";
 
-/** The error codes OpenAI's Responses API gives a ChatGPT plan's request past its limit, with status 429. */
-const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "subscription_sharing_usage_limit_exceeded"]);
+/** The error codes OpenAI gives a request on a ChatGPT plan past its limit, with status 429: its Responses API's, and the one
+ *  Codex itself reads as the plan's limit (`usage_limit_reached`). */
+const PLAN_LIMIT_ERRORS: ReadonlySet<string> = new Set(["usage_limit_exceeded", "usage_limit_reached", "subscription_sharing_usage_limit_exceeded"]);
+
+/** The end of an answer's stream in the host's words, in place of the provider's own error (ProviderPolicy.finalEvent), with
+ *  the run's code as its type. `invalid_prompt`: a code Codex ends its turn on in the error's message as it is
+ *  (codex-api sse/responses_error.rs); on one it does not know, it asks again. */
+const failedEvent = ({ message, code }: { message: string; code: string }): string =>
+  `event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { object: "response", status: "failed", error: { type: code, code: "invalid_prompt", message } } })}\n\n`;
 
 /** A ChatGPT plan's 429 past its limit (PLAN_LIMIT_ERRORS, as the error's `code` or `type`): final, in PLAN_LIMIT_WORDS.
- *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). */
-export function planLimitOf(status: number, body: string): { message: string; code: string } | undefined {
+ *  Any other error goes through as it came (a 429 for the rate, which its client waits out and asks again). `planLimit`:
+ *  the limit, by OpenAI's code for it, and when it resets only where the error says so (`resets_at`, Unix seconds): the
+ *  code alone names no time, and may be a limit on this app's use, not the whole plan's. */
+export function planLimitOf(status: number, body: string): { message: string; code: string; planLimit: PlanLimit } | undefined {
   if (status !== 429) return undefined;
   let parsed: unknown;
   try {
@@ -437,9 +630,36 @@ export function planLimitOf(status: number, body: string): { message: string; co
     return undefined;
   }
   const error = isPlain(parsed) && isPlain(parsed.error) ? parsed.error : isPlain(parsed) ? parsed : undefined;
-  const named = [error?.code, error?.type].some((value) => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
-  return named ? { message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE } : undefined;
+  const limit = [error?.code, error?.type].find((value): value is string => typeof value === "string" && PLAN_LIMIT_ERRORS.has(value));
+  if (limit === undefined) return undefined;
+  const resetsAt = error?.resets_at;
+  return {
+    message: PLAN_LIMIT_WORDS, code: PLAN_LIMIT_CODE,
+    planLimit: { limit, status: "rejected", ...(typeof resetsAt === "number" && Number.isSafeInteger(resetsAt) && resetsAt > 0 && resetsAt < 1e11 ? { resetsAt: resetsAt * 1_000 } : {}) },
+  };
 }
+
+/**
+ * A stopped request's input as its provider counts it, asked at a LiteLLM gateway's Responses count
+ * (`/v1/responses/input_tokens`, the request's own path with `/input_tokens`), for a request sent at a path ending in
+ * `/responses` or `/chat/completions`. The count takes the request's model, its input (a Chat Completions request's
+ * messages, which the Responses input admits as items), its instructions and its tools. Its answer is read only when the
+ * provider itself counted (`litellm_count_source: "provider"`): the gateway's local estimate, or no source, is no
+ * count, and the stop keeps its bound.
+ */
+export const responsesStoppedCounter: StoppedInputCounter = {
+  path: (path) => {
+    const sent = /^(.*)\/(?:responses|chat\/completions)$/.exec(path);
+    return sent ? `${sent[1]}/responses/input_tokens` : undefined;
+  },
+  body: (body) => ({
+    ...(typeof body.model === "string" ? { model: body.model } : {}),
+    input: body.input ?? body.messages ?? [],
+    ...(typeof body.instructions === "string" ? { instructions: body.instructions } : {}),
+    ...(Array.isArray(body.tools) ? { tools: body.tools } : {}),
+  }),
+  tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
+};
 
 export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
   const allowed = new Set(options.tools);
@@ -455,6 +675,9 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (usage && body && !offered) return { ...usage, webSearches: 0 };
     return usage && { ...usage, webSearches: webSearchesOf(text) ?? null };
   } : usageOf;
+  // Each thread's scripts, by the id Codex names it by, and the cell that ran when a request was asked.
+  const scripts = new Map<string, ThreadScripts>();
+  const runningAt = new WeakMap<ProxyRequestContext, string>();
   return {
     id: "codex",
     routes: CODEX_RESPONSES_ROUTES,
@@ -468,18 +691,33 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       // The live search, offered by the request, goes only while the host says web_search may run now: read before this
       // request is shaped, never once for the session. A read that fails offers none.
       const asking = search && options.searchAllowed && isPlain(body) && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search");
-      if (!asking) return shaped(body, context, search);
-      return options.searchAllowed!().then((now) => shaped(body, context, now === true), () => shaped(body, context, false));
+      const unclear = unclearAnswers(body, context);
+      if (!asking && !unclear) return shaped(body, context, search, NONE_LOST);
+      const searchNow = asking ? options.searchAllowed!().then((now) => now === true, () => false) : search;
+      return Promise.all([searchNow, unclear ?? NONE_LOST]).then(([now, lost]) => shaped(body, context, now, lost));
     },
     usageOf: plan ? (text, body) => {
       const usage = tokensOf(text, body);
       return usage && { ...usage, billing: "plan" as const };
     } : tokensOf,
-    ...(plan ? { finalError: planLimitOf } : {}),
+    ended,
+    // Codex sends a call's arguments back as the model sent them. A script (its exec) is plain text: never counted.
+    brokenCalls: (body) => responsesBrokenRow(body),
+    taskOf: turnOf,
+    ...(plan ? { finalError: planLimitOf, finalEvent: failedEvent } : {}),
     filtered,
     cut,
-    watch: options.announce ? () => watchResponse(options.announce!) : undefined,
-    unwatched: options.announce ? () => options.announce!.failed() : undefined,
+    ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => childThread(context) } : {}),
+    watch: options.announce ? (thread?: string, body?: Record<string, unknown>) => {
+      const announce = announceTo(thread);
+      // A summary's text is no message of the turn's: Codex never tells of it, so nothing may wait for it.
+      return announce && watchResponse(body && isSummary(body) ? { ...announce, words: undefined } : announce);
+    } : undefined,
+    rewrite(context) {
+      const cell = runningAt.get(context);
+      return cell === undefined ? undefined : holdScripts(cell);
+    },
+    unwatched: options.announce ? (thread?: string) => announceTo(thread)?.failed() : undefined,
     modelOf: (body) => (typeof body.model === "string" ? body.model : undefined),
     // Codex resends its whole conversation; a long run's earlier reasoning and images grow it past the proxy's bound
     // without counting toward the context its compaction watches (fit.ts).
@@ -490,17 +728,24 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     reasoningHidden: (body) => responsesReasoningHidden(body, maxOutputTokens),
     reasoningBytesOf: responsesReasoningBytes,
     contentBytesOf: responsesContentBytes,
+    contentTokensOf: responsesContentTokens,
     // A plan request is held at $0, so it is never counted. A body that offers the live search has no input bound
     // (below), and is never counted into one.
     ...(plan ? {} : {
       limitOutput: limitResponsesOutput,
-      countInputLocally: (body: Record<string, unknown>) => (search && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search") ? undefined : responsesLocalInputTokens(body)),
+      countInputLocally: (body: Record<string, unknown>, sealedOf?: (content: string) => SealedAnswer | undefined, tally?: SealedTally) => (search && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search") ? undefined : responsesLocalInputTokens(body, sealedOf, tally)),
+      // Codex carries each answer's sealed reasoning back: it counts at what that answer's output billed.
+      sealedIn: responsesSealedIn,
       // The vocabulary that count reads, read while the session starts, for a model it counts.
       ...(o200kModel(options.model) ? { prepare: o200kLoad } : {}),
       // A later request of the session, bounded by the earlier one its provider billed and the items it appends.
       inputAfter: responsesInputAfter,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
+      // A follow-up's earlier input is read back from the cache almost whole, in a new process too.
+      cachedAcrossTurns: 0.99,
+      // A stop behind a LiteLLM gateway, whose stream gives its input only at its end: its input as the provider counts it.
+      countStoppedInput: responsesStoppedCounter,
     }),
     // The content a web search feeds the model is billed as input, and neither it nor the searches one response runs has a
     // stated bound: a body that offers web search has no input bound (undefined), so its input is unmeasured (and never
@@ -511,15 +756,40 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     } : responsesInputOverhead,
   };
 
+  /** The script that runs in the thread a request of Codex's is asked in; a request of the host's own is in none. */
+  function runningIn(input: readonly unknown[], context: ProxyRequestContext | undefined): Running | undefined {
+    if (context === undefined || context.host !== undefined) return undefined;
+    const thread = String(context.headers?.["thread-id"] ?? "");
+    const { running, now } = cellRunning(input, scripts.get(thread));
+    scripts.set(thread, now);
+    if (running) runningAt.set(context, running.cell);
+    return running;
+  }
+  /** Of the answers in a request of Codex's that leave open whether their host exited, the ones known to have lost it: looked
+   *  at now, before the model reads them. Undefined when the request holds none, or nothing here can tell. */
+  function unclearAnswers(body: unknown, context: ProxyRequestContext | undefined): Promise<ReadonlySet<string>> | undefined {
+    if (context?.host !== undefined || !isPlain(body) || !Array.isArray(body.input)) return undefined;
+    const lost = announceTo(options.subagents ? childThread(context) : undefined)?.lost;
+    if (!lost || !body.input.some((item) => isPlain(item) && unclearEnd(statusText(item)))) return undefined;
+    // Codex's own answers alone: what a script notified in these words carries its exec's id too, while the script still runs.
+    const answers = scriptAnswers(body.input);
+    const open = body.input.flatMap((item) => (isPlain(item) && answers.has(item) && typeof item.call_id === "string" && unclearEnd(statusText(item)) ? [item.call_id] : []));
+    return Promise.all(open.map(async (answer) => ((await lost(answer).catch(() => false)) ? [answer] : []))).then((each) => new Set(each.flat()));
+  }
+  function announceTo(thread: string | undefined): Announce | undefined {
+    return thread === undefined ? options.announce : options.announceIn?.(thread);
+  }
+
   /** The body the provider gets, the live search offered only when `searchNow`. */
-  function shaped(body: unknown, context: ProxyRequestContext | undefined, searchNow: boolean): Record<string, unknown> {
+  function shaped(body: unknown, context: ProxyRequestContext | undefined, searchNow: boolean, lost: ReadonlySet<string>): Record<string, unknown> {
     if (!isPlain(body)) throw new ProxyRefusal(400, "the body is not a JSON object");
     // The host's own request beside Codex's (ProxyRequestContext.host) offers its own client tools (a learned workflow
     // node's `submit`); every other rule is the session's, a provider-hosted tool refused as ever.
     const own = context?.host !== undefined ? sideToolNames(body.tools) : allowed;
-    if (context?.host === undefined && options.announce?.answered && Array.isArray(body.input)) {
+    const announce = announceTo(options.subagents ? childThread(context) : undefined);
+    if (context?.host === undefined && announce?.answered && Array.isArray(body.input)) {
       const answered = body.input.flatMap((item) => (isPlain(item) && item.type === "custom_tool_call_output" && typeof item.call_id === "string" ? [item.call_id] : []));
-      if (answered.length > 0) options.announce.answered(answered);
+      if (answered.length > 0) announce.answered(answered);
     }
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(body)) {
@@ -534,16 +804,35 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (out.reasoning !== undefined && !isPlain(out.reasoning)) throw new ProxyRefusal(400, "reasoning is not an object");
     if (out.text !== undefined) out.text = textOptions(out.text);
     // Without the search now, its tool is dropped as a session without one drops it (DROPPED_TOOLS).
-    if (out.tools !== undefined) out.tools = ownTools(out.tools, own, searchNow);
+    if (out.tools !== undefined) out.tools = ownTools(out.tools, own, searchNow, options.subagents === true);
+    // A sub-agent's own request is offered no sub-agent tools, so a session's sub-agents go one level deep (the setting's
+    // one depth): Codex keeps that for a V1 model (max_depth) and not for a V2 one. Its client says so on every request of
+    // a sub-agent's thread (x-openai-subagent, with x-codex-parent-thread-id for a spawned one).
+    const child = options.collaboration === true && options.subagents !== true && subagentRequest(context);
+    if (child && Array.isArray(out.tools)) out.tools = out.tools.filter((tool) => !subagentTool(tool));
     if (out.tool_choice !== undefined) out.tool_choice = toolChoice(out.tool_choice, own, searchNow);
+    if (Array.isArray(out.input)) {
+      if (options.sealedByOthers) out.input = withoutOthers(out.input, options.sealedByOthers);
+      out.input = (out.input as unknown[]).map((item) => isPlain(item) && item.type === "tool_search_output" && Array.isArray(item.tools)
+        ? { ...item, tools: item.tools.map(catalogOffer) } : item);
+    }
+    if (Array.isArray(out.input)) out.input = lostScriptsTold(out.input, lost);
+    const running = Array.isArray(out.input) ? runningIn(out.input, context) : undefined;
+    // Codex looks at its conversation's size between answers only, so what a script printed since the last one is whole in
+    // its summary's request, however large. That request alone is held to the window: the conversation goes on from the
+    // summary, so no later one carries these results.
+    const room = context?.host === undefined && !subagentRequest(context) && isSummary(body) ? options.resultRoom?.() : undefined;
+    if (room !== undefined) out.input = fitResponsesResults(out, room).input;
     if (Array.isArray(out.input) && out.input.some((item) => isPlain(item) && item.type === "additional_tools")) {
-      // While a script that yielded still runs, the model is offered `wait` and not `exec`: one script is live at a time.
-      const offerExec = !cellRunning(out.input);
-      out.input = out.input.map((item) => codeModeCarrier(item, offerExec));
-      // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a code-mode request that allows
-      // parallel calls is refused, and one that says nothing is sent with them off. A classic request is as the CLI sent it.
+      // One script is live at a time. While one that yielded still runs, `exec` stays offered, as the tools open the request
+      // and a provider's cache is lost from the first thing that changes; one the model writes then is held (`rewrite`). A
+      // model that keeps writing them is offered `wait` alone until the script ends.
+      const offerExec = running === undefined || running.held < HELD_MOST;
+      out.input = out.input.map((item) => codeModeCarrier(item, offerExec, options.subagents === true || (options.collaboration === true && !child))).filter((item) => item !== undefined);
+      // One `exec` is open at a time (the session's barrier for a code-mode call rests on it): a request with code mode in
+      // its history is always sent with parallel calls off. Codex asks for them when it resumes such a thread on a model its
+      // own catalog lacks (one a later release added), which it runs as a classic one. A classic request is as the CLI sent it.
       if (out.parallel_tool_calls !== undefined && typeof out.parallel_tool_calls !== "boolean") throw new ProxyRefusal(400, "parallel_tool_calls is not a boolean");
-      if (out.parallel_tool_calls === true) throw new ProxyRefusal(400, "parallel tool calls are not allowed in code mode: the model writes one exec at a time");
       out.parallel_tool_calls = false;
     }
     if (plan) {

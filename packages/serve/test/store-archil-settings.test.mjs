@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { storeOn } from "./store-helpers.mjs";
+import { ARCHIL_S3_URLS, ArchilSettingsEnvInvalid, archilPlacement, archilSettingsFromEnv } from "../dist/archil-settings.js";
 
 const { ARCHIL_SETTINGS_KEY, clearArchilSettings, inArchilMode, loadArchilSettings, saveArchilSettings } = await import("../dist/archil-settings.js");
 
@@ -45,9 +46,19 @@ test("a row that is not the expected shape reads as Mode 1 (never a half-configu
 
 // The same settings from the server's environment (ARCHIL_SETTINGS_ENV), for a server whose operator sets them where it is
 // started: the region and S3 URL both or neither, each value by the PUT's own rule, and over a saved row while set.
-const { ArchilSettingsEnvInvalid, archilSettingsFromEnv } = await import("../dist/archil-settings.js");
 const ENV = { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", AGENTRUN_ARCHIL_S3_URL: "https://s3.env.example" };
 const PINNED = `ghcr.io/agentrun/exec@sha256:${"b".repeat(64)}`;
+
+test("placement trims each scope and region, rejects typos and duplicates, and alone does not turn on Mode 2", () => {
+  const placement = { AGENTRUN_ARCHIL_PLACEMENT: " workspace = aws-us-east-1, agent=gcp-us-central1 " };
+  assert.deepEqual(archilPlacement(placement), { workspace: "aws-us-east-1", agent: "gcp-us-central1" });
+  assert.equal(archilSettingsFromEnv(placement), undefined);
+  assert.deepEqual(archilPlacement({}), {});
+  for (const value of ["workspace", "workspace=", "workspace=unknown", "pane=aws-us-east-1", "workspace=aws-us-east-1,workspace=gcp-us-central1", "agent=aws-us-east-1=other"]) {
+    assert.throws(() => archilSettingsFromEnv({ ...ENV, AGENTRUN_ARCHIL_PLACEMENT: value }), error =>
+      error instanceof ArchilSettingsEnvInvalid && /AGENTRUN_ARCHIL_PLACEMENT/.test(error.message), value);
+  }
+});
 
 test("the environment's settings: none set is none; the region and S3 URL are the settings, trimmed; the image is optional and pinned", () => {
   assert.equal(archilSettingsFromEnv({}), undefined);
@@ -64,7 +75,6 @@ const KNOWN = {
   "aws-eu-west-1": "https://s3.green.eu-west-1.aws.prod.archil.com",
   "gcp-us-central1": "https://s3.blue.us-central1.gcp.prod.archil.com",
 };
-const { ARCHIL_S3_URLS } = await import("../dist/archil-settings.js");
 
 test("each region serve knows has its S3 URL, from its control plane's host", () => {
   assert.deepEqual(ARCHIL_S3_URLS, KNOWN);

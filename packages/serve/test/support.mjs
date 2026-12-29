@@ -141,7 +141,7 @@ export const NO_SLACK = "http://127.0.0.1:9";
 export const WINDOW = "from=2026-01-01T00:00:00Z&to=2030-01-01T00:00:00Z";
 export const startServe = async (options) => launchFor(await startServeBuilt({ webhookLookup, slackTarget: NO_SLACK, ...options }));
 
-export const FAUX = new URL("./fixtures/faux-model.mjs", import.meta.url).pathname;
+export const FAUX = fileURLToPath(new URL("./fixtures/faux-model.mjs", import.meta.url));
 
 /** For a test that sets every launcher secret: the launch hook's secret as a server takes it (`whsec_` and a 32-byte key)
  *  that still holds `canary` as text (base64url, which the key's decoding reads), and the hook's URL a start needs beside
@@ -193,8 +193,8 @@ const scratchDirs = new Set();
 // Added as this module loads, so it is the file's own hook (one added inside a test would be that test's).
 after(() => Promise.all([...scratchDirs].map((dir) => writableTree(dir).then(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })))));
 
-export async function scratch(_t) {
-  const dir = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+export async function scratch(_t, root = process.env.TMPDIR ?? tmpdir()) {
+  const dir = await mkdtemp(join(root, "agentrun-serve-"));
   // Writable first, when it goes: a first use leaves its harness read-only (harness-install.ts).
   scratchDirs.add(dir);
   return dir;
@@ -280,12 +280,12 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "claude-agent", "node_modules");
     const platform = `@anthropic-ai/${basename(dirname(pinned))}`;
     for (const name of ["@anthropic-ai/claude-agent-sdk", "@modelcontextprotocol/sdk", ...(cli ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (cli) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its CLI).
-      await mkdir(join(to, platform), { recursive: true });
+      await mkdir(join(to, platform), { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(cli)) await copyFile(cli, join(to, platform, basename(pinned)));
     }
@@ -295,13 +295,13 @@ export async function linkHarnesses(data, { cli, codex = true, codexBin } = {}) 
     const to = join(data, "harnesses", "codex", "node_modules");
     const platform = `@openai/codex-${target.pkg}`;
     for (const name of ["@openai/codex", ...(codexBin ? [] : [platform])]) {
-      await mkdir(dirname(join(to, name)), { recursive: true });
+      await mkdir(dirname(join(to, name)), { recursive: true, mode: 0o755 });
       await link(join(from, name), join(to, name));
     }
     if (codexBin) {
       // Its own file in the tree, as an install would leave it (one that is not there is a tree without its binary).
       const bin = join(to, platform, "vendor", target.target, "bin");
-      await mkdir(bin, { recursive: true });
+      await mkdir(bin, { recursive: true, mode: 0o755 });
       await writeFile(join(to, platform, "package.json"), readFileSync(join(from, platform, "package.json")));
       if (existsSync(codexBin)) await copyFile(codexBin, join(bin, "codex"));
     }
@@ -399,8 +399,9 @@ const FAST_MODEL_RETRY = { retry: { enabled: true, maxRetries: 8, baseDelayMs: 1
  *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
  *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
  *  apart from its server's). */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, runTracing, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
+  switches.watchRunnerStore?.(opened);
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
   // has closed (fixtures/sqlite-guard.mjs), also when its server closed before it.
   const release = holdStore(data);
@@ -408,7 +409,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // lands while the test runs (a dead process writes nothing more), and fails when the runner's handle is closed.
   let dead = false;
   const frozen = [];
-  // A journal-commit fault (`failJournalCommit(n)`, a test's): the n-th commit of any journal of this runner's, counting
+  // A journal-commit fault (`failJournalCommit(n, batches)`, a test's): the n-th commit of any journal of this runner's, counting
   // from 1, rejects with the error it returns, writing nothing; undefined lets the commit through.
   let commits = 0;
   const journalOf = (journal) => new Proxy(journal, {
@@ -417,7 +418,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       if (prop !== "commit") return typeof value === "function" ? value.bind(target) : value;
       return (...args) => {
         if (dead) return new Promise((_, reject) => frozen.push(reject));
-        const fault = failJournalCommit?.(++commits);
+        const fault = failJournalCommit?.(++commits, args[0]);
         return fault === undefined ? value.apply(target, args) : Promise.reject(fault);
       };
     },
@@ -448,6 +449,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   });
   const store = new Proxy(opened, {
     get(target, prop) {
+      if (prop === "snapshot" && switches.runnerIntervals) return read => target.snapshot(snapshot => {
+        const intervals = snapshot.computerIntervals;
+        const forRun = intervals.forRun.bind(intervals);
+        intervals.forRun = id => switches.runnerIntervals(id, forRun);
+        return read(snapshot);
+      });
       const value = Reflect.get(target, prop, target);
       if (prop === "runs" && failRunsUpdate) return runsOf(value);
       if (prop === "agents" && failAgentsGet) return agentsOf(value);
@@ -467,8 +474,10 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // A test's harness table reaches the runner with or without the faux model (fauxEnvOf hands it either way): a CLI
   // harness's run on a gateway or a vendor's fake runs on the table's harness, never on the real CLI.
   // `fauxVendorApi` (a test's): the module whose default export is the fetch the runner's own sign-in calls to a vendor
-  // (a context or profile made at a launch, tools.ts) go through; the check fakes (fauxBrowserbase, fauxKernel) are the server's.
-  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(fauxVendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(fauxVendorApi) } : {}), ...envWith };
+  // (a context or profile made at a launch, tools.ts) go through; when a test hands only a server check fake
+  // (`fauxBrowserbase`, `fauxKernel`), the runner gets it too so signed-in runs use the same stand-in vendor.
+  const vendorApi = fauxVendorApi ?? switches.fauxBrowserbase ?? switches.fauxKernel;
+  const env = { ...withoutFaux(process.env), ...fauxEnvOf({ ...switches, faux }), ...(vendorApi ? { [FAUX_VENDOR_API_ENV]: resolve(vendorApi) } : {}), ...envWith };
   let seal;
   try {
     seal = await bootSealKey(store, data, { role: "runner" });
@@ -486,8 +495,12 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   let beats = 0;
   try {
     const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
+      ...(switches.paneCodex ? { paneCodex: switches.paneCodex } : {}),
       // As the runner beside a server (beside.ts): what a run's provider says of the server's own model key, kept for Settings.
-      keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}) };
+      keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}),
+      // `runTracing` (a test's): the runs' GenAI tracing in this process (a test's in-memory exporter), as a run's own
+      // process has `childRuns.tracing`.
+      ...(runTracing ? { tracing: runTracing } : {}) };
     // `childRuns` (a test's): each run a process of its own (run-child-host.ts childLoops), as the CLI's start runs them,
     // its keys and calls the runner's across the channel; the same user unless `childRuns.isolation` says otherwise (a
     // stand-in helper's), its lines on `childRuns.log`, its runs' traces on `childRuns.tracing` (a test's exporter); its
@@ -496,7 +509,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
     // given.
     const childLog = childRuns?.log ?? (() => {});
     const childIsolation = childRuns?.isolation ?? { kind: "process", why: "a test's runner" };
-    const childMore = Object.fromEntries(["liveness", "oomKills", "deathResumes", "walk", "traceDecisionMs"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
+    const childMore = Object.fromEntries(["liveness", "subreaper", "oomKills", "deathResumes", "walk", "traceDecisionMs", "testModelLoginBaseUrl"].filter((name) => childRuns?.[name] !== undefined).map((name) => [name, childRuns[name]]));
     const createLoop = childRuns ? childLoops({ deps: { ...deps, log: childLog }, isolation: childIsolation, log: childLog, ...(childRuns.tracing ? { tracing: childRuns.tracing } : {}), ...childMore }) : dispatchRunner(deps);
     runner = startRunner({
       ...(runnerTiming ?? {}),
@@ -507,6 +520,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       // Where each run is a user of its own, no more runs at once than its slots, as the CLI's runners hold them
       // (run-child-host.ts isolationLoops): a run that reads completed while its claim still gives its slot back leaves the
       // next run queued, never claimed onto the held slot and refused for it.
+      ...(childRuns ? { runsAs: childIsolation.kind } : {}),
       loops: isolationLoops(childIsolation, maxRunsOf(process.env, switches.maxRuns)),
       // And by memory, as the CLI's runners claim (memory-claim.ts): each waiting run weighed by its harness against this
       // host's memory, read now (a test's process.constrainedMemory stand-in, set before serve(), is its container limit).
@@ -522,6 +536,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
       // locks of a test's fake registry, the server's harnessLocks seam: a claim's first-use install takes the same.
       createLoop: (deps) => {
         const loop = createLoop(deps);
+        switches.watchRunnerLoop?.(loop);
         loops.push(loop);
         return loop;
       },
@@ -589,7 +604,10 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
       release();
     }
   };
-  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, runnerOptions);
+  // Match the CLI's runner beside this server. A replacement after a crash has its own identity.
+  let closeRunner = wantRunner === false ? undefined : await startInProcessRunner(data, {
+    ...runnerOptions, runnerTiming: { name: server.beside.runner, incarnation: server.beside.incarnation, ...runnerOptions.runnerTiming },
+  });
   // Runners a test crashed (crashRunner), closed with the rest at the stop.
   const crashed = [];
   // A handle of the test's own on the server's store (as a runner's), for what a test reads of its rows: server.store. The
@@ -776,6 +794,10 @@ export async function answered(call, status) {
   return answer;
 }
 
+/** Tool settings that turn off the web tools every agentic run gets by default (default-tools.ts): for a test whose caps
+ *  or prompts are sized to a request without their schemas and the # Web section, or whose agent must lack them. */
+export const NO_WEB = Object.freeze({ web_search: { permission: "deny" }, web_fetch: { permission: "deny" } });
+
 export const agent = (id, extra = {}) => ({ definition: { id, version: 1, name: id, instructions: "Answer.", skills: [], tools: [], ...extra } });
 
 /** A workflow of one model node: `answer` extracts `{answer: number}` from the input's `question`. */
@@ -922,6 +944,31 @@ export async function startRun(api, id, content, extra = {}, skills) {
   assert.equal((await api("POST", "/agents", { ...agent(id, extra), ...(skills ? { skills } : {}) })).status, 201);
   const run = await api("POST", `/agents/${id}/runs`, { input: { content } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
+  return run.body;
+}
+
+/** The words a run's launch gives for a web_search picked on Parallel with no Parallel key here, after its lead-in. */
+export const PARALLEL_KEYLESS = "parallel is picked, and it needs a Parallel key: save one in Settings → API Keys (or set PARALLEL_API_KEY where the server starts)";
+
+/** A run of agent `name` started though its tool `tool` cannot run here: 202, its launch's tools_left_out names `tool`
+ *  and says why (`why`, the words after the agent's lead-in: text, or a pattern), and `tool` is not among the run's tools.
+ *  The run is cancelled at once. Returns the start's answer. */
+export async function startedWithout(api, store, name, tool, why, body = { input: { content: "hi" } }) {
+  const { runRevision } = await import("../dist/default-tools.js");
+  const { readLaunchBody } = await import("../dist/run-launch.js");
+  const run = await api("POST", `/agents/${name}/runs`, body);
+  assert.equal(run.status, 202, `${name}: a run starts without ${tool}: ${JSON.stringify(run.body)}`);
+  const { body: launch } = await store.runs.launch(run.body.run_id);
+  await api("POST", `/runs/${run.body.run_id}/cancel`, {});
+  const out = (launch.tools_left_out ?? []).find((one) => one.tool === tool);
+  assert.ok(out, `${name}: the launch says ${tool} is left out: ${JSON.stringify(launch.tools_left_out)}`);
+  const lead = `${tool} is one of this agent's tools, and this run has none: `;
+  assert.ok(out.why.startsWith(lead), out.why);
+  if (typeof why === "string") assert.equal(out.why.slice(lead.length), why);
+  else assert.match(out.why.slice(lead.length), why);
+  const { definition } = (await api("GET", `/agents/${name}`)).body;
+  const tools = runRevision({ body: { tools: definition.tools } }, readLaunchBody(launch)).body.tools;
+  assert.ok(definition.tools.includes(tool) && !tools.includes(tool), `${name}: ${tool} is not among the run's tools: ${JSON.stringify(tools)}`);
   return run.body;
 }
 

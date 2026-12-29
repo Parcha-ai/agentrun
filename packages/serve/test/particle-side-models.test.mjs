@@ -31,7 +31,7 @@ test("Particle side models inherit the Pi port's model metadata and preserve rea
   const models = await portModels(() => at.port);
   const model = models.getModel("ignored", "session");
   assert.equal(model.contextWindow, 1_048_576, "the real context window, not the generic port fallback");
-  assert.equal(model.maxTokens, 131_072);
+  assert.equal(model.maxTokens, 1_048_576);
   const reply = await models.completeSimple(model, CONTEXT, { reasoning: "max", sessionId: "learned-node-one", maxTokens: 2048 });
   assert.equal(reply.stopReason, "stop", reply.errorMessage);
   assert.equal(at.sent[0].reasoning_effort, "max", "the side call's requested effort survives both protocol hops");

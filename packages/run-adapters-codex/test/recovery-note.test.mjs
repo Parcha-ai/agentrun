@@ -7,7 +7,7 @@ import { INTERRUPTED_TEXT, openDrive } from '@parcha/agentrun-kernel/kernel';
 import { placeSubmissions, recoveryNote, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { repairOutput } from '../dist/harness.js';
-import { codeMode, SHOWN_STREAM } from '../dist/code-mode.js';
+import { codeMode, NESTED_STREAM, SHOWN_STREAM } from '../dist/code-mode.js';
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const hang = () => new Promise(() => {});
@@ -149,4 +149,54 @@ test("a turn's recovery note says a call's result is in a recovered script's out
   assert.doesNotMatch(fresh, /above/, `a new thread is not pointed at output it does not hold: ${fresh}`);
   assert.match(fresh, /read_page, call c6: completed/);
   assert.doesNotMatch(await told('t1', shownOn(undefined)), /above/, 'a record that names no thread counts for none');
+});
+
+test("a turn's recovery note counts the completed calls whose output the thread holds, and keeps a line for every other call", async () => {
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open('above'), signal: new AbortController().signal });
+  await first.submit({ id: 's1', kind: 'prompt', text: 'Read them all, then pay.' });
+  await placeSubmissions(first, [first.pending()[0]]);
+  const bridge = toolBridge(first, [tool('read_page', 'safe', async () => ({ text: 'The page.' })), tool('fail_page', 'safe', async () => { throw new Error('no page'); }), tool('pay', 'never', hang)], { live: false, serial: false });
+  for (const id of ['old', 'own-1', 'own-2', 'in-done', 'in-cut', 'unanswered']) await bridge.call('read_page', {}, id);
+  for (const id of ['own-failed', 'in-failed']) await bridge.call('fail_page', {}, id).catch(() => {});
+  void bridge.call('pay', {}, 'open').catch(() => {});
+  await pause(30);
+  const next = await openDrive({ writer: await store.open('above'), signal: new AbortController().signal });
+  const note = recoveryNote(next.state());
+  const ties = [['in-done', 'done'], ['in-failed', 'done'], ['in-cut', 'cut']].map(([callId, exec]) => ({ callId, exec, since: note.turn.since, tool: 'read_page' }));
+  const item = (payload) => JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'response_item', payload });
+  const direct = (id) => [item({ type: 'function_call', name: 'read_page', arguments: '{}', call_id: id }), item({ type: 'function_call_output', call_id: id, output: 'The page.' })];
+  const script = (id, output) => [item({ type: 'custom_tool_call', name: 'exec', input: 'await tools.read_page({})', call_id: id }), item({ type: 'custom_tool_call_output', call_id: id, output })];
+  const lines = [
+    ...direct('old'),
+    // A summary: what was answered before it is no longer in the conversation.
+    JSON.stringify({ timestamp: '2026-10-30T00:00:00.000Z', type: 'compacted', payload: { message: 'So far.' } }),
+    ...direct('own-1'), ...direct('own-2'), ...direct('own-failed'),
+    ...script('done', 'Script completed\nWall time 0.1 seconds\nOutput:\n'),
+    // Still running when its Codex went: its output tells only what came before it yielded.
+    ...script('cut', 'Script running with cell ID 1\nWall time 10.0 seconds\nOutput:\n'),
+  ];
+  const told = async (held) => {
+    const streams = new Map([[NESTED_STREAM, ties.map((data) => ({ data }))]]);
+    const journal = { append(stream, data) { streams.set(stream, [...(streams.get(stream) ?? []), { data }]); }, flush: async () => {}, read: async (stream) => streams.get(stream) ?? [] };
+    let text;
+    const rpc = () => ({ request: async (method, params) => { if (method === 'thread/inject_items') text = params.items[0].content[0].text; return {}; } });
+    await codeMode({ ctx: next, machine: {}, journal, logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: held, rpc, guard: (p) => p, threadId: () => 't', tries: 1 }).resumeTurn(note, [], held);
+    return text;
+  };
+  const text = await told(lines);
+  assert.match(text, /\n3 tool calls of that turn completed, with the output in the conversation above \(the output of a script may not include what each of its calls answered\)\. What was done there is done: do not run it again\.\n/);
+  assert.deepEqual(text.split('\n').filter((l) => l.startsWith('- ')).sort(), [
+    '- fail_page, call in-failed: failed in a script whose output is in the conversation above.',
+    '- fail_page, call own-failed: failed. Its error is in the conversation above.',
+    '- pay, call open: interrupted before it reported a result. It is not safe to repeat, and it may have taken effect.',
+    '- read_page, call in-cut: completed.',
+    '- read_page, call old: completed.',
+    '- read_page, call unanswered: completed.',
+  ]);
+  assert.match(text, /The output of the other calls is not shown here\./);
+  // A thread started anew holds none of it: every call has its line.
+  const fresh = await told([]);
+  assert.equal(fresh.split('\n').filter((l) => l.startsWith('- ')).length, 9);
+  assert.doesNotMatch(fresh, /above/);
 });

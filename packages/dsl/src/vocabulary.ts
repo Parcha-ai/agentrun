@@ -34,7 +34,7 @@ export const NODE_FIELDS: { readonly [Kind in WorkflowNodeKind]: readonly string
   escalate: ["node", "label", "when", "kind", "stage", "summary"],
   call: ["node", "label", "via", "tool", "args", "code", "input", "command", "env", "where", "out", "as", "produces", "deadline_s", "retry", "poll", "requires"],
   workflow: ["node", "label", "workflow", "input", "out", "as"],
-  judge: ["node", "label", "state", "out", "as", "requires", ...DECISION_NODE_FIELDS],
+  judge: ["node", "label", "state", "out", "as", "requires", "choicesFrom", ...DECISION_NODE_FIELDS],
   pick: ["node", "label", "itemsPath", "describe", "instructions", "state", "allowNone", "as", "requires", ...DECISION_NODE_FIELDS],
   sift: ["node", "label", "itemsPath", "describe", "state", "out", "as", "keep", "requires", ...DECISION_NODE_FIELDS],
   route: ["node", "label", "state", "instructions", "branches", "unsure", "valuePath", "otherwise", "as", "requires", ...DECISION_NODE_FIELDS],

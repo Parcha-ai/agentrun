@@ -16,6 +16,18 @@ const agentLearningOverStore = (...args) => fn(reads, "agentLearningOverStore")(
 const ROOT = 1;
 const iso = (ms) => new Date(ms).toISOString();
 
+/** Entries appended to a claimed run's journal, on its root, in one commit. */
+async function wrote(store, claim, entries, first = false) {
+  const journal = store.journal(claim);
+  const writes = first ? [{ type: "conversation", value: { id: ROOT } }] : [];
+  for (const entry of entries) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } });
+  await commitWrites(journal, writes, context);
+}
+/** A message as the run's journal keeps it once a turn of the job's took it. */
+const message = (content) => ({ kind: "pi.user", model: [{ role: "user", content }] });
+/** A run's end, as its journal keeps it. */
+const END = { kind: "agentrun.end", data: { state: "ended" } };
+
 /** Run `id` of agent-1, started at `start` (ms), ended `seconds` later at `usd` (with `bound`, stored as the most it can
  *  have cost, a request cut at its hold counted in it). `learning`: its launch's learning start, its claim laying the
  *  learned workflows it names (KINDS.learningLaid); `kept`: its kept learning row's proposal. */
@@ -23,17 +35,42 @@ async function run(store, clock, { id, start, seconds, usd, bound = false, learn
   clock.now = start;
   await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: id, place: { mode: "runner" }, ...(learning ? { learning } : {}) } });
   const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
-  if (learning?.workflows?.length) {
-    const journal = store.journal(claim);
-    const laid = { id: await journal.mintId(), conversationId: ROOT, kind: "agentrun.learning.laid", data: { workflows: learning.workflows } };
-    await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, { type: "entry", value: laid }], context);
-  }
+  const laid = learning?.workflows?.length ? [{ kind: "agentrun.learning.laid", data: { workflows: learning.workflows } }] : [];
+  await wrote(store, claim, [...laid, message("Go."), END], true);
   const also = kept ? [{ table: "learning_proposals", row: { turn: {}, proposal: kept } }] : [];
   await store.runs.update(claim, { state: "ended", costUsd: usd, ...(bound ? { costUpperBound: true } : {}), endedAt: start + seconds * 1000 }, { also });
 }
 
 /** A drop with nothing to keep, after a look back: the job answered `seconds` in at `job`, looking back cost `back`. */
 const lookedBack = (start, seconds, job, back) => ({ state: "dropped", reason: "empty", detail: "Nothing to keep.", answered_at: iso(start + seconds * 1000), job_cost_usd: job, look_back_usd: back });
+/** Ended run `id` opened again, by a message or (`grade`) by a grade's words, and ended at `at`, keeping `kept` as its
+ *  round `round`. A grade's round asks no turn of the job's: its words are a FEEDBACK entry, and the run keeps the end it
+ *  had (runner/feedback-round.ts). */
+async function openedAgain(store, clock, { id, round, at, kept, grade = false }) {
+  const ended = await store.runs.get(id);
+  clock.now = at - 5_000;
+  const steer = grade
+    ? await store.runs.reopen(id, { kind: "steer", body: { text: "Keep it to one line.", feedback: { round: "correction", correct: true, kept: { state: "ended", endedAt: ended.endedAt } } } }, { endedAt: ended.endedAt, feedbackEpoch: ended.epoch })
+    : await store.runs.reopen(id, { kind: "steer", body: { text: "And in short?" } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  await store.take(claim, steer.id);
+  const words = grade
+    ? [{ kind: "agentrun.feedback", data: { round: "correction", correct: true, text: "Keep it to one line.", requestId: String(steer.id), at: at - 5_000 } }, { kind: "agentrun.end-of-run.job", data: { end: { state: "ended" }, endedAt: ended.endedAt } }]
+    : [message("And in short?")];
+  await wrote(store, claim, [...words, END]);
+  const endedAt = grade ? ended.endedAt : at;
+  await store.runs.update(claim, { state: "ended", costUsd: ended.costUsd + 0.1, endedAt }, { also: [{ table: "learning_proposals", row: { turn: {}, proposal: kept, round } }] });
+  assert.equal((await store.learning.proposal(id)).round, round, `${id} kept ${round} rounds`);
+  const row = await store.runs.get(id);
+  assert.deepEqual([row.state, row.endedAt], ["ended", endedAt], `${id} ended again`);
+}
+/** Run `id` as `run` stores it, then opened again by a message and ended `reopened` seconds after its start: its second
+ *  round keeps `again`, and the time between the two rounds is waiting. */
+async function reopenedRun(store, clock, { reopened, again, ...first }) {
+  await run(store, clock, first);
+  await openedAgain(store, clock, { id: first.id, round: 2, at: first.start + reopened * 1000, kept: again });
+}
+
 /** A learning start from main's commit, laying the learned workflow `answer`. */
 const FROM_WORKFLOW = { seed: "a".repeat(40), section: "", workflows: ["answer"] };
 
@@ -100,3 +137,68 @@ test("runs that only use what the agent learned (learning: use, no proposal) cou
     after: { runs: 2, median_duration_s: 50 },
   });
 });
+
+test("a run answered after 1 minute and opened again to 30 minutes is left out of both sides of the impact, whatever its rounds kept", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+  const [early, late] = [T0 + 200_000, T0 + 9_000_000];
+  await run(store, clock, { id: "r1", start: T0, seconds: 10, usd: 0.1 });
+  await run(store, clock, { id: "r2", start: T0 + 100_000, seconds: 20, usd: 0.3 });
+  // Before anything learned: one whose rounds both answered, and one whose rounds kept no answer time.
+  await reopenedRun(store, clock, { id: "b1", start: early, seconds: 65, usd: 0.3, learning: { seed: null, section: "" }, kept: lookedBack(early, 60, 0.2, 0.05), reopened: 1800, again: lookedBack(early, 1795, 0.3, 0.05) });
+  const unanswered = { state: "dropped", reason: "reset", detail: "Its learning was reset." };
+  await reopenedRun(store, clock, { id: "b2", start: early + 2_000_000, seconds: 65, usd: 0.3, learning: { seed: null, section: "" }, kept: unanswered, reopened: 1800, again: unanswered });
+  // Started from a learned workflow: two that ended once, one opened again.
+  await run(store, clock, { id: "r3", start: late, seconds: 45, usd: 0.25, learning: FROM_WORKFLOW, kept: lookedBack(late, 30, 0.2, 0.05) });
+  await run(store, clock, { id: "r4", start: late + 1_000_000, seconds: 70, usd: 0.47, learning: FROM_WORKFLOW, kept: lookedBack(late + 1_000_000, 50, 0.4, 0.07) });
+  await reopenedRun(store, clock, { id: "a1", start: late + 2_000_000, seconds: 65, usd: 0.3, learning: FROM_WORKFLOW, kept: lookedBack(late + 2_000_000, 60, 0.2, 0.05), reopened: 1800, again: lookedBack(late + 2_000_000, 1795, 0.3, 0.05) });
+
+  const { impact } = await agentLearningOverStore(store, "agent-1");
+  assert.deepEqual(impact, { before: { runs: 2, median_duration_s: 15 }, after: { runs: 2, median_duration_s: 40 } }, "each side's `runs` is the runs its median rests on");
+});
+
+for (const side of ["before", "after"]) {
+  test(`the impact is null, never zero, when every run on its ${side} side was opened again`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+    for (const [at, id] of ["r1", "r2", "r3", "r4"].entries()) {
+      const start = T0 + at * 3_000_000;
+      const one = { id, start, seconds: 65, usd: 0.3, learning: at < 2 ? { seed: null, section: "" } : FROM_WORKFLOW, kept: lookedBack(start, 60, 0.2, 0.05) };
+      if ((at < 2) === (side === "before")) await reopenedRun(store, clock, { ...one, reopened: 1800, again: lookedBack(start, 1795, 0.3, 0.05) });
+      else await run(store, clock, one);
+    }
+    assert.equal((await agentLearningOverStore(store, "agent-1")).impact, null);
+  });
+}
+
+// Which later rounds a run had, in order, and whether it counts: a grade's round does no work of the job's, so the first
+// answer's time (60 s) stays the run's; a message that opened it again leaves the run out, whichever came first.
+for (const [name, later, counts] of [
+  ["graded once", ["grade"], true],
+  ["graded twice", ["grade", "grade"], true],
+  ["graded, then opened again", ["grade", "message"], false],
+  ["opened again, then graded", ["message", "grade"], false],
+]) {
+  test(`a run ${name} ${counts ? "counts in the impact with its first answer's time" : "is left out of the impact"}`, async (t) => {
+    const { store, clock } = await storeOn(t);
+    await store.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+    const off = { seed: null, section: "" };
+    for (const [at, learning] of [off, off, FROM_WORKFLOW, FROM_WORKFLOW].entries()) {
+      const start = T0 + at * 200_000;
+      await run(store, clock, { id: `once-${at}`, start, seconds: 105, usd: 0.3, learning, kept: lookedBack(start, at % 2 ? 100 : 10, 0.2, 0.05) });
+    }
+    // On the after side; a second one's first round kept no answer time, so its row's end (65 s) is its first answer's.
+    for (const [at, first] of [["answered", (start) => lookedBack(start, 60, 0.2, 0.05)], ["unread", () => ({ state: "dropped", reason: "stopped", detail: "Stopped." })]].entries()) {
+      const [id, kept] = first;
+      const start = T0 + (at + 1) * 10_000_000;
+      await run(store, clock, { id, start, seconds: 65, usd: 0.3, learning: FROM_WORKFLOW, kept: kept(start) });
+      for (const [n, by] of later.entries()) {
+        const seconds = 1800 * (n + 1);
+        await openedAgain(store, clock, { id, round: n + 2, at: start + seconds * 1000, kept: lookedBack(start, seconds - 5, 0.3, 0.05), grade: by === "grade" });
+      }
+    }
+    const { impact } = await agentLearningOverStore(store, "agent-1");
+    // Of 10, 60, 65 and 100 seconds, or of 10 and 100.
+    assert.deepEqual(impact, { before: { runs: 2, median_duration_s: 55 }, after: counts ? { runs: 4, median_duration_s: 62.5 } : { runs: 2, median_duration_s: 55 } });
+  });
+}

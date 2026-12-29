@@ -37,13 +37,14 @@ import type { IcsFaux } from "./calendar/ics-faux.js";
 import type { MonidFake } from "./runner/monid-run.js";
 import { nameMapOf, settingsKeyOf, shellToolOf } from "./tool-gate.js";
 import { builtinHarness } from "./harness-table.js";
-import { CALLS_PAGE_ROWS, webShownOf } from "./timeline/index.js";
+import { CALLS_PAGE_ROWS, isPersonShellRow, webShownOf } from "./timeline/index.js";
 /** The rows a calls=whole timeline page holds at most, the page size this eval reads with: learn-bench reads its steps'
  *  timelines the same way. */
 export { CALLS_PAGE_ROWS };
 import { ASK_TOOL, BOUND_TOOLS } from "./tools.js";
 import { type WebFake, webFixtureOf } from "./web-fake.js";
 import { WEB_FETCH_TOOL } from "./web-fetch.js";
+import { BY_DEFAULT } from "./default-tools.js";
 import { WEB_SAVE_TOOL } from "./web-save.js";
 import { WEB_SEARCH_TOOL } from "./web-search.js";
 import { dayIn, serverZone } from "./environment.js";
@@ -55,6 +56,7 @@ import { AGENTS_DIR } from "./workspace/paths.js";
 import { inputIssues, inputSchemaOf, isObject, type Json, MODEL_REF } from "./validate.js";
 import { RUN_FILE_CUT_MAX } from "./run-files.js";
 import { errLine } from "./line-out.js";
+import { spokenAnswer, spokenProblems } from "./template-eval-spoken.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 import { PATTERN_MS, PatternTimeout, testPattern } from "./pattern-bound.js";
 
@@ -281,7 +283,9 @@ function fixtureOf(text: string, name: string, at: string, bad: (message: string
           if (problem) bad(`${at}: tools.${tool}.answers[${i}].when${j}.${key}: ${problem}`);
         }
       }
+      for (const problem of spokenProblems(answer.result, `${at}: tools.${tool}.answers[${i}].result`)) bad(problem);
     }
+    if (isObject(spec.default)) for (const problem of spokenProblems(spec.default, `${at}: tools.${tool}.default`)) bad(problem);
     tools[tool] = { description: spec.description as string, input: spec.input as Json, answers: answers as Answer[], ...(isObject(spec.default) ? { default: spec.default } : {}), ...(isObject(spec.search) ? { search: spec.search as FakeSearch } : {}) };
   }
   return { server: value.server, description: value.description, tools };
@@ -471,8 +475,10 @@ export function readCases(dir: string, names?: readonly string[]): { pkg: Packag
     let web: WebFake | undefined;
     if (c.web !== undefined) {
       const path = c.web === "unavailable" ? undefined : inside(root, c.web, "file");
-      // Only a package that names a web tool has one: one that names no tools gets its computer's shell tools, or none.
-      if (![WEB_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SAVE_TOOL].some((tool) => pkg.tools?.includes(tool))) bad(`${at}/case.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them`);
+      // A package that names a web tool has one, and so does every agentic package's agent, which gets web_search and
+      // web_fetch by default (default-tools.ts): its case fakes them, so its calls never reach a real provider.
+      const webByDefault = pkg.workflow === undefined && [WEB_SEARCH_TOOL, WEB_FETCH_TOOL].some((tool) => BY_DEFAULT.includes(tool));
+      if (!webByDefault && ![WEB_SEARCH_TOOL, WEB_FETCH_TOOL, WEB_SAVE_TOOL].some((tool) => pkg.tools?.includes(tool))) bad(`${at}/case.yaml: web fakes web_search, web_fetch and web_save, and the package's tools name none of them`);
       else if (c.web === "unavailable") web = "unavailable";
       else if (!path) bad(`${at}/case.yaml: web is unavailable, or a fixture file in the case (not ${JSON.stringify(c.web)})`);
       else {
@@ -1395,7 +1401,9 @@ export function verdictOf(answer: string): { pass: boolean; reason: string } | u
 
 // ---- the fakes -------------------------------------------------------------------------------------------------------
 
-export type Fake = { name: string; url: string; calls: ToolCall[]; close: () => Promise<void> };
+/** `texts`: the text each job of the run was sent, by its request id, which a result's $spoken marker speaks. It and
+ *  `calls` are one run's, emptied before the next. */
+export type Fake = { name: string; url: string; calls: ToolCall[]; texts: Map<string, string>; close: () => Promise<void> };
 
 /** A fake MCP server for `fixture` on loopback, Streamable HTTP through the official SDK, one stateless server per
  *  request; every tool call is recorded (its gate name and arguments) and answered from the fixture as it is written, so
@@ -1405,13 +1413,14 @@ export async function startFake(name: string, fixture: McpFixture): Promise<Fake
     throw new Error(`a case with an mcp fixture needs @modelcontextprotocol/server installed beside agentrun-serve: ${(error as Error).message}`);
   });
   const calls: ToolCall[] = [];
+  const texts = new Map<string, string>();
   const factory = () => {
     const server = new McpServer({ name: `fake-${name}`, version: "1.0.0" });
     for (const [tool, spec] of Object.entries(fixture.tools)) {
       server.registerTool(tool, { description: spec.description, inputSchema: fromJsonSchema(spec.input as Parameters<typeof fromJsonSchema>[0]) }, (args: unknown) => {
         const given = isObject(args) ? args : {};
         calls.push({ tool: mcpToolName(name, tool), arguments: given });
-        return fakeAnswer(fixture, tool, given) as never;
+        return spokenAnswer(fakeAnswer(fixture, tool, given), given, texts, `The fake ${fixture.server}'s ${tool}`) as never;
       });
     }
     return server;
@@ -1435,7 +1444,7 @@ export async function startFake(name: string, fixture: McpFixture): Promise<Fake
   });
   await new Promise<void>((resolve) => http.listen(0, LOOPBACK, resolve));
   const { port } = http.address() as { port: number };
-  return { name, url: `http://${LOOPBACK}:${port}/mcp`, calls, close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())) };
+  return { name, url: `http://${LOOPBACK}:${port}/mcp`, calls, texts, close: () => new Promise<void>((resolve) => (http.close(() => resolve()), http.closeAllConnections())) };
 }
 
 async function bytesOf(req: IncomingMessage): Promise<Buffer> {
@@ -1663,7 +1672,8 @@ export function callsOf(rows: readonly Json[], harness: string, toolkits: Readon
   const results = new Map(rows.filter((row) => row.kind === "tool_result" && row.tool_use_id).map((row) => [String(row.tool_use_id), row]));
   // The rows are a server's, read over its API: the names are the built-in harness's, the only facts known here.
   const names = nameMapOf(harness, builtinHarness(harness)?.facts);
-  return rows.filter((row) => row.kind === "tool_use" && typeof row.tool_name === "string").map((row) => {
+  // A person's own command (isPersonShellRow) is no call of the agent's: its graders never read it.
+  return rows.filter((row) => row.kind === "tool_use" && typeof row.tool_name === "string" && !isPersonShellRow(row)).map((row) => {
     const name = row.tool_name as string;
     const result = results.get(String(row.tool_use_id));
     const key = settingsKeyOf(harness, name, names);
@@ -1938,7 +1948,7 @@ export async function evalTemplate(options: EvalOptions): Promise<Report> {
     const serveOptions = options.serve ?? {};
     // Its run lines go to stderr: stdout is the eval's report. Off the event loop when stderr is a file (line-out.ts), so a
     // disk that stalls never holds the runner's renews.
-    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, serverFacts: serve.serverFacts, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: errLine, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
+    const beside = await runnerBeside(data!, { mcpLoopback: serve.localInstall, mcpOwn: serve.own, serverFacts: serve.serverFacts, ollamaHost: serve.ollamaHost, evalFakes: (agentId) => fakes.get(agentId), harnessInstall, onLine: errLine, stdoutReport: true, ...(serveOptions.faux ? { env: { ...withoutFaux(process.env), ...fauxEnvOf({ data: data!, ...serveOptions } as Parameters<typeof fauxEnvOf>[0]) } } : {}) }).catch(async (error: unknown) => {
       await closeServe();
       removeTree(scratch!);
       throw error;
@@ -2081,7 +2091,10 @@ async function runCase(ctx: Ctx, one: EvalCase): Promise<CaseResult> {
     for (const layout of layouts) {
       for (let n = 1; n <= total; n++) {
         options.signal?.throwIfAborted();
-        for (const fake of fakes) fake.calls.length = 0;
+        for (const fake of fakes) {
+          fake.calls.length = 0;
+          fake.texts.clear();
+        }
         const result = layout ? await mailRun(ctx, one, n, fakes, layout) : one.feed ? await feedRun(ctx, one, n, fakes) : await runOnce(ctx, one, n, fakes);
         log(`case ${one.name} run ${n}${layout ? ` (${layout})` : ""}: ${result.status}, ${result.pass ? "pass" : "FAIL"}${result.cost_usd === null ? "" : ` (${usd(result.cost_usd)})`}`);
         runs.push(result);
@@ -2443,12 +2456,10 @@ async function sameAsLocal(ctx: Ctx, one: EvalCase, agent: Json, used: Readonly<
   if (differs.length) throw new ApiFailure(`the server's ${pkg.name} package is not this folder's: it differs in ${[...new Set(differs)].sort().join(", ")}. The eval would measure the server's copy: run it without --server, or on a server that ships this version`);
 }
 
-/** The pins a case's apply fills (from its parameters) set on the in-process server before it applies, as an owner sets
- *  them (deploy/walk.md): the server's pin holds the call to the case's own target beside the agent's own, as it does in
- *  production. Another server's (--server) settings are its owner's, left as they are, and so are those of the owner's
- *  folder (--on-data): there the agent's own pin alone holds the write. No permission is written on any: every eval
- *  applies with approvals never (runOnce), so a granted tool runs with no one to answer and a tool the case did not grant
- *  is refused. */
+/** Apply the case's filled pins to the in-process evaluation server. Each server-side pin constrains the tool's
+ *  target alongside the agent's own pin. Leave tool settings alone when evaluating against an existing server or
+ *  data directory. Evaluations use `approvals: never`, so granted tools can run without someone to approve them
+ *  and tools the case did not grant are refused. */
 async function serverPins(ctx: Ctx, one: EvalCase): Promise<void> {
   const { api, pkg, options } = ctx;
   if (options.server || options.data !== undefined) return;

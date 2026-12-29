@@ -35,6 +35,12 @@ test("a run started with run-env.ts' list picks the folder mode its runner holds
   for (const name of Object.values(ARCHIL_SETTINGS_ENV)) assert.equal(forRun(name, SERVER[name]), true, `${name} reaches the run's process`);
 });
 
+test("a run receives the placement rule without the account keys", () => {
+  const placement = { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1" };
+  const defaultKey = "fake-default", extraKey = "fake-extra";
+  assert.deepEqual(forTheRun({ ...placement, ARCHIL_API_KEY: defaultKey, ARCHIL_API_KEY_AWS_US_EAST_1: extraKey }), placement);
+});
+
 const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 

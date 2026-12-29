@@ -22,6 +22,19 @@ const reviewRejection = (message: unknown): string => {
   return said.trim() ? said : "the review rejected it without saying why";
 };
 
+function formatValidationErrors(errors: Iterable<{ instancePath?: string; path?: string; message?: string }>): string {
+  const items: string[] = [];
+  let total = 0;
+  for (const err of errors) {
+    total++;
+    if (items.length >= 10) continue;
+    const at = err.instancePath || err.path || "/";
+    items.push(`${at}: ${err.message ?? "invalid value"}`);
+  }
+  if (total > items.length) items.push(`...and ${total - items.length} more validation error(s)`);
+  return items.join("; ");
+}
+
 function positive(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
   return value;
@@ -100,8 +113,8 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
         try {
           const candidate = (original as { value?: unknown } | null)?.value;
           let message: string | undefined;
-          if (!envelopeValidator.Check(original)) message = JSON.stringify([...envelopeValidator.Errors(original)]);
-          else if (!validator.Check(candidate)) message = JSON.stringify([...validator.Errors(candidate)]);
+          if (!envelopeValidator.Check(original)) message = formatValidationErrors(envelopeValidator.Errors(original));
+          else if (!validator.Check(candidate)) message = formatValidationErrors(validator.Errors(candidate));
           else if (request.review) {
             const verdict = await request.review(candidate);
             if (!verdict.accepted) message = reviewRejection(verdict.message);
@@ -131,7 +144,12 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
       const resourceLoader = new DefaultResourceLoader({
         cwd, agentDir: cwd, settingsManager,
         noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-        systemPrompt: [...request.system, 'Only a successful submit tool call delivers the result. Call submit with {"value": YOUR_RESULT}. The schema below describes value, not the envelope.', `Required JSON Schema: ${JSON.stringify(request.schema)}`].join("\n\n"),
+        systemPrompt: [
+          ...request.system,
+          ...(requested.length === 0 ? ['You have no external tools in this step: `submit` is your only tool. Never invoke any other tool name mentioned in the instructions or schema; return all values as data in `submit`.'] : []),
+          'Only a successful submit tool call delivers the result. Call submit with {"value": YOUR_RESULT}. The schema below describes value, not the envelope.',
+          `Required JSON Schema: ${JSON.stringify(request.schema)}`,
+        ].join("\n\n"),
         appendSystemPromptOverride: () => [], agentsFilesOverride: () => ({ agentsFiles: [] }),
       });
       await bounded(resourceLoader.reload());
@@ -192,7 +210,9 @@ export function createPiRunner(options: PiRunnerOptions): PiRunner {
         await bounded(session.prompt(prompt, { expandPromptTemplates: false }));
 
         if (turns === before) turns++;
-        prompt = "You finished without an accepted submission. Call submit with the complete result; plain text does not deliver it.";
+        prompt = requested.length === 0
+          ? 'You finished without an accepted submission. You have no other tools — call `submit` with {"value": YOUR_RESULT} now; plain text and other tool names do not deliver it.'
+          : "You finished without an accepted submission. Call submit with the complete result; plain text does not deliver it.";
       }
       if (fatal) throw fatal;
       if (stopped) throw failure(stopped);

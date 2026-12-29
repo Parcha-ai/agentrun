@@ -3,7 +3,7 @@
 // seal key none is read. And openServerSecretsOverStore wires each adapter's store settings into the server's redaction
 // list, the deleted door token no longer a source. A real store on a temp file.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -149,7 +149,7 @@ test("openServerSecretsOverStore wires each adapter's store settings into the re
   assert.ok(secrets.values().includes("a-secret-bot-token-value"), "the set value is in the redaction list");
 });
 
-const { privateKey: PEM_KEY } = (await import("node:crypto")).generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
+const { privateKey: PEM_KEY } = generateKeyPairSync("rsa", { modulusLength: 2048, privateKeyEncoding: { type: "pkcs1", format: "pem" }, publicKeyEncoding: { type: "spki", format: "pem" } });
 const appSpec = { scope: "server", fields: { app_id: { public: true }, installations: { public: true }, private_key: { format: "pem" }, webhook_secret: {} } };
 
 test("a public field is kept sealed of any length and whitespace, and never listed as a secret; a PEM field takes only a PEM key and lists it whole and by its lines", async (t) => {
@@ -181,4 +181,55 @@ test("openServerSecretsOverStore lists a PEM key whole and by its lines, with no
   await settings.get("github").set("server", "private_key", PEM_KEY);
   const last = PEM_KEY.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("-----")).at(-1);
   assert.ok(secrets.values().includes(PEM_KEY) && secrets.values().includes(last), "whole, and the short last line");
+});
+
+test("a scope read again is as another server on the store left it: a value set, one replaced (still redacted), one removed; the other scopes stand", async (t) => {
+  const { store } = await storeOn(t);
+  const open = async () => {
+    const settings = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+    await settings.load();
+    return settings;
+  };
+  const one = await open();
+  await one.set("trg_a", "token", "the-first-token");
+  const two = await open();
+  await one.set("trg_a", "token", "the-second-token");
+  await one.set("trg_b", "token", "another-token-b");
+  assert.equal(two.get("trg_a", "token"), "the-first-token");
+  await two.refresh("trg_a");
+  assert.deepEqual([two.get("trg_a", "token"), two.get("trg_b", "token")], ["the-second-token", undefined]);
+  assert.deepEqual(two.values().sort(), ["the-first-token", "the-second-token"]);
+  await one.remove("trg_a");
+  await two.refresh("trg_a");
+  assert.equal(two.get("trg_a", "token"), undefined);
+  assert.ok(two.values().includes("the-second-token"));
+});
+
+test("a scope another server made is removed by one that never read it", async (t) => {
+  const { store } = await storeOn(t);
+  const two = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+  await two.load();
+  const one = sealedSettingsOverStore(store, "slackish", spec, KEY, () => {});
+  await one.set("trg_a", "token", "a-token-of-server-one");
+  await two.remove("trg_a");
+  assert.deepEqual((await store.triggerSettings.get("slackish", "trg_a")), []);
+  assert.ok(two.values().includes("a-token-of-server-one"));
+});
+
+test("store conformance: a secret one server rotated and another then replaced or removed is cut after a restart, each in a row of its own", async (t) => {
+  const { store } = await storeOn(t);
+  const minting = { scope: "trigger", fields: { secret: { mint: true, minBytes: MIN_KEY_BYTES } } };
+  const server = async () => {
+    const settings = sealedSettingsOverStore(store, "hookish", minting, KEY, () => {});
+    await settings.load();
+    return settings;
+  };
+  // Both start before the trigger is made on the first.
+  const [one, two] = [await server(), await server()];
+  const held = [await one.mint("trg_one", "secret"), await one.mint("trg_one", "secret"), await two.mint("trg_one", "secret")];
+  await one.remove("trg_one");
+  const rows = await store.triggerSettings.get("hookish");
+  assert.equal(rows.filter((row) => row.scope.startsWith("retired:trg_one:")).length, 3);
+  const values = (await server()).values();
+  for (const [i, value] of held.entries()) assert.ok(values.includes(value), `secret ${i + 1}`);
 });

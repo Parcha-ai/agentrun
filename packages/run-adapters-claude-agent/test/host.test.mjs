@@ -15,10 +15,14 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { anthropicPolicy, CLAUDE_WEB_SEARCH_TOOL } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic } from '@parcha/agentrun-harness-claude/testing';
 import { childEnv, confined, launchCommand, localMachine } from '../dist/host/machine.js';
-import { PARENT_WATCH_SHIM, parentWatched, SETPRIV } from '@parcha/agentrun-kernel/host';
-import { CLAUDE_BETAS, withWebSearches } from '../dist/host/policy.js';
+import { PARENT_CHECK, PARENT_CHECK_SHELL, PARENT_WATCH_SHIM, parentWatched, parentWatchHere, SETPRIV } from '@parcha/agentrun-kernel/host';
+import { CLAUDE_BETAS, CLAUDE_REFUSAL_CREDIT_BETA, withWebSearches } from '../dist/host/policy.js';
 import { gatewayHandler, isBrandedMachine } from '../dist/host/process.js';
 import { isResumeDir, spawnProblem } from '../dist/spawn.js';
+
+// Requests here come from this test's own process, never the CLI's: the peer check (PEER_CHECK_ENV), which enforces by
+// default, is off in this file (proxy-peer.test.mjs enforces it).
+process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = 'off';
 
 const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-host-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -50,9 +54,40 @@ test("the body: the session's model or its small one, clamped output and thinkin
   assert.deepEqual([out.model, out.max_tokens, out.thinking.budget_tokens], ['claude-main', 8_000, 7_999]);
   assert.deepEqual(out.tools.map((t) => t.name), ['mcp__hands__lookup', 'mcp__hands__submit']);
   assert.equal(apply(body({ model: 'claude-small' })).model, 'claude-small');
-  refused(() => apply(body({ model: 'claude-opus-expensive' })), 403, /the model is not this session's/);
+  refused(() => apply(body({ model: 'claude-opus-expensive' })), 400, /model is pinned to claude-main/);
   refused(() => apply(body({ tool_choice: { type: 'tool', name: 'Bash' } })), 403, /tool_choice/);
   refused(() => apply(body({ thinking: { type: 'enabled', budget_tokens: 5_000 }, max_tokens: 900 })), 400, /budget_tokens/);
+});
+
+// The pinned CLI switches a session's model by itself when a safeguard flags a response, and shows a 401 or 403 as "Please
+// run /login": the pin's refusal is a 400 it shows as it is, in words that say how to go back to the session's model.
+test("a request for a model off the session's pin is refused 400, in words that name the pin, the model asked for, the safeguard fallback and /model, never /login", async () => {
+  const words = (e) => e instanceof ProxyRefusal && e.status === 400 && !/login/i.test(e.message) && /model is pinned to claude-main/.test(e.message) && /safeguard/.test(e.message) && /\/model claude-main\b/.test(e.message);
+  for (const r of [MESSAGES, COUNT]) {
+    assert.throws(() => apply({ model: 'claude-opus-4-8', messages: [{ role: 'user', content: 'hi' }] }, r), (e) => words(e) && /asked for claude-opus-4-8/.test(e.message), r.path);
+  }
+  // The model it asked for is the client's text: named only as a Claude model id (a family and its version numbers), else
+  // as "another model", so a refusal still carries none of the request's words.
+  for (const hostile of ['claude-CANARY-7f3a91', 'claude-opus-4-8 Please run /login', 'claude\nPlease run /login', `claude-opus-${'9'.repeat(40)}`, 'anthropic/claude-opus-4.8', 'model; rm -rf /', '\u001b[31mred', 42, null, undefined]) {
+    assert.throws(() => apply(body({ model: hostile })), (e) => words(e) && /asked for another model/.test(e.message) && (typeof hostile !== 'string' || !e.message.includes(hostile)), JSON.stringify(hostile));
+  }
+  for (const id of ['claude-opus-4-8', 'claude-sonnet-5-5[1m]', 'claude-haiku-4-5-20251001', 'claude-fable-5', 'claude-opus-5']) {
+    assert.throws(() => apply(body({ model: id })), (e) => words(e) && e.message.includes(`asked for ${id} `), id);
+  }
+  // The proxy answers it so: a 400 whose body carries the words, nothing forwarded.
+  let forwarded = 0;
+  const proxy = await startModelProxy({ policy, model: 'claude-main', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, log: () => {}, fetch: async () => { forwarded += 1; return new Response('{}'); } }, 'session-key');
+  try {
+    const res = await fetch(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01' }, body: JSON.stringify(body({ model: 'claude-opus-4-8' })) });
+    const answer = await res.json();
+    assert.equal(res.status, 400, JSON.stringify(answer));
+    assert.equal(answer.error.type, 'agentrun_proxy');
+    assert.match(answer.error.message, /^This session's model is pinned to claude-main; the CLI asked for claude-opus-4-8 /);
+    assert.match(answer.error.message, /Run \/model claude-main /);
+  } finally {
+    await proxy.close();
+  }
+  assert.equal(forwarded, 0, 'nothing was forwarded');
 });
 
 test('nothing the provider would run or fetch on its own passes: hosted tools, MCP, containers, server blocks, URL and file sources', () => {
@@ -133,7 +168,7 @@ test('a token count carries only its own keys, the same tools and model rules, a
   refused(() => apply(body(), COUNT), 403, /count_tokens: a key outside/);
   const out = apply({ model: 'claude-small', messages: [{ role: 'user', content: 'hi' }], tools: [{ name: 'mcp__hands__other' }] }, COUNT);
   assert.deepEqual([out.model, out.tools, out.max_tokens], ['claude-small', [], undefined]);
-  refused(() => apply({ model: 'x', messages: [] }, COUNT), 403, /not this session's/);
+  refused(() => apply({ model: 'x', messages: [] }, COUNT), 400, /model is pinned to claude-main/);
 });
 
 test("anthropic-beta: the pinned CLI's values pass; any other refuses the request", () => {
@@ -143,12 +178,26 @@ test("anthropic-beta: the pinned CLI's values pass; any other refuses the reques
   refused(() => policy.header('anthropic-beta', 'claude-code-20250219, files-api-2025-04-14'), 403, /not one the pinned CLI sends/);
 });
 
+test("the beta of the request that summarises on Opus passes only where a session admits it: not on the common list, and with it neither the fallback to another model nor the credit's body key does", () => {
+  const session = anthropicPolicy({ model: 'claude-main', tools: [], betas: [CLAUDE_REFUSAL_CREDIT_BETA] });
+  const sent = `claude-code-20250219,${CLAUDE_REFUSAL_CREDIT_BETA}`;
+  assert.equal(session.header('anthropic-beta', sent), sent);
+  assert.ok(!CLAUDE_BETAS.has(CLAUDE_REFUSAL_CREDIT_BETA));
+  refused(() => policy.header('anthropic-beta', sent), 403, /not one the pinned CLI sends/);
+  for (const other of ['server-side-fallback-2026-06-01', 'fallback-credit-2026-07-01', 'files-api-2025-04-14']) refused(() => session.header('anthropic-beta', `${sent},${other}`), 403, /not one the pinned CLI sends/);
+  const ask = { model: 'claude-main', max_tokens: 10, messages: [{ role: 'user', content: 'hi' }] };
+  session.apply(structuredClone(ask), MESSAGES);
+  refused(() => session.apply({ ...ask, fallback_credit_token: 't' }, MESSAGES), 403, /a key outside/);
+  refused(() => session.apply({ ...ask, model: 'claude-opus-4-8' }, MESSAGES), 400, /model is pinned to claude-main/);
+});
+
 // A beta can turn on a capability on the provider's side (its files, code execution, the web, an MCP client, computer
 // use, its skills, a tool search, a wider context). The body rules refuse those tools; a beta is no way around them: a
 // request that carries one is refused whole, never forwarded with the value dropped, even beside the CLI's own values.
-/** Every `anthropic-beta` value the pinned CLI (2.1.286) knows, read from its beta table (and two internal markers it
- *  defines beside it): the allowlist's nine, and the ones it would send on another model, sign-in or feature. */
-const CLI_BETAS = ['claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14', 'context-1m-2025-08-07', 'context-management-2025-06-27', 'structured-outputs-2025-12-15', 'web-search-2025-03-05', 'advanced-tool-use-2025-11-20', 'tool-search-tool-2025-10-19', 'effort-2025-11-24', 'task-budgets-2026-03-13', 'prompt-caching-scope-2026-01-05', 'prompt-caching-evict-2026-05-12', 'cache-keepalive-2026-09-03', 'extended-cache-ttl-2025-04-11', 'fast-mode-2026-02-01', 'redact-thinking-2026-02-12', 'thinking-resumption-2026-07-17', 'thinking-token-count-2026-05-13', 'afk-mode-2026-01-31', 'advisor-tool-2026-03-01', 'cache-diagnosis-2026-04-07', 'context-hint-2026-04-09', 'mcp-servers-2025-12-04', 'files-api-2025-04-14', 'environments-2025-11-01', 'ccr-byoc-2025-07-29', 'mid-conversation-system-2026-04-07', 'per-turn-control-2026-07-01', 'timing-2026-09-09', 'mid-conversation-tool-changes-2026-07-01', 'inline-tools-2026-09-15', 'server-side-fallback-2026-06-01', 'server-side-fallback-2026-07-01', 'fallback-credit-2026-06-01', 'x-cc-internal-mid-conv-cache-promotion', 'x-cc-internal-mid-conv-cache-promotion-ok', 'auto-mode-classifier-2026-07-16', 'dangerous-tool-use-2026-09-03', 'thinking-display-updates-2026-08-18', 'thinking-binding-controls-2026-08-01', 'message-threads-2026-08-12', 'mid-conversation-system-clear-at-2026-08-21'];
+/** The `anthropic-beta` values the CLI knows: 2.1.286's beta table (and two internal markers it defines beside it), then
+ *  those the pinned 2.1.355 names as well. The allowlist's, and the ones it would send on another model, sign-in or
+ *  feature. */
+const CLI_BETAS = ['claude-code-20250219', 'oauth-2025-04-20', 'interleaved-thinking-2025-05-14', 'context-1m-2025-08-07', 'context-management-2025-06-27', 'structured-outputs-2025-12-15', 'web-search-2025-03-05', 'advanced-tool-use-2025-11-20', 'tool-search-tool-2025-10-19', 'effort-2025-11-24', 'task-budgets-2026-03-13', 'prompt-caching-scope-2026-01-05', 'prompt-caching-evict-2026-05-12', 'cache-keepalive-2026-09-03', 'extended-cache-ttl-2025-04-11', 'fast-mode-2026-02-01', 'redact-thinking-2026-02-12', 'thinking-resumption-2026-07-17', 'thinking-token-count-2026-05-13', 'afk-mode-2026-01-31', 'advisor-tool-2026-03-01', 'cache-diagnosis-2026-04-07', 'context-hint-2026-04-09', 'mcp-servers-2025-12-04', 'files-api-2025-04-14', 'environments-2025-11-01', 'ccr-byoc-2025-07-29', 'mid-conversation-system-2026-04-07', 'per-turn-control-2026-07-01', 'timing-2026-09-09', 'mid-conversation-tool-changes-2026-07-01', 'inline-tools-2026-09-15', 'server-side-fallback-2026-06-01', 'server-side-fallback-2026-07-01', 'fallback-credit-2026-06-01', 'x-cc-internal-mid-conv-cache-promotion', 'x-cc-internal-mid-conv-cache-promotion-ok', 'auto-mode-classifier-2026-07-16', 'dangerous-tool-use-2026-09-03', 'thinking-display-updates-2026-08-18', 'thinking-binding-controls-2026-08-01', 'message-threads-2026-08-12', 'mid-conversation-system-clear-at-2026-08-21', 'message-threads-2026-12-01', 'claude-code-side-query-2026-09-29', 'request-tags-2026-08-21', 'tool-provenance-2026-10-26', 'cyber-verification-status-2026-10-26', 'dangerous-tool-use-2026-10-15', 'dangerous-tool-use-classifier-tool-calls-2026-11-23', 'evaluate-safeguards-2026-11-21'];
 /** The API's betas for a tool the provider runs (code execution, the web, an MCP client, computer use, skills). */
 const HOSTED_TOOL_BETAS = ['code-execution-2025-05-22', 'code-execution-2025-08-25', 'web-fetch-2025-09-10', 'mcp-client-2025-04-04', 'mcp-client-2025-11-20', 'computer-use-2025-01-24', 'computer-use-2025-11-24', 'skills-2025-10-02'];
 const CAPABILITY_BETAS = [...CLI_BETAS.filter((b) => !CLAUDE_BETAS.has(b)), ...HOSTED_TOOL_BETAS];
@@ -177,7 +226,7 @@ test('a capability beta the allowlist lacks refuses the request through the prox
     assert.equal(sent.length, 0, 'nothing was forwarded');
     // Each request here carries the session's key: a keyless refusal is a local prober's (tool-off.test), not counted.
     assert.equal(logged.filter((l) => /refused/.test(l.message) && l.reason !== "this session's key is required").length, CAPABILITY_BETAS.length * 3);
-    // The CLI's own values, all nine at once, still pass.
+    // The CLI's own values, all at once, still pass.
     const ok = await post([...CLAUDE_BETAS].join(','));
     await ok.text();
     assert.equal(ok.status, 200);
@@ -289,7 +338,7 @@ test('usage that cannot be read stays unknown, never zero: no stop, no usage, a 
 
 test('the spawn hook starts only the pinned binary, with exactly the env the harness gave, and a resume dir that holds only the transcript', () => {
   const given = { HOME: '/s/home', CLAUDE_CONFIG_DIR: '/s/config', ANTHROPIC_AUTH_TOKEN: randomUUID() };
-  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.286' }, signal: new AbortController().signal };
+  const ok = { command: '/pinned/claude', args: ['--x'], env: { ...given, CLAUDE_CODE_ENTRYPOINT: 'sdk-ts', CLAUDE_AGENT_SDK_VERSION: '0.3.355' }, signal: new AbortController().signal };
   const options = { executable: '/pinned/claude', env: given };
   assert.equal(spawnProblem(ok, options), undefined);
   assert.match(spawnProblem({ ...ok, command: '/usr/bin/node' }, options), /not the pinned binary/);
@@ -298,9 +347,13 @@ test('the spawn hook starts only the pinned binary, with exactly the env the har
   assert.match(spawnProblem({ ...ok, env: { ...ok.env, HOME: undefined } }, options), /HOME is missing/);
   assert.match(spawnProblem({ ...ok, env: { ...ok.env, CLAUDE_CONFIG_DIR: '/nonexistent/operator-home/.claude' } }, options), /neither the session's nor/);
   // A resume dir the SDK made: only projects/** may be in it.
-  const resume = mkdtempSync(join(tmpdir(), 'claude-resume-'));
+  const id = randomUUID();
+  const outer = join(tmpdir(), `claude-resume-${id}`);
+  const resume = join(outer, '.claude', `claude-resume-${id.slice(0, 8)}`);
+  mkdirSync(resume, { recursive: true });
   try {
     assert.ok(isResumeDir(resume));
+    for (const other of [outer, join(outer, '.claude'), join(outer, '.claude', 'claude-resume-00000000'), join(outer, 'x', '.claude', `claude-resume-${id.slice(0, 8)}`), join('/elsewhere', `claude-resume-${id}`, '.claude', `claude-resume-${id.slice(0, 8)}`)]) assert.ok(!isResumeDir(other), other);
     mkdirSync(join(resume, 'projects', 'session'), { recursive: true });
     writeFileSync(join(resume, 'projects', 'session', 'a.jsonl'), '{}\n');
     const resumed = { ...ok, env: { ...ok.env, CLAUDE_CONFIG_DIR: resume } };
@@ -311,7 +364,7 @@ test('the spawn hook starts only the pinned binary, with exactly the env the har
     symlinkSync('/etc/hostname', join(resume, 'projects', 'session', 'link.jsonl'));
     assert.match(spawnProblem(resumed, options), /is a link/);
   } finally {
-    rmSync(resume, { recursive: true, force: true });
+    rmSync(outer, { recursive: true, force: true });
   }
 });
 
@@ -345,6 +398,32 @@ test("the harness keeps no spend path of its own: no dollar caps, journal ledger
   for (const file of ['src/harness.ts', 'src/host/process.ts', 'src/adapter.ts']) {
     const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
     assert.deepEqual(gone.filter((name) => new RegExp(`\\b${name}\\b`).test(source)), [], `${file} names none of them`);
+  }
+});
+
+test('a refused beta is named in the log when it has the form of one, and only counted when it does not; the answer names neither', async () => {
+  const logged = [];
+  const proxy = await startModelProxy({ policy, model: 'claude-main', origin: 'https://provider.invalid', credential: () => 'provider-secret', hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, log: (message, detail) => logged.push({ message, ...detail }), fetch: async () => new Response('{}') }, 'session-key');
+  const post = async (beta) => (await fetch(`${proxy.url}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer session-key', 'anthropic-version': '2023-06-01', 'anthropic-beta': beta }, body: JSON.stringify(body()) })).text();
+  const long = `${'a'.repeat(60)}-2099-01-01`;
+  const cases = [
+    ['claude-code-20250219,made-up-2099-01-01', 'made-up-2099-01-01'],
+    ['made-up-20990101,other-2099-01-02', 'made-up-20990101, other-2099-01-02'],
+    ['sk-ant-api03-secret', '1 not named here'],
+    [`made-up-2099-01-01,Some Text,${long}`, 'made-up-2099-01-01, 2 not named here'],
+    [Array.from({ length: 10 }, (_, i) => `v${i}-2099-01-01`).join(','), `${Array.from({ length: 8 }, (_, i) => `v${i}-2099-01-01`).join(', ')}, 2 not named here`],
+  ];
+  try {
+    for (const [sent, named] of cases) {
+      const answer = await post(sent);
+      assert.equal(logged.at(-1).unlisted, named);
+      assert.doesNotMatch(answer, /2099|20990101|secret|Some Text/);
+    }
+    await post('');
+    await (await fetch(`${proxy.url}/v1/files`, { headers: { authorization: 'Bearer session-key' } })).text();
+    assert.equal('unlisted' in logged.at(-1), false, 'a refusal of another kind says nothing of it');
+  } finally {
+    await proxy.close();
   }
 });
 
@@ -420,6 +499,28 @@ test("a token count is free on either answer: a provider's 200 or 404 passes thr
   }
 });
 
+test("a request that arrives once its drive has ended is refused: not asked of the host, not sent, not booked", async (t) => {
+  const seen = [];
+  const drive = new AbortController();
+  const machine = await localMachine({ dir: scratch(), proxy: {
+    hooks: { beforeRequest: async () => { seen.push('asked'); }, afterRequest: async () => { seen.push('booked'); } },
+    tools: [],
+    fetch: async () => { seen.push('sent'); return Response.json({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-main', content: [], stop_reason: 'end_turn', usage: { input_tokens: 1, output_tokens: 1 } }); },
+  } })({ ctx: { runId: 'r', signal: drive.signal }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+  t.after(() => machine.close());
+  const ask = async () => {
+    const res = await fetch(`${machine.modelUrl}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${machine.modelKey}` }, body: JSON.stringify({ model: 'claude-main', max_tokens: 100, messages: [{ role: 'user', content: 'hi' }] }) });
+    return { status: res.status, text: await res.text() };
+  };
+  assert.equal((await ask()).status, 200);
+  assert.deepEqual(seen.splice(0), ['asked', 'sent', 'booked']);
+  drive.abort(new Error('the turn stopped here'));
+  const late = await ask();
+  assert.ok(late.status >= 400 && late.status < 500 && late.status !== 429, `no status its client asks again on: ${late.status}`);
+  assert.match(late.text, /refused before it was sent: the turn stopped here/);
+  assert.deepEqual(seen, []);
+});
+
 test("a main-model request that would not think is said (thinking.disabled), never passed silently; the small model's background calls and token counts are exempt", () => {
   const told = [];
   const watched = anthropicPolicy({ model: 'claude-main', smallModel: 'claude-small', tools: [], onThinkingDisabled: (r) => told.push(r.model) });
@@ -454,6 +555,25 @@ async function machineAt(t, dir, confine) {
   return { machine, run };
 }
 
+// Node's start-up variables a child is given (a proxy's NODE_OPTIONS) are the child's: under the shim, a node, they are
+// moved aside while it starts (watchedEnv) and handed back, so one that would stop a node starting still starts the child.
+for (const how of ['shim', 'pdeathsig']) {
+  test(`under the ${how} watch, a child given NODE_OPTIONS and NODE_PATH that no node could start with still starts, and gets both as given`, { skip: how === 'pdeathsig' && parentWatchHere() !== 'pdeathsig' && 'no setpriv with --pdeathsig here', timeout: 30_000 }, async (t) => {
+    const acquire = localMachine({ dir: scratch(), env: { PATH: process.env.PATH }, parentWatch: how, proxy: { hooks: { beforeRequest: async () => {}, afterRequest: async () => {} }, tools: [] } });
+    const machine = await acquire({ ctx: { runId: 'r1' }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+    t.after(() => machine.close());
+    const given = { NODE_OPTIONS: '--require=/nonexistent/agentrun-node-options.js', NODE_PATH: '/nonexistent/agentrun-node-path' };
+    const proc = machine.start({ command: '/usr/bin/env', args: [], env: given });
+    let out = '';
+    proc.child.stdout.on('data', (c) => { out += c; });
+    const { code } = await proc.exited;
+    assert.equal(code, 0, `the child did not start: ${proc.stderrTail?.() ?? ''}`);
+    const seen = Object.fromEntries(out.trim().split('\n').map((line) => [line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1)]));
+    assert.deepEqual({ NODE_OPTIONS: seen.NODE_OPTIONS, NODE_PATH: seen.NODE_PATH }, given);
+    assert.deepEqual(Object.keys(seen).filter((name) => name.startsWith('AGENTRUN_PARENT_WATCH_')), [], 'nothing of the watch\'s own reaches the child');
+  });
+}
+
 test("a session's git never finds a repository above the session, in a parent the model could write", async (t) => {
   const parent = mkdtempSync(join(tmpdir(), 'agentrun-ceiling-'));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -483,9 +603,10 @@ test("the host's confinement wraps a child's command and arguments, never its en
 test("a child is launched with the host's confinement outermost, then the parent watch, then the child: the watch is set after any switch of user", () => {
   const child = { command: '/pinned/claude', args: ['--x', 'y'] };
   const confine = (c) => ({ command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', c.command, ...c.args] });
-  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] });
+  const parentCheck = [PARENT_CHECK_SHELL, '-c', PARENT_CHECK, 'sh', String(process.pid)];
+  assert.deepEqual(launchCommand(child, confine, 'pdeathsig'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', SETPRIV, '--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] });
   assert.deepEqual(launchCommand(child, confine, 'shim'), { command: '/usr/bin/setpriv', args: ['--no-new-privs', '--', process.execPath, PARENT_WATCH_SHIM, String(process.pid), '--', '/pinned/claude', '--x', 'y'] });
-  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
+  assert.deepEqual(launchCommand(child, undefined, 'pdeathsig'), { command: SETPRIV, args: ['--pdeathsig', 'KILL', '--', ...parentCheck, '/pinned/claude', '--x', 'y'] }, 'with no confinement, still watched');
 });
 
 test('under setpriv --no-new-privs, a child of the session runs with NoNewPrivs set', { skip: !existsSync('/usr/bin/setpriv') && 'no setpriv here' }, async (t) => {
@@ -516,7 +637,7 @@ async function runMachine(t, runId) {
     },
     fetch: async () => { seen.forwarded += 1; return new Response(MESSAGE_REPLY, { status: 200, headers: { 'content-type': 'application/json' } }); },
   } });
-  const machine = await acquire({ ctx: { runId }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
+  const machine = await acquire({ ctx: { runId, signal: new AbortController().signal }, model: gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: 'https://provider.invalid' }) });
   // Closed when the test ends, whatever happens after: a second machine that fails to start never leaves this one open.
   t.after(() => machine.close());
   return { machine, seen };
@@ -572,7 +693,7 @@ test("a request on the session's small model is asked about and priced as the sm
 
 // The request the pinned CLI's WebSearch sends, recorded behind a local server with a fake key (its ids zeroed): one user
 // message and the web search server tool, on the session's model, with the CLI's own betas.
-const CLI_SEARCH = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.286.json', import.meta.url), 'utf8'));
+const CLI_SEARCH = JSON.parse(readFileSync(new URL('./fixtures/web-search-request-cli-2.1.355.json', import.meta.url), 'utf8'));
 
 test("webSearch admits the web search tool exactly as the pinned CLI sends it, and nothing else hosted; off, it is refused as before", () => {
   const recorded = CLI_SEARCH.body;
@@ -640,7 +761,7 @@ test("each web search is booked at Anthropic's rate into the session's cost, str
       return spentUsd === null || spentUsd >= budgetUsd ? { refuse: 'the session is past its cap' } : undefined;
     } });
     const handler = gatewayHandler({ routes: [], models: { model: 'claude-main' }, credential: () => 'provider-secret', target: provider.url });
-    const machine = await localMachine({ dir: scratch(), proxy: { hooks: booking.models, tools: [], builtins: ['WebSearch'], webSearch: true, price: priced } })({ ctx: { runId: 'r' }, model: handler });
+    const machine = await localMachine({ dir: scratch(), proxy: { hooks: booking.models, tools: [], builtins: ['WebSearch'], webSearch: true, price: priced } })({ ctx: { runId: 'r', signal: new AbortController().signal }, model: handler });
     const post = async (tools) => {
       const res = await fetch(`${machine.modelUrl}/v1/messages?beta=true`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${machine.modelKey}`, 'anthropic-version': '2023-06-01' }, body: JSON.stringify({ ...CLI_SEARCH.body, model: 'claude-main', stream, ...(tools ? { tools } : {}) }) });
       return { status: res.status, text: await res.text() };

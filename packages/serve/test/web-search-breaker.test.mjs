@@ -144,7 +144,7 @@ test("a keyed provider's quota answer stops the run's search for good, and its r
       assert.equal(await searches(), 1, "Parallel was asked once");
     });
   }
-  for (const [model, mode, off] of [["anthropic/claude-sonnet-5-5", "quota", true], ["anthropic/claude-sonnet-5-5", "rate_limited", false], ["openai/gpt-5", "quota", true], ["openai/gpt-5", "rate_limited", false]]) {
+  for (const [model, mode, off] of [["anthropic/claude-sonnet-5-5", "quota", true], ["anthropic/claude-sonnet-5-5", "rate_limited", false], ["openai/gpt-5.4", "quota", true], ["openai/gpt-5.4", "rate_limited", false]]) {
     await t.test(`${model} ${mode}`, async (t) => {
       const { env, search: models, searches } = await hosted(t, model, mode);
       const search = await bindRun(env, models);

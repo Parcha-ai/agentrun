@@ -57,12 +57,13 @@ test("an API-only server serves every held-computer operation, to its token and 
 });
 
 const SCOPED = randomBytes(24).toString("hex");
+const OPERATOR = randomBytes(24).toString("hex");
 const W1 = "org:tenant-one";
 const W2 = "org:tenant-two";
 
-/** One request with the scoped token, in `workspace`: its status and parsed body. `raw` sends a buffer as it is. */
+/** One request in `workspace` (unscoped with the operator token when undefined): its status and parsed body. `raw` sends a buffer as it is. */
 async function send(server, method, path, workspace, body, { raw } = {}) {
-  const headers = { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace };
+  const headers = workspace === undefined ? { authorization: `Bearer ${OPERATOR}` } : { authorization: `Bearer ${SCOPED}`, "agentrun-workspace": workspace };
   if (body !== undefined) headers["content-type"] = raw ? "application/x-tar" : "application/json";
   const res = await fetch(`${server.url}${path}`, { method, headers, ...(body === undefined ? {} : { body: raw ? body : JSON.stringify(body) }) });
   const text = await res.text();
@@ -128,8 +129,8 @@ test("on an API-only server, a workspace starts, calls, lists, reads and lets go
   }
 });
 
-/** An API-only server with the scoped token, its claims through `seam`. */
-const scopedHeldServer = (t, seam) => serve(t, { apiOnly: true, tokens: [{ id: "v2", token: SCOPED }], workspaceTokens: ["v2"], mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
+/** An API-only server with scoped and operator tokens, its claims through `seam`. */
+const scopedHeldServer = (t, seam) => serve(t, { apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], mcpRouteTable: tableNow(), computerForClaim: seam.computerForClaim });
 
 test("a held computer's claim, as the runner makes it, mounts its volumes as its run's workspace's: two workspaces' starts share one held agent, and each names its own volume at the provider, the one its own delete deletes", { timeout: 240_000 }, async (t) => {
   const seam = claimSeam(await scratch(t));
@@ -157,6 +158,30 @@ test("a held computer's claim, as the runner makes it, mounts its volumes as its
   assert.notEqual(mounted(a.owner), providerVolumeName(W2, "cache"), "never W2's");
   assert.notEqual(mounted(b.owner), providerVolumeName(null, "cache"), "and never the server's own");
   for (const [workspace, id] of [[W1, one.body.id], [W2, two.body.id]]) await send(server, "DELETE", `/v2/computers/held/${id}`, workspace);
+});
+
+test("held starts in W2 and unscoped refuse a held agent that belongs to W1", { timeout: 240_000 }, async (t) => {
+  const server = await scopedHeldServer(t, claimSeam(await scratch(t)));
+  const { agents, runs } = server.store;
+  const start = (workspace) => send(server, "POST", "/v2/computers/held", workspace, { kind: "desktop", provider: "faux-desktop" });
+  const first = await start();
+  assert.equal(first.status, 201, first.text);
+  const id = first.body.id;
+  const released = await send(server, "DELETE", `/v2/computers/held/${id}`);
+  assert.equal(released.status, 200, released.text);
+
+  // A backfill took the shared reference for W1. Neither caller may start another run on that agent.
+  const agent = await agents.byExternal("computers:held:desktop-faux-desktop");
+  assert.equal(agent.id, (await runs.get(id)).agentId);
+  assert.equal(await agents.workspace(agent.id), null);
+  assert.equal(await agents.adoptWorkspace(agent.id, W1), W1);
+  for (const workspace of [W2, undefined]) {
+    const refused = await start(workspace);
+    assert.equal(refused.status, 404, refused.text);
+    assert.equal(refused.body.error.code, "not_found");
+    for (const word of [W1, agent.id, agent.currentRevision, id]) assert.ok(!refused.text.includes(word), refused.text);
+    assert.deepEqual((await runs.list({ agentId: agent.id })).map((run) => run.id), [id]);
+  }
 });
 
 test("in a workspace, a held start takes only a provider of the server's held list: an operator's paired computer or any other name is refused in words, nothing claimed and no run made", { timeout: 240_000 }, async (t) => {

@@ -29,6 +29,7 @@ import { withoutSecrets } from "./secrets.js";
  * - a Linux shell with files and processes, for bash and the background tools: the provider serves the sandbox kind;
  * - the run's folder in that shell: it takes a bind, an Archil mount or a synced folder (its derived mounts; a provider
  *   whose machines keep their own disk where the folder would be takes none);
+ * - a start without a GPU request: a place cannot select a required GPU shape;
  * - an image with none named: its default sandbox image, or the one its prepareImage() makes;
  * - what places.allow says: its computers keep to a host list, or reach nothing (its network forms hold allow or none).
  *   One that reaches only its vendor's own network can't be held to the list.
@@ -37,6 +38,7 @@ import { withoutSecrets } from "./secrets.js";
  */
 export const isBox = (entry: ProviderEntry): boolean =>
   entry.kinds.includes("sandbox") &&
+  entry.gpuShapes === undefined &&
   entry.mounts.length > 0 &&
   (entry.defaultImage?.sandbox !== undefined || entry.prepareImage === true) &&
   (entry.network.includes("allow") || entry.network.includes("none"));
@@ -322,7 +324,7 @@ export async function placeOffers(env: NodeJS.ProcessEnv, options: PlaceOffersOp
  *  runs in a container (`local.hostAddresses`), or unavailable where `local.refused` says Docker can't run a computer
  *  here (box-paths.ts dockerComputerRefusal, docker-host-addresses.ts noHostAddresses). A vendor's box as its provider's
  *  network forms say: the list where its computers keep to one, through the egress proxy their init starts
- *  (@parcha/agentrun-computer's hosted/network.ts); nothing where they make no network but none, as the claim narrows
+ *  (@parcha/agentrun-computer's packages/computer/src/hosted/network.ts); nothing where they make no network but none, as the claim narrows
  *  them (computer-deps.ts networkOf), saying so. With `allow` none, none has a network. */
 export function withNetworks(offers: readonly BoxOffer[], allow: readonly string[] | "none", local: { refused?: string; hostAddresses?: readonly string[]; faux?: boolean } = {}): BoxOffer[] {
   return offers.map((offer): BoxOffer => {

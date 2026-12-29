@@ -10,16 +10,17 @@
 // a read-back or an error. Whatever a computer prints is scrubbed of it before it reaches an error's words.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
 import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
-import { type ComputerErrorCode, fail, failAs, ok, type Result } from "./result.js";
+import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
 
-/** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the whole
- *  disk, read-only: every other agent's workspace, read live, never written. */
+/** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the disk's
+ *  shared folders, desk/ and repos/, read-only: read live, never written, and no other folder of the disk. */
 export const WORKSPACE_VIEW = "/ws";
 /** Where the image has the root helper, root:root 0755. */
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
@@ -77,8 +78,8 @@ const REGION = new RegExp(`^${ARCHIL_REGION}$`);
  * The folders an Archil mount may name: a run's work folder, agents/<agent>/runs/<run>/work (its run is group 2), or,
  * EXPERIMENTAL (a Codex pane), its agent's workspace, agents/<agent>/workspace, which every pane of the agent mounts in
  * place of its run's (group 2 undefined: it carries no run). The helper's `matches` (box/agentrun-archil) reads the same.
- * An agent's workspace on its workspace's disk (serve's workspace-disk.ts) is the same folder, with `view`: the whole
- * disk read-only at /ws beside it.
+ * An agent's workspace on its workspace's disk (serve's workspace-disk.ts) is the same folder, with `view`: the disk's
+ * shared folders read-only at /ws beside it.
  */
 const FOLDER = /^agents\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/(?:runs\/([A-Za-z0-9][A-Za-z0-9_-]{0,127})\/work|workspace)$/;
 /** A recorded mount's place (MOUNT_LABEL's `place`): its run's work folder, or its agent's workspace. */
@@ -113,8 +114,8 @@ export function archilRefusals(spec: ComputerSpec): Refusal[] {
 	else if (runWrong === undefined && folder[2] !== undefined && folder[2] !== run) refuse("mount", `mount.folder is run ${folder[2]}'s folder, not the run this computer is labelled for (${RUN_LABEL})`);
 	if (!TOKEN.test(text(mount.token))) refuse("mount", "mount.token is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
 	if (mount.view === true && !TOKEN.test(text(mount.viewToken))) refuse("mount", "mount.viewToken is not a disk token: 16 to 4096 of letters, digits and ._~+/=-");
-	// The whole disk, read-only at /ws, is a workspace disk's: only beside an agent's workspace on it, never a run's folder.
-	if (mount.view === true && folder !== null && folder[2] !== undefined) refuse("mount", `mount.view (the whole disk read-only at ${WORKSPACE_VIEW}) goes only with an agent's workspace, agents/<agent>/workspace`);
+	// The view at /ws is a workspace disk's: only beside an agent's workspace on it, never a run's folder.
+	if (mount.view === true && folder !== null && folder[2] !== undefined) refuse("mount", `mount.view (the disk's shared folders read-only at ${WORKSPACE_VIEW}) goes only with an agent's workspace, agents/<agent>/workspace`);
 	return found;
 }
 
@@ -195,27 +196,36 @@ function preflightDrift(output: string, expectedSha: string): string[] {
 /** The archil client the image installs (box/install.sh), the one the helper runs. */
 const ARCHIL_CLIENT = "/usr/bin/archil";
 /** Where the view's own archil client mounts the disk: in a folder only root enters, since a --read-only client is a
- *  shared one and may write a path no client holds. The tools reach the disk through the read-only bind at /ws alone.
+ *  shared one and may write a path no client holds. The tools reach the disk through the read-only binds under /ws alone.
  *  Outside every folder computerd walks at its start (isolate.SystemSockets, /run, walked before it listens; and
  *  probe.SocketRoots): a walk there was a walk of the whole disk over the network, which held every pane's hello past
  *  its timeout once the disk held a big tree (mount-archil.test.mjs reads both lists from the daemon's source). The
  *  /run walk now stops at a mount that is no tmpfs or ramfs, and is bounded; the probe's walk is bounded in time. */
 const VIEW_AT = "/mnt/agentrun-view/disk";
 
+/** The folders of a workspace disk a pane reads at /ws: what people and agents share (desk/) and the server's mirrors of
+ *  the workspace's repositories (repos/). No other folder: agents/ holds each agent's runs, which are their own person's. */
+const VIEW_FOLDERS = ["desk", "repos"];
+/** The source of the root-owned tmpfs at /ws that holds VIEW_FOLDERS, by which the mount table tells this view. */
+const VIEW_SOURCE = "agentrun-view";
+
 /**
- * EXPERIMENTAL. The whole workspace disk read-only at /ws, beside the agent's workspace the helper mounted at /workspace:
- * a fixed script of this package run as root through the provider's own exec, the way PREFLIGHT is, never through
- * computerd and never as the tool user. It moves into the helper (box/agentrun-archil) at the next box bump; until then
- * the published box image's helper is unchanged. Its arguments are the disk and region (archilRefusals checked their
- * shapes), the view's path, the client's mountpoint and the archil client; the token is one line on fd 0, handed to the
- * client in the environment of its exec alone, never an argument or a file. That token is the view's own
- * (mount.viewToken): a read-only disk user's, never the folder's (mount.token), so Archil grants the view's client no
- * write delegation on any folder of the disk, whoever asks it for one. The helper's mount ran first (/proc is
+ * EXPERIMENTAL. A workspace disk's shared folders read-only at /ws (VIEW_FOLDERS), beside the agent's workspace the
+ * helper mounted at /workspace: a fixed script of this package run as root through the provider's own exec, the way
+ * PREFLIGHT is, never through computerd and never as the tool user. It moves into the helper (box/agentrun-archil) at the
+ * next box bump; until then the published box image's helper is unchanged. Its arguments are the disk and region
+ * (archilRefusals checked their shapes), the view's path, the client's mountpoint and the archil client; the token is one
+ * line on fd 0, handed to the client in the environment of its exec alone, never an argument or a file. That token is the
+ * view's own (mount.viewToken): a read-only disk user's, never the folder's (mount.token), so Archil grants the view's
+ * client no write delegation on any folder of the disk, whoever asks it for one. The helper's mount ran first (/proc is
  * hidepid=2 by then, so the tools see no root process). Steps: the client mounts the disk --read-only at the root-only
- * folder, its listing cache set to 2 s (new files of other panes show within 2 s, not the default's 30 s), and that mount
- * is bound at /ws and remounted read-only, so the kernel refuses every write there (EROFS) whatever the client allows. A
- * /ws there already is nothing to do; a /ws that is not an empty real directory exits 2; a bind that fails exits 4; a
- * client that refuses exits with its code.
+ * folder, its listing cache set to 2 s (new files of other panes show within 2 s, not the default's 30 s); /ws gets a
+ * small tmpfs of root's with one folder per name in VIEW_FOLDERS, the disk's folder of that name bound on it and
+ * remounted read-only, and the tmpfs is remounted read-only last, so the kernel refuses every write under /ws (EROFS)
+ * whatever the client allows, and no other folder of the disk has a path the tools can reach. A folder the disk does not
+ * have yet stays an empty one. A view this script finished is nothing to do; anything else mounted at /ws (an earlier
+ * build's view of the whole disk), or a /ws that is not an empty real directory, exits 2; a mount of /ws that fails exits
+ * 4 and leaves nothing at /ws; a client that refuses exits with its code.
  */
 export const VIEW = [
 	"# agentrun-computer: archil view",
@@ -228,7 +238,11 @@ export const VIEW = [
 	"token=",
 	'IFS= read -r token || [ -n "$token" ] || { say "no token on fd 0"; exit 2; }',
 	'listed() { awk -v m="$1" \'$2 == m { f = 1 } END { exit !f }\' /proc/self/mounts; }',
-	'if listed "$view"; then say "$view is mounted already"; exit 0; fi',
+	`finished() { awk -v m="$1" '$2 == m { done = ($1 == "${VIEW_SOURCE}" && $3 == "tmpfs" && $4 ~ /^ro(,|$)/) } END { exit !done }' /proc/self/mounts; }`,
+	'if listed "$view"; then',
+	'  finished "$view" && { say "$view is mounted already"; exit 0; }',
+	'  say "$view holds another mount, such as an earlier build\'s view of the whole disk: release this computer"; exit 2',
+	"fi",
 	'[ ! -e "$view" ] || { [ ! -L "$view" ] && [ -d "$view" ] && [ -z "$(ls -A "$view")" ]; } || { say "$view is not an empty real directory"; exit 2; }',
 	'mkdir -p "$view" && chmod 0755 "$view"',
 	'mkdir -p "${at%/*}" && chmod 0700 "${at%/*}" && mkdir -p "$at"',
@@ -240,7 +254,17 @@ export const VIEW = [
 	"fi",
 	"token=",
 	'"$archil" set-cache-expiry --readdir-expiry 2 "$at" >/dev/null 2>&1 || say "the listing cache could not be set to 2 s, so new files of other panes may take about 30 s to show"',
-	'mount --bind "$at" "$view" && mount -o remount,bind,ro "$view" || { say "the disk is mounted, but it could not be bound read-only at $view"; exit 4; }',
+	'undo() { say "the disk is mounted, but $1"; umount -R "$view" 2>/dev/null || true; exit 4; }',
+	`mount -t tmpfs -o mode=0755,size=64k,nr_inodes=16,nosuid,nodev ${VIEW_SOURCE} "$view" || undo "$view could not be made"`,
+	`for name in ${VIEW_FOLDERS.join(" ")}; do`,
+	'  mkdir "$view/$name" && chmod 0755 "$view/$name" || undo "$view/$name could not be made"',
+	'  if [ -d "$at/$name" ] && [ ! -L "$at/$name" ]; then',
+	'    mount --bind "$at/$name" "$view/$name" && mount -o remount,bind,ro "$view/$name" || undo "$name/ could not be bound read-only at $view/$name"',
+	"  else",
+	'    say "the disk has no $name/ folder, so $view/$name is empty"',
+	"  fi",
+	"done",
+	'mount -o remount,bind,ro "$view" || undo "$view could not be made read-only"',
 ].join("\n");
 
 /** What Archil answers a mount of a folder another client holds. */
@@ -293,11 +317,24 @@ function helper(verb: "mount" | "revoke" | "serve" | "checkin", mount?: ArchilMo
 /**
  * EXPERIMENTAL. The server's takeover of an agent's workspace on a workspace disk (a mount with view) that another client
  * holds: it lets the hold go only when Archil lists every delegation on the folder as orphaned and `boxGone` answers true
- * (this provider lists no other computer recording a mount of the folder), and answers ok then; else it refuses in
+ * (this provider has no other computer recording a mount of the folder, in any state), and answers ok then; else it refuses in
  * words, and nothing was revoked. The caller's (serve's folder-takeover.ts), since the disk's control key is the server's
  * and never the computer's.
  */
 export type ArchilTakeOver = (folder: { disk: string; folder: string; boxGone: () => Promise<boolean> }) => Promise<Result<void>>;
+
+/** Another computer that records a mount of the folder, as its provider reads it now, in whatever state. */
+export interface FolderHolder {
+	ref: ComputerRef;
+	/** Its state in words. */
+	state: string;
+	/** It never runs again: its provider is deleting it, or it ended or failed and its record is still there. */
+	over?: "deleting" | "ended";
+}
+
+/** How long boxGone waits for a computer that is being deleted, and the pause between its reads. */
+export const FOLDER_GONE_WAIT_MS = 20_000;
+const FOLDER_GONE_EVERY_MS = 2_000;
 
 export interface ArchilMountOptions {
 	root: ArchilRoot;
@@ -305,16 +342,20 @@ export interface ArchilMountOptions {
 	/** The computer being made, as list() reports it: among releaseOlder's kept, it is no other computer. */
 	self: ComputerRef;
 	/** The takeover's first step: releaseOlder of this provider for the run at the claim's epoch (janitor.ts). */
-	releaseOlder: () => Promise<Result<{ released: ComputerRef[]; kept: ComputerRef[]; unproven: unknown[] }>>;
+	releaseOlder: () => Promise<Result<{ released: ComputerRef[]; kept: ComputerRef[]; unproven: unknown[]; parking?: ComputerRef[] }>>;
 	/** The bound of each step in the computer. */
 	timeoutMs: number;
 	/** The egress gateway the archil client reaches Archil through; none, and it reaches Archil as the computer's network allows. */
 	egress?: ArchilEgress;
 	/** A pane's folder found held: the server's takeover (ArchilTakeOver). None, and a held pane's folder is refused. */
 	takeOver?: ArchilTakeOver;
-	/** The computers this provider lists recording a mount of the same folder (its MOUNT_LABEL), for the takeover's
-	 *  `boxGone`: every one but `self` keeps the folder held. */
-	holders?: () => Promise<Result<ComputerRef[]>>;
+	/** The computers of this provider recording a mount of the same folder (its MOUNT_LABEL), in every state, for the
+	 *  takeover's `boxGone`: every one but `self` keeps the folder held. */
+	holders?: () => Promise<Result<FolderHolder[]>>;
+	/** Deletes a holder that ended or failed, before boxGone reads the holders again. None, and such a one keeps the folder. */
+	deleteHolder?: (ref: ComputerRef, signal: AbortSignal) => Promise<Result<void>>;
+	/** How long boxGone waits for holders that are being deleted (default FOLDER_GONE_WAIT_MS). */
+	goneWaitMs?: number;
 	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
 	otherServerHoldsFolder?: () => Promise<Result<boolean>>;
 	signal?: AbortSignal;
@@ -336,7 +377,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -380,7 +421,9 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!took.ok) return took;
 		return viewAndServe();
 	}
-	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0);
+	// An older computer still being paused is left in place, and its hold is forced off like a released one's: it is frozen,
+	// and whatever it writes if it wakes is refused.
+	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0 || (older.value.parking?.length ?? 0) > 0);
 	if (force) {
 		const checked = await beforeForce();
 		if (!checked.ok) return checked;
@@ -410,19 +453,47 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		if (!first.value.output.includes(HELD)) return failed("mount", first.value);
 		if (twins.length > 0) return fail("refused", `the pane's folder ${mount.folder} is held, and the run has ${twins.join(", ")} at this claim's same epoch: release that computer, or attach to it`);
 		if (takeOver === undefined) return fail("refused", `the pane's folder ${mount.folder} is held by another client, and nothing here may take it over`);
+		let standing = "";
+		// Every state is asked for: a computer still starting or being deleted holds the folder like a running one. One that
+		// ended or failed is deleted first, so its record never keeps the folder; one being deleted is waited for.
 		const boxGone = async (): Promise<boolean> => {
 			if (holders === undefined) return false;
-			const listed = await holders();
-			return listed.ok && listed.value.every((ref) => ref.id === computer.id);
+			const until = Date.now() + goneWaitMs;
+			const refused = new Map<string, string>();
+			for (;;) {
+				const listed = await holders();
+				if (!listed.ok) {
+					standing = `; the computers that record it could not be read: ${scrubBoth(listed.error.message)}`;
+					return false;
+				}
+				const others = listed.value.filter(({ ref }) => ref.id !== computer.id);
+				standing = others.length === 0 ? "" : `; ${others.map(({ ref, state, over }) => `${ref.name} (${ref.id}) reads ${state}${over === "ended" && refused.has(ref.id) ? `, and its delete failed: ${refused.get(ref.id)}` : ""}`).join("; ")}`;
+				if (others.length === 0) return true;
+				if (others.some(({ over }) => over === undefined)) return false;
+				const ended = others.filter(({ over }) => over === "ended");
+				if (ended.some(({ ref }) => refused.has(ref.id))) return false;
+				if (ended.length > 0 && deleteHolder === undefined) return false;
+				const left = until - Date.now();
+				if (left <= 0 || signal?.aborted) return false;
+				if (ended.length === 0) {
+					await new Promise((next) => setTimeout(next, Math.min(FOLDER_GONE_EVERY_MS, left)));
+					continue;
+				}
+				const bound = AbortSignal.timeout(left);
+				await Promise.all(ended.map(async ({ ref }) => {
+					const deleted = await deleteHolder!(ref, signal ? AbortSignal.any([signal, bound]) : bound);
+					refused.set(ref.id, deleted.ok ? "it is still there" : scrubBoth(deleted.error.message));
+				}));
+			}
 		};
 		const taken = await takeOver({ disk: mount.disk, folder: mount.folder, boxGone });
-		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}`);
+		if (!taken.ok) return failAs(taken.error, `the pane's folder ${mount.folder} is held, and it was not taken over, so nothing is mounted: ${scrubBoth(taken.error.message)}${standing}`);
 		const again = await step(helper("mount", mount, egress), "mount", `${mount.token}\n`);
 		if (!again.ok) return again;
 		return again.value.exitCode === 0 ? ok(undefined) : failed("mount", again.value);
 	}
 
-	/** The whole disk read-only at /ws where the mount asks for it, then the resident serve. */
+	/** The shared folders read-only at /ws where the mount asks for it, then the resident serve. */
 	async function viewAndServe(): Promise<Result<void>> {
 		if (mount.view === true) {
 			const viewed = await step(["sh", "-c", VIEW, "sh", mount.disk, mount.region, WORKSPACE_VIEW, VIEW_AT, ARCHIL_CLIENT], "view", `${mount.viewToken ?? ""}\n`);
@@ -454,8 +525,24 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
  *  its answer is shared by (`calls`: more than one where calls during the sync before it were coalesced into it). */
 export type SyncAsked = { readonly why: DaemonMethod; readonly calls: number };
 
+/** Whether `method` failed to save what it wrote, where the sync after it left the files `unsaved`: a write or a move onto
+ *  one of them. Where the path can't be told from theirs (outside the folder, a folder with links, a pushed archive), it is
+ *  one the same sync refused. Any other call's own work landed. */
+function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullable<ComputerError["unsaved"]>): boolean {
+	if (method === "tar.push.end") return unsaved.found === true;
+	if (method !== "files.write" && method !== "files.move") return false;
+	const { path, to } = params as { path?: string; to?: string };
+	const at = posix.normalize((method === "files.move" ? to : path) ?? "").replace(/\/+$/, "");
+	const rel = at.startsWith(`${WORKSPACE}/`) ? at.slice(WORKSPACE.length + 1) : undefined;
+	if (rel !== undefined && unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`))) return true;
+	return unsaved.found === true && (rel === undefined || unsaved.links === true);
+}
+
 /** The computerd calls that may change the folder: each syncs before it answers. */
 const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remove", "files.mkdir", "tar.push.begin", "tar.push.end", "exec.run", "process.start", "process.write", "process.signal", "process.wait"]);
+
+/** The calls that end a program and see it ended: what a run that is stopping makes of its programs. */
+const ENDING = new Set<DaemonMethod>(["process.signal", "process.wait", "process.read"]);
 
 /**
  * A computerd client whose every call that may change the folder (files.write, move, remove and mkdir; tar.push.begin,
@@ -468,9 +555,13 @@ const MUTATING = new Set<DaemonMethod>(["files.write", "files.move", "files.remo
  * once, not waiting for the sync, which rides the same transport; a timeout the daemon answered waits). A caller whose signal fires stops waiting, answered "aborted" in words
  * (or its own error), while the shared sync goes on for every other caller. A tar.push.begin answered with such an error
  * instead of its id first ends the push it began, so no push slot is held by a push its caller cannot name. Each sync is
- * told what asked it (SyncAsked), for its step mark alone.
+ * told what asked it (SyncAsked), for its step mark alone. `stopping` fires once the run is stopping: from then a call
+ * that ends a program or sees it ended (ENDING), one already waiting included, answers its own answer without waiting for
+ * the sync, which still goes on. Its caller makes a last copy of the folder after its programs have ended, and says when
+ * that one did not land. A sync that left only files refused until they change (ComputerError.unsaved) fails no call but
+ * the one that wrote such a file (wroteUnsaved): any other answers its own value, with the sync's words as its `note`.
  */
-export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>): ComputerClient {
+export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
 	// run to its follower happens in one step, inside the run's own settling, so no call can land between them.
 	let running: Promise<Result<void>> | undefined;
@@ -527,20 +618,32 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			// transport: the caller gets its timeout now, and the sync it asked for goes on for the others. A timeout the
 			// daemon answered came over a live transport, after the call may have run in part: that one waits for the sync.
 			if (!result.ok && unanswered(result.error)) return result;
-			const synced = signal === undefined ? await shared : await new Promise<Result<void> | "stopped">((resolve) => {
+			const ending = ENDING.has(method) ? stopping : undefined;
+			if (ending?.aborted) return result;
+			const synced = signal === undefined && ending === undefined ? await shared : await new Promise<Result<void> | "stopped" | "ending">((resolve) => {
 				const onAbort = () => resolve("stopped");
-				signal.addEventListener("abort", onAbort, { once: true });
+				const onEnding = () => resolve("ending");
+				signal?.addEventListener("abort", onAbort, { once: true });
+				ending?.addEventListener("abort", onEnding, { once: true });
 				shared.then((value) => {
-					signal.removeEventListener("abort", onAbort);
+					signal?.removeEventListener("abort", onAbort);
+					ending?.removeEventListener("abort", onEnding);
 					resolve(value);
 				});
 			});
+			if (synced === "ending") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
+			const { unsaved } = synced.error;
+			if (unsaved !== undefined && !wroteUnsaved(method, params, unsaved)) {
+				const own = noteOf(result.value);
+				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
+			}
 			await endBegun();
 			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
 		},
 		close: () => client.close(),
+		brought: () => client.brought?.(),
 	};
 }
 
@@ -552,7 +655,7 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 export function archilLabels(mount: ArchilMount): Record<string, string> {
 	const folder = FOLDER.exec(mount.folder);
 	const place = folder !== null && folder[2] === undefined ? { place: "workspace" } : {};
-	// `view`: the whole disk at /ws too (an agent's workspace on its workspace's disk).
+	// `view`: the disk's shared folders at /ws too (an agent's workspace on its workspace's disk).
 	return { [MOUNT_LABEL]: JSON.stringify({ kind: "archil", disk: mount.disk, region: mount.region, agent: folder?.[1] ?? "", ...place, ...(mount.view === true ? { view: true } : {}) }) };
 }
 
@@ -601,25 +704,65 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 	if (region === undefined) return { other: `an Archil mount of ${disk}:/${folder} whose region neither the mount table nor a label shows` };
 	const read = readBackOf({ kind: "archil", disk, region, folder, token: "" }, epoch);
 	if (!("kind" in read) || read.kind !== "archil") return read;
-	// The whole disk at /ws: an archil mount of this disk's root, read-only (`ro` among its options).
+	// The view at /ws: VIEW's finished tmpfs, its client on this disk, and nothing mounted under it but this disk's shared
+	// folders, read-only. An earlier build's view (the whole disk at /ws) is none.
 	const rootOf = (source: string) => source.replace(/\[[a-z0-9-]+\]$/, "").replace(/:\/?$/, "");
-	const view = rows.some(([source = "", mountpoint, fstype, options = ""]) => mountpoint === WORKSPACE_VIEW && fstype === "fuse.archil" && rootOf(source) === disk && options.split(",").includes("ro"));
+	const readOnly = (options: string) => options.split(",").includes("ro");
+	const top = rows.filter(([, mountpoint]) => mountpoint === WORKSPACE_VIEW).at(-1);
+	const view = top !== undefined && top[0] === VIEW_SOURCE && top[2] === "tmpfs" && readOnly(top[3] ?? "") &&
+		rows.some(([source = "", mountpoint, fstype]) => mountpoint === VIEW_AT && fstype === "fuse.archil" && rootOf(source) === disk) &&
+		rows.filter(([, mountpoint = ""]) => mountpoint.startsWith(`${WORKSPACE_VIEW}/`)).every(([source = "", mountpoint = "", fstype, options = ""]) =>
+			VIEW_FOLDERS.includes(mountpoint.slice(WORKSPACE_VIEW.length + 1)) && fstype === "fuse.archil" && rootOf(source) === disk && readOnly(options));
 	return { ...read, exclusive: served, ...(view ? { view: true } : {}) };
+}
+
+/**
+ * Every process of the tool user ended, as root through the provider's own exec: [uid]. computerd's init runs as that user
+ * and goes with the rest, so nothing here tells one program from another, and the computer answers no connection after
+ * it: only for a computer about to be deleted. A program can start another meanwhile, so it looks again until none is
+ * left: exit 0. Some left after 50 looks (about 5 s) exits 4, and a look that does not even find root's own shell exits 3.
+ */
+export const END_PROGRAMS = [
+	"# agentrun-computer: end-programs",
+	"set -u",
+	"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	'[ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 2; }',
+	`left() { cat /proc/[0-9]*/status 2>/dev/null | awk -v uid="$1" '$1 == "State:" { state = $2 } $1 == "Pid:" { pid = $2 } $1 == "Uid:" && $2 == uid && state != "Z" && state != "X" { print pid }'; }`,
+	'[ -n "$(left 0)" ] || { echo "cannot read the process list" >&2; exit 3; }',
+	"looks=0",
+	"while :; do",
+	'	pids=$(left "$1")',
+	'	[ -n "$pids" ] || exit 0',
+	"	looks=$((looks + 1))",
+	'	[ "$looks" -le 50 ] || { echo "still running:" $pids >&2; exit 4; }',
+	"	kill -KILL $pids 2>/dev/null || :",
+	"	sleep 0.1",
+	"done",
+].join("\n");
+
+/** END_PROGRAMS run in a computer with an Archil mount: ok once no process of the tool user runs there. */
+export async function endPrograms(root: ArchilRoot, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+	const ran = await root.run(["sh", "-c", END_PROGRAMS, "sh", String(ARCHIL_TOOL_UID)], { timeoutMs, ...(signal ? { signal } : {}) });
+	if (!ran.ok) return ran;
+	return ran.value.exitCode === 0 ? ok(undefined) : fail("vendor", `its programs were not all ended (exit ${ran.value.exitCode}): ${ran.value.output.trim().slice(0, 300)}`);
 }
 
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
 const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
 
 /**
- * The folder let go at release: a final sync through computerd (when the computer still answers), then checkin as root,
+ * The folder let go at release: a final sync through computerd (when the computer still answers; as root where its
+ * programs were ended, computerd among them: `programsEnded`), then checkin as root,
  * which takes serve's socket away first. Nothing mounted (the helper's exit 3), or a hold already forced off, is let go
  * already. A failed final sync is said, since writes after the last sync may be lost, and checkin still runs; the caller
  * deletes the computer whatever this answers.
  */
-export async function archilRelease({ root, client, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+export async function archilRelease({ root, client, programsEnded, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	let syncWords: string | undefined;
-	if (client !== undefined) {
-		const synced = await client.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
+	const synced = programsEnded
+		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
+		: await client?.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
+	if (synced !== undefined) {
 		if (!synced.ok) syncWords = synced.error.message;
 		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
 	}
@@ -658,12 +801,12 @@ export function recordedFolder(labels: Record<string, string> | undefined, recor
 	return { mount: recorded.mount, ...epoch, expected: readBackOf(recorded.mount.kind === "sync" ? recorded.mount : { ...recorded.mount, token: "" }, epoch.epoch) };
 }
 
-/** A mount read-back in words. */
-export function mountWords(mount: MountReadBack): string {
+/** A mount read-back in words; `hold`, given, says an Archil mount's hold in place of whether it is exclusive. */
+export function mountWords(mount: MountReadBack, hold?: string): string {
 	if ("other" in mount) return mount.other;
 	if (mount.kind === "bind") return `a bind of ${mount.path}`;
 	if (mount.kind === "sync") return `a synced folder, epoch ${mount.epoch}`;
-	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${mount.exclusive ? "exclusive" : "not exclusive"}${mount.view === true ? `, the whole disk read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
+	return `archil ${mount.disk}:/${mount.folder} in ${mount.region}, ${hold ?? (mount.exclusive ? "exclusive" : "not exclusive")}${mount.view === true ? `, the shared folders read-only at ${WORKSPACE_VIEW}` : ""}, epoch ${mount.epoch}`;
 }
 
 /** Whether two read-backs of a mount are the same mount. */
@@ -693,11 +836,13 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
  * What a computer holds at /workspace, read back through its computerd, under `epoch`, the computer's label, each call
  * bounded by timeoutMs and the signal: its mount table first. For a recorded synced folder, nothing may be mounted
  * there, and /workspace must be a directory (never a link) of the computer's user, the owner of its home (WORK); else
- * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive).
+ * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive). A sync
+ * with no answer within the bound says nothing of the hold, so it is never read as one: it fails, code not_ready, unless
+ * the mount table alone already shows another mount than the one expected, which is read back as it is.
  */
 export async function readMount(
 	client: ComputerClient,
-	{ mount, epoch }: Pick<RecordedFolder, "mount" | "epoch">,
+	{ mount, epoch, expected }: RecordedFolder,
 	{ name, timeoutMs, signal }: { name: string; timeoutMs: number; signal?: AbortSignal },
 ): Promise<Result<MountReadBack | undefined>> {
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
@@ -721,7 +866,13 @@ export async function readMount(
 	}
 	const synced = await client.call("mount.sync", {}, { signal: bounded() });
 	if (signal?.aborted) return fail("aborted", `the sync in ${name} was aborted`);
-	return ok(archilReadBack({ mounts, epoch, served: synced.ok && synced.value.exitCode === 0, ...(mount === undefined ? {} : { recorded: mount }) }));
+	// Only the client itself says it did not hold the folder: no answer leaves the rest of the mount to be compared.
+	const unanswered = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
+	const read = archilReadBack({ mounts, epoch, served: unanswered || (synced.ok && synced.value.exitCode === 0), ...(mount === undefined ? {} : { recorded: mount }) });
+	if (!unanswered) return ok(read);
+	if (mountDrift(expected, read).length === 0) return fail("not_ready", `the folder's helper in ${name} did not answer a sync within ${timeoutMs / 1000}s`);
+	// Another mount is told as it is, its hold as not read: nothing answered for it.
+	return ok(read === undefined ? undefined : { other: mountWords(read, "whether exclusive not answered") });
 }
 
 /** The claim epoch of labels check() has held to it (archilRefusals): a caller's mistake otherwise, so it throws. */

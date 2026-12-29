@@ -23,7 +23,6 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { journalSessions } = await import("../dist/runner/sessions.js");
-const { CONFORMANCE_TIMING } = await import("../dist/runner/conformance/harness.js");
 const { LEARNED_WORKFLOW_TOOL } = await import("../dist/learned-workflow.js");
 const { runReflect, runTimeline, runEntries } = await import("../dist/store-reads/journal.js");
 const { said } = await import("../dist/learning-words.js");
@@ -62,7 +61,7 @@ const until = async (done, what, ms = 40_000) => {
 /** A CLI run of the faux harness with `tools` and `input`, its agent's learning folder holding the active `answer`
  *  workflow when `learned` (its launch's learning start pinning that commit), through the runner's dispatch. Its
  *  session's booked requests (runner.request) and turns, and the gateway's requests. */
-async function cliRun(t, { tools, instructions, learned }) {
+async function cliRun(t, { tools, instructions, learned, operatorSystem }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-booking-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -82,7 +81,7 @@ async function cliRun(t, { tools, instructions, learned }) {
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions, harness: HARNESS, tools, ...(learned ? { learning: true } : {}) } });
   const seed = learned ? await landWorkflows(dir, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: answerFlow }]) : undefined;
   if (learned) await promoteChecked(server, "agent-1", [{ name: "answer", workflow: answerFlow }]);
-  const launch = { input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: HARNESS, model: { provider: "openai", modelId: "gpt-test" }, ...(learned ? { learning: startAt(seed) } : {}) };
+  const launch = { operator_system: operatorSystem, input: { content: "Do the task." }, title: "t", place: { mode: "runner" }, harness: HARNESS, model: { provider: "openai", modelId: "gpt-test" }, ...(learned ? { learning: startAt(seed) } : {}) };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
   // The faux CLI harness on a loopback gateway, handed the runner through the env's harness table (harnessOf).
@@ -91,7 +90,7 @@ async function cliRun(t, { tools, instructions, learned }) {
   const env = { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
   const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: async () => ({ release: async () => {} }) };
   runner = startRunner({
-    store, name: "runner-a", ...CONFORMANCE_TIMING, leaseMs: 60_000, stopMarginMs: 5_000,
+    store, name: "runner-a", leaseMs: 60_000, stopMarginMs: 5_000,
     createLoop: createDispatchLoop({
       launchOf: (runId) => store.runs.launch(runId),
       resolve: (name, given) => (name === HARNESS ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined),
@@ -119,11 +118,14 @@ async function cliRun(t, { tools, instructions, learned }) {
 }
 
 test("a CLI run's learned_workflow model node books on the run's one ledger, labelled learned_workflow and priced by the session", async (t) => {
-  const { row, requests, turns } = await cliRun(t, { tools: ["read"], instructions: "Use the learned workflow answer on What is six times seven.", learned: true });
+  const { row, requests, turns, gateway } = await cliRun(t, { operatorSystem: "Use headings.", tools: ["read"], instructions: "Use the learned workflow answer on What is six times seven.", learned: true });
   assert.equal(row.state, "ended", `the run ended: ${JSON.stringify(row)}`);
   const node = requests.filter((request) => request.host === LEARNED_WORKFLOW_TOOL);
   assert.equal(node.length, 1, `the node's one request is the session's, labelled learned_workflow: ${JSON.stringify(requests)}`);
   assert.equal(node[0].side, true, `the node's request is a side call of the session: ${JSON.stringify(node[0])}`);
+  const { body } = gateway.requests.find(({ body }) => body.tools?.some((tool) => tool.name === "submit"));
+  assert.equal(body.input[0].role, "system");
+  assert.match(body.input[0].content, /^Use headings\.\n\n/, "the CLI workflow node starts with the operator section");
   const booked = turns.find((turn) => turn.turn === node[0].turn);
   assert.ok(booked && typeof booked.usd === "number" && booked.usd > 0, `the node's request is priced by the session, not $0: ${JSON.stringify(booked)}`);
   const own = requests.filter((request) => request.host === undefined);

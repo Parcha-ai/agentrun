@@ -470,7 +470,21 @@ class E2BHost implements MachineHost {
 		// A dial machine's launch: the boot env goes to agentrun-dial's process alone, never to the sandbox's envs, which
 		// envd gives every process it starts. The stream is let go of once envd started it: the process runs on
 		// (docs.e2b.dev/commands/background; the SDK's CommandHandle.disconnect, index.mjs:2760-2774).
-		if (req.boot !== undefined) (await this.#process(sandbox, DIAL_LAUNCH, req.boot.env, false, ctx)).stream.abort();
+		// A launch that fails leaves a sandbox made: it is deleted by its id before the failure goes up, so a failure whose
+		// code reads as a create that made nothing (envd's not_found) never leaves one running. Where that delete fails too,
+		// the failure is the vendor's, which the adapter reads as a create that may have made a machine, and sweeps by name.
+		if (req.boot !== undefined) {
+			try {
+				(await this.#process(sandbox, DIAL_LAUNCH, req.boot.env, false, ctx)).stream.abort();
+			} catch (error) {
+				const deleted = await this.delete(sandbox.sandboxId, { timeoutMs: ctx.timeoutMs }).then(
+					() => true,
+					() => false,
+				);
+				if (deleted) throw error;
+				throw new HostError("vendor", `${error instanceof Error ? error.message : String(error)}; the sandbox ${sandbox.sandboxId} it made could not be deleted`);
+			}
+		}
 		return { id: sandbox.sandboxId };
 	}
 

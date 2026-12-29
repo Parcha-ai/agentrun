@@ -1,0 +1,96 @@
+{
+  "v": 2,
+  "name": "feedback",
+  "schemas": {
+    "Input": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "Page": {
+      "type": "object",
+      "properties": {
+        "reports": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "reports"
+      ],
+      "additionalProperties": false
+    },
+    "Question": {
+      "type": "object",
+      "properties": {
+        "bug": {
+          "type": "boolean",
+          "description": "Does the report describe a bug?"
+        }
+      },
+      "required": [
+        "bug"
+      ],
+      "additionalProperties": false
+    },
+    "Output": {
+      "type": "string"
+    }
+  },
+  "input": {
+    "schemaId": "Input"
+  },
+  "output": {
+    "schemaId": "Output",
+    "path": "best.item"
+  },
+  "root": {
+    "node": "chain",
+    "steps": [
+      {
+        "node": "call",
+        "label": "read-reports",
+        "via": "tool",
+        "tool": "feedback_list",
+        "args": {},
+        "out": "Page",
+        "as": "page",
+        "deadline_s": 10
+      },
+      {
+        "node": "map",
+        "label": "check-each",
+        "itemsPath": "page.reports",
+        "as": "checks",
+        "resultPath": "verdict",
+        "maxConcurrency": 3,
+        "body": {
+          "node": "judge",
+          "label": "is-bug",
+          "state": {
+            "report": "{item}"
+          },
+          "out": "Question",
+          "as": "verdict"
+        }
+      },
+      {
+        "node": "code",
+        "label": "keep-bugs",
+        "code": "s => s.page.reports.filter((_, i) => s.checks[i].bug)",
+        "as": "bugs"
+      },
+      {
+        "node": "pick",
+        "label": "clearest",
+        "itemsPath": "bugs",
+        "describe": "{item}",
+        "instructions": "Which report is easiest to reproduce?",
+        "as": "best"
+      }
+    ]
+  }
+}

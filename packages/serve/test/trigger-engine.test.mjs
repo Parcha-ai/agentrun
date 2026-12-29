@@ -7,11 +7,14 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
+import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { FiringMoved, StoreLaunchMissing } from "../dist/store/store.js";
+import { withHeldFiles } from "../dist/runs-over-store.js";
+import { FiringMoved, StoreConstraint, StoreLaunchMissing } from "../dist/store/store.js";
 import { BEHIND_OPENER, conversationState, firingKey, Triggers } from "../dist/triggers.js";
+import { stranger } from "./fixtures/stranger.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { fakeClock } from "./trigger-support.mjs";
+import { armed as armedBy, fakeClock, onlyLooks } from "./trigger-support.mjs";
 
 /** A promise and its settle functions, for a dependency the test holds open. */
 function held() {
@@ -100,8 +103,8 @@ const run9 = (store) => store.runs.create({ id: "run-9", agentId: "a", revisionI
 async function until(check, what) {
   for (const end = Date.now() + 10_000; !(await check()); await sleep(10)) assert.ok(Date.now() < end, `waited for ${what}`);
 }
-/** Until the engine's one timer is armed for `at` or sooner (its last turn done), so a move of the clock to `at` fires it. */
-const armed = (clock, at) => until(() => clock.timer !== null && clock.timer.at <= Date.parse(at), `the timer armed by ${at}`);
+/** trigger-support's armed, for a time as the API writes it. */
+const armed = (clock, at) => armedBy(clock, Date.parse(at));
 
 test("a firing whose store write fails after a full server's 429 is not stranded: once the store answers again, it is driven again and starts its run", async (t) => {
   const starts = [];
@@ -331,7 +334,8 @@ test("a trigger whose cron line, zone or every_s no longer reads, or whose sourc
   }
   assert.equal((await second.triggers.get(stepless.id)).disabled.detail, "every_s 0 is not 60 to 31622400 seconds");
   assert.deepEqual(said.filter((s) => s.condition === "trigger_source_unreadable").map((s) => s.trigger).sort(), [zoned.id, later.id, stepless.id].sort());
-  await until(() => second.clock.timer?.at === Date.parse("2026-06-01T00:10:00Z"), "armed for the good one's next time alone");
+  assert.equal(await second.store.triggers.soonest(), Date.parse("2026-06-01T00:10:00Z"), "the good one's next time alone");
+  await until(() => onlyLooks(second.clock), "nothing to do before its next look");
   assert.equal((await second.store.triggers.get(zoned.id)).disabled.reason, "source_unreadable", "written down");
   // On again with no new source is refused by field; with one it goes on.
   await assert.rejects(second.triggers.update(zoned.id, { enabled: true }), (error) => error.code === "input_invalid");
@@ -882,7 +886,10 @@ test("the room count takes a firing both mid-hand and in the store's runs in pro
 
 /** Two host starts of firing a (a host's retry), the second's read of a run under a's key made before the first wrote
  *  its run and answered only once the first has started a with it (`sent`: a's host took it with no run; else a waits on
- *  its retry after its hook timed out). The second answers the first's run, replayed, and writes none. */
+ *  its retry after its hook timed out). The second answers the first's run, replayed, and writes none. The held read is
+ *  armed only once the engine's own turn on a has ended: its hand reads under a's key again after writing a sent, and
+ *  on Postgres that write can show to the test before the engine's await of it returns, so armed at sent, the engine's
+ *  read could take it and the second start would read unheld. */
 async function repeatedStart(t, sent) {
   const on = await shared(t, "2026-06-01T00:00:00Z");
   const stale = { next: null, entered: false };
@@ -900,7 +907,8 @@ async function repeatedStart(t, sent) {
     return found ? { run_id: found.runId } : null;
   };
   const host = await heldHost(t);
-  const { store, triggers } = await engine(t, { launchHook: host.launchHook, runOf }, { on });
+  const said = [];
+  const { store, triggers } = await engine(t, { launchHook: host.launchHook, runOf, say: (fields) => said.push(fields) }, { on });
   const made = await triggers.create({ ...hookBody, max_active_runs: 1 });
   let a;
   if (sent) {
@@ -908,7 +916,8 @@ async function repeatedStart(t, sent) {
     a = firingKey("webhook", made.id, "evt-a");
     await until(() => host.open.length === 1, "the host has a's POST");
     host.open[0].writeHead(200).end();
-    await until(async () => (await store.triggers.firing(made.id, a)).status === "sent", "a's host took it with no run");
+    await until(() => said.some((fields) => fields.condition === "trigger_handed" && fields.firing === a), "a's hand has ended: its host took it with no run");
+    assert.equal((await store.triggers.firing(made.id, a)).status, "sent");
   } else a = await timedOut(triggers, store, host, made.id, "evt-a");
 
   const read = held();
@@ -1045,6 +1054,187 @@ function countedReads(on) {
   };
   return { looked, deps: { ...reads, runOf } };
 }
+
+/** Two servers (engines) on one store, over one launch hook host: `later(ms)` moves the store's clock and the second
+ *  server's, never the first's, whose start is the one held, and fires no timer: the second server's own look at the due
+ *  firings is trigger-servers.test.mjs's. `took` answers the host's POST `n` with no run. */
+async function twoServers(t, trigger) {
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const host = await heldHost(t);
+  const deps = { launchHook: host.launchHook, ...storeReads(on) };
+  const one = await engine(t, deps, { on });
+  const two = await engine(t, deps, { on });
+  const { store } = on;
+  const { id } = await one.triggers.create({ ...hookBody, ...trigger });
+  const sent = async (event) => {
+    const n = host.open.length;
+    await one.triggers.receive(id, event, "{}");
+    const key = firingKey("webhook", id, event);
+    await until(() => host.open.length === n + 1, `the host has ${event}'s POST`);
+    host.open[n].writeHead(200).end();
+    await until(async () => (await store.triggers.firing(id, key)).status === "sent", `${event}'s host took it with no run`);
+    return key;
+  };
+  const due = (event) => timedOut(one.triggers, store, host, id, event);
+  const start = (server, key, runId, write = hostRun(store, key, runId)) => server.triggers.handedStart({ trigger_id: id, firing_id: key }, "a", write);
+  const later = (ms) => void (two.clock.t += ms);
+  const refusedWith = (start) => start.then((ran) => assert.fail(`started ${JSON.stringify(ran)}`), (error) => (notDue(/./)(error), error.message));
+  return { on, host, store, one, two, id, sent, due, start, later, refusedWith };
+}
+
+/** Nothing of a refused start of `key` is in the store: no run, launch, claim or origin, and the firing as it was. */
+async function nothingLeft({ on, store, id }, key, runId, before) {
+  assert.equal(await store.runs.get(runId), undefined, "no run");
+  await assert.rejects(store.runs.launch(runId), StoreLaunchMissing, "no launch");
+  assert.ok(!(await store.runs.claimable()).includes(runId), "no run for a server to claim");
+  assert.equal(await store.claim(runId, "runner-1"), null, "no claim");
+  const probe = { key: "probe", holder: "probe", kind: "drive" };
+  await until(async () => {
+    const holds = await store.triggers.hold(id, probe, { now: 0, until: 1 });
+    await store.triggers.letGo(id, probe);
+    return !holds.some((hold) => hold.key === key);
+  }, "the start's own hold on its firing is let go");
+  assert.equal(await on.store.runOfOrigin(key), undefined, "no run under the firing's key");
+  assert.deepEqual(await store.triggers.firing(id, key), before, "the firing is as it was");
+}
+
+for (const atStartBy of [false, true]) test(`two servers, max_active_runs 1: a host start that lands after its firing's start_by${atStartBy ? ", pushed out as it began," : ""} is refused as late once the other server started another firing in its place, and leaves nothing`, async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.sent("evt-a");
+  const before = await s.store.triggers.firing(s.id, a);
+  const window = before.startBy - s.one.clock.now();
+  if (atStartBy) {
+    s.one.clock.to(new Date(before.startBy).toISOString());
+    s.later(window);
+  }
+  const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+  await until(() => slow.entered, "a's start is writing its run");
+  s.later(atStartBy ? 60_001 : window + 1);
+  assert.deepEqual(await s.start(s.two, b, "run-b"), { run_id: "run-b", replayed: false }, "a's place is free past its start_by");
+  slow.writing.resolve();
+  const words = await s.refusedWith(slow.done);
+  await nothingLeft(s, a, "run-a", before);
+  assert.equal(words, await s.refusedWith(s.start(s.two, a, "run-a")), "the early check's own words");
+  assert.match(words, new RegExp(`start_by ${new Date(before.startBy).toISOString()}`));
+  assert.deepEqual((await s.store.triggers.roomTaken(s.id, s.two.clock.now())).map((one) => one.id), ["run-b"], "one run: the trigger's one place");
+});
+
+test("two servers, max_active_runs 1: a due firing's host start that lands after the other server's start took the room is refused in the early check's words, and leaves nothing", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const before = await s.store.triggers.firing(s.id, b);
+  const slow = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => slow.entered, "b's start is writing its run");
+  await assert.rejects(s.start(s.two, a, "run-a"), notDue(/max_active_runs 1/), "b's hold stands");
+  s.later(121_000);
+  assert.deepEqual(await s.start(s.two, a, "run-a"), { run_id: "run-a", replayed: false }, "b's hold ran out");
+  slow.writing.resolve();
+  const words = await s.refusedWith(slow.done);
+  await nothingLeft(s, b, "run-b", before);
+  assert.equal(words, await s.refusedWith(s.start(s.two, b, "run-b")), "the early check's own words");
+  assert.deepEqual((await s.store.triggers.roomTaken(s.id, s.two.clock.now())).map((one) => one.id), ["run-a"]);
+});
+
+test("two servers, max_active_runs 1: a due firing's host start that lands while the other server is handing another firing over in its place is refused, and leaves nothing", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const before = await s.store.triggers.firing(s.id, b);
+  const slow = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => slow.entered, "b's start is writing its run");
+  s.later(121_000);
+  await s.two.triggers.receive(s.id, "evt-c", "{}");
+  await until(() => s.host.open.length === 2, "the host has c's POST from the second server");
+  slow.writing.resolve();
+  assert.match(await s.refusedWith(slow.done), /1 of this trigger's runs have not ended \(max_active_runs 1\)/);
+  await nothingLeft(s, b, "run-b", before);
+});
+
+test("two servers, max_active_runs 1, both writing a start: the one that lands first has the room, and the other is refused", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const first = heldStart(s.one.triggers, s.store, s.id, b, "run-b");
+  await until(() => first.entered, "b's start is writing its run");
+  s.later(121_000);
+  const second = heldStart(s.two.triggers, s.store, s.id, a, "run-a");
+  await until(() => second.entered, "a's start is writing its run");
+  first.writing.resolve();
+  assert.deepEqual(await first.done, { run_id: "run-b", replayed: false });
+  second.writing.resolve();
+  assert.match(await s.refusedWith(second.done), /max_active_runs 1/);
+  assert.equal(await s.store.runs.get("run-a"), undefined);
+});
+
+test("a host start refused as it lands undoes what was prepared for its run: its project's placement is undone, and its hold settled", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const b = await s.due("evt-b");
+  const a = await s.due("evt-a");
+  const hex = (c) => c.repeat(64);
+  const revision = { id: "rev-a", kind: "agentic", body: { sourceSync: { id: hex("c"), snapshot: hex("a"), project: hex("b"), configuration: hex("d") } } };
+  const kept = { computers: 0, holds: 0 };
+  const project = {
+    hold: async () => (kept.holds++, { settled: async () => void kept.holds-- }),
+    place: async ({ launch }) => {
+      kept.computers++;
+      return { launch: { ...launch, sourceProject: { version: 1, sourceId: hex("c"), digest: hex("b"), receipt: hex("e"), baselineRevision: "rev-a" } }, admitted: async () => {}, undo: async () => void kept.computers-- };
+    },
+  };
+  const writing = held();
+  let prepared = false;
+  const slow = s.start(s.one, b, "run-b", async (handed) => {
+    await withHeldFiles(s.store, { project }, "run-b", "a", revision, { input: {} }, async () => {
+      prepared = true;
+      await writing.promise;
+      await hostRun(s.store, b, "run-b")(handed);
+      return s.store.runs.get("run-b");
+    });
+    return { run_id: "run-b" };
+  });
+  await until(() => prepared, "b's run is prepared, and its write held");
+  assert.deepEqual(kept, { computers: 1, holds: 1 });
+  s.later(121_000);
+  await s.start(s.two, a, "run-a");
+  writing.resolve();
+  await s.refusedWith(slow);
+  assert.deepEqual(kept, { computers: 0, holds: 0 });
+});
+
+test("two servers: a retry of a host start already made answers the same run on either, past its start_by and with the room full", async (t) => {
+  const s = await twoServers(t, { max_active_runs: 1 });
+  const a = await s.sent("evt-a");
+  assert.deepEqual(await s.start(s.one, a, "run-a"), { run_id: "run-a", replayed: false });
+  s.later(3_600_000);
+  for (const server of [s.one, s.two]) assert.deepEqual(await s.start(server, a, "run-again", async () => assert.fail("no second write")), { run_id: "run-a", replayed: true });
+  await assert.rejects(s.store.runs.create({ id: "run-again", agentId: "a", revisionId: "rev-a", origin: { key: a }, firing: { triggerId: s.id, key: a } }), StoreConstraint, "the write names the key taken, which startRun answers with its run");
+});
+
+test("two servers, max_active_runs 1: a slow host start whose place nobody took still starts, its hold or its start_by past", async (t) => {
+  for (const kind of ["due", "sent"]) await t.test(kind, async (t) => {
+    const s = await twoServers(t, { max_active_runs: 1 });
+    const a = await s[kind]("evt-a");
+    const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+    await until(() => slow.entered, "a's start is writing its run");
+    s.later(3_600_000);
+    slow.writing.resolve();
+    assert.deepEqual(await slow.done, { run_id: "run-a", replayed: false });
+  });
+});
+
+test("two servers, no max_active_runs: a slow host start is not refused as it lands, another run of its trigger in progress", async (t) => {
+  for (const kind of ["due", "sent"]) await t.test(kind, async (t) => {
+    const s = await twoServers(t, {});
+    const a = await s[kind]("evt-a");
+    const slow = heldStart(s.one.triggers, s.store, s.id, a, "run-a");
+    await until(() => slow.entered, "a's start is writing its run");
+    s.later(3_600_000);
+    await s.store.triggers.record(s.id, [{ key: "fir-other", by: "webhook", nominalAt: s.two.clock.now(), status: "due" }]);
+    await s.store.runs.create({ id: "run-other", agentId: "a", revisionId: "rev-a", origin: { key: "fir-other" }, firing: { triggerId: s.id, key: "fir-other" } });
+    slow.writing.resolve();
+    assert.deepEqual(await slow.done, { run_id: "run-a", replayed: false });
+  });
+});
 
 test("two host starts of one firing at once start one run: the second waits on the first's and answers it, replayed, with no start of its own", async (t) => {
   const on = await shared(t, "2026-06-01T00:00:00Z");
@@ -1479,12 +1669,17 @@ test("a firing claimed before its agent's archive starts no run after it: one wa
 test("a PATCH that moves a schedule's time fires it at the new time and not the old: its timer is read armed for the new time first, the clock then passes the old time with nothing fired, and the new time fires it once", async (t) => {
   const { clock, triggers } = await engine(t, {});
   const made = await triggers.create(body({ at: "2026-06-01T00:05:00Z" }));
+  // Within a look of the time, so the timer is armed for it.
+  clock.to("2026-06-01T00:04:45Z");
   await until(() => clock.timer?.at === Date.parse("2026-06-01T00:05:00Z"), "armed for the created time");
   await triggers.update(made.id, { source: { kind: "schedule", at: "2026-06-01T00:09:00Z" } });
   // The timer's own state, never the answer's race: the old time's timer is replaced by the new time's.
-  await until(() => clock.timer?.at === Date.parse("2026-06-01T00:09:00Z"), "armed for the PATCH's time");
+  await until(() => onlyLooks(clock), "no longer armed for the old time");
   clock.to("2026-06-01T00:06:00Z");
+  await until(() => onlyLooks(clock), "looked, past the old time");
   assert.equal((await triggers.firings(made.id)).firings.length, 0, "past the old time, nothing fired");
+  clock.to("2026-06-01T00:08:45Z");
+  await until(() => clock.timer?.at === Date.parse("2026-06-01T00:09:00Z"), "armed for the PATCH's time");
   clock.to("2026-06-01T00:09:00Z");
   // A due row is written before the start is driven: wait for the run to start, not for a row to exist.
   await until(async () => (await triggers.firings(made.id)).firings.some((f) => f.status === "started"), "the PATCH's firing started");
@@ -1618,6 +1813,8 @@ test("an edit of a polled source that lands while an old poll writes its cursor 
     mint: () => "unused",
     get: (trigger, field) => kept.get(`${trigger}\n${field}`),
     remove: async (trigger) => [...kept.keys()].filter((key) => key.startsWith(`${trigger}\n`)).forEach((key) => kept.delete(key)),
+    refresh: async () => {},
+    unopenedAt: () => false,
     set: async (trigger, field, value) => {
       if (field === "at" && value === "2") {
         gate = held();
@@ -1901,6 +2098,100 @@ const releaseRefused = (words) => (error) => {
   assert.match(issue.message, words);
   return true;
 };
+
+const CANCELLED = { error: "Its owner cancelled the job.", reason: "cancelled" };
+
+test("a cancelled release that read its firing sent before the host's start wrote its run, and writes after that run, is refused run_started: the firing stays started with its run", { timeout: 30_000 }, async (t) => {
+  const reached = held();
+  const go = held();
+  const wrote = held();
+  const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+    if (change.status !== "skipped") return write();
+    reached.resolve();
+    await go.promise;
+    try {
+      return await write();
+    } finally {
+      wrote.resolve();
+    }
+  });
+  const released = triggers.release(id, key, CANCELLED, (text) => text);
+  released.catch(() => {});
+  // The release holds its write; one refused before it ends the test here.
+  await Promise.race([reached.promise, released]);
+  const started = await triggers.handedStart({ trigger_id: id, firing_id: key }, "a", async (handed) => {
+    const run = await hostRun(store, key, "run-host")(handed);
+    go.resolve();
+    await wrote.promise;
+    return run;
+  });
+  assert.deepEqual(started, { run_id: "run-host", replayed: false });
+  await assert.rejects(released, runStarted("run-host"));
+  const row = await store.triggers.firing(id, key);
+  assert.deepEqual([row.status, row.runId, row.error], ["started", "run-host", null], JSON.stringify(row));
+  assert.deepEqual(told, [], "no trigger.failed");
+});
+
+test("a host start that checked its firing sent before a cancelled release wrote it, and writes its run after, is refused naming the release: no run is left, the firing stays skipped, and no trigger.failed goes out", { timeout: 30_000 }, async (t) => {
+  const reached = held();
+  const go = held();
+  const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+    if (change.status !== "skipped") return write();
+    reached.resolve();
+    await go.promise;
+    return write();
+  });
+  const releasing = triggers.release(id, key, CANCELLED, (text) => text);
+  releasing.catch(() => {});
+  // The release holds its write while the host's start checks its room; one refused before it ends the test here.
+  await Promise.race([reached.promise, releasing]);
+  const start = heldStart(triggers, store, id, key, "run-host");
+  start.done.catch(() => {});
+  await until(() => start.entered, "the host's start checked its room and is writing its run");
+  go.resolve();
+  const released = await releasing;
+  assert.deepEqual([released.status, released.error?.code], ["skipped", "cancelled"], JSON.stringify(released));
+  start.writing.resolve();
+  await assert.rejects(start.done, (error) => {
+    assert.deepEqual(error?.extra?.details, { reason: "host_released" }, String(error?.stack ?? error));
+    return true;
+  });
+  assert.equal(await store.runs.get("run-host"), undefined, "no run written");
+  const row = await store.triggers.firing(id, key);
+  assert.deepEqual([row.status, row.runId, row.error?.code], ["skipped", null, "cancelled"], JSON.stringify(row));
+  assert.deepEqual(told, [], "no trigger.failed");
+});
+
+test("two releases with different reasons that both read their firing sent: the first write takes it, and the other answers the firing as that one left it", { timeout: 30_000 }, async (t) => {
+  for (const winner of ["skipped", "failed"]) await t.test(`the ${winner === "failed" ? "failed" : "cancelled"} one writes first`, async (t) => {
+    const both = held();
+    const won = held();
+    const writes = new Set();
+    const { triggers, id, key, told, store } = await sentFiring(t, async (write, change) => {
+      if (change.status !== "skipped" && change.status !== "failed") return write();
+      writes.add(change.status);
+      if (writes.size === 2) both.resolve();
+      await both.promise;
+      if (change.status !== winner) await won.promise;
+      try {
+        return await write();
+      } finally {
+        if (change.status === winner) won.resolve();
+      }
+    });
+    await store.triggers.update(id, { failuresInARow: 2 });
+    const releases = [CANCELLED, { error: "The job failed at launch.", reason: "failed" }].map((body) => triggers.release(id, key, body, (text) => text));
+    const [cancelled, failed] = await Promise.all(releases);
+    const ends = winner === "failed" ? ["failed", "host_released", "The job failed at launch."] : ["skipped", "cancelled", CANCELLED.error];
+    const first = winner === "failed" ? failed : cancelled;
+    assert.deepEqual([first.status, first.error?.code, first.error?.message], ends, JSON.stringify(first));
+    assert.deepEqual(cancelled, failed, "the same answer");
+    const row = await store.triggers.firing(id, key);
+    assert.deepEqual([row.status, row.error?.code, row.error?.message, row.runId], [...ends, null], JSON.stringify(row));
+    assert.deepEqual(told, winner === "failed" ? [key] : [], "trigger.failed for a failure alone");
+    assert.equal((await store.triggers.get(id)).failuresInARow, winner === "failed" ? 3 : 2);
+  });
+});
 
 test("two releases that land while the engine is still writing its hook's 2xx both wait for that write and answer the same 200: one fails the firing host_released, the other finds it released, with one release said and one trigger.failed", { timeout: 30_000 }, async (t) => {
   const host = await heldHost(t);
@@ -2254,7 +2545,14 @@ test("a reply received while its conversation's opener is starting its run is he
 
 test("a conversation whose opener failed with no run is none: a reply that may not open it is skipped, and a mention opens it again over the failed opener", async (t) => {
   let starts = 0;
-  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => { if (++starts === 1) throw new ApiError("not_found", "no agent a"); } });
+  // The mention's run start is held until the opener is read: its run's write clears the opener, so the read must come first.
+  const mentionStarting = held();
+  const mentionEntered = held();
+  const { triggers, store, hook, sent, settledFiring } = await talking(t, { before: async () => {
+    if (++starts === 1) throw new ApiError("not_found", "no agent a");
+    mentionEntered.resolve();
+    await mentionStarting.promise;
+  } });
   const opener = await triggers.receive(hook.id, "msg_1", "Hi", undefined, { key: "C11:1.0", opens: true });
   const failed = await settledFiring(opener.firing.key);
   assert.deepEqual([failed.status, failed.runId], ["failed", null]);
@@ -2262,7 +2560,9 @@ test("a conversation whose opener failed with no run is none: a reply that may n
   const reply = await triggers.receive(hook.id, "msg_2", "Thanks", undefined, { key: "C11:1.0", opens: false });
   assert.deepEqual([reply.settled, reply.firing.status, reply.firing.reason], [true, "skipped", "no conversation"]);
   const mention = await triggers.receive(hook.id, "msg_3", "Try again", undefined, { key: "C11:1.0", opens: true });
+  await mentionEntered.promise;
   assert.equal((await store.triggers.conversation(hook.id, "C11:1.0")).opener, mention.firing.key, "the mention is its opener now");
+  mentionStarting.resolve();
   const started = await settledFiring(mention.firing.key);
   assert.deepEqual([started.status, started.runId, sent.length], ["started", "run-1", 0]);
   assert.deepEqual([(await store.triggers.conversation(hook.id, "C11:1.0")).runId, (await store.triggers.conversation(hook.id, "C11:1.0")).opener], ["run-1", null]);
@@ -2302,6 +2602,7 @@ test("after a restart with a conversation's opener still due, a reply waits behi
 test("with a launch hook, an opener its host took with no run yet holds its conversation: a reply waits and a second opener starts no second run; both are handed to the host as messages to the run it starts, never sent here", async (t) => {
   const posts = [];
   const host = createServer((req, res) => {
+    if (stranger(req, res)) return;
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => (posts.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null")), res.writeHead(req.method === "POST" ? 200 : 404).end()));
@@ -2394,4 +2695,182 @@ test("a follower whose read of its conversation straddles the opener's start rea
   assert.equal(between.start, undefined, "the host's start ran between the reads");
   const row = await firing(reply.firing.key);
   assert.deepEqual([row.status, row.runId, sent.length], ["sent", "run-host", 0], `handed to the host for the run, never sent here: ${JSON.stringify(row)}`);
+});
+
+test("two servers whose timers fire for one time: a polled source is polled once, from the cursor the other server kept", async (t) => {
+  const MINUTE = 60_000;
+  const grid = { step: MINUTE, latest: (at, now) => at + Math.floor((now - at) / MINUTE) * MINUTE, next: (at) => at + MINUTE };
+  const from = [];
+  const spec = { scope: "trigger", fields: { cursor: { public: true }, last_check: { public: true } } };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [], settings: spec,
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => grid,
+    poll: async (_source, { setting }) => {
+      from.push(setting("cursor"));
+      return { check: { ok: true, message: "Read." }, cursor: { cursor: `after-${from.length}` } };
+    },
+  };
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const key = Buffer.alloc(32, 7);
+  // Each server reads its settings at its start, before the trigger is made on the first.
+  const server = async () => {
+    const settings = sealedSettingsOverStore(on.store, "watch", spec, key, () => {});
+    await settings.load();
+    return engine(t, { adapters: [watch], settings: () => settings }, { on });
+  };
+  const one = await server();
+  const two = await server();
+  const made = await one.triggers.create({ ...body({}), source: { kind: "watch" } });
+  // An edit through the second server arms its timer too.
+  await two.triggers.update(made.id, { name: "renamed" });
+  const next = async () => (await on.store.triggers.get(made.id)).nextAt;
+  for (const at of ["2026-06-01T00:01:00Z", "2026-06-01T00:02:00Z"]) {
+    from.length = 0;
+    await armed(one.clock, at);
+    await armed(two.clock, at);
+    two.clock.to(at);
+    one.clock.to(at);
+    await until(async () => (await next()) === Date.parse(at) + MINUTE, "its next time");
+    await until(() => from.length === 1, "one poll");
+    await armed(one.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await armed(two.clock, new Date(Date.parse(at) + 90_000).toISOString());
+    await sleep(50);
+    assert.equal(from.length, 1);
+    assert.ok(from[0], "polled from a kept cursor");
+  }
+});
+
+test("a poll whose cursor the store does not give is a failed check, and the source is not read", async (t) => {
+  let polls = 0;
+  const kept = new Map();
+  const settings = {
+    mint: () => "unused", remove: async () => {}, get: (_, field) => kept.get(field), set: async (_, field, value) => void kept.set(field, value),
+    refresh: async () => { throw new Error("connection lost"); },
+  };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [],
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => ({ step: 60_000, latest: (at) => at, next: (at) => at + 60_000 }),
+    poll: async () => (polls++, { check: { ok: true, message: "Read." } }),
+  };
+  const { triggers } = await engine(t, { adapters: [watch], settings: () => settings });
+  const made = await triggers.create({ ...body({}), source: { kind: "watch" } });
+  assert.equal(polls, 0);
+  assert.equal(made.last_check.ok, false);
+  assert.doesNotMatch(made.last_check.message, /connection lost/);
+});
+
+test("a poll whose cursor was sealed under another key is a failed check that leaves it, until the trigger is turned off and on", async (t) => {
+  const from = [];
+  const spec = { scope: "trigger", fields: { cursor: { public: true }, last_check: { public: true } } };
+  const watch = {
+    id: "watch", label: "watch trigger", delivery: "clock", owner: false, describe: '{kind: "watch"}', fires: "a change", schemas: [], settings: spec,
+    parse: () => ({ kind: "watch" }), wellFormed: () => true, clock: () => ({ step: 60_000, latest: (at) => at, next: (at) => at + 60_000 }),
+    poll: async (_source, { setting }) => {
+      from.push(setting("cursor"));
+      return { check: { ok: true, message: "Read." }, cursor: { cursor: "read-to-here" } };
+    },
+  };
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const server = async (byte) => {
+    const settings = sealedSettingsOverStore(on.store, "watch", spec, Buffer.alloc(32, byte), () => {});
+    await settings.load();
+    return engine(t, { adapters: [watch], settings: () => settings }, { on });
+  };
+  const made = await (await server(7)).triggers.create({ ...body({}), source: { kind: "watch" } });
+  assert.deepEqual(from, [undefined]);
+  const cursor = async () => (await on.store.triggerSettings.get("watch", made.id)).find((row) => row.field === "cursor")?.sealed;
+  const sealed = await cursor();
+  const { triggers, clock } = await server(8);
+  await triggers.update(made.id, { name: "renamed" });
+  await armed(clock, "2026-06-01T00:01:00Z");
+  clock.to("2026-06-01T00:01:00Z");
+  await until(async () => (await triggers.get(made.id)).last_check?.ok === false, "a failed check");
+  assert.match((await triggers.get(made.id)).last_check.message, /another seal key/);
+  assert.deepEqual([from.length, await cursor()], [1, sealed], "not polled from the end, and its cursor kept");
+  await triggers.update(made.id, { enabled: false });
+  await triggers.update(made.id, { enabled: true });
+  assert.equal((await triggers.get(made.id)).last_check.ok, true);
+  assert.deepEqual(from, [undefined, undefined]);
+});
+
+test("a time another server took, or an edit moved, is not taken again: nothing is recorded and the later time stands", async (t) => {
+  const { store } = await engine(t, {});
+  const first = Date.parse("2026-06-01T01:00:00Z");
+  const later = first + 60_000;
+  await store.triggers.create({ id: "trg_a", agentId: "a", name: "hourly", enabled: true, source: { kind: "schedule" }, target: { kind: "start_run", agent_id: "a" }, nextAt: later, catchupWindowS: 60 });
+  const missed = [{ key: "fir_a", by: "schedule", nominalAt: first, status: "missed", count: 1 }];
+  assert.equal(await store.triggers.record("trg_a", missed, { patch: { nextAt: first + 1 }, ifNextAt: first }), undefined);
+  assert.equal(await store.triggers.update("trg_a", { nextAt: first + 1 }, undefined, { ifNextAt: first }), undefined);
+  assert.equal((await store.triggers.get("trg_a")).nextAt, later);
+  assert.deepEqual(await store.triggers.firings("trg_a"), []);
+  assert.deepEqual(await store.triggers.record("trg_a", missed, { patch: { nextAt: later + 1 }, ifNextAt: later }), { created: [true] });
+});
+
+test("an edit that leaves the clock alone keeps the next time a timer moved on while it was checked", async (t) => {
+  const moved = Date.parse("2026-06-01T09:00:00Z");
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  let move = false;
+  const store = through(on.store, { triggers: { update: async (write, id) => {
+    if (move) {
+      move = false;
+      await on.store.triggers.update(id, { nextAt: moved });
+    }
+    return write();
+  } } });
+  const { triggers } = await engine(t, {}, { on: { ...on, store } });
+  const made = await triggers.create(body({ every_s: 3600 }));
+  move = true;
+  const renamed = await triggers.update(made.id, { name: "renamed" });
+  assert.deepEqual([renamed.name, Date.parse(renamed.next_at)], ["renamed", moved]);
+});
+
+test("two servers on one store hand a due firing to the host once, and count each other's toward max_active_runs", async (t) => {
+  const host = await heldHost(t);
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const one = await engine(t, { launchHook: host.launchHook }, { on });
+  const made = await one.triggers.create({ ...hookBody, max_active_runs: 1 });
+  await one.triggers.receive(made.id, "evt-a", "{}");
+  await until(() => host.open.length === 1, "the first server hands a over, and the host holds its answer");
+  // The second server drives what is due as it starts: a, still due while the first has it in hand.
+  const two = await engine(t, { launchHook: host.launchHook }, { on });
+  await two.triggers.receive(made.id, "evt-b", "{}");
+  const [a, b] = ["evt-a", "evt-b"].map((id) => firingKey("webhook", made.id, id));
+  await until(async () => (await on.store.triggers.firing(made.id, b)).waitsOn !== null, "b waits for the trigger's one place");
+  assert.match((await on.store.triggers.firing(made.id, b)).reason, /max_active_runs 1/);
+  // The host starts a's run through the second server before it answers the first's hook.
+  assert.deepEqual(await two.triggers.handedStart({ trigger_id: made.id, firing_id: a }, "a", hostRun(on.store, a, "run-a")), { run_id: "run-a", replayed: false });
+  host.open[0].writeHead(200).end();
+  await sleep(100);
+  assert.deepEqual([host.open.length, (await on.store.triggers.firing(made.id, a)).runId, (await on.store.triggers.firing(made.id, b)).status], [1, "run-a", "due"]);
+});
+
+test("two servers driving two firings at once give a trigger's one place to one of them", async (t) => {
+  const host = await heldHost(t);
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const servers = [await engine(t, { launchHook: host.launchHook }, { on }), await engine(t, { launchHook: host.launchHook }, { on })];
+  for (let round = 0; round < 10; round += 1) {
+    const made = await servers[0].triggers.create({ ...hookBody, name: `inbox-${round}`, max_active_runs: 1 });
+    const before = host.open.length;
+    await Promise.all(servers.map(({ triggers }, i) => triggers.receive(made.id, `evt-${i}`, "{}")));
+    const rows = () => Promise.all([0, 1].map((i) => on.store.triggers.firing(made.id, firingKey("webhook", made.id, `evt-${i}`))));
+    await until(async () => host.open.length > before && (await rows()).some((row) => row.waitsOn !== null), "one handed, the other waiting");
+    assert.equal(host.open.length, before + 1);
+  }
+});
+
+test("a firing in the hand of a server that went down is another's once its hold has passed", async (t) => {
+  const starts = [];
+  const on = await shared(t, "2026-06-01T00:00:00Z");
+  const { clock, triggers, store } = await engine(t, { start: async (_target, _input, origin) => (starts.push(origin.firing_key), { run_id: "run-1" }) }, { on });
+  const made = await triggers.create(hookBody);
+  const key = firingKey("webhook", made.id, "evt-1");
+  const at = Date.parse("2026-06-01T00:00:00Z");
+  for (const kind of ["drive", "room"]) await store.triggers.hold(made.id, { key, holder: "a-server-gone", kind }, { now: at, until: at + 60_000 });
+  await triggers.receive(made.id, "evt-1", "{}");
+  await until(() => clock.timer !== null, "the timer armed for the firing still due");
+  assert.deepEqual([starts, (await store.triggers.firing(made.id, key)).status], [[], "due"]);
+  await armed(clock, "2026-06-01T00:01:01Z");
+  clock.to("2026-06-01T00:01:01Z");
+  await until(() => starts.length === 1, "its start");
+  assert.deepEqual(starts, [key]);
 });

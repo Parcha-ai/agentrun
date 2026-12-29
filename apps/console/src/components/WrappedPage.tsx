@@ -90,7 +90,8 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
     const ask = () => v2.wrapped(shown, abort.signal).then(setData, (e: unknown) => {
       if (abort.signal.aborted) return;
       // A long home: the server goes on reading and says when to ask again. The skeleton stays until the year comes.
-      if (e instanceof ClientError && e.status === 503) return void (timer = setTimeout(ask, e.retryAfterMs ?? 5_000));
+      // A read refused while its caller has as many under way as it takes (429) is asked again the same way.
+      if (e instanceof ClientError && (e.status === 503 || (e.status === 429 && e.retryable))) return void (timer = setTimeout(ask, e.retryAfterMs ?? 5_000));
       setError(wrappedProblem(e));
     });
     void ask();

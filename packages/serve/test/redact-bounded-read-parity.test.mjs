@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { redactedCall, withheldWhole } from "../dist/key-refusal.js";
-import { heldNeedles } from "../dist/learn/secrets.js";
+import { heldNeedles } from "../dist/redact/secrets.js";
 import { holds, scanned } from "../dist/redact/match.js";
 
 test("the property-name view counts nested names and skips values", () => {

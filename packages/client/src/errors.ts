@@ -55,7 +55,7 @@ export class AgentRunRefused extends AgentRunError {
 
 /** A computer a start was waiting on that had already ended when the start read it: its limits.max_seconds passed
  *  between reads, or a retry under the start's key found it let go. Never answered as up. `endedBy` is why it went
- *  (its read's `ended_by`: cap, release, cancel, idle, lost; null where the server does not say). Start another. */
+ *  (its read's `ended_by`: expired, release, cancel, idle, lost; null where the server does not say). Start another. */
 export class ComputerEnded extends AgentRunError {
   readonly kind = "refused";
   constructor(readonly id: string, readonly endedBy: string | null) {

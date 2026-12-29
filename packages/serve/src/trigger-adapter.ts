@@ -15,6 +15,8 @@ export const carriesPrevious = (adapter: Pick<TriggerAdapter, "previousResult">)
 /** The most of a firing's payload passed on, in bytes of UTF-8 (triggers.ts cuts past it, at a character's start). A
  *  source that answers JSON fits its payload within it first (trigger-email.ts), so its JSON is never cut. */
 export const PAYLOAD_KEPT_BYTES = 16 * 1024;
+/** The input field a run that takes no text `content` is given its trigger's event in (triggers.ts takesEvent). */
+export const EVENT_INPUT = "event";
 /** A source as the store keeps it: its kind, the adapter's id, and the adapter's own fields. */
 export type Source = { kind: string } & Json;
 
@@ -87,7 +89,10 @@ export type TriggerAdapter = {
   /** For a pushed source whose settings are the server's and whose triggers each choose their own events (no scope): why
    *  a trigger of `source` does not take `event`, or undefined when it does. Every trigger that takes an event fires, each
    *  its own firing; triggers may take the same events. */
-  takes?(source: Source, event: PushEvent): string | undefined;
+  takes?(source: Source, event: PushEvent, setting?: (field: string) => string | undefined): string | undefined;
+  /** The event as a trigger of `source` is given it, when that is not as the sender wrote it: a wake's one line (`text`),
+   *  with what the engine reads of it in `attrs`. `setting`: the source's own settings. Default: the event as it is. */
+  told?(source: Source, event: PushEvent, setting: (field: string) => string | undefined): Pick<PushEvent, "text" | "attrs"> | undefined;
   /** Whether each firing of a trigger of `source` starts its own run, its last run active or not (a webhook that takes
    *  only the events it names). Default false: a firing while the last run is active is skipped. */
   concurrent?(source: Source): boolean;
@@ -102,6 +107,10 @@ export type TriggerAdapter = {
    *  the engine polls at once when the trigger is made, turned on again (its cursor and last check forgotten first) or its
    *  source edited (its cursor kept: a poll whose cursor was read elsewhere starts over itself). */
   poll?(source: Source, ctx: PollContext): Promise<PollResult>;
+  /** The event itself, out of the body its source delivers, for a run whose input takes it as an object (triggers.ts
+   *  firedInput's `event`): a source that wraps its events in an envelope of its own gives what is inside. Default: the
+   *  body. */
+  eventData?(body: unknown): unknown;
   /** A run's title after its trigger's name, from what its source says of the firing (its attrs): an email's sender and
    *  subject. Default: the event and action the attrs name. */
   title?(attrs: Record<string, string>): string | undefined;

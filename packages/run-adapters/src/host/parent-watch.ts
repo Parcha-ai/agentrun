@@ -1,11 +1,13 @@
 // The parent watch where the kernel's parent-death signal is not available (parent-death.ts). Written for AgentRun.
 //   node parent-watch.js <parent pid> [--term-grace <ms>] -- <command> [args...]
-// Runs the command with this process's stdio and environment, in this process's group (so a group kill ends both),
+// Runs the command with this process's stdio and environment (Node's start-up variables, which the host moved aside so
+// they act on the command and not on this process, back under their own names: watchedEnv, shimChildEnv), in this
+// process's group (so a group kill ends both),
 // passes TERM, INT and HUP on to it, exits as it exits, and kills it when this process is reparented: its parent, the
 // host, is gone. With `--term-grace <ms>` it also kills the command (SIGKILL) when it outlasts a TERM passed on by
 // that long.
 import { spawn } from "node:child_process";
-import { termGraceOf } from "./parent-death.js";
+import { shimChildEnv, termGraceOf } from "./parent-death.js";
 
 // `--term-grace`: a host that ends this child with TERM, and SIGKILL after a wait of its own sent to this process
 // alone (startClaudeLogin's 5 s), asks for a grace shorter than that wait, since its SIGKILL would leave a child still
@@ -38,7 +40,7 @@ for (const signal of passed) {
     if (signal === "SIGTERM" && termGraceMs !== undefined) grace ??= setTimeout(() => child.kill("SIGKILL"), termGraceMs);
   });
 }
-const child = spawn(command, args, { stdio: "inherit" });
+const child = spawn(command, args, { stdio: "inherit", env: shimChildEnv(process.env) });
 child.on("error", (error) => {
   process.stderr.write(`parent-watch: ${error.message}\n`);
   process.exit(127);

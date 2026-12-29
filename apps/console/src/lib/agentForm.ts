@@ -3,8 +3,10 @@ import { type Place, type Places, computerOfPlace, placeOf } from "./place";
 import type { ClientError } from "./client";
 import type { LearningProblem } from "./learning";
 import type { Agent, Approvals, Computer, ToolSettings } from "./v2";
+import type { ToolChoice } from "./toolSettings";
 import { decisionStarter, STARTER_PROVIDERS } from "./decisionStarter";
 import { workflowStarter } from "./workflowStarter";
+import { monidWebToolsOf } from "@agentrun/tool-names";
 
 export type HarnessId = "pi" | "claude-agent" | "codex" | "opencode";
 /** `learning`: whether the agent's runs learn (an agentic revision's; absent is off): true, its owner's corrections and a
@@ -240,29 +242,78 @@ export const defaultTools = (harness: string, offers: ToolOffer[], place: Place 
   toolsFor(harness, offers).filter((t) => t.available && (place?.mode === "sandbox" ? !t.runner_only : !t.sandbox_only || runnerShell.has(t.name))).map((t) => t.name);
 
 /** An agent's tool settings after a tick in its tool list moved from `before` to `after`. A tool on by default (`by_default`:
- *  the browser) comes back at every run unless the agent denies it, so taking one away is a deny
- *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny; the tool's other settings stay. `settings`
- *  itself when nothing of a default tool moved. */
+ *  web_search, web_fetch and the browser) comes back at every run unless the agent denies it, so taking one away is a deny
+ *  (`tool_settings.<tool>.permission`), and ticking it again clears that deny, and an `off` provider pick, which keeps it
+ *  from its runs as well (runsHere); the tool's other settings stay. `settings` itself when nothing of a default tool moved. */
 export function defaultOptOut(before: readonly string[], after: readonly string[], settings: ToolSettings, offers: readonly ToolOffer[]): ToolSettings {
   let next = settings;
   for (const { name } of offers.filter((offer) => offer.by_default)) {
     const was = before.includes(name);
     const now = after.includes(name);
     if (was && !now) next = { ...next, [name]: { ...next[name], permission: "deny" } };
-    else if (!was && now && next[name]?.permission === "deny") {
-      const { permission: _deny, ...rest } = next[name]!;
+    else if (!was && now && (next[name]?.permission === "deny" || next[name]?.provider === "off")) {
+      const { permission, provider, ...rest } = next[name]!;
+      const kept = { ...rest, ...(permission !== undefined && permission !== "deny" ? { permission } : {}), ...(provider !== undefined && provider !== "off" ? { provider } : {}) };
       const { [name]: _gone, ...others } = next;
-      next = Object.keys(rest).length ? { ...others, [name]: rest } : others;
+      next = Object.keys(kept).length ? { ...others, [name]: kept } : others;
     }
   }
   return next;
 }
 
+/** The server's picks that are a ceiling over an agent's own (serve's tool-plane.ts CEILINGS, served as the agent read's
+ *  `ceiling`, web-ceiling/1): under one, a run gets the server's resolution, never the agent's pick. */
+export const SERVER_CEILINGS: Readonly<Record<string, readonly string[]>> = { web_fetch: ["kernel"], web_search: ["native", "off"] };
+
+/** Whether `tool` runs here for an agent with these tool `settings`: the server can run it, or the agent picks a provider
+ *  of its own for it (`choices`: the capabilities with a provider choice) over the server's pick, which the server
+ *  resolves for the agent's runs (tool-plane.ts planeFor, its overrides) whatever the server's own pick lacks. Not where
+ *  the agent's pick is `off`, even where the server can run it, nor where the server's pick is a ceiling
+ *  (SERVER_CEILINGS), which holds the pick down. */
+export function runsHere(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  const ownPick = settings[tool.name]?.provider;
+  // The agent's own off sends nothing under any server pick, a ceiling's too: its runs leave the tool out
+  // (default-tools.ts), however available the server's pick is.
+  if (ownPick === "off") return false;
+  if (tool.available) return true;
+  const choice = choices.find((c) => c.name === tool.name);
+  if (!choice || ownPick === undefined || ownPick === choice.provider) return false;
+  return !SERVER_CEILINGS[tool.name]?.includes(choice.provider);
+}
+
+/** Whether `tool` is unticked only by the agent's own `off` pick: it would run here without that pick (runsHere). Its card
+ *  stays tickable, ticking it clears the pick (defaultOptOut), and its settings row stays, so the pick can be undone. */
+export function offByOwnPick(tool: ToolOffer, choices: readonly ToolChoice[], settings: ToolSettings): boolean {
+  if (settings[tool.name]?.provider !== "off") return false;
+  const { provider: _off, ...rest } = settings[tool.name]!;
+  return runsHere(tool, choices, { ...settings, [tool.name]: rest });
+}
+
+/** The tools an agent's Tools list shows ticked: the ones it names, then each tool on by default (`by_default`: web_search,
+ *  web_fetch and the browser) that its harness runs here (runsHere: on the agent's own provider pick too) and its
+ *  settings don't deny, since every run gets those unnamed. Ticked, it can be unticked to save a deny.
+ *  A default whose work a named Monid grant does (monidWebToolsOf) is no tool of its runs (default-tools.ts): not ticked.
+ *  An agent moved from a source (`moved`: its read's `source_sync`) gets no default (default-tools.ts movedWhy): only the
+ *  tools it names are ticked, and ticking a default names it (namedTools), so its runs get it. */
+export function shownTools(named: readonly string[], settings: ToolSettings, offers: ToolOffer[], harness: string, choices: readonly ToolChoice[] = [], { moved = false }: { moved?: boolean } = {}): string[] {
+  if (moved) return [...named];
+  const displaced = new Set<string>(named.flatMap((grant) => monidWebToolsOf(grant)));
+  const implicit = toolsFor(harness, offers).filter((t) => t.by_default && runsHere(t, choices, settings) && !named.includes(t.name) && !displaced.has(t.name) && settings[t.name]?.permission !== "deny");
+  return [...named, ...implicit.map((t) => t.name)];
+}
+
+/** The tools an agent names after its Tools list went from `before` to `after` (shownTools): every ticked tool, except one
+ *  on by default that was ticked only because it is (shown ticked, not named): it stays unnamed, as it was saved. */
+export function namedTools(named: readonly string[], before: readonly string[], after: readonly string[], offers: readonly ToolOffer[]): string[] {
+  const byDefault = new Set(offers.filter((offer) => offer.by_default).map((offer) => offer.name));
+  return after.filter((tool) => !byDefault.has(tool) || named.includes(tool) || !before.includes(tool));
+}
+
 /** The tools that reach the web: a page read (web_fetch) or a search (web_search). The server's capabilities
  *  mark no tool as one, so they are named here. */
 export const WEB_TOOLS: readonly string[] = ["web_fetch", "web_search"];
-/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS. */
-export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t));
+/** Whether an agent with these tools can reach the web: through any of WEB_TOOLS, or a Monid grant that does their work. */
+export const reachesWeb = (tools: readonly string[]) => tools.some((t) => WEB_TOOLS.includes(t) || monidWebToolsOf(t).length > 0);
 
 const LABEL: Record<HarnessId, string> = { pi: "Pi", "claude-agent": "Claude", codex: "Codex", opencode: "OpenCode" };
 /** Harnesses the console names but does not offer: Cursor's, whose chats the import reads (Wrapped's harness rows). */

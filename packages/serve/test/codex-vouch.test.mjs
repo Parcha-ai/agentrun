@@ -5,13 +5,15 @@
 // pass anywhere but the claim's needs (the environment, say), keeps nothing, and the check runs as it always has. The
 // pass's own rules (which pins can vouch, which changes undo it) are the Codex package's (its binary-vouch test).
 import assert from "node:assert/strict";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { codexOf, codexVouch } from "../dist/adapters.js";
+import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { codexOf, codexPins, codexVouch } from "../dist/adapters.js";
 import { harnessOf } from "../dist/harness-table.js";
-import { installDirOf } from "../dist/harness-install.js";
+import { bakedDirOf, HARNESS_INSTALLS, installDirOf, sealBake } from "../dist/harness-install.js";
 import { linkHarnesses } from "./support.mjs";
 
 const NEEDS = { model: { provider: "openai", modelId: "gpt-6-luna" }, models: { getModel: () => undefined } };
@@ -79,4 +81,64 @@ test("the runner's pass of the pinned Codex in an install, and the harness table
   const entry = harnessOf({}, "codex");
   assert.equal(typeof entry?.vouch, "function", "the Codex entry vouches (runner/harness-look.ts asks it of the image's install alone)");
   assert.equal(await entry.vouch(root), vouch);
+});
+
+/** Codex in an image's install as its build lays and seals it (sealBake), under `<top>/image`. */
+async function bakedCodex(t) {
+  const top = mkdtempSync(join(tmpdir(), "agentrun-codex-baked-"));
+  t.after(() => rmSync(top, { recursive: true, force: true }));
+  const root = join(top, "image");
+  const pins = await codexPins();
+  const entry = HARNESS_INSTALLS.codex;
+  const at = bakedDirOf(root, entry.id, pins);
+  const from = realpathSync(findCodex().path);
+  const bin = join(at, "node_modules", "@openai", `codex-${pins.platform}`, "vendor", pins.target, "bin");
+  mkdirSync(bin, { recursive: true, mode: 0o755 });
+  mkdirSync(join(at, "node_modules", "@openai", "codex"), { mode: 0o755 });
+  for (const [name, version] of [["codex", pins.version], [`codex-${pins.platform}`, `${pins.version}-${pins.platform}`]]) writeFileSync(join(at, "node_modules", "@openai", name, "package.json"), JSON.stringify({ version }), { mode: 0o644 });
+  for (const name of ["codex", "codex-code-mode-host"]) copyFileSync(join(dirname(from), name), join(bin, name));
+  copyFileSync(entry.lock, join(at, "package-lock.json"));
+  chmodSync(join(at, "package-lock.json"), 0o644);
+  await sealBake(entry, at, pins);
+  return { root, at };
+}
+
+/** A claim's look at Codex's baked install, taken by a runner that has not checked it (a new process, so no pass is kept),
+ *  and every program that runner started for it, by name: the functions are replaced before any module binds them. */
+function claimLook(root, modelAccess, setting) {
+  const at = (path) => JSON.stringify(new URL(`../dist/${path}`, import.meta.url).href);
+  const script = `
+    import { createRequire, syncBuiltinESMExports } from "node:module";
+    const cp = createRequire(import.meta.url)("node:child_process");
+    const started = [];
+    for (const name of ["spawn", "spawnSync", "execFile", "execFileSync"]) { const was = cp[name]; cp[name] = (...args) => (started.push(args[0]), was(...args)); }
+    syncBuiltinESMExports();
+    const { heldFor } = await import(${at("runner/run-child-host.js")});
+    const { heldRedactor } = await import(${at("runner/redact.js")});
+    const claim = { runId: "run-1", runner: "runner-a", epoch: 1, until: Date.now() + 600_000, from: "queued", turn: 1, attempt: 1 };
+    const side = heldFor({ store: {}, sealKey: Buffer.alloc(32), env: process.env, data: "/nonexistent" }, { claim, run: { agentId: "agent-1", revisionId: "rev-1", signInHanded: null }, launch: { harness: "codex", ...${JSON.stringify(modelAccess ? { modelAccess } : {})} }, revision: { kind: "agentic", body: {} }, claimed: {} }, heldRedactor((text) => text), () => {});
+    started.length = 0;
+    const look = await side.held.harnessLook();
+    console.log(JSON.stringify({ look, started }));
+    process.exit(0);`;
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME, AGENTRUN_BAKED_HARNESSES: root, ...(setting ? { AGENTRUN_LOGIN_EGRESS: setting } : {}) };
+  const ran = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 120_000, env });
+  assert.equal(ran.status, 0, ran.stderr);
+  return JSON.parse(ran.stdout.trim().split("\n").at(-1));
+}
+
+const baked = { skip: (existsSync("/etc/agentrun/baked-harnesses") && "this machine's /etc/agentrun/baked-harnesses names the image's root") || (!findCodex() && "no pinned Codex here"), timeout: 120_000 };
+test("a claim on a ChatGPT login whose network is held: a runner that has not checked Codex vouches for it and starts none", baked, async (t) => {
+  const { root, at } = await bakedCodex(t);
+  const chatgpt = { kind: "host_login", provider: "chatgpt", connectionId: "c", generation: 1 };
+  for (const [why, access, setting] of [["the runner's setting", chatgpt, "required"], ["the run's own", { ...chatgpt, egress: "required" }, undefined]]) {
+    const held = claimLook(root, access, setting);
+    assert.ok(held.look.vouch?.startsWith(at), `${why}: ${JSON.stringify(held.look)}`);
+    assert.deepEqual(held.started, [], why);
+  }
+  for (const [why, access, setting] of [["not held", chatgpt, undefined], ["a model key", undefined, "required"]]) {
+    const free = claimLook(root, access, setting);
+    assert.ok(free.look.vouch?.startsWith(at), `${why}: ${JSON.stringify(free.look)}`);
+    assert.deepEqual(free.started.length, 1, `${why}: its check asks its version, as before`);
+  }
 });

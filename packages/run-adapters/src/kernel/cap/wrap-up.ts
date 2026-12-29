@@ -42,8 +42,18 @@ export function wrapUpDue(cap: number, spent: number, held: number, typical: num
  *  for such a note (serve's timeline, "AgentRun: …") is labelled already, and says the words after it. */
 export const SERVER_NOTE_LABEL = "AgentRun server note: ";
 
-/** The note's words, what is left to the cent; before any priced request, the budget and a short answer. */
+/** What every budget wrap-up the model reads ends with (the note below, and serve's tool gate, WRAP_UP_TEXT): a small
+ *  budget is a reason to give a short answer, never to decline the task. It rules out the budget alone as a reason: a
+ *  refusal that is right for any other reason (policy, safety) still stands. A run whose cap is below one step and an
+ *  answer reads its note before its first request, and a model told only that its budget is small can take that as
+ *  leave to decline the whole task. */
+export const BUDGET_NOT_A_REASON =
+  "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
+
+/** The note's words, what is left to the cent; before any priced request, the budget and a short answer. Each ends with
+ *  BUDGET_NOT_A_REASON. */
 export const wrapUpWords = (leftUsd: number, nonePriced = false): string => {
   const left = centsMoney(Math.max(0, leftUsd));
-  return `${SERVER_NOTE_LABEL}${nonePriced ? `This run's budget is about ${left}, enough for little work: answer as soon as you can.` : `About ${left} left of this run's budget: finish now with your answer.`}`;
+  const told = nonePriced ? `This run's budget is about ${left}, enough for little work: answer as soon as you can.` : `About ${left} left of this run's budget: finish now with your answer.`;
+  return `${SERVER_NOTE_LABEL}${told} ${BUDGET_NOT_A_REASON}`;
 };

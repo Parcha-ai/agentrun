@@ -16,6 +16,7 @@ const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-sp
 const { heldRedactor, runnerSecrets, secretRedactor } = await import("../dist/runner/redact.js");
 const { runFolder } = await import("../dist/workspace/paths.js");
 const { Uploads } = await import("../dist/uploads.js");
+const { sealRunLaunch } = await import("../dist/store/seal.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 
 /** A test seal key, no real one: the live-viewer tokens are sealed under it. */
@@ -33,6 +34,7 @@ const stubRoute = async () => ({ model: "faux-1", provider: { api: "anthropic-me
  *   settings the server's tool settings saved in the one store (store.settings), or none
  *   routeOf  the model route (a stub by default)
  *   uploads  [{ path, text, contentType? }] reserved and received as ready files, their ids put on launch.files
+ *   modelKey synthetic { origin, key } for the sealed run launch
  *   env      the runner process's environment the claim's tools are handed (claim-secrets.ts scopes it); {} by default
  *   keys     server keys saved sealed in the one store (store.sealedKeys), as the settings API saves them
  *   ledger   the run's one ledger as the adapter loop hands it (run.ledger), or none: the learned_workflow tool's model
@@ -49,7 +51,7 @@ const stubRoute = async () => ({ model: "faux-1", provider: { api: "anthropic-me
  *   build    the spec builder: pi's (adapterRunSpecFromLaunch) by default; the CLI's (cliRunSpecFromLaunch) for a CLI harness
  */
 export async function specFor(t, options = {}) {
-  strictOptions("specFor", options, ["body", "kind", "monidPin", "skills", "launch", "settings", "routeOf", "uploads", "env", "keys", "ledger", "redact", "before", "computer", "journal", "watch", "deps", "build"]);
+  strictOptions("specFor", options, ["body", "kind", "monidPin", "skills", "launch", "settings", "routeOf", "uploads", "env", "keys", "modelKey", "ledger", "redact", "before", "computer", "journal", "watch", "deps", "build"]);
   const { body = {}, kind = "agentic", monidPin, skills, launch = {}, settings, routeOf = stubRoute, uploads = [], env = {}, keys = {}, ledger, redact, before, computer, journal, watch, deps: more = {}, build = adapterRunSpecFromLaunch } = options;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-spec-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -66,7 +68,7 @@ export async function specFor(t, options = {}) {
   const launchOf = (fileIds) => ({ input: { content: "Do the thing." }, title: "t", place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, ...(fileIds.length ? { files: fileIds } : {}), ...launch });
   // A claim-time computer reads the run's launch row (its box_allow), as the runner's store has it: such a run is made
   // with its launch.
-  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, ...(computer ? [{ body: launchOf([]) }] : []));
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, ...(computer || options.modelKey ? [{ body: launchOf([]), ...(options.modelKey ? { sealed: sealRunLaunch(SEAL_KEY, "run-1", { model: options.modelKey }) } : {}) }] : []));
   if (settings !== undefined) await server.settings.put("tool-settings", settings);
   for (const [name, value] of Object.entries(keys)) await putSealedKey(server, SEAL_KEY, name, value);
   if (before) await before(server, SEAL_KEY, dir);

@@ -151,6 +151,43 @@ test("retention deletes only files older than it that no run names: a run in the
   assert.deepEqual(await uploads.sweep(retention, hasRun, now + MARK_GRACE_MS), [starting.file_id]);
 });
 
+test("a sweep told to stop leaves a disk read that never answers, and deletes nothing more", { timeout: 10_000 }, async () => {
+  for (const stuck of ["file.json", "runs/run-gone"]) {
+    const { disk, uploads, send } = uploadsOn();
+    const file = await send("old.txt", Buffer.from("1"));
+    const now = Date.now() + 8 * DAY;
+    await uploads.mark([file.file_id], "run-gone", now - 3 * DAY);
+    const reading = Promise.withResolvers();
+    const getRange = disk.getRange.bind(disk);
+    disk.getRange = (key, ...rest) => {
+      if (!key.endsWith(stuck)) return getRange(key, ...rest);
+      reading.resolve();
+      return new Promise(() => {});
+    };
+    const stop = new AbortController();
+    const swept = uploads.sweep(7 * DAY, async () => false, now, stop.signal);
+    await reading.promise;
+    stop.abort();
+    assert.deepEqual(await swept, [], `stopped while ${stuck} is read`);
+    assert.deepEqual(await uploads.ids(), [file.file_id], "a file it could not finish checking is kept");
+  }
+});
+
+test("a sweep told to stop during a deletion finishes that one and starts no other", async () => {
+  const { disk, uploads, send } = uploadsOn();
+  const sent = [await send("a.txt", Buffer.from("1")), await send("b.txt", Buffer.from("2"))];
+  const stop = new AbortController();
+  const deleteObjects = disk.deleteObjects.bind(disk);
+  disk.deleteObjects = async (...args) => {
+    stop.abort();
+    return deleteObjects(...args);
+  };
+  const deleted = await uploads.sweep(7 * DAY, async () => false, Date.now() + 8 * DAY, stop.signal);
+  assert.equal(deleted.length, 1);
+  assert.deepEqual(await uploads.ids(), sent.map((file) => file.file_id).filter((id) => id !== deleted[0]));
+  assert.ok(![...disk.files.keys()].some((key) => key.includes(deleted[0])), "the one under way is gone whole");
+});
+
 test("AGENTRUN_UPLOAD_RETENTION: 7 days unset, a duration with its unit, or off; anything else is refused naming the variable", () => {
   assert.equal(uploadRetentionMs(undefined), DEFAULT_UPLOAD_RETENTION_MS);
   assert.equal(DEFAULT_UPLOAD_RETENTION_MS, 7 * DAY);
@@ -195,6 +232,48 @@ async function mode2(t, { wrap = (disk) => disk, placeTimeoutMs, log } = {}) {
   const files = archilUploads({ store, sealKey: undefined, env, control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: ({ disk }) => wrap(diskOf(disk)) }, ...(placeTimeoutMs ? { placeTimeoutMs } : {}), ...(log ? { log } : {}) });
   return { files, disks, store, env, control };
 }
+
+test("a missing destination key refuses file placement with 503 before contacting either disk", async (t) => {
+  const { files, env, control } = await mode2(t);
+  env.AGENTRUN_ARCHIL_PLACEMENT = "agent=aws-us-west-2";
+  await assert.rejects(files.place("run-a", "agent-a", { files: ["file-a"] }), (error) =>
+    error instanceof ApiError && error.status === 503 && error.code === "unavailable" &&
+    /ARCHIL_API_KEY_AWS_US_WEST_2/.test(error.message) && !error.message.includes(FAKE_ARCHIL));
+  assert.deepEqual(control.requests, []);
+});
+
+test("uploads remain in the default account while the run copy and its undo use the saved agent disk", async (t) => {
+  const { files, disks, store, env, control } = await mode2(t);
+  const uploads = await files.here(true);
+  const { file } = await (await uploads.take(new URLSearchParams({ path: "a.txt" }), "text/plain", [Buffer.from("a")])).commit();
+  const region = "gcp-us-central1", diskId = "dsk-bbbbbbbbbbbbbbbb";
+  const destination = new FakeArchilDisk();
+  const other = archilControlFetch({ region, strict: true, disks: [{ id: diskId }] });
+  await store.settings.put("archil.agent.agent-a", { diskId, region, scope: { kind: "agent", id: "agent-a" } });
+  env.ARCHIL_API_KEY_GCP_US_CENTRAL1 = "fake-copy-key";
+  const copy = archilUploads({ store, env, control: {
+    fetch: (url, init) => (new URL(url).hostname.includes("gcp") ? other : control).fetch(url, init),
+    makeDisk: (options) => {
+      if (options.disk !== diskId) {
+        assert.equal(options.region, "aws-us-east-1");
+        assert.equal(options.key(), FAKE_ARCHIL);
+        return disks.get(options.disk);
+      }
+      assert.equal(options.region, region);
+      assert.equal(options.key(), env.ARCHIL_API_KEY_GCP_US_CENTRAL1);
+      return destination;
+    },
+  } });
+  const placed = await copy.place("run-a", "agent-a", { input: { content: "x" }, title: "x", place: { mode: "runner" }, files: [file.file_id] });
+  assert.deepEqual(readLaunchBody(launchBody(placed.launch)).archilDisk, { diskId, region, kind: "agent" });
+  assert.deepEqual([...new Set(other.requests.map(r => r.authorization))], ["Bearer fake-copy-key"]);
+  assert.deepEqual([...new Set(control.requests.map(r => r.authorization))], [`Bearer ${FAKE_ARCHIL}`]);
+  const path = `${runKey("agent-a", "run-a")}/inputs/a.txt`;
+  assert.equal(Buffer.from(destination.files.get(path)).toString(), "a");
+  await placed.undo();
+  assert.equal(destination.files.has(path), false);
+  assert.equal((await uploads.readyFiles([file.file_id])).length, 1);
+});
 
 test("two PUTs of one file in two requests take turns on the uploads disk: one makes it ready, the other's different bytes are a 422", async (t) => {
   const { files, disks } = await mode2(t);
@@ -281,7 +360,7 @@ test("a start's files on a disk that makes no parent for a put: each folder is p
   }
   assert.ok(!calls.some((call) => call.startsWith(`listPage ${work}/inputs/docs`)), "a folder the copy makes is not listed");
   assert.deepEqual(lines.map((line) => / event=step run=run-a step=(\S+) ms=\d+/.exec(line)?.[1]), ["run.files.disk", "run.files.ready", "run.files.copy"], lines.join("\n"));
-  assert.match(lines[2], / count=4 waited=\d+$/);
+  assert.match(lines[2], / count=4 bytes=\d+ waited=\d+$/);
 });
 
 test("a start whose run folder already holds files (a caller's run id used before) keeps them: its own get the next free names", async (t) => {
@@ -307,7 +386,7 @@ test("a log that throws on a placing's steps is not the start's failure: the fil
   assert.ok(!disk.files.has(`${runKey("agent-a", "run-a")}/inputs/a.txt`));
 });
 
-test("a start whose file marks can't be written is refused, with no file written, no step said and its folder removed", async (t) => {
+test("a start whose file marks can't be written is refused, with no file written, its steps said and its folder removed", async (t) => {
   let failing = false;
   const puts = [];
   const wrap = (disk) => new Proxy(disk, {
@@ -325,7 +404,8 @@ test("a start whose file marks can't be written is refused, with no file written
   failing = true;
   await assert.rejects(place(), (error) => error instanceof ApiError && error.code === "upstream_failed");
   assert.ok(!puts.includes(`${work}/inputs/a.txt`), puts.join("\n"));
-  assert.deepEqual(lines.filter((line) => / event=step /.test(line)), []);
+  assert.deepEqual(lines.map((line) => / step=(\S+) /.exec(line)?.[1]), ["run.files.disk", "run.files.refused"], lines.join("\n"));
+  assert.match(lines[1], / why=failed in=ready count=1 bytes=5 copied=0 waited=0$/);
   const run = work.slice(0, -"/work".length);
   assert.deepEqual([...disk.files.keys(), ...disk.dirs].filter((key) => key === run || key.startsWith(`${run}/`)), []);
 });

@@ -12,6 +12,10 @@ export const ACP_PACKAGE = "@parcha/agentrun-harness-acp";
 export type AcpRelease = { readonly url: string; readonly format: string; readonly sha256: string; readonly cmd: string; readonly binarySha256?: string; readonly treeSha256?: string };
 /** A pinned release of an ACP agent (the package's AcpBinaryPin). */
 export type AcpPin = { readonly id: string; readonly version: string; readonly archives: Readonly<Partial<Record<string, AcpRelease>>> };
+/** One platform's Grok Build (the package's GrokRelease): the binary, and the runtime it unpacks where that was measured. */
+export type GrokRelease = { readonly url: string; readonly size: number; readonly sha256: string; readonly runtime?: { readonly hash: string; readonly treeSha256: string; readonly nodeSha256: string } };
+/** Grok Build's pin (the package's GrokPin). */
+export type GrokPin = { readonly id: string; readonly version: string; readonly releases: Readonly<Partial<Record<string, GrokRelease>>> };
 
 /** What serve reads of the package. */
 export type AcpPackage = {
@@ -29,6 +33,24 @@ export type AcpPackage = {
   readonly AGY_NOT_INSTALLED?: string;
   readonly AGY_MODELS?: readonly string[];
   agyAdapter?(options: Record<string, unknown>): AgentAdapter;
+  /** Muse Code: its facts, pin, install line, not-installed code, the gateway's Meta models it runs (the first its
+   *  default) and its adapter. Absent from a package older than it. */
+  readonly museFacts?: AdapterFacts;
+  readonly MUSE_PIN?: AcpPin;
+  readonly MUSE_INSTALL?: string;
+  readonly MUSE_NOT_INSTALLED?: string;
+  readonly MUSE_MODELS?: readonly string[];
+  museAdapter?(options: Record<string, unknown>): AgentAdapter;
+  /** Grok Build: its facts, pin, install line, not-installed code and default model, the install that lays its runtime
+   *  from its binary, that runtime's digest and check, and its adapter. Absent from a package older than it. */
+  readonly grokFacts?: AdapterFacts;
+  readonly GROK_PIN?: GrokPin;
+  readonly GROK_INSTALL?: string;
+  readonly GROK_NOT_INSTALLED?: string;
+  readonly GROK_DEFAULT_MODEL?: string;
+  installGrok?(options: { binary: string; release: GrokRelease; into: string }): Promise<{ binary: string; runtime: string }>;
+  checkGrokRuntime?(dir: string, release: GrokRelease): Promise<void>;
+  grokAdapter?(options: Record<string, unknown>): AgentAdapter;
   readonly CURSOR_INSTALL: string;
   readonly CURSOR_CODES: { readonly headlessDisabled: string; readonly notInstalled: string };
   readonly CURSOR_LIMITS: { readonly maxTurns: number; readonly maxToolCalls: number };
@@ -87,7 +109,7 @@ function withDebug(pkg: AcpPackage): AcpPackage {
 }
 
 /** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
-export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts">;
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "museFacts" | "grokFacts">;
 let facts: AcpFacts | null | undefined;
 
 /** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`

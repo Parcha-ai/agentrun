@@ -17,7 +17,9 @@ export interface ChildCommand {
 }
 
 /** The host's confinement of a child: the same command and arguments, started under the host's own (a
- *  `setpriv --no-new-privs` prefix, say). It may only add in front, and never sees or changes the child's environment. */
+ *  `setpriv --no-new-privs` prefix, say). It may only add in front, and never sees or changes the child's environment.
+ *  The prefix must exec the child in place (as setpriv does): a wrapper that forks and stays as the child's parent
+ *  defeats the parent watch, which runs the child only while its parent is this process. */
 export type ConfineChild = (child: Readonly<ChildCommand>) => ChildCommand;
 
 /** The command `confine` makes of `child`, refused unless it ends with the child's command and arguments unchanged. */

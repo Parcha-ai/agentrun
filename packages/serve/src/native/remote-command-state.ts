@@ -29,21 +29,29 @@ export type RemoteCommand = CommandData & (
   { state: 'queued' } | { state: 'leased' } | { state: 'complete' } | { state: 'cancelled' } | { state: 'unknown' }
 );
 
-export type PollEvent =
+export type CommandEvent =
   | { kind: 'heartbeat'; worker: string; token: unknown }
   | { kind: 'dispatch'; worker: string; token: string }
   | { kind: 'expire' }
-  | { kind: 'reap' };
+  | { kind: 'reap' }
+  | { kind: 'append'; token: unknown; batch: EventBatch }
+  | { kind: 'complete'; token: unknown; digest: string; result?: unknown; error?: string }
+  | { kind: 'request-expiry' }
+  | { kind: 'finish-request' }
+  | { kind: 'revoke' };
 
-type PollSaved = { kind: 'renewed' } | { kind: 'expired' } | { kind: 'dispatched'; command: RemoteCommand };
-export type PollResult = PollSaved | { kind: 'none' } | { kind: 'acknowledged' };
-type PollMove =
-  | { kind: 'none' }
-  | { kind: 'acknowledged' }
+export type CommandReply =
+  | { kind: 'dispatched'; command: RemoteCommand }
+  | { kind: 'waiting'; until: number }
+  | { kind:
+      'none' | 'missing' | 'busy' | 'renewed' | 'expired' | 'acknowledged' | 'accepted'
+      | 'lease-refused' | 'replay-mismatch' | 'batch-gap' | 'too-large' | 'request-expired' | 'terminal' };
+type CommandMove =
+  | CommandReply
   | { kind: 'delete' }
-  | { kind: 'save'; next: RemoteCommand; reply: PollResult };
+  | { kind: 'save'; next: RemoteCommand; reply: CommandReply };
 
-export function pollCommand(value: unknown, owner: string, id: string): RemoteCommand | undefined {
+export function remoteCommandOf(value: unknown, owner: string, id: string): RemoteCommand | undefined {
   if (!value || typeof value !== 'object') return;
   const row = value as RemoteCommand;
   if (row.connector_id !== owner || row.command_id !== id) return;
@@ -57,13 +65,20 @@ export function pollCommand(value: unknown, owner: string, id: string): RemoteCo
   }
 }
 
-export const leaseEnded = (command: RemoteCommand, at: number) =>
-  (command.lease_expires_at ?? 0) <= at || command.deadline_at <= at;
+export const commandCutoff = (command: RemoteCommand) => command.state === 'leased'
+  ? Math.min(command.lease_expires_at ?? 0, command.deadline_at) : command.deadline_at;
+export const leaseEnded = (command: RemoteCommand, at: number) => commandCutoff(command) <= at;
 
 export const receiptEnded = (command: RemoteCommand, at: number) =>
   command.state !== 'queued' && command.state !== 'leased' && command.created_at + RECEIPT_MS < at;
 
-export function pollMove(command: RemoteCommand, event: PollEvent, at: number): PollMove {
+const pending = (command: RemoteCommand) => command.state === 'queued' || command.state === 'leased';
+const sameLease = (command: RemoteCommand, token: unknown) => typeof token === 'string' && command.lease_token === token;
+const stopRequest = (command: RemoteCommand): RemoteCommand => ({
+  ...command, state: 'cancelled', error: 'The requesting run stopped; cancel the source operation.',
+});
+
+export function commandMove(command: RemoteCommand, event: CommandEvent, at: number): CommandMove {
   switch (event.kind) {
     case 'heartbeat': {
       if (command.worker_id !== event.worker || typeof event.token !== 'string' || command.lease_token !== event.token)
@@ -92,5 +107,47 @@ export function pollMove(command: RemoteCommand, event: PollEvent, at: number): 
       };
     case 'reap':
       return receiptEnded(command, at) ? { kind: 'delete' } : { kind: 'none' };
+    case 'append': {
+      if (command.state !== 'leased' || !sameLease(command, event.token) || leaseEnded(command, at))
+        return { kind: 'lease-refused' };
+      const prior = command.batches.find(batch => batch.sequence === event.batch.sequence);
+      if (prior) return { kind: prior.hash === event.batch.hash ? 'accepted' : 'replay-mismatch' };
+      if (event.batch.sequence !== command.batches.length) return { kind: 'batch-gap' };
+      const next = { ...command, batches: [...command.batches, event.batch] };
+      if (Buffer.byteLength(JSON.stringify(next)) > 8_000_000) return { kind: 'too-large' };
+      return { kind: 'save', next, reply: { kind: 'accepted' } };
+    }
+    case 'complete': {
+      if (!sameLease(command, event.token)) return { kind: 'lease-refused' };
+      if (command.state === 'complete')
+        return { kind: command.completion_hash === event.digest ? 'accepted' : 'replay-mismatch' };
+      if (command.state !== 'leased' || leaseEnded(command, at)) return { kind: 'lease-refused' };
+      return {
+        kind: 'save',
+        next: {
+          ...command, state: 'complete', completion_hash: event.digest,
+          ...(event.error ? { error: event.error } : { result: event.result }),
+        },
+        reply: { kind: 'accepted' },
+      };
+    }
+    case 'request-expiry': {
+      if (!pending(command)) return { kind: 'terminal' };
+      const until = commandCutoff(command);
+      if (until > at) return { kind: 'waiting', until };
+      return { kind: 'save', next: stopRequest(command), reply: { kind: 'request-expired' } };
+    }
+    case 'finish-request': {
+      if (pending(command)) return { kind: 'save', next: stopRequest(command), reply: { kind: 'none' } };
+      if (command.state !== 'complete') return { kind: 'none' };
+      const { result: _result, ...receipt } = command;
+      return { kind: 'save', next: { ...receipt, payload: {}, batches: [] }, reply: { kind: 'none' } };
+    }
+    case 'revoke':
+      return pending(command) ? {
+        kind: 'save',
+        next: { ...command, state: 'cancelled', error: 'Connector revoked.' },
+        reply: { kind: 'none' },
+      } : { kind: 'none' };
   }
 }

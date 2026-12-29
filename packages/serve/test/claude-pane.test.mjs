@@ -15,16 +15,18 @@ import { test } from "node:test";
 import { claudeAgentExecutable, verifyClaudeAgentCli } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { WebSocket } from "ws";
+import { endsWith } from "./fixtures/endings.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
-const { startClaudeAttach, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, linkScript, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { startClaudeAttach, claudeCompactEnv, claudePanePolicy, CLAUDE_PANE_STRUCTURED_BETA, latestConversation, CLAUDE_PANE_BUILTINS, CLAUDE_PANE_BETA, PANE_SH, RUNNER_CWD_ENV, claudeOffered, claudePaneBuiltins, claudeSubagentEnv, claudeMcpConfig, claudeHomeFiles, claudeJailed, claudeBinOf } = await import("../dist/runner/claude-attach.js");
+const { linkScript } = await import("../dist/workspace/folder-link.js");
 const { claudeProjectFolder, claudeDriver, paneDriverOf, claudeMcpOf, claudeCwd, claudeResumeOf, ROLLOUT: claudeDriverRollout } = await import("../dist/runner/pane-drivers.js");
 const { runTops } = await import("../dist/runner/run-child-host.js");
 const { boxCwdOf, RUNNER_CWD_ENV: PREFIX_CWD_ENV } = await import("../dist/runner/pane-sh.js");
 const { SANDBOX_MCP } = await import("../dist/runner/pty-pane.js");
 const { MCP_SERVER_NAME } = await import("../dist/tool-names.js");
-const { CLAUDE_CLI, paneIssues, paneMessageRefusal } = await import("../dist/attach-clis.js");
+const { CLAUDE_CLI } = await import("../dist/attach-clis.js");
 const { runPtyPane } = await import("../../agentrun/lib/pty-pane.mjs");
 
 const MODEL = "claude-sonnet-5-5";
@@ -38,7 +40,7 @@ const skip = problem && !required ? problem : false;
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
 async function until(check, what, ms = 60_000) {
@@ -58,7 +60,7 @@ function enforcePeers(t) {
   if (process.platform !== "linux") return false;
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
-  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  endsWith(t, () => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   return true;
 }
 
@@ -84,8 +86,6 @@ test("a wake goes on with the conversation written last, a subagent's file its p
 
 test("a Claude Code pane: its CLI's words, its driver, its conversations' folder and the sandbox's paths", () => {
   assert.equal(CLAUDE_CLI, "claude");
-  assert.deepEqual(paneIssues({ pane: "claude" }, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" }), []);
-  assert.match(paneMessageRefusal("claude"), /agentrun claude --run/);
   assert.equal(paneDriverOf("claude"), claudeDriver);
   assert.equal(claudeProjectFolder("/srv/data/pane-workspace"), join(".claude", "projects", "-srv-data-pane-workspace"));
   assert.equal(claudeDriver.sessionsOf({ data: "/srv/data" }, RUN), claudeProjectFolder(claudeCwd({ data: "/srv/data" }, RUN)));
@@ -97,7 +97,7 @@ test("a Claude Code pane: its CLI's words, its driver, its conversations' folder
   assert.equal(RUNNER_CWD_ENV, PREFIX_CWD_ENV, "the prefix reads the working directory the pane sets");
   assert.equal(PANE_SH, fileURLToPath(new URL("../dist/runner/pane-sh.js", import.meta.url)), "the prefix's program is the package's own dist/runner/pane-sh.js");
   assert.equal(linkScript("/workspace"), "");
-  assert.match(linkScript("/srv/it's"), /ln -s \/workspace '\/srv\/it'\\''s'/);
+  assert.match(linkScript("/srv/it's"), /ln -sn \/workspace '\/srv\/it'\\''s'/);
 });
 
 test("a Claude pane on a translated route (a Claude model through OpenRouter) answers Claude Code as Messages does: a request with no stream whole, as JSON, never the stream the translation writes", async () => {
@@ -135,11 +135,33 @@ test("a Claude pane's proxy takes the betas the pinned CLI's terminal UI sends (
 
 test("a Claude pane's proxy takes the beta the pinned CLI adds when it asks again after a model's refusal, so its retry is not refused as a sign-in failure", async () => {
   const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, ["Bash"]);
-  // Recorded behind the run's proxy (CLI 2.1.286): the request after a `stop_reason: "refusal"`, which the CLI sends
+  // Recorded behind the run's proxy (CLI 2.1.355): the request after a `stop_reason: "refusal"`, which the CLI sends
   // "continuing once with that noted"; refused, it reads the 403 as "Please run /login".
   const retry = `claude-code-20250219,interleaved-thinking-2025-05-14,${CLAUDE_PANE_BETA},fallback-credit-2026-06-01`;
   assert.equal(policy.header("anthropic-beta", retry), retry);
   assert.throws(() => policy.header("anthropic-beta", `${retry},server-side-fallback-2026-06-01`), /not one the pinned CLI sends/, "the fallback to another model stays refused");
+});
+
+test("a Claude pane honours its sub-agents setting: off drops Agent from its --tools and its proxy's offer; on keeps it and bounds the pinned CLI's depth and concurrency", async () => {
+  const off = { enabled: false, maxDepth: 1, maxThreads: 4 };
+  const on = { enabled: true, maxDepth: 1, maxThreads: 3 };
+  assert.deepEqual(claudePaneBuiltins(undefined), CLAUDE_PANE_BUILTINS, "no setting: as before it");
+  assert.deepEqual(claudePaneBuiltins(on), CLAUDE_PANE_BUILTINS);
+  assert.deepEqual(claudePaneBuiltins(off), CLAUDE_PANE_BUILTINS.filter((tool) => tool !== "Agent"));
+  assert.ok(CLAUDE_PANE_BUILTINS.includes("Agent") && !claudePaneBuiltins(off).includes("Agent"));
+  assert.ok(!claudeOffered(["read"], "sandbox", undefined, claudePaneBuiltins(off)).includes("Agent"));
+  assert.deepEqual(claudeSubagentEnv(on), { CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH: "1", CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "3" });
+  assert.deepEqual(claudeSubagentEnv(off), {}, "off: no Agent to bound");
+  assert.deepEqual(claudeSubagentEnv(undefined), {});
+  const sent = (offered) => ({ model: MODEL, max_tokens: 100, messages: [{ role: "user", content: "hi" }], tools: ["Bash", "Agent"].map((name) => ({ name, description: name, input_schema: { type: "object" } })) });
+  const kept = async (subagents) => {
+    const offered = claudeOffered(["read"], "sandbox", undefined, claudePaneBuiltins(subagents));
+    const policy = await claudePanePolicy({ model: MODEL, provider: { origin: "http://127.0.0.1:9", credential: () => "k", auth: "x-api-key" } }, offered);
+    const out = await policy.apply(sent(offered), { method: "POST", path: "/v1/messages" }, {});
+    return out.tools.map((tool) => tool.name);
+  };
+  assert.deepEqual(await kept(on), ["Bash", "Agent"]);
+  assert.deepEqual(await kept(off), ["Bash"], "the proxy never offers the model an Agent the CLI was not given");
 });
 
 test("the session's file server has a name no agent's MCP server can take, so an agent's server named `sandbox` sits beside it and never replaces it", () => {
@@ -165,10 +187,16 @@ test("a Claude pane of an agent with its own MCP server: the driver hands it on,
   assert.deepEqual(Object.keys(config.mcpServers), ["sandbox", "agentrun", "calc"]);
   assert.deepEqual(config.mcpServers.calc, { type: "http", url: "http://127.0.0.1:4100/mcp/calc", headers: { Authorization: "Bearer pane-token" } });
   const home = mkdtempSync(join(tmpdir(), "claude-home-"));
-  t.after(() => rmSync(home, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(home, { recursive: true, force: true }));
   await claudeHomeFiles(home, "/srv/data/pane-workspace", ["sandbox", "agentrun", "calc"]);
   assert.ok(JSON.parse(readFileSync(join(home, ".claude", "settings.json"), "utf8")).permissions.allow.includes("mcp__calc"));
   assert.deepEqual(claudeJailed({ binary: process.execPath, home, cwd: "/srv/data/pane-workspace", dir: "/srv/data/pane/1/private", mcp }).connect, [4100], "its port, once");
+});
+
+test("a Claude pane summarises at 400K tokens, a model that is not Claude at 200K, and neither past a price step", () => {
+  for (const model of ["claude-opus-5-6", "claude-haiku-4-5", "anthropic/claude-sonnet-5.5"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" }, model);
+  for (const model of ["moonshotai/kimi-k3", "z-ai/glm-5", "not-claude-1"]) assert.deepEqual(claudeCompactEnv(model), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "200000" }, model);
+  assert.deepEqual(claudeCompactEnv("claude-haiku-5-5", { tiers: [{ inputTokensAbove: 100_000 }] }), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "100000" });
 });
 
 // The pinned CLI reads OpenRouter's "anthropic/claude-opus-5.5" as its Opus 5 entry (the dot ends its match): its
@@ -194,7 +222,7 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   const ROUTED = "anthropic/claude-opus-5.5";
   const base = scratch(t, "claude-pane-routed");
   const model = await fakeAnthropic({ reply: () => ({ text: "PONG-ROUTED" }) });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const booked = [];
   const lines = [];
   const handed = [];
@@ -203,6 +231,7 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   // The proxy refuses the key from any process but the terminals' CLIs, as in the test below.
   enforcePeers(t);
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-routed",
     makeBox: async () => ({ client: computer.client, release: async () => undefined }),
     home: join(base, "claude-home"),
@@ -217,12 +246,12 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   let written = "";
   let input;
   const term = { columns: 120, rows: 40, start: (onInput) => (input = onInput), stop: () => undefined, write: (bytes) => void (written += Buffer.from(bytes).toString("utf8")) };
   const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
+  endsWith(t, () => over.resolve("test over"));
   runPtyPane({ url: `ws://127.0.0.1:${handed[0].port}`, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   await until(() => /accept edits on/.test(written), "Claude Code's prompt", 60_000);
   const plain = () => written.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
@@ -237,7 +266,27 @@ test("the pinned Claude Code on an OpenRouter-named model runs it as that model:
   const effortOf = (r) => r.body.output_config?.effort ?? r.body.effort;
   const answer = sent.filter((r) => r.tools.length > 0).at(-1);
   assert.equal(effortOf(answer), "medium", "Opus 5.5's default effort, not Opus 5's high");
-  assert.deepEqual(lines.filter((line) => /model proxy \(anthropic\): refused/.test(line)), [], "no request of the CLI's refused by the proxy");
+  // A request without the session's key from another process that found the proxy's port (a runner's own agent may
+  // probe a new loopback port) is refused and logged, and is no request of the CLI's. Only such a refusal is left out
+  // of "none refused": one with no user agent, or the CLI's own (claude-cli/…, or Bun/… from its runtime), still counts,
+  // so a request of the CLI's sent without its key, a side request's included, fails the row.
+  // The proxy's address is read from the CLI's environment, where Linux's /proc gives it.
+  const refused = () => lines.filter((line) => /model proxy \(anthropic\): refused/.test(line));
+  const stranger = (line) => /"reason":"this session's key is required"/.test(line) && /"userAgent":"/.test(line) && !/"userAgent":"(claude-cli|Bun)\//.test(line);
+  const asCli = "claude-cli/0.0.0-probe (external, sdk-cli)";
+  if (process.platform === "linux") {
+    const proxyEnv = "ANTHROPIC_BASE_URL=";
+    const environ = readFileSync(`/proc/${session.host.terminals()[0].pid}/environ`, "utf8").split("\0");
+    const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
+    for (const agent of ["stray-probe", asCli]) {
+      const sent = await fetch(new URL("/v1/messages", proxy), { method: "POST", headers: { "user-agent": agent, "content-type": "application/json" }, body: "{}" });
+      assert.equal(sent.status, 401);
+      await sent.text();
+    }
+    assert.ok(refused().some((line) => stranger(line) && /"userAgent":"stray-probe"/.test(line)), "the stray request was refused, logged and left out");
+    assert.ok(refused().some((line) => !stranger(line) && line.includes(`"userAgent":"${asCli}"`)), "a keyless request in the CLI's name still counts");
+  }
+  assert.deepEqual(refused().filter((line) => !stranger(line) && !line.includes(`"userAgent":"${asCli}"`)), [], "no request of the CLI's refused by the proxy");
   assert.ok(booked.length > 0 && booked.every((m) => m === ROUTED), `every request booked on the route's model: ${JSON.stringify(booked)}`);
 });
 
@@ -278,7 +327,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const home = join(base, "claude-home");
   const cwd = join(base, "pane-workspace");
   const model = await fakeAnthropic({ reply: script() });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const computer = realProcesses(fakeComputer(root), root);
   let made = 0;
   const handed = [];
@@ -286,11 +335,12 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const lines = [];
   // A runner-only variable in the server's environment: never the CLI's.
   process.env.AGENTRUN_RUNNER_ONLY_MARK = "runner-only-value";
-  t.after(() => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
+  endsWith(t, () => delete process.env.AGENTRUN_RUNNER_ONLY_MARK);
   // The proxy refuses the key from any process but the terminals' CLIs (pty-pane-peer.test.mjs): every request the
   // pinned CLI makes is still answered.
   const enforced = enforcePeers(t);
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-pane",
     makeBox: async () => ((made += 1), { client: computer.client, release: async () => undefined }),
     home,
@@ -311,7 +361,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
     ...(JAIL ? { jail: JAIL } : {}),
     log: (line) => lines.push(line),
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   assert.ok(lines.some((line) => /^claude-attach: pane_isolation: (A|B|A\+B|none)\b/.test(line)), "the session logs its pane_isolation");
   // Where the jail must hold, it held: tier A jails the CLI; tier B alone runs it unjailed (Claude Code needs /proc,
   // given with a uid of the pane's own alone), and says so. A failed probe would have thrown above.
@@ -335,7 +385,7 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const url = `ws://127.0.0.1:${handed[0].port}`;
   // Every terminal this test attaches ends with it, a failed assertion's included: an open one holds the file open.
   const over = Promise.withResolvers();
-  t.after(() => over.resolve("test over"));
+  endsWith(t, () => over.resolve("test over"));
   const attached = runPtyPane({ url, token: handed[0].token, terminal: term, WebSocketImpl: WebSocket, pingMs: 200, ended: over.promise });
   const screen = () => session.host.terminals()[0];
   try {
@@ -357,6 +407,9 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   // PWD is node-pty's, the terminal's working folder (`cwd`).
   const given = /^(PATH|PWD|HOME|LANG|SHELL|TMPDIR|TERM|COLORTERM|ANTHROPIC_[A-Z_]+|CLAUDE_[A-Z_]+|DISABLE_[A-Z_]+|ENABLE_TOOL_SEARCH|MCP_TOOL_TIMEOUT|AGENTRUN_PANE_[A-Z_]+)$/;
   assert.deepEqual(names.filter((name) => !given.test(name)), [], `only the setup's names: ${names.join(" ")}`);
+  // Where it summarises (claudeCompactEnv), and what the pinned CLI would do otherwise: ask for its thinking as progress updates, run an MCP call as a task, and run
+  // the shell's start-up files before a command is approved.
+  for (const entry of ["CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000", "CLAUDE_CODE_THINKING_DISPLAY_UPDATES=0", "CLAUDE_CODE_DISABLE_MCP_TASKS=1", "CLAUDE_CODE_DISABLE_SHELL_HEAD_START=1"]) assert.ok(environ.includes(entry), entry);
   // Its Bash's prefix: one program beneath a path the jail lets the CLI read and execute, and beneath none it may write
   // (its home, its working folder, the private folder), which are never executable where the jail holds.
   const prefix = environ.find((entry) => entry.startsWith("CLAUDE_CODE_SHELL_PREFIX="))?.slice("CLAUDE_CODE_SHELL_PREFIX=".length) ?? "";
@@ -381,8 +434,14 @@ test("the pinned Claude Code runs whole under the terminal host: a person's prom
   const answers = model.messages().filter((r) => r.tools.includes("Bash"));
   const offered = [...new Set(answers.flatMap((r) => r.tools))].sort();
   assert.deepEqual(offered, [...CLAUDE_PANE_BUILTINS, ...["edit", "read", "write"].map((tool) => `mcp__${SANDBOX_MCP}__${tool}`)].sort(), "its tools: the pane's built-ins and the sandbox's files, nothing that reads the runner");
-  assert.ok(answers.some((r) => (r.headers["anthropic-beta"] ?? "").includes(CLAUDE_PANE_BETA)), "the terminal UI's beta passed the policy");
+  // The model's thinking is kept off the screen: asked for redacted, with no display of the CLI's own choice.
+  for (const r of answers) {
+    assert.deepEqual(r.body.thinking, { type: "adaptive" });
+    assert.ok(r.headers["anthropic-beta"].split(",").includes(CLAUDE_PANE_BETA), r.headers["anthropic-beta"]);
+  }
   assert.ok(model.messages().every((r) => r.status === 200), JSON.stringify(model.messages().map((r) => [r.status, r.refused])));
+  // With its Bash offered, the CLI still tells the model to add no trailer of its own to a commit.
+  for (const r of model.messages()) assert.doesNotMatch(JSON.stringify(r.body), /co-authored-by/i);
   const proxyEnv = "ANTHROPIC_BASE_URL=";
   const proxy = new URL(environ.find((entry) => entry.startsWith(proxyEnv)).slice(proxyEnv.length));
   assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(proxy.hostname));
@@ -462,6 +521,7 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
   const base = scratch(t, "claude-pane-fresh");
   const dir = join(base, "private");
   const session = await startClaudeAttach({
+    serverFacts: () => ({ host: "127.0.0.1" }),
     runId: "run-claude-fresh",
     makeBox: async () => {
       throw new Error("no sandbox in this test");
@@ -478,7 +538,7 @@ test("a fresh claim's Claude pane passes the jail's probe: every path the jail i
     jail: STAND_IN_JAIL,
     log: () => undefined,
   });
-  t.after(() => session.stop());
+  endsWith(t, () => session.stop());
   // The probe held: the stand-in said tier B, which a Claude pane runs without (it needs /proc, tier A alone), not a
   // failed probe, which would have thrown.
   assert.match(session.isolation.why ?? "", /this host gives tier B alone/, JSON.stringify(session.isolation));

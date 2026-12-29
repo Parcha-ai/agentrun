@@ -29,3 +29,12 @@ test("a flush that fails fails the open, so pi-browser creates no session", asyn
   const spend = browserSpend("browserbase", PRICE, 180, async () => {}, () => {}, { paid, flush: async () => { throw new Error("disk gone"); } });
   await assert.rejects(spend.opening(opened([])), /disk gone/);
 });
+
+test("the opening retains the meter start even when the commit is delayed", async () => {
+  const spend = browserSpend("browserbase", PRICE, 180, async () => {}, () => {}, { paid });
+  let opening;
+  await spend.opening({ ...opened([]), createdAt: new Date(1000).toISOString(),
+    commit: change => change({ appendEntry: async (_, entry) => { opening = entry.data; } }) });
+  assert.equal(opening.meter_started_at, 1000);
+  assert.ok(opening.opened_at > opening.meter_started_at);
+});

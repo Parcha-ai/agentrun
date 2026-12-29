@@ -24,7 +24,9 @@ async function fakeGemini(t) {
     req.setEncoding('utf8');
     req.on('data', (c) => (raw += c));
     req.on('end', () => {
-      requests.push(raw ? JSON.parse(raw) : {});
+      // Only a POST with the provider's credential is the proxy's; anything else is not counted.
+      if (req.method !== 'POST' || req.headers.authorization !== `Bearer ${PROVIDER_KEY}`) return void res.writeHead(404).end();
+      requests.push(JSON.parse(raw));
       const usage = { promptTokenCount: 1000, candidatesTokenCount: 50 };
       const chunk = (o) => `data: ${JSON.stringify(o)}\r\n\r\n`;
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -64,16 +66,18 @@ const HARNESSES = {
     async proxy(t, model) {
       const origin = await fakeGemini(t);
       const price = (_model, u) => (u.input * 2 + u.output * 12) / 1e6;
-      return { proxy: geminiProxy({ model, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price }), sent: () => origin.requests.map((body) => body.generationConfig?.maxOutputTokens) };
+      return { proxy: geminiProxy({ model, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price }), sent: () => origin.requests.map((body) => body.generationConfig?.maxOutputTokens), url: origin.url };
     },
   },
 };
 
 /** A turn of `harness`'s agent under a `cap` USD run cap: it asks its model once through its proxy, then its answer
- *  stops at its length. Its turn_end, the output its request went out with, and what the fake said it did. */
-async function cutTurn(t, harness, cap) {
+ *  stops at its length. Its turn_end, the output its request went out with, and what the fake said it did. `before`:
+ *  what happens at the provider's origin (its url, what it was sent) ahead of the turn. */
+async function cutTurn(t, harness, cap, before) {
   const { style, api, model, capModel, asked } = HARNESSES[harness];
-  const { proxy, sent } = await HARNESSES[harness].proxy(t, model);
+  const { proxy, sent, url } = await HARNESSES[harness].proxy(t, model);
+  await before?.({ url, sent });
   const store = memorySessionStore();
   const writer = await store.open('s1');
   const booking = await modelPortFor(writer, { key: 's1', beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: capModel }) });
@@ -106,3 +110,12 @@ for (const harness of Object.keys(HARNESSES)) {
     assert.equal(end?.capCut, undefined, JSON.stringify(end));
   });
 }
+
+test("the fake Gemini origin records the proxy's request alone: a GET without its credential is answered 404 and not counted", async (t) => {
+  const { sent } = await cutTurn(t, 'agy', 100, async ({ url, sent }) => {
+    const { status } = await fetch(`${url}/`);
+    assert.deepEqual(sent(), [], 'nothing recorded');
+    assert.equal(status, 404);
+  });
+  assert.deepEqual(sent, [HARNESSES.agy.asked], "the agent's request is recorded");
+});

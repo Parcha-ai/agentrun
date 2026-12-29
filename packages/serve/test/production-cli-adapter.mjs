@@ -1,15 +1,19 @@
 import { createServer } from "node:http";
 import { CODEX_STANDIN_ENV, OPENCODE_STANDIN_ENV, claudeOf, codexOf, opencodeOf } from "../dist/adapters.js";
 import { cliSessionIO } from "../dist/runner/cli-run-spec.js";
+import { stranger } from "./fixtures/stranger.mjs";
 
 const reached = new Map();
 const hit = (id) => reached.set(id, (reached.get(id) ?? 0) + 1);
 export const productionConstructorHits = () => Object.fromEntries(reached);
 export const resetProductionConstructorHits = () => reached.clear();
 
-/** Expose a scripted fetch through the same HTTP boundary the production provider uses. */
-async function gatewayFor(send) {
+/** Expose a scripted fetch through the same HTTP boundary the production provider uses. Only the harness's requests reach
+ *  it: a stranger's (fixtures/stranger.mjs: this box probes every new loopback listener with a bare `GET /`) is answered
+ *  404 and never handed to `send`, whose script counts each request it is handed as one of the model's steps. */
+export async function gatewayFor(send) {
   const server = createServer(async (request, response) => {
+    if (stranger(request, response)) return;
     try {
       let body = "";
       for await (const chunk of request) body += chunk;

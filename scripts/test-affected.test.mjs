@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SMOKE, ownFolders, readPackages, readTestSets, scan, select } from './test-affected.mjs';
+import { GUARDS, SMOKE, ownFolders, readPackages, readTestSets, scan, select, selectNear } from './test-affected.mjs';
 
 const selector = fileURLToPath(new URL('./test-affected.mjs', import.meta.url));
 const repo = fileURLToPath(new URL('..', import.meta.url));
@@ -128,8 +128,8 @@ test("a file the test script's preload reaches (register.mjs registers hooks.mjs
   // The chain runs from the file the script names to the changed path.
   const { result } = picked(root, ['packages/c/test/fixtures/guard.mjs']);
   assert.deepEqual(result.suites[0].why['test/one.test.mjs'][0].chain, ['packages/c/test/fixtures/register.mjs', 'packages/c/test/fixtures/hooks.mjs', 'packages/c/test/fixtures/guard.mjs']);
-  // The command line, as CI's selection runs it: both tests, under the script's own preload.
-  const run = spawnSync(process.execPath, [selector, '--no-smoke', 'packages/c/test/fixtures/guard.mjs'], { cwd: root, encoding: 'utf8' });
+  // The command line's --deep: both tests, under the script's own preload.
+  const run = spawnSync(process.execPath, [selector, '--deep', '--no-smoke', 'packages/c/test/fixtures/guard.mjs'], { cwd: root, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.trim(), "npm exec -w @fx/c -c 'node --test --test-concurrency=8 --import=./test/fixtures/register.mjs test/one.test.mjs test/two.test.mjs'");
 });
@@ -234,7 +234,7 @@ test("the parse tree: node:module's register(<relative>, import.meta.url) is an 
 
 test('the command line: commands per package from its test script, --json with reasons, --concurrency lowers, --list', (t) => {
   const root = fixture(t);
-  const run = (...args) => spawnSync(process.execPath, [selector, ...args], { cwd: root, encoding: 'utf8' });
+  const run = (...args) => spawnSync(process.execPath, [selector, '--deep', ...args], { cwd: root, encoding: 'utf8' });
   const commands = run('--no-smoke', 'packages/a/src/util.ts');
   assert.equal(commands.status, 0, commands.stderr);
   assert.deepEqual(commands.stdout.trim().split('\n'), [
@@ -269,6 +269,71 @@ test('with no paths given it reads git: every path changed since the merge base 
   assert.match(done.stderr, /2 changed paths \(\w{10}, the merge base with base\)/);
   const missing = spawnSync(process.execPath, [selector, '--base', 'no-such-ref'], { cwd: root, encoding: 'utf8' });
   assert.equal(missing.status, 2);
+});
+
+// What `changed` picks near it, as picked() says what the deep walk picks.
+function near(root, changed, options = {}) {
+  const result = selectNear(root, changed, { smoke: {}, treeWide: {}, guards: {}, ...options });
+  return { result, files: Object.fromEntries(result.suites.flatMap((suite) => suite.files.map((file) => [`${suite.dir}/${file}`, suite.why[file].map((why) => why.kind)]))) };
+}
+
+test('near: a source change picks the tests that import it directly, not those that reach it through other files', (t) => {
+  const root = fixture(t);
+  assert.deepEqual(near(root, ['packages/a/src/index.ts']).files, { 'packages/a/test/index.test.mjs': ['import'] });
+  assert.deepEqual(near(root, ['packages/a/src/util.ts']).files, {}, 'index.test.mjs reaches util.ts through index.ts: the merge queue runs it');
+  assert.deepEqual(near(root, ['packages/a/src/extra.ts']).files, { 'packages/a/test/extra.test.mjs': ['import'] }, "by the package's own name");
+  assert.deepEqual(near(root, ['packages/b/test/plain.test.mjs']).files, { 'packages/b/test/plain.test.mjs': ['test'] });
+  assert.deepEqual(near(root, ['packages/a/package.json', 'packages/a/tsconfig.json']).files, {}, 'a manifest picks no whole package');
+});
+
+test("near: a folder's index file is picked by the tests that import the folder", (t) => {
+  const root = fixture(t);
+  mkdirSync(join(root, 'packages/a/src/lists'), { recursive: true });
+  writeFileSync(join(root, 'packages/a/src/lists/index.ts'), 'export const list = [];\n');
+  writeFileSync(join(root, 'packages/a/test/folder.test.ts'), "import { list } from '../src/lists';\n");
+  writeFileSync(join(root, 'packages/a/package.json'), FILES['packages/a/package.json'].replace("'test/*.test.mjs'", "'test/*.test.mjs' 'test/*.test.ts'"));
+  assert.deepEqual(near(root, ['packages/a/src/lists/index.ts']).files, { 'packages/a/test/folder.test.ts': ['import'] });
+});
+
+test('near: a file read by path is picked by the tests that name it; a name many files share needs its own folder written', (t) => {
+  const root = fixture(t);
+  assert.deepEqual(near(root, ['packages/a/test/fixtures/data.json']).files, { 'packages/a/test/reads.test.mjs': ['fallback'] });
+  // Every package has a README.md: a test that only says the name reads some other one.
+  writeFileSync(join(root, 'packages/a/README.md'), '# a\n');
+  writeFileSync(join(root, 'packages/a/test/names.test.mjs'), "readFileSync(join(dir, 'README.md'));\n");
+  writeFileSync(join(root, 'packages/a/test/writes-folder.test.mjs'), "readFileSync('packages/a/README.md');\n");
+  assert.deepEqual(near(root, ['packages/a/README.md']).files, { 'packages/a/test/writes-folder.test.mjs': ['fallback'] });
+});
+
+test('near: a test over the time limit is named and left to the merge queue, unless the change is to that test', (t) => {
+  const root = fixture(t);
+  const slow = 'packages/a/test/index.test.mjs';
+  const left = near(root, ['packages/a/src/index.ts'], { seconds: { [slow]: 41 } });
+  assert.deepEqual([left.files, left.result.slow], [{}, [slow]]);
+  const own = near(root, [slow], { seconds: { [slow]: 41 } });
+  assert.deepEqual([own.files, own.result.slow], [{ [slow]: ['test'] }, []]);
+});
+
+test('near: any change also runs the guards and the quick tests that list the source tree; no change runs neither', (t) => {
+  const root = fixture(t);
+  const scans = 'packages/b/test/scans.test.mjs';
+  writeFileSync(join(root, scans), "import { readdirSync } from 'node:fs';\nreaddirSync(new URL('../src/', import.meta.url));\n");
+  const guards = { '@fx/b': 'test/plain.test.mjs' };
+  assert.deepEqual(near(root, ['packages/a/src/lonely.ts'], { guards }).files, { 'packages/a/test/lonely.test.mjs': ['import'], 'packages/b/test/plain.test.mjs': ['guard'], [scans]: ['scan'] });
+  assert.deepEqual(near(root, ['packages/a/src/lonely.ts'], { seconds: { [scans]: 11 } }).files, { 'packages/a/test/lonely.test.mjs': ['import'] }, 'a slow one is the merge queue\'s');
+  assert.deepEqual(near(root, [], { guards }).files, {});
+});
+
+test('near is what the command line runs without --deep', (t) => {
+  const root = fixture(t);
+  const list = (...args) => spawnSync(process.execPath, [selector, '--no-smoke', '--list', ...args, 'packages/a/src/util.ts'], { cwd: root, encoding: 'utf8' }).stdout;
+  assert.equal(list(), '');
+  assert.equal(list('--deep'), 'packages/a/test/index.test.mjs\npackages/b/test/b.test.mjs\n');
+});
+
+test('every GUARDS file is a test file of its suite in this repository', () => {
+  const sets = readTestSets(repo);
+  for (const [suite, files] of Object.entries(GUARDS)) for (const file of [files].flat()) assert.ok(sets.find((set) => set.name === suite)?.files.includes(file), `${suite} ${file}`);
 });
 
 test('every SMOKE file is a test file of its suite in this repository', () => {

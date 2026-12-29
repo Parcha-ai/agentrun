@@ -14,6 +14,7 @@ import { ATTACH_CODEX_VERSION, RUNNER_FEATURES_OFF, sessionConfig } from "../dis
 import { PANE_METHODS, PANE_NOTIFICATIONS, configKeyAllowed, screen } from "../dist/runner/codex-front-methods.js";
 import { closeReason, startCodexFront } from "../dist/runner/codex-front.js";
 import { startUpstream } from "../dist/runner/codex-upstream.js";
+import { wellFormed } from "@parcha/agentrun-harness-codex";
 
 const SURFACE = JSON.parse(readFileSync(new URL("./fixtures/codex-app-server-surface.json", import.meta.url), "utf8"));
 const CTX = { root: "/workspace", home: "/srv/runner/panes/run-1/codex" };
@@ -163,7 +164,7 @@ async function standIn(t) {
       if (message.method && message.id !== undefined) say({ id: message.id, result: { echoed: message.method, ...(message.method === "thread/start" ? { thread: { id: "t1", cwd: "/workspace" } } : {}) } });
     }
   });
-  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION });
+  const upstream = startUpstream({ input, output, version: ATTACH_CODEX_VERSION, wellFormed });
   await upstream.ready;
   await new Promise((resolve) => setImmediate(resolve));
   ready = true;

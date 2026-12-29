@@ -15,7 +15,7 @@ export default async function fakeJev(url, init = {}) {
   const first = raw.startsWith("--") ? raw.indexOf("\r\n\r\n") + 4 : -1;
   const body = raw === "" ? {} : JSON.parse(first > 3 ? raw.slice(first, raw.indexOf("\r\n--", first)) : raw);
   const images = first > 3 ? raw.split(/\r\n--/).length - 2 : 0;
-  if (process.env.AGENTRUN_TEST_FAUX_JEV_CALLS) appendFileSync(process.env.AGENTRUN_TEST_FAUX_JEV_CALLS, `${JSON.stringify({ pid: process.pid, path: new URL(String(url)).pathname, authorized: auth === `Bearer ${CANARY}`, questions: Object.keys(body.questions ?? {}), images })}\n`);
+  if (process.env.AGENTRUN_TEST_FAUX_JEV_CALLS) appendFileSync(process.env.AGENTRUN_TEST_FAUX_JEV_CALLS, `${JSON.stringify({ pid: process.pid, path: new URL(String(url)).pathname, authorized: auth === `Bearer ${CANARY}`, questions: Object.keys(body.questions ?? {}), images, model: body.model })}\n`);
   // AGENTRUN_TEST_FAUX_JEV_HANG: every call is received and never answered; it ends only when its request is aborted.
   if (process.env.AGENTRUN_TEST_FAUX_JEV_HANG) {
     return new Promise((_, reject) => {
@@ -37,11 +37,13 @@ export default async function fakeJev(url, init = {}) {
       return [id, { type: "choice", choice: options[0], confidence: 0.8, probabilities: Object.fromEntries(options.map((o, i) => [o, i === 0 ? 0.85 : 0.15 / Math.max(1, options.length - 1)])) }];
     }
     if (q.type === "score") return [id, { type: "score", score: 0, confidence: 0.8, legend: Object.fromEntries(q.criteria.map((v, i) => [i, v])), probabilities: Object.fromEntries(q.criteria.map((_, i) => [i, i === 0 ? 1 : 0])) }];
-    return [id, { type: "noul", noul: 0.92 }];
+    // The guard's disclosure question is scored low, so the injection score alone decides a test's page: at or over
+    // the guard's own line, unless a test sets AGENTRUN_TEST_FAUX_JEV_INJECTION.
+    return [id, { type: "noul", noul: id === "disclosure" ? 0.01 : id === "injection" ? Number(process.env.AGENTRUN_TEST_FAUX_JEV_INJECTION ?? 0.95) : 0.92 }];
   }));
   // AGENTRUN_TEST_FAUX_JEV_COST: a cost the provider reports for each call, in USD (live Jev reports about $0.00003).
   const cost = process.env.AGENTRUN_TEST_FAUX_JEV_COST ? { cost: Number(process.env.AGENTRUN_TEST_FAUX_JEV_COST) } : {};
   // AGENTRUN_TEST_FAUX_JEV_NO_USAGE: the answer counts no tokens, so its cost is unknown even at a published price.
   const usage = process.env.AGENTRUN_TEST_FAUX_JEV_NO_USAGE ? {} : { usage: { input_tokens: 120, output_tokens: 0, ...cost } };
-  return new Response(JSON.stringify({ model: "jev-1.14.0", answers, ...usage }), { status: 200, headers: { "content-type": "application/json", "x-typesafe-request-id": "req-faux-1" } });
+  return new Response(JSON.stringify({ model: "jev-1.16.0", answers, ...usage }), { status: 200, headers: { "content-type": "application/json", "x-typesafe-request-id": "req-faux-1" } });
 }

@@ -320,3 +320,12 @@ test("with --drain-timeout 0s, a close stops the turn in flight at once for a sh
   const row = await server.runs.get("run-1");
   assert.deepEqual([row.state, row.runner], ["running", null], "released still running, for the next claim to resume");
 });
+
+test("--loops, --max-runs and AGENTRUN_MAX_RUNS hold at most 2147483647 runs, what Postgres's 32-bit runners.slots holds", () => {
+  assert.equal(runnerArgs(["--data", "d", "--loops", "2147483647"]).loops, 2147483647);
+  assert.throws(() => runnerArgs(["--data", "d", "--loops", "2147483648"]), /--loops is at most 2147483647 runs, not "2147483648"/);
+  assert.equal(maxRunsOf({ AGENTRUN_MAX_RUNS: "2147483647" }), 2147483647);
+  assert.throws(() => maxRunsOf({ AGENTRUN_MAX_RUNS: "2147483648" }), /max runs is a positive integer up to 2147483647 \(--max-runs, AGENTRUN_MAX_RUNS\), not 2147483648/);
+  assert.equal(besideRunnerOptions({ maxRuns: 2147483647 }, {}).loops, 2147483647);
+  assert.throws(() => besideRunnerOptions({ maxRuns: 2147483648 }, {}), /max runs is a positive integer up to 2147483647/);
+});

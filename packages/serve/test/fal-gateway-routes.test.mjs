@@ -7,10 +7,15 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { FAL_COST_HEADER, FAL_QUEUE_PATH, FAL_REQUESTS_PATH, FAL_SUBMIT_MS, FAL_SUBMIT_PATH, falJob } from "../dist/fal-gateway.js";
+
+// fal's OpenAPI is never read here: an operator-priced job's quote before admission finds no default size for an input
+// that names none, so the job is held at the operator's price and nothing leaves the test.
+mock.method(FAL_LENGTH_RULES, "sizeFor", async () => ({ why: "is not read in this test" }));
 
 const BASE = "https://gw-routes.example";
 const KEY = "sk-run-key-routes";
@@ -19,14 +24,17 @@ const REQ = "4b9c1d2e-0f3a-4c5b-9d6e-7f8a9b0c1d2e";
 const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const notFound = json({ detail: "Not Found" }, 404);
 
+/** The gateway's answers by route. `calls`: every route asked but fal's price, which an operator-priced job reads
+ *  before admission (fal-operator-quote-hold.test.mjs), kept apart in `reads`. */
 function gateway(routes) {
   const calls = [];
+  const reads = [];
   const fetch = async (input, init = {}) => {
     const line = `${init.method ?? "GET"} ${String(input)}`;
-    calls.push(line);
+    (line.startsWith(`GET ${BASE}/fal-pricing?`) ? reads : calls).push(line);
     return (routes[line] ?? notFound)();
   };
-  return { calls, fetch };
+  return { calls, reads, fetch };
 }
 /** fal's answers on `prefix`: a submit whose URLs name fal's own queue (never used), a completed status, a result. */
 const job = (prefix, submitPrefix = prefix) => ({
@@ -116,6 +124,8 @@ test("a 202 fal_answer_lost: charged at the gateway's stated cost, never resubmi
   assert.equal(answer.ok, false);
   assert.match(answer.error, /may have run/);
   assert.match(answer.error, /charged \$0\.0031/);
+  // Catches: a lost answer that names a charge as the run's bill, where a hosted bill can add a margin to it.
+  assert.match(answer.error, /the price this server booked for it; the run's bill for it can be higher where a margin is added/);
   assert.match(answer.error, /result was lost/);
   assert.match(answer.error, /not sent again/);
   assert.equal(answer.request_id, undefined);

@@ -15,7 +15,7 @@ import WebSocket from "ws";
 import { serve, storeBytes } from "./support.mjs";
 import { attachDriver, DRIVER_HELLO } from "./fixtures/attach-driver.mjs";
 
-const { ATTACH_PATH, ATTACH_SUBPROTOCOL, MACHINE_TOKEN_SOURCE } = await import("@parcha/agentrun-computer");
+const { ATTACH_PATH, ATTACH_REDIAL_MAX_HEADER, ATTACH_SUBPROTOCOL, MACHINE_TOKEN_SOURCE } = await import("@parcha/agentrun-computer");
 const { DAEMON_FETCHES_PER_MINUTE } = await import("../dist/computer-attach.js");
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -40,7 +40,7 @@ function dial(server, token) {
   const ws = new WebSocket(`${server.url.replace(/^http/, "ws")}${ATTACH_PATH}`, ATTACH_SUBPROTOCOL, { headers: { authorization: `Bearer ${token}` } });
   ws.on("error", () => undefined);
   return new Promise((resolve) => {
-    ws.once("open", () => (resolve({ open: true }), ws.terminate()));
+    ws.once("upgrade", (res) => (resolve({ open: true, redialMax: res.headers[ATTACH_REDIAL_MAX_HEADER] }), ws.once("open", () => ws.terminate())));
     ws.once("unexpected-response", (req, res) => (resolve({ open: false, status: res.statusCode }), req.destroy()));
   });
 }
@@ -70,6 +70,8 @@ test("a minted token: kept as its SHA-256, it dials the attach socket as its mac
   assert.equal(server.attachHub.hello("computer-00000000000a").kind, DRIVER_HELLO.kind);
 
   // Minted as another kind than its hello says: closed with 4400, and it dials no more.
+  const told = await server.dial.tokens.mint("computer-00000000000d", { ...MINT, expiresAt: inMs(60_000) });
+  assert.deepEqual(await dial(server, told), { open: true, redialMax: "10" }, "the answer names a hosted machine's longest wait");
   const other = await server.dial.tokens.mint("computer-00000000000b", { ...MINT, kind: "linux", expiresAt: inMs(60_000) });
   const wrong = attachDriver({ address, token: other, scale: 0.01 });
   t.after(() => wrong.stop());
@@ -116,7 +118,7 @@ test("a hosted machine minted before tokens had one shape (art_ and 64 hex) keep
   // The row an earlier server wrote for its hex token, as the store keeps it across the upgrade.
   const hex = `art_${"0f".repeat(32)}`;
   await server.store.mintedTokens.mint({ machine: "computer-0000000000b1", tokenSha256: sha256(hex), ...MINT, expiresAt: inMs(60_000).getTime() });
-  assert.deepEqual(await dial(server, hex), { open: true }, "its machine still dials the attach socket");
+  assert.deepEqual(await dial(server, hex), { open: true, redialMax: "10" }, "its machine still dials the attach socket");
   assert.equal((await fetchDaemon(server, hex, "x86")).status, 422, "and the daemon route takes its token (x86 is no arch it serves)");
   await server.dial.tokens.revoke("computer-0000000000b1");
   assert.deepEqual(await dial(server, hex), { open: false, status: 401 }, "its delete ends it, as any token's");

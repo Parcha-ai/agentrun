@@ -28,6 +28,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -141,7 +142,7 @@ async function holdingProxy(t, origin, held) {
  *  `says`, before `flows` landed in its learning folder, and a runner claiming every run from its stored launch. The
  *  node submits `submit(requestText)` ({answer: 42, sure: true} by default). `hold`: a model request whose body it
  *  matches is held until its run is cancelled or `proxy.release()`. */
-async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false } = {}) {
+async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false, priorExtra = () => ({}) } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-promote-replay-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const opened = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -188,7 +189,7 @@ async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows =
   const launchOf = (question, at) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(at ? { learning: startAt(at) } : {}) });
   // The agent's earlier runs: each ended before the next starts (the newest last), no learning start, the agent's own.
   for (let i = 0; i < prior; i++) {
-    await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf(`Question ${i}`) });
+    await server.runs.create({ id: `prior-${i}`, agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf(`Question ${i}`), ...priorExtra(i) } });
     const row = await ended(`prior-${i}`);
     assert.deepEqual([row.state, row.metrics?.path], ["ended", undefined], JSON.stringify(row));
   }
@@ -217,6 +218,131 @@ async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows =
 }
 
 const PRIORS = Array.from({ length: 6 }, (_, i) => `prior-${i}`);
+
+test("each replay run has the egress of the run whose input it replays, never the claimed run's: a listed run's input replays on the list, an open run's open", { timeout: 180_000 }, async (t) => {
+  // The earlier runs alternate open and listed (RunCreate egress, run-egress.ts); the run whose claim checks the draft is open.
+  const openPrior = (i) => i % 2 === 0;
+  const { server, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (openPrior(i) ? { egress: "open" } : {}) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha), egress: "open" } });
+  await ended("run-1");
+  const runs = await replaysEnded(6);
+  const seen = [];
+  for (const row of runs) {
+    const launch = readLaunchBody((await server.runs.launch(row.id)).body);
+    const of = launch.replay.of;
+    const prior = Number(/^prior-(\d+)$/.exec(of)?.[1]);
+    assert.ok(Number.isInteger(prior), `a replay of an earlier run: ${of}`);
+    assert.equal(launch.egress, openPrior(prior) ? "open" : undefined, `the replay of ${of} keeps its own egress`);
+    seen.push(openPrior(prior));
+  }
+  assert.ok(seen.includes(true) && seen.includes(false), "both an open and a listed run's input were replayed");
+});
+
+// A replay's network is its earlier run's own, as that run's start stamped it, never the claimed run's later list: a run
+// that was open under box_allow none replays open under none (whose computer then has no network: workspace-computer-
+// deps.test.mjs), and a listed run on its own list. A claim's replay keeps the run's open egress; an owner's takes none
+// (learn-replay-api.test.mjs).
+test("each replay run has its earlier run's list with its egress, never the claimed run's later list: open under none stays none", { timeout: 180_000 }, async (t) => {
+  const openPrior = (i) => i % 2 === 0;
+  const { server, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (openPrior(i) ? { egress: "open", box_allow: "none" } : { box_allow: ["old.example"], box_allow_set: true }) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha), egress: "open", box_allow: ["later.example"], box_allow_set: true } });
+  await ended("run-1");
+  const runs = await replaysEnded(6);
+  const seen = new Set();
+  for (const row of runs) {
+    const launch = readLaunchBody((await server.runs.launch(row.id)).body);
+    const prior = Number(/^prior-(\d+)$/.exec(launch.replay.of)?.[1]);
+    assert.ok(Number.isInteger(prior), `a replay of an earlier run: ${launch.replay.of}`);
+    const want = openPrior(prior) ? [ "none", undefined, "open"] : [["old.example"], true, undefined];
+    assert.deepEqual([launch.boxAllow, launch.boxAllowSet, launch.egress], want, `the replay of ${launch.replay.of} keeps its own run's network`);
+    seen.add(openPrior(prior));
+  }
+  assert.equal(seen.size, 2, "both an open and a listed run's input were replayed");
+});
+
+// An earlier run whose launch keeps an egress this server does not read (a later server's "open-v2", or a damaged
+// "closed") is no input of a check: its replay's claim would be refused (workspace/computer-deps.ts claimComputer), and
+// the refused run scored a failed input of a workflow that never ran, holding a right one and spending its attempt.
+test("an earlier run whose egress this server does not read is never a check's input: never replayed, never scored", { timeout: 180_000 }, async (t) => {
+  const unread = { 0: "open-v2", 1: "closed" };
+  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha) });
+  await ended("run-1");
+  const readable = PRIORS.slice(2);
+  const runs = await replaysEnded(readable.length);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), readable, "only the runs whose launch reads are replayed");
+  // Decided at the next claim: on those inputs alone, with nothing failed.
+  await start("run-2", "What is seven times six");
+  const decided = (await promotionsOf(server.learning, "agent-1")).find((one) => one.decided !== "replaying");
+  assert.ok(decided?.check, JSON.stringify(await promotionsOf(server.learning, "agent-1")));
+  assert.deepEqual([[...decided.check.of].sort(), decided.check.n, decided.check.outcomes.failed], [readable, readable.length, 0], JSON.stringify(decided.check));
+});
+
+// The runs a check passes over for an egress this server does not read are passed over before its window is cut, so
+// older runs it can read fill it: the newest two unread, a window of four is the four older ones.
+test("a check's window passes over runs whose egress this server does not read before it is cut: older readable runs fill it, and n counts only them", { timeout: 180_000 }, async (t) => {
+  const unread = { 4: "open-v2", 5: "closed" };
+  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { learning: { serve_after: 4 }, priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
+  await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha) });
+  await ended("run-1");
+  const window = PRIORS.slice(0, 4);
+  const runs = await replaysEnded(window.length);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), window, "the four newest runs it can read");
+  await start("run-2", "What is seven times six");
+  const decided = (await promotionsOf(server.learning, "agent-1")).find((one) => one.decided !== "replaying");
+  assert.deepEqual([[...decided.check.of].sort(), decided.check.n, decided.check.outcomes.failed], [window, window.length, 0], JSON.stringify(decided.check));
+});
+
+// Every run a check could use keeps an egress this server does not read (mid-deploy, a newer server's): no verdict, no
+// stop; the draft is checked by a later claim once they read.
+test("a check whose every run keeps an egress this server does not read is left undecided, not stopped: once they read, the next claim checks it", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 3, priorExtra: () => ({ egress: "open-v2" }) });
+  const first = await start("run-1", "What is six times seven");
+  assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
+  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+  // The runs read again (a server that reads them, or the field repaired).
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  for (const id of ["prior-0", "prior-1", "prior-2"]) {
+    const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
+    const { egress: _unread, ...body } = JSON.parse(row.body);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(body), id);
+  }
+  await db.close();
+  await start("run-2", "What is seven times six");
+  // On them, and on run-1, which completed on the agent's path since.
+  const runs = await replaysEnded(4);
+  const of = [];
+  for (const row of runs) of.push(readLaunchBody((await server.runs.launch(row.id)).body).replay.of);
+  assert.deepEqual(of.sort(), ["prior-0", "prior-1", "prior-2", "run-1"], "the next claim checks it on them");
+  assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
+});
+
+// A run it could be checked on keeps an egress this server does not read, and the one it reads takes no input of it (no
+// `question`): no verdict, no stop, as the unread run may hold an input it takes; once it reads, the next claim checks it.
+test("a check with no input it takes, where one run it could be checked on keeps an egress this server does not read and another doesn't fit, is left undecided, not stopped: once that run reads, the next claim checks it", { timeout: 180_000 }, async (t) => {
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 2, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
+  const first = await start("run-1", "What is six times seven");
+  assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
+  assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
+  assert.deepEqual(await replays(), [], "nothing replayed");
+  const db = await raw(join(dir, "store.sqlite"), { timeout: 30_000 });
+  const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", "prior-0");
+  const { egress: _unread, ...body } = JSON.parse(row.body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(body), "prior-0");
+  await db.close();
+  await start("run-2", "What is seven times six");
+  // On prior-0, which reads now, and run-1, completed on the agent's path since; never prior-1, which takes no input.
+  const runs = await replaysEnded(2);
+  const of = [];
+  for (const one of runs) of.push(readLaunchBody((await server.runs.launch(one.id)).body).replay.of);
+  assert.deepEqual(of.sort(), ["prior-0", "run-1"], "the next claim checks it on the runs it takes");
+  assert.ok((await promotionsOf(server.learning, "agent-1")).some((one) => one.decided === "replaying"), "its check was reserved");
+});
 
 test("a new digest is checked before it serves: the agent takes the run meanwhile, its tool never given the revision; at the bar, the next run is served first", { timeout: 180_000 }, async (t) => {
   const { server, gw, logs, start, replaysEnded } = await world(t);
@@ -331,6 +457,30 @@ test("nothing to check it on (no completed run of the agent's it takes): never p
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
   assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [record], "stopped: no check starts again, nothing is promoted");
   assert.deepEqual(await replays(), []);
+});
+
+// A replay's launch names who started it (learn/promote.ts ReplayLaunch.initiator): only a claim's check (`server`)
+// keeps its run's open egress. One reserved before it was named (a reservation the old code kept, relaunched after the
+// deploy) is taken as the owner's and fails closed: no open egress, on its run's own list. Each is relaunched here as an
+// interrupted launch is: reserved ten minutes ago, its run never created.
+test("a relaunched replay keeps its run's open egress only when its reservation names the server: one with no initiator (reserved before this version) and an owner's run without it, on the run's list", { timeout: 240_000 }, async (t) => {
+  const { server, start, replaysEnded } = await world(t, { priorExtra: () => ({ egress: "open", box_allow: ["src.example"], box_allow_set: true }) });
+  await start("run-1", "What is six times seven");
+  await replaysEnded(6);
+  const [reserved] = await promotionsOf(server.learning, "agent-1");
+  assert.equal(reserved.launch.initiator, "server", "a claim's check names the server");
+  const { initiator: _named, ...legacy } = reserved.launch;
+  const cases = [["legacy", legacy, undefined], ["server", { ...legacy, initiator: "server" }, "open"], ["owner", { ...legacy, initiator: "owner" }, undefined]];
+  let n = 2;
+  for (const [name, launch, egress] of cases) {
+    const id = `relaunched-${name}`;
+    const record = { ...reserved, at: new Date(Date.now() - 10 * 60_000).toISOString(), runs: [id], inputs: ["prior-0"], replay_id: `relaunch-${name}`, launch };
+    assert.equal((await recordPromotion(server.learning, "agent-1", record, () => true)).won, true);
+    await start(`run-${n++}`, "What is seven times six");
+    const body = await until(async () => (await server.runs.launch(id).catch(() => undefined))?.body, `${name}: its replay run relaunched`);
+    const read = readLaunchBody(body);
+    assert.deepEqual([read.egress, read.boxAllow, read.boxAllowSet], [egress, ["src.example"], true], `${name}: ${JSON.stringify(body)}`);
+  }
 });
 
 // Review on #3032 (PRRT_kwDOUmdVMs64I-7e): every reserved input counts. The server stopped after creating one of a

@@ -1,0 +1,598 @@
+{
+ "models": {
+  "method": "GET",
+  "path": "/v1/models",
+  "headers": {
+   "user-agent": "grok-shell/2.0.25 (linux; x86_64), Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "authorization": "Bearer <key>",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  }
+ },
+ "title": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000001",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000002",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000003",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "You are tasked with generating the session title. <the rest of the vendor's prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_query>\nGo.\n</user_query>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "session_title",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "required": [
+       "session_title"
+      ],
+      "properties": {
+       "session_title": {
+        "type": "string",
+        "description": "<description>"
+       }
+      },
+      "additionalProperties": false
+     }
+    }
+   ],
+   "tool_choice": {
+    "type": "auto"
+   },
+   "stream": true
+  }
+ },
+ "turn": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000001",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-req-id": "00000000-0000-4000-8000-000000000004",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-turn-idx": "1",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000004",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "<the agent's system prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_info></user_info>"
+      },
+      {
+       "type": "text",
+       "text": "<user_query>\nGo.\n</user_query>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "type": "tool_use",
+       "id": "toolu_0001",
+       "name": "CallMcpTool",
+       "input": {
+        "server": "agentrun",
+        "toolName": "echo",
+        "description": "Echo",
+        "arguments": {
+         "text": "x"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "tool_result",
+       "tool_use_id": "toolu_0001",
+       "content": [
+        {
+         "type": "text",
+         "text": "echo: {\"text\":\"x\"}"
+        }
+       ],
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "GetMcpTools",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "pattern": {
+        "type": "string",
+        "description": "<description>"
+       }
+      }
+     }
+    },
+    {
+     "name": "CallMcpTool",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "description": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "arguments": {
+        "type": "object",
+        "description": "<description>"
+       }
+      },
+      "required": [
+       "server",
+       "toolName"
+      ]
+     }
+    }
+   ],
+   "tool_choice": {
+    "type": "auto"
+   },
+   "stream": true
+  }
+ },
+ "summary": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000001",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000002",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000005",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "Write an ultra-short dashboard line that captures the AGENT'S REPLY to the user's message. <the rest of the vendor's prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_message>\nGo.\n</user_message>\n\n<agent_reply>\ndone\n</agent_reply>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "stream": true
+  }
+ },
+ "retitle": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000001",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000002",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000002",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000006",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "Generate a session title for the conversation in <conversation></conversation>. <the rest of the vendor's prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<conversation>\nUser: Go.\n\nAgent: done\n\nUser: Again.\n\nAgent: Hello from the fake proxy.\n</conversation>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "stream": true
+  }
+ },
+ "turnAllTools": {
+  "method": "POST",
+  "path": "/v1/messages",
+  "headers": {
+   "anthropic-version": "2023-06-01",
+   "authorization": "Bearer <key>",
+   "content-type": "application/json",
+   "x-api-key": "<key>",
+   "x-grok-conv-group-id": "00000000-0000-4000-8000-000000000007",
+   "x-grok-conv-id": "00000000-0000-4000-8000-000000000008",
+   "x-grok-req-id": "00000000-0000-4000-8000-000000000009",
+   "x-grok-session-id": "00000000-0000-4000-8000-000000000008",
+   "x-grok-turn-idx": "1",
+   "user-agent": "Cursor-CLI/unknown",
+   "x-authenticateresponse": "authenticate-response",
+   "x-grok-client-identifier": "grok-shell",
+   "x-grok-client-mode": "stdio",
+   "x-grok-client-version": "2.0.25",
+   "x-grok-model-override": "<model>",
+   "x-xai-token-auth": "xai-grok-cli",
+   "x-request-id": "00000000-0000-4000-8000-000000000009",
+   "accept": "*/*",
+   "accept-language": "*",
+   "sec-fetch-mode": "cors",
+   "accept-encoding": "gzip, deflate"
+  },
+  "body": {
+   "model": "<model>",
+   "max_tokens": 128000,
+   "system": [
+    {
+     "type": "text",
+     "text": "<the agent's system prompt>",
+     "cache_control": {
+      "type": "ephemeral"
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "<user_info></user_info>"
+      },
+      {
+       "type": "text",
+       "text": "<user_query>\nCall the echo tool.\n</user_query>",
+       "cache_control": {
+        "type": "ephemeral"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "name": "Shell",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Glob",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "CreateGoal",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "UpdateGoal",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Grep",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Await",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Read",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Delete",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "StrReplace",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Write",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "EditNotebook",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "TodoWrite",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "SendFeedback",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Execute",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "AskQuestion",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "Task",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "GetMcpTools",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "pattern": {
+        "type": "string",
+        "description": "<description>"
+       }
+      }
+     }
+    },
+    {
+     "name": "ListMcpResources",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "FetchMcpResource",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "SwitchMode",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object"
+     }
+    },
+    {
+     "name": "CallMcpTool",
+     "description": "<description>",
+     "input_schema": {
+      "type": "object",
+      "properties": {
+       "server": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "toolName": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "description": {
+        "type": "string",
+        "description": "<description>"
+       },
+       "arguments": {
+        "type": "object",
+        "description": "<description>"
+       }
+      },
+      "required": [
+       "server",
+       "toolName"
+      ]
+     }
+    }
+   ],
+   "tool_choice": {
+    "type": "auto"
+   },
+   "stream": true
+  }
+ }
+}

@@ -6,12 +6,12 @@
 // and a selection that cannot be worked out fails the shard rather than running a different plan.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const script = fileURLToPath(new URL('./ci-shard.mjs', import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), 'ci-shard-'));
@@ -61,7 +61,7 @@ const repo = (name, files, stallScript = "node --test 'test/*.test.mjs'") => {
 const start = (t, root, name, env) => {
   // A run of its own, not one nested in this file's (node --test skips a run it finds inside another). CI_AFFECTED_BASE comes
   // from `env` alone: a pull request's CI sets it for the shard that runs this file, and a test that passes none means none.
-  const { NODE_TEST_CONTEXT: _nested, CI_AFFECTED_BASE: _base, ...outer } = process.env;
+  const { NODE_TEST_CONTEXT: _nested, CI_AFFECTED_BASE: _base, CI_ANY_PLAN: _plan, GITHUB_OUTPUT: _output, ...outer } = process.env;
   const run = spawn(process.execPath, [script, name], { cwd: root, env: { ...outer, npm_config_update_notifier: 'false', ...env }, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   let output = '';
   run.stdout.on('data', (chunk) => { output += chunk; });
@@ -108,6 +108,76 @@ test('a test that never settles fails by --test-timeout, named in the shard\'s l
   // Its time against its model, failed or not: how a stale scripts/ci-timings.json shows in the log.
   assert.match(output, /^ci-shard: any-1 ran \d+ s, modelled \d+ s$/m, output);
   assert.ok(seconds < 25, `${seconds} s`);
+});
+
+test("AGENTRUN_TEST_RESULTS keeps each node --test suite's results by name, and a file that exits with 0 before its last test fails the shard", { timeout: 90_000 }, async (t) => {
+  const root = repo('kept', {
+    'test/cut.test.mjs': "import test from 'node:test'; test('ran', () => { console.log('planted-line'); }); test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
+    'test/whole.test.mjs': "import test from 'node:test'; test('is whole', () => {}); test('has no folder of its own', () => { if (process.env.AGENTRUN_TEST_RESULTS) throw new Error('it has'); });",
+  });
+  const kept = join(scratch, 'kept-results');
+  const { status, output } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: kept });
+  assert.equal(status, 1, output);
+  assert.match(output, /^test-run: INCOMPLETE .*cut\.test\.mjs has no end/m, output);
+  assert.doesNotMatch(output, /INCOMPLETE .*whole\.test\.mjs/, output);
+  assert.match(output, /^::error::ci-shard: npm exec -w stall -c "node --test --test-timeout=60000 test\/cut\.test\.mjs test\/whole\.test\.mjs" passed, but not every test file ran to its end/m, output);
+  assert.match(output, /^test-run: 1 of 1 files ended; 1 tests, 1 passed/m, 'the suite after it is whole');
+  assert.match(output, /planted-line/);
+  assert.deepEqual(readdirSync(kept).sort(), ['any-1.stall.ndjson', 'any-1.test-release.ndjson']);
+  const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
+  assert.match(text, /"type":"pass","name":"is whole"/);
+  assert.doesNotMatch(text, /planted/);
+});
+
+test("a suite that runs as a whole gets a folder of its own for its results: pi-browser's script keeps them there, and fails for a file that exits with 0 before its last test", { timeout: 90_000 }, async (t) => {
+  const kept = join(scratch, 'whole-results');
+  const run = async (name, files) => {
+    // pi-browser's own script in a package of its own, beside this repository's runner.
+    const root = repo(name, files, 'node scripts/run-tests.mjs');
+    write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], whole: { stall: 'node scripts/run-tests.mjs' }, pools: { any: { shards: 1 } } });
+    mkdirSync(join(root, 'packages/stall/scripts'));
+    cpSync(join(dirname(script), '../packages/pi-browser/scripts/run-tests.mjs'), join(root, 'packages/stall/scripts/run-tests.mjs'));
+    mkdirSync(join(root, 'packages/serve'));
+    symlinkSync(join(dirname(script), '../packages/serve/scripts'), join(root, 'packages/serve/scripts'));
+    return shard(t, root, 'any-1', { CI_SHARD_TIMEOUT_MS: '30000', AGENTRUN_TEST_RESULTS: join(kept, name) });
+  };
+  const whole = "import test from 'node:test'; test('is whole', () => { console.log('planted-line'); }); test('has no folder of its own', () => { if (process.env.AGENTRUN_TEST_RESULTS) throw new Error('it has'); });";
+  const good = await run('whole-good', { 'test/deep/whole.test.mjs': whole });
+  assert.equal(good.status, 0, good.output);
+  assert.match(good.output, /^test-run: 1 of 1 files ended; 2 tests, 2 passed/m, good.output);
+  assert.deepEqual(readdirSync(join(kept, 'whole-good')).sort(), ['any-1.stall', 'any-1.test-release.ndjson']);
+  const text = readFileSync(join(kept, 'whole-good/any-1.stall/results.ndjson'), 'utf8');
+  assert.match(text, /"type":"pass","name":"is whole"/);
+  assert.doesNotMatch(text, /planted/);
+  const cut = await run('whole-cut', {
+    'test/cut.test.mjs': "import test from 'node:test'; test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
+    'test/whole.test.mjs': whole,
+  });
+  assert.equal(cut.status, 1, cut.output);
+  assert.match(cut.output, /^test-run: INCOMPLETE .*cut\.test\.mjs has no end/m, cut.output);
+  assert.match(cut.output, /^failed: npm run test -w stall$/m, cut.output);
+});
+
+test("a failed test's error, a hook's too, is in the log of a shard its own file then holds to the limit, and not in its kept results", { timeout: 90_000 }, async (t) => {
+  const root = repo('held', {
+    'test/held.test.mjs': "import test from 'node:test'; test('fails', () => { throw new Error('planted-error'); }); test('green body', (t) => { const program = setInterval(() => {}, 1000); t.after(() => { throw new Error('planted-hook'); }); t.after(() => clearInterval(program)); });",
+    'test/later.test.mjs': "import test from 'node:test'; test('fails in a later file', () => { throw new Error('planted-later'); });",
+  });
+  const kept = join(scratch, 'held-results');
+  const { status, output } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '9000', AGENTRUN_TEST_RESULTS: kept });
+  assert.equal(status, 1, output);
+  assert.match(output, /was killed at the shard's/, output);
+  assert.match(output, /^test-run: ERROR fails \(.*held\.test\.mjs:1\)\n {4}Error: planted-error$/m, output);
+  assert.match(output, /^test-run: ERROR green body \(.*held\.test\.mjs:1\)\n {4}Error: planted-hook$/m, output);
+  assert.match(output, /^test-run: FAILED fails /m, output);
+  assert.match(output, /^test-run: FAILED green body /m, output);
+  assert.match(output, /^test-run: INCOMPLETE .*held\.test\.mjs has no end: \d+ results$/m, output);
+  assert.match(output, /^ {4}Error: planted-later$/m, 'node hands on a later file\'s results only once the run is stopped');
+  assert.match(output, /^ℹ tests \d+$/m, 'and the totals with them');
+  assert.match(output, /^failed: npm exec -w stall -c /m, output);
+  const text = readFileSync(join(kept, 'any-1.stall.ndjson'), 'utf8');
+  for (const name of ['fails', 'green body', 'fails in a later file']) assert.ok(text.includes(`"type":"fail","name":"${name}"`), name);
+  assert.doesNotMatch(text, /planted/);
 });
 
 // A suite ended by a signal before it printed anything (a SIGKILL to its whole process group, as a test that signals pid 0
@@ -210,7 +280,7 @@ const pullRequests = (root) => {
   };
 };
 
-test("a selection that cannot be worked out fails the affected shard before anything runs; without CI_AFFECTED_BASE the same shard runs every test", { timeout: 90_000 }, async (t) => {
+test("a selection that cannot be worked out fails the affected shard before anything runs; the plan job can fall back for all workers", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'unselectable');
   // A whole suite whose runner cannot list its files: the selection reads that list, the plan of every test does not.
   write(join(root, 'package.json'), { name: 'unselectable', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
@@ -224,12 +294,15 @@ test("a selection that cannot be worked out fails the affected shard before anyt
   assert.equal(failed.status, 1, failed.output);
   assert.match(failed.output, /^ci-shard: the tests the changes since HEAD\^1 reach cannot be worked out: w: `node run\.mjs --list` exited 1/m, failed.output);
   assert.doesNotMatch(failed.output, /::group::|every test runs/, 'it neither ran a test nor fell back to every test');
-  const every = await shard(t, root, 'any-1', {});
+  const fallback = await shard(t, root, '--matrix', { CI_AFFECTED_BASE: 'HEAD^1' });
+  assert.equal(fallback.status, 0, fallback.output);
+  assert.match(fallback.output, /^any_plan=full$/m);
+  const every = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'HEAD^1', CI_ANY_PLAN: 'full' });
   assert.equal(every.status, 0, every.output);
   for (const command of ['npm run test -w w', 'release/ok.test.mjs']) assert.match(every.output, new RegExp(`^::group::.*${command.replaceAll('.', '\\.')}`, 'm'), every.output);
 });
 
-test("on a pull request an affected pool's shards run only the tests the changes since CI_AFFECTED_BASE reach, a shard left with none passing; a shared root runs every test", { timeout: 90_000 }, async (t) => {
+test("the matrix and workers agree on a pull request's near tests, whatever root it changes, and run everything in the queue", { timeout: 90_000 }, async (t) => {
   const root = join(scratch, 'affected');
   write(join(root, 'package.json'), { name: 'affected', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
   write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
@@ -241,23 +314,70 @@ test("on a pull request an affected pool's shards run only the tests the changes
   const merge = pullRequests(root);
   merge('packages/p/src/one.mjs', 'export const one = 2;\n');
   const env = { CI_AFFECTED_BASE: 'HEAD^1' };
-  const first = await shard(t, root, 'any-1', env);
+  const matrix = async (env) => {
+    const output = join(scratch, 'matrix-output');
+    write(output, '');
+    const run = await shard(t, root, '--matrix', { ...env, GITHUB_OUTPUT: output });
+    assert.equal(run.status, 0, run.output);
+    return Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map((line) => line.split('=')));
+  };
+  const narrow = await matrix(env);
+  assert.deepEqual(JSON.parse(narrow.test_shards), ['checks', 'any-1'], 'the package consumers are the merge queue\'s, unless a package manifest changes');
+  const first = await shard(t, root, 'any-1', { ...env, CI_ANY_PLAN: narrow.any_plan });
   assert.equal(first.status, 0, first.output);
   assert.match(first.output, /^ {2}packages\/p\/src\/one\.mjs: 1 by import$/m, first.output);
-  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite these changes reach, not every one; the merge queue runs every test$/m, first.output);
+  assert.match(first.output, /^ci-shard: the any pool runs the 1 test file or suite nearest these changes, not every one; the merge queue runs every test$/m, first.output);
   assert.match(first.output, /^::group::npm exec -w p -c "node --test --test-timeout=\d+ test\/one\.test\.mjs"$/m, first.output);
   assert.equal([...first.output.matchAll(/^::group::npm /gm)].length, 1, first.output);
-  const second = await shard(t, root, 'any-2', env);
-  assert.equal(second.status, 0, second.output);
-  assert.match(second.output, /^ci-shard: any-2 has nothing to run: the plan gave it none of the tests these changes reach$/m, second.output);
-  assert.doesNotMatch(second.output, /::group::npm /, second.output);
-  // A shared root: every test, shared between the two shards as on main.
+  const drift = await shard(t, root, 'any-1', { CI_AFFECTED_BASE: 'missing', CI_ANY_PLAN: narrow.any_plan });
+  assert.equal(drift.status, 1, drift.output);
+  assert.match(drift.output, /disagrees with the plan/);
+  assert.doesNotMatch(drift.output, /::group::npm /);
+  const queue = await matrix({});
+  assert.deepEqual(JSON.parse(queue.test_shards), ['checks', 'packages', 'source', 'any-1', 'any-2']);
+  assert.deepEqual(await matrix({ CI_AFFECTED_BASE: 'missing' }), queue);
+  // A workflow or script picks what names it, like any path: the merge queue runs the rest.
   merge('.github/workflows/ci.yml', 'on: push\n');
-  const full = [await shard(t, root, 'any-1', env), await shard(t, root, 'any-2', env)];
-  for (const run of full) {
-    assert.equal(run.status, 0, run.output);
-    assert.match(run.output, /^ci-shard: every test runs: \.github\/workflows\/ci\.yml is a shared root, which any suite may read$/m, run.output);
+  const shared = await matrix(env);
+  assert.deepEqual(JSON.parse(shared.test_shards), ['checks', 'any-1']);
+  const none = await shard(t, root, 'any-1', env);
+  assert.equal(none.status, 0, none.output);
+  assert.doesNotMatch(none.output, /::group::npm /);
+  // The merge queue: every test, shared between the two shards.
+  const full = [await shard(t, root, 'any-1', {}), await shard(t, root, 'any-2', {})];
+  for (const run of full) assert.equal(run.status, 0, run.output);
+  const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].flatMap((m) => m[1].match(/[\w/]+\.test\.mjs/g)));
+  assert.deepEqual(ran.sort(), ['release/ok.test.mjs', 'test/one.test.mjs', 'test/two.test.mjs']);
+});
+
+test("a pull request's shard gets the PDF and video tools when a test its change picks, or a helper of one, names them; in the queue every shard does", { timeout: 60_000 }, async (t) => {
+  const root = join(scratch, 'tools');
+  write(join(root, 'package.json'), { name: 'tools', private: true, workspaces: ['packages/*'], scripts: { 'test:release': "node --test 'release/*.test.mjs'" } });
+  write(join(root, 'scripts/ci-shards.json'), { rootSuites: ['test:release'], pools: { any: { shards: 2, affected: true } } });
+  write(join(root, 'release/ok.test.mjs'), "import test from 'node:test'; test('release', () => {});");
+  write(join(root, 'packages/p/package.json'), { name: 'p', scripts: { test: "node --test 'test/*.test.mjs'" } });
+  // Each source file has one test beside it: one that draws a page itself, one through two helpers, one that needs none.
+  for (const [name, line] of [['draws', "const page = 'pdf_pages';"], ['helped', "import './helper.mjs';"], ['plain', '']]) {
+    write(join(root, `packages/p/src/${name}.mjs`), 'export const one = 1;\n');
+    write(join(root, `packages/p/test/${name}.test.mjs`), `import test from 'node:test'; import { one } from '../src/${name}.mjs'; ${line} test('${name}', () => {});`);
   }
-  const ran = full.flatMap((run) => [...run.output.matchAll(/^::group::(.*)$/gm)].map((m) => m[1])).join('\n');
-  for (const file of ['test/one.test.mjs', 'test/two.test.mjs', 'release/ok.test.mjs']) assert.ok(ran.includes(file), `${file} ran: ${ran}`);
+  write(join(root, 'packages/p/test/helper.mjs'), "import './deeper.mjs';\n");
+  write(join(root, 'packages/p/test/deeper.mjs'), "import './helper.mjs';\nexport const probe = ['ffprobe', '-version'];\n");
+  // A test every change runs, for it lists src/, only mentions a tool: it is no reason to install them.
+  write(join(root, 'packages/p/test/scan.test.mjs'), "import test from 'node:test'; import { readdirSync } from 'node:fs'; test('scan: no ffmpeg', () => { readdirSync('src'); });");
+  const merge = pullRequests(root);
+  const toolShards = async (env) => {
+    const run = await shard(t, root, '--matrix', env);
+    assert.equal(run.status, 0, run.output);
+    return JSON.parse(run.output.match(/^tool_shards=(.*)$/m)[1]);
+  };
+  for (const [name, wanted] of [['draws', ['any-1']], ['helped', ['any-1']], ['plain', []]]) {
+    merge(`packages/p/src/${name}.mjs`, 'export const one = 2;\n');
+    assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'HEAD^1' }), wanted, name);
+  }
+  // The queue's plan job installs nothing (ci.yml): its plan reads no package, TypeScript among them.
+  const bare = join(root, 'bare.mjs');
+  write(bare, "import { registerHooks } from 'node:module'; registerHooks({ resolve(name, context, next) { if (!/^(node:|file:|[./])/.test(name)) throw new Error(`${name} is not installed`); return next(name, context); } });");
+  assert.deepEqual(await toolShards({ NODE_OPTIONS: `--import=${pathToFileURL(bare).href}` }), ['any-1', 'any-2'], 'the queue');
+  assert.deepEqual(await toolShards({ CI_AFFECTED_BASE: 'missing' }), ['any-1', 'any-2'], 'a change that cannot be read');
 });

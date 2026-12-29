@@ -1,5 +1,5 @@
 import { setImmediate as yieldToLoop } from "node:timers/promises";
-import { BrowserFailureError, FenceRefusal, refusedError, loadedNoPage, passedThrough, type AttachedSession, type BrowserDriver, type CustodyPort, type ToolOutput } from "./custody.js";
+import { BrowserFailureError, QueuedReconnectAbort, FenceRefusal, refusedError, loadedNoPage, passedThrough, type AttachedSession, type BrowserDriver, type CustodyPort, type ToolOutput } from "./custody.js";
 import { defaultInline, type EvidenceRecord, type EvidenceSink } from "./evidence.js";
 import type { Decisions, PageVerdict } from "./decisions.js";
 import { fetchDownloads, type DownloadsWorkspace } from "./downloads.js";
@@ -83,7 +83,7 @@ export type PageDriver = BrowserDriver & {
   setInputFiles?(selector: string, file: { name: string; mimeType: string; buffer: Uint8Array }): Promise<void>;
 };
 
-export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
+export type ToolCall = { callId: string; conversationId: number; signal: AbortSignal | undefined; label: string; redact: Redact; evidence: EvidenceSink; classifyPage?: Decisions["classifyPage"]; guardRead?: Decisions["guardRead"]; workspace?: DownloadsWorkspace; files?: WorkspaceFiles;
   /** The browser's driver takes actions only (its factory's own mark): no text the call answers names code, and the driver is given the signal. */
   actionsOnly?: true };
 export type ToolImpl<D extends BrowserDriver = BrowserDriver, A = unknown> = (args: A, port: CustodyPort<D>, call: ToolCall) => Promise<ToolOutput>;
@@ -112,6 +112,7 @@ const DROPPED_FOR_GOOD = "The connection to your browser session dropped and cou
 const HUNG_PAGE = "After a fresh connection to your browser session, the page still did not answer this call: the page itself is stuck, not the browser. Call browser_relaunch for a fresh session (its pages and cookies are gone), then open the page again.";
 const DROPPED_RELEASED = "The connection to your browser session dropped and could not be re-established, so that session was released: a session that stops answering keeps running and billing. Your next browser call opens a fresh one, without the old pages or cookies; browser_relaunch opens it now. Or use web_fetch.";
 const KEPT_FOR_PERSON = "The browser is held for a person, and its connection could not be re-established; it is kept for them. Wait for them to finish, or use web_fetch.";
+const RECONNECTED_LATE = browserFailure("browser_unavailable", "The browser reconnected too late for this read. Retry the read on the open session.", { retryable: true });
 const RELAUNCH_NEXT = { action: "browser_relaunch" as const, note: "Call browser_relaunch for a fresh session now, or make your next browser call, which opens one." };
 /** The same remedy for a session custody did not release (a stuck page, or a release that failed): the next ordinary call would use it. */
 const RELAUNCH_ONLY = { action: "browser_relaunch" as const, note: "Call browser_relaunch for a fresh session; this one is still attached, and your next browser call would use it." };
@@ -128,6 +129,14 @@ const pause = (ms: number, signal: AbortSignal | undefined) => new Promise<void>
 const text = (value: unknown, isError = false): ToolOutput =>
   ({ content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) });
 const withNews = (news: string, body: string) => (news ? `${news}\n\n${body}` : body);
+const cutNotice = "\n\n(The page reached the browser read limit. The rest was not read.)";
+const withheldRead = (news: string, delivery: { withheld: string; retryable?: true }, ran = false) => {
+  const message = withNews(news, delivery.withheld) + (ran ? "\nThe code already ran. Check its effects before repeating it." : "");
+  const out = delivery.retryable ? text(browserFailure("blocked", message, { retryable: true, effect: ran ? "possibly_effected" : "none" }), true) : text(message);
+  return ran ? out : { ...out, details: { withheld: true } };
+};
+const showRead = (body: string, delivery: { limit?: number; show(text: string): string }) =>
+  delivery.show(delivery.limit === undefined ? body : body.slice(0, delivery.limit) + cutNotice);
 type Lost = { method: string; url: string };
 const LOST = Symbol("lost requests");
 /** An action's error carries the requests its call lost (`lost` is filled by the flush in the `finally` that follows the
@@ -342,9 +351,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   }
 
   /** A replay-unsafe action is journaled before it acts and marked finished after; the entry stays until a later call
-   *  settles it, so a process that dies before pi commits the answer leaves a cut for the resumed run. One that a hold
-   *  fenced before any of its driver calls got through never reached the page: its entry is settled at once, as not sent,
-   *  so no look is owed for it in this process or a resumed one. */
+   *  settles it, so a process that dies before pi commits the answer leaves a cut for the resumed run. A fence refusal
+   *  before the driver receives a run or upload settles the entry as unsent, even if the driver validated the batch. */
   async function dispatched(tool: string, port: CustodyPort<PageDriver>, call: ToolCall, s: Session, key: string, action: () => Promise<ToolOutput>): Promise<ToolOutput> {
     await port.dispatching({ callId: call.callId, ...(tool === "browser_upload" ? { tool } : {}), codeSha: key, url: s.record.lastUrl, observed: s.effects?.holding === true, watched: s.effects != null });
     const before = passedThrough(s.driver);
@@ -357,7 +365,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
 
   /** Reconnects a dropped session: the first try at once, then each backoff step while a whole try still fits in the budget
    *  and the call lasts. A refusal that is not a dropped browser (an abort, credentials) ends the tries. */
-  async function reconnect(port: CustodyPort<PageDriver>, call: ToolCall): Promise<{ session: Session } | { error: unknown }> {
+  async function reconnect(port: CustodyPort<PageDriver>, call: ToolCall): Promise<{ session: Session } | { error: unknown } | { failure: BrowserFailure }> {
     const until = Date.now() + timings.budgetMs;
     let error: unknown = null;
     for (const wait of [0, ...timings.backoffMs]) {
@@ -373,9 +381,19 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       // reconnect in progress keeps the process alive (AbortSignal.timeout's timer does not, and Node 22 then drains).
       const deadline = new AbortController();
       const timer = setTimeout(() => deadline.abort(new DOMException("the reconnect's budget ran out", "TimeoutError")), Math.max(0, until - Date.now()));
-      try { return { session: await port.session(call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal) }; } catch (failed) { error = failed; } finally { clearTimeout(timer); }
-      // The budget ran out, not the call: that is a reconnect that failed, and the session goes on to be released as lost.
-      if (deadline.signal.aborted && !call.signal?.aborted) { error = new BrowserFailureError(browserFailure("browser_unavailable", "The browser did not answer a reconnect within its budget.")); break; }
+      try {
+        const session = await port.session(call.signal ? AbortSignal.any([call.signal, deadline.signal]) : deadline.signal);
+        if (call.signal?.aborted) break;
+        // An adapter can deliver a working session after the deadline. Keep it, but do not retry the read.
+        if (deadline.signal.aborted || Date.now() >= until) return { failure: RECONNECTED_LATE };
+        return { session };
+      } catch (failed) { error = failed; } finally { clearTimeout(timer); }
+      if (deadline.signal.aborted && !call.signal?.aborted) {
+        // Checking an untried session for release would queue behind the very same busy turn.
+        if (error instanceof QueuedReconnectAbort) return { failure: browserFailure("browser_unavailable", "The read timed out waiting for its turn to reconnect. Retry the read.", { retryable: true }) };
+        error = new BrowserFailureError(browserFailure("browser_unavailable", "The browser did not answer a reconnect within its budget."));
+        break;
+      }
       if (notDropped(error)) break;
     }
     // A call cancelled while it reconnects ends aborted, whatever the last try failed with: the session is the run's, not
@@ -423,7 +441,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     // A look after a refusal settles every refused cut in the chain whose warning a saved answer had already told; one this call is
     // telling stays until a later look, so a process that dies before this answer is saved tells it again.
     const looked = async (out: ToolOutput) => {
-      if (kind === "look") { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
+      if (kind === "look" && !out.details?.withheld) { guard.looked(); for (const each of cuts) if (each.refused && each.told) await port.settle(each.callId); }
       return done(out);
     };
     try {
@@ -477,6 +495,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       if (effectful) return fail({ ...failure, retryable: true, message: DROPPED_RUN });
       const reconnected = await reconnect(port, call);
+      if ("failure" in reconnected) return fail(reconnected.failure);
       if ("session" in reconnected) {
         try { return await looked(await body(reconnected.session, news)); } catch (retried) {
           const failure = await failureOf(retried, effectful, port, call, action);
@@ -486,9 +505,9 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
       }
       const refused = await failureOf(reconnected.error, effectful, port, call, action);
       if (refused.code === "aborted" || refused.code === "auth") return fail(refused);
-      // Every try failed while the provider still runs it: that session is released as lost (it would keep billing), unless a
-      // person holds or drives it, and the next call opens a fresh one.
+      // Release an unreachable session unless a person needs it or another call has already reconnected.
       const left = await port.unreachable().catch(() => null);
+      if (left?.reconnected) return fail(RECONNECTED_LATE);
       if (left?.kept) return fail({ ...refused, code: "browser_unavailable", retryable: false, message: KEPT_FOR_PERSON });
       return fail({ ...refused, code: "browser_unavailable", retryable: false, message: left?.released ? DROPPED_RELEASED : DROPPED_FOR_GOOD, next: left?.released ? RELAUNCH_NEXT : RELAUNCH_ONLY });
     }
@@ -501,7 +520,14 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   }
 
   return {
-    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => text(withNews(news, await s.driver.snapshot(args ?? {})))),
+    snapshot: (args, port, call) => perform("snapshot", args ?? {}, port, call, "look", async (s, news) => {
+      const snapshot = await s.driver.snapshot(args ?? {});
+      if (!call.guardRead) return text(withNews(news, snapshot));
+      const body = call.redact(snapshot);
+      const delivery = await call.guardRead({ callId: call.callId, url: pageUrl(call, await s.driver.url()), form: "snapshot", text: body }, call.signal);
+      if ("withheld" in delivery) return withheldRead(news, delivery);
+      return text(withNews(news, showRead(body, delivery)));
+    }),
 
     run: async (args, port, call) => {
       if ((args?.code === undefined) === (args?.actions === undefined)) {
@@ -512,7 +538,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const sent: Array<{ method: string; url: string; held: string | null }> = [];
         const lost: Lost[] = [];
         const stop = s.effects?.record((row) => { sent.push({ method: row.method, url: call.redact(`${row.origin}${row.path}`), held: row.held }); return port.journal(row); },
-          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
+          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); }, call.signal);
         let value: unknown;
         try {
           // The schema offers scroll, wait and back for an actions-only driver alone.
@@ -533,9 +559,25 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         // Compared as custody keeps it, so a page with a query value never looks new on every run.
         if (url && scrubPageUrl(url, call.redact) !== s.record.lastUrl) { guardOf(call).moved(); await port.navigated(url); }
         const reported = args.actions !== undefined && value && typeof value === "object" && typeof (value as { url?: unknown }).url === "string" ? { ...(value as object), url: pageUrl(call, (value as { url: string }).url) } : value;
-        const shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
-        const told = [shown, ...(lost.length ? [lostRequests(lost)] : []), ...refusedSends].join("\n\n");
-        return { ...text(withNews(news, told)), ...(sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {}) };
+        let shown = typeof reported === "string" ? reported : reported === undefined ? "(run completed; the code returned no value: end it with `return <value>` to get one back)" : JSON.stringify(reported, null, 2) ?? String(reported);
+        const notices = [...(lost.length ? [lostRequests(lost)] : []), ...refusedSends];
+        const details = sent.length || lost.length ? { details: { ...(sent.length ? { sent } : {}), ...(lost.length ? { lost } : {}) } } : {};
+        if (args.code !== undefined && call.guardRead && shown && (typeof reported === "string" || (reported !== null && typeof reported === "object"))) {
+          const body = call.redact(shown);
+          const page = { callId: call.callId, url: url ? pageUrl(call, url) : "", form: "run", text: body };
+          let delivery;
+          try {
+            delivery = await call.guardRead(page, call.signal);
+          } catch {
+            delivery = { withheld: "this page was withheld: the page guard is unavailable. Retry the read.", retryable: true } as const;
+          }
+          if ("withheld" in delivery) {
+            const notice = [news, ...notices].filter(Boolean).join("\n\n");
+            return { ...withheldRead(notice, delivery, true), ...details };
+          }
+          shown = showRead(body, delivery);
+        }
+        return { ...text(withNews(news, [shown, ...notices].join("\n\n"))), ...details };
       });
     },
 
@@ -642,17 +684,26 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
           : what === "html" ? { body: page.html, extractor: "raw", ext: "html" }
           : what === "text" ? { body: page.text, extractor: "inner-text", ext: "txt" }
           : { body: what === "url" ? pageUrl(call, page.url) : page.title, ext: "txt" };
-        const body = call.redact(read.body);
-        const [url, title] = [pageUrl(call, page.url), call.redact(page.title)];
+        const url = pageUrl(call, page.url);
+        let title = call.redact(page.title);
+        let body = call.redact(read.body);
+        const heading = `title: ${title}\n---\n`;
+        const delivery = await call.guardRead?.({ callId: call.callId, url, form: what, text: heading + body }, call.signal);
+        if (delivery && "withheld" in delivery) return withheldRead(news, delivery);
+        if (delivery?.limit !== undefined) {
+          title = title.slice(0, Math.max(0, delivery.limit - "title: ".length));
+          body = body.slice(0, Math.max(0, delivery.limit - heading.length)) + cutNotice;
+        }
         const { frames, frameText } = await framesOf(page.html, page.url, call.redact);
         const verdict = call.classifyPage ? await call.classifyPage({ url, status: null, contentType: "text/html", text: call.redact(page.text), ...(frames.length ? { frames } : {}), ...(frameText.length ? { frameText } : {}) }).catch((): PageVerdict => ({ wall: "unjudged", injection: null, confidence: null })) : null;
         const wall = wallOf(verdict);
         const facts = { final_url: url, title, ...(read.extractor ? { extractor: read.extractor } : {}), via: "browser", ...(verdict?.guard ? { page_guard: call.redact(verdict.guard) } : {}) };
         const receipt = await file(s, call, { tool: "browser_read", args: { what }, status: wall ? "failed" : "ok", facts, body, ext: read.ext });
-        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, call.redact(page.text)), evidence: receipt.path });
+        if (wall) throw new BrowserFailureError({ ...wallFailure(`The browser is on ${url}`, wall, delivery ? body : call.redact(page.text)), evidence: receipt.path });
         const prefix = `${news ? `${news}\n\n` : ""}url: ${url}\ntitle: ${title}\n${pageNotice(verdict)}evidence: ${receipt.path ?? "(not filed)"}\n---\n`;
-        const shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
-        return { content: [{ type: "text", text: shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
+        let shown = call.evidence.inline ? call.evidence.inline(body, { path: receipt.path, bodyLine: receipt.bodyLine, prefix, filed: body }) : defaultInline(body, { path: receipt.path, prefix });
+        if (delivery?.limit !== undefined && !shown.includes(cutNotice)) shown += cutNotice;
+        return { content: [{ type: "text", text: delivery ? delivery.show(shown) : shown }], details: { evidence: receipt.path, sha256: receipt.sha256, url } };
       });
     },
 
@@ -672,7 +723,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
         const sent: Array<{ method: string; url: string; held: string | null }> = [];
         const lost: Lost[] = [];
         const stop = s.effects?.record((row) => { sent.push({ method: row.method, url: call.redact(`${row.origin}${row.path}`), held: row.held }); return port.journal(row); },
-          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); });
+          (request) => { lost.push({ method: request.method, url: call.redact(`${request.origin}${request.path}`) }); }, call.signal);
         try {
           await s.driver.setInputFiles(selector, { name: file.name, mimeType: file.mime, buffer: file.bytes });
         } catch (error) {

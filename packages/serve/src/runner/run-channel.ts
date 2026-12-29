@@ -3,7 +3,9 @@
 // (a name the other side exposed, or a handle it was given) and a method, and is answered with a value or an error.
 //
 // What crosses is data, with three exceptions, each passed by reference as a handle the receiver calls back through:
-// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). The
+// a function, an object with methods (a computer, a Workspace), and an AbortSignal (its abort is posted across). An
+// object with methods that is its own async iterator (next() and Symbol.asyncIterator: an async generator, a download's
+// read) stays one across, so `for await` reads it there as here, a call per step. The
 // sender keeps what it handed until the receiver's stand-in of it is collected (a release is then posted) or the
 // channel ends, so a long run's callbacks do not pile up on either side. An
 // error crosses as its name, message, code and own fields, made again on the other side as an instance of the class of
@@ -68,9 +70,11 @@ const TAG = "\u0000agentrun-rpc";
 const ABORT = "\u0000abort";
 /** A post that tells the sender its handle's stand-in was let go of: it lets go of what it handed under it. */
 const RELEASE = "\u0000release";
+/** The reason an abort whose own reason cannot cross carries instead. */
+export const ABORT_UNCARRIED = "the abort's reason cannot cross to the other process";
 type Tagged =
   | { [TAG]: "fn"; h: number }
-  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[] }
+  | { [TAG]: "obj"; h: number; data: Record<string, unknown>; methods: string[]; ai?: true }
   | { [TAG]: "signal"; h: number; aborted: boolean; reason?: unknown }
   | { [TAG]: "error"; name: string; message: string; stack?: string; fields: Record<string, unknown> };
 
@@ -79,6 +83,59 @@ type Message =
   | { t: "ok"; id: number; v: unknown }
   | { t: "err"; id: number; e: unknown }
   | { t: "post"; to: string | number; m: string; a: unknown[] };
+
+/** What `error` says, for words: its message, or itself as a string; never a throw (a getter or a toString may throw). */
+function wordsOf(error: unknown): string {
+  try {
+    return isError(error) ? textOf(error.message) : textOf(error);
+  } catch {
+    return "it cannot be read";
+  }
+}
+
+/** What a value says as an error's words: a string itself; a number, boolean or bigint as written; anything else NOT_TEXT.
+ *  Never a call of user code: String() of a function is its source, and an object's toString is its own code, so neither
+ *  is read (nor is a symbol's description), and none of them crosses to the other process in an error. */
+function textOf(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  return NOT_TEXT;
+}
+
+/** The words of an error whose message is no text (textOf). */
+const NOT_TEXT = "(not text)";
+
+/** An error's keys that cross as its own text, never as fields (#decode sets a field over them). */
+const UNFIELDED: ReadonlySet<string> = new Set(["cause", "name", "message", "stack"]);
+
+/** An error's `code`, read for its stack's first line alone; undefined when reading it throws. */
+function codeOf(error: Error): unknown {
+  try {
+    return (error as { code?: unknown }).code;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `stack`, when its first line is the one `name` and `words` make (V8's `<name>: <message>`, or Node's
+ *  `<name> [<code>]: <message>`); else undefined. V8 writes that line from its own reads of the name and message when the
+ *  stack is first read: a getter may give it other words than it gave here, and a stack read before its message changed
+ *  keeps the old line, and either may be a function's source. */
+function stackUnder(stack: unknown, name: string, words: string, code: unknown): string | undefined {
+  if (typeof stack !== "string") return undefined;
+  const heads = [name === "" ? words : words === "" ? name : `${name}: ${words}`];
+  if (typeof code === "string" && code) heads.push(`${name} [${code}]${words === "" ? "" : `: ${words}`}`);
+  return heads.some((head) => head !== "" && (stack === head || stack.startsWith(`${head}\n`))) ? stack : undefined;
+}
+
+/** Whether `value` is an Error; never a throw (a revoked Proxy, or one whose getPrototypeOf trap throws, is none). */
+function isError(value: unknown): value is Error {
+  try {
+    return value instanceof Error;
+  } catch {
+    return false;
+  }
+}
 
 const isPlain = (value: object): boolean => {
   const proto = Object.getPrototypeOf(value);
@@ -102,6 +159,19 @@ function methodsOf(value: object): string[] {
 const own = (target: Record<string, unknown>, key: string, value: unknown): void => {
   Object.defineProperty(target, key, { value, writable: true, enumerable: true, configurable: true });
 };
+
+/** Whether `value`, with methods `methods` (methodsOf), is its own async iterator (an async generator): it has next(), and
+ *  a Symbol.asyncIterator, each a method, read as methodsOf reads them (no getter runs). An iterable that is not its own
+ *  iterator (a ReadableStream, an object with Symbol.asyncIterator alone) is not one: what would cross is the iterator
+ *  its Symbol.asyncIterator makes, another object, made by running its code as it is encoded. */
+function isAsyncIterator(value: object, methods: readonly string[]): boolean {
+  if (!methods.includes("next")) return false;
+  for (let at: object | null = value; at && at !== Object.prototype; at = Object.getPrototypeOf(at)) {
+    const descriptor = Object.getOwnPropertyDescriptor(at, Symbol.asyncIterator);
+    if (descriptor) return typeof descriptor.value === "function";
+  }
+  return false;
+}
 
 /** Whether `value` holds a function anywhere (itself, or a member): it then crosses as a handle. */
 const hasMethods = (value: object): boolean => methodsOf(value).length > 0;
@@ -148,6 +218,8 @@ export class Channel {
   /** This side's signals the other side holds a stand-in of: the listener that posts each one's abort, removed when the
    *  other side lets go of it. */
   readonly #handedSignals = new Map<number, { readonly signal: AbortSignal; readonly listener: () => void }>();
+  /** The handles the message being encoded handed so far (#encoded): let go of if it never crosses. */
+  #handing: number[] | undefined;
   /** The stand-ins of the other side's signals, by its handle: each aborted here when it aborts there. Held weakly, so a
    *  stand-in nobody here holds any more is let go of (and the other side told). */
   readonly #signals = new Map<number, WeakRef<AbortSignal>>();
@@ -156,7 +228,7 @@ export class Channel {
   /** Tells the other side, once a stand-in of its handle is collected here, that it may let go of what it handed. */
   readonly #released = new FinalizationRegistry<number>((h) => {
     this.#signals.delete(h);
-    this.post(h, RELEASE, []);
+    this.tryPost(h, RELEASE, []);
   });
   readonly #targets = new Map<string, Dispatch>();
   /** The next frame's four-byte head as it comes in, and how many of its bytes have come. */
@@ -195,6 +267,11 @@ export class Channel {
     return this.#handles.size + this.#handedSignals.size;
   }
 
+  /** How many calls this side made that wait for their answer. */
+  get waiting(): number {
+    return this.#pending.size;
+  }
+
   /** Answers calls to `name` with `dispatch`. */
   expose(name: string, dispatch: Dispatch): void {
     this.#targets.set(name, dispatch);
@@ -205,17 +282,37 @@ export class Channel {
     if (this.#closed) return Promise.reject(this.#closed);
     const id = this.#next++;
     return new Promise((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject, ...(this.#reenters ? { context: AsyncLocalStorage.snapshot() } : {}) });
       const carried = this.#context?.();
       const serving = this.#serving.getStore();
-      this.#send({ t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}), ...(serving !== undefined ? { r: serving } : {}) });
+      // Encoded before the call is pending: args #encode cannot carry (a cycle, a promise inside them) fail this call
+      // alone, as the executor's throw, and leave nothing pending.
+      const { message, handed } = this.#encoded((): Message => ({ t: "call", id, to, m: method, a: args.map((arg) => this.#encode(arg)), ...(carried !== undefined ? { c: this.#encode(carried) } : {}), ...(serving !== undefined ? { r: serving } : {}) }));
+      this.#pending.set(id, { resolve, reject, ...(this.#reenters ? { context: AsyncLocalStorage.snapshot() } : {}) });
+      if (this.#send(message)) this.#letGo(handed);
     });
   }
 
-  /** Sends `method` of target `to` with `args`, with no answer. In order with every call. */
+  /** Sends `method` of target `to` with `args`, with no answer. In order with every call. Args that cannot cross (a cycle
+   *  or a promise inside them, a value V8 cannot serialize, past the frame) are thrown to the caller, nothing sent: a
+   *  sender that must know (a journal's stage) learns it. tryPost is for a sender with no caller to tell. */
   post(to: string | number, method: string, args: readonly unknown[]): void {
     if (this.#closed) return;
-    this.#send({ t: "post", to, m: method, a: args.map((arg) => this.#encode(arg)) });
+    const { message, handed } = this.#encoded((): Message => ({ t: "post", to, m: method, a: args.map((arg) => this.#encode(arg)) }));
+    const why = this.#send(message);
+    if (!why) return;
+    this.#letGo(handed);
+    throw why;
+  }
+
+  /** post, for a sender with no caller to tell (a timer's, a listener's): args that cannot cross are not sent and it
+   *  answers false, never a throw that would reach the process. */
+  tryPost(to: string | number, method: string, args: readonly unknown[]): boolean {
+    try {
+      this.post(to, method, args);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** A stand-in for target `name`: `stub.a.b(...args)` calls method "a.b" of it. `props`: values read without a call. */
@@ -257,34 +354,82 @@ export class Channel {
     this.#onClose?.(why);
   }
 
-  #send(message: Message): void {
+  /** Runs `encode`, keeping the handles it hands (functions, objects with methods, signals): what it encoded and those
+   *  handles, which its sender lets go of (#letGo) if the message never crosses. An encode that throws lets go of them
+   *  itself before the throw goes on: a value that cannot cross leaves nothing kept for the other side. */
+  #encoded<T>(encode: () => T): { message: T; handed: readonly number[] } {
+    const outer = this.#handing;
+    const handed: number[] = [];
+    this.#handing = handed;
+    try {
+      return { message: encode(), handed };
+    } catch (error) {
+      this.#letGo(handed);
+      throw error;
+    } finally {
+      this.#handing = outer;
+    }
+  }
+
+  /** Lets go of what this side handed under each of `handles`: the function or object kept, a signal's listener. */
+  #letGo(handles: readonly number[]): void {
+    for (const h of handles) {
+      this.#handles.delete(h);
+      const handed = this.#handedSignals.get(h);
+      if (handed) handed.signal.removeEventListener("abort", handed.listener);
+      this.#handedSignals.delete(h);
+    }
+  }
+
+  /** Writes `message` as one frame: undefined once written, else why it could not cross (a value V8 cannot serialize, past
+   *  the frame), which fails that message alone, never the channel. A call is rejected with it; an answer is said as an
+   *  error instead, and an error as one in fixed words (`last`: those words, never said again, so a frame too small for
+   *  even them ends there); a post's sender throws it. */
+  #send(message: Message, last = false): Error | undefined {
     let body: Buffer;
     try {
       body = serialize(message);
     } catch (error) {
-      // A value that cannot cross (a class V8 cannot clone): the call fails, never the channel.
-      if (message.t === "call") {
-        const pending = this.#pending.get(message.id);
-        this.#pending.delete(message.id);
-        pending?.reject(new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${(error as Error).message}`));
-        return;
+      const words = wordsOf(error);
+      if (message.t === "call") return this.#refuse(message.id, new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${words}`));
+      // Not its words, for an answer or an error: a clone's error may quote what failed, and an answer's crosses (as an error
+      // instead). A call's and a post's stay with their sender.
+      if (message.t === "ok") return this.#instead(message.id, new TypeError("an answer cannot cross to the other process: a value in it cannot be cloned"), false);
+      if (message.t === "err") {
+        const why = new TypeError("an error cannot cross to the other process: a value in it cannot be cloned");
+        return last ? why : this.#instead(message.id, why, true);
       }
-      if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new TypeError(`an answer cannot cross to the other process: ${(error as Error).message}`)) });
-      return;
+      return new TypeError(`a value of ${calledName(message)} cannot cross to the other process: ${words}`);
     }
     if (body.length > this.#maxFrame) {
-      if (message.t === "call") {
-        const pending = this.#pending.get(message.id);
-        this.#pending.delete(message.id);
-        pending?.reject(Object.assign(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`), { bytes: body.length, frame: this.#maxFrame }));
-        return;
+      const sized = (error: Error): Error => Object.assign(error, { bytes: body.length, frame: this.#maxFrame });
+      if (message.t === "call") return this.#refuse(message.id, sized(new FrameTooLarge(`a call of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`)));
+      if (message.t === "ok") return this.#instead(message.id, new FrameTooLarge(`an answer of ${body.length} bytes is past the channel's ${this.#maxFrame}`), false);
+      if (message.t === "err") {
+        const why = sized(new FrameTooLarge(`an error of ${body.length} bytes is past the channel's ${this.#maxFrame}`));
+        return last ? why : this.#instead(message.id, why, true);
       }
-      if (message.t === "ok") return this.#send({ t: "err", id: message.id, e: this.#encode(new FrameTooLarge(`an answer of ${body.length} bytes is past the channel's ${this.#maxFrame}`)) });
-      return;
+      return sized(new FrameTooLarge(`a post of ${calledName(message)} is ${body.length} bytes, past the channel's ${this.#maxFrame}`));
     }
     const head = Buffer.alloc(4);
     head.writeUInt32BE(body.length);
     this.#socket.write(Buffer.concat([head, body]));
+    return undefined;
+  }
+
+  /** Call `id`, which could not cross, fails with `why`: nothing of it stays pending. */
+  #refuse(id: number, why: Error): Error {
+    const pending = this.#pending.get(id);
+    this.#pending.delete(id);
+    pending?.reject(why);
+    return why;
+  }
+
+  /** The answer to call `id`, which could not cross, said as the error `why` instead (#encodeData: it hands nothing).
+   *  `after`: the answer was itself an error, so `why` is in fixed words, sent `last`. */
+  #instead(id: number, why: Error, after: boolean): Error {
+    this.#send({ t: "err", id, e: this.#encodeData(why) }, after);
+    return why;
   }
 
   #read(chunk: Buffer): void {
@@ -368,10 +513,7 @@ export class Channel {
     }
     if (message.t === "post" && message.m === RELEASE && typeof message.to === "number") {
       // The other side let go of its stand-in: what this side handed under that handle goes too.
-      this.#handles.delete(message.to);
-      const handed = this.#handedSignals.get(message.to);
-      if (handed) handed.signal.removeEventListener("abort", handed.listener);
-      this.#handedSignals.delete(message.to);
+      this.#letGo([message.to]);
       return;
     }
     const run = async (): Promise<unknown> => {
@@ -386,10 +528,30 @@ export class Channel {
     const answered = back ? back(served) : served();
     if (message.t === "call") {
       answered.then(
-        (value) => this.#closed || this.#send({ t: "ok", id: message.id, v: this.#encode(value) }),
-        (error: unknown) => this.#closed || this.#send({ t: "err", id: message.id, e: this.#encode(error instanceof Error ? error : new Error(String(error))) }),
+        (value) => this.#answer(message.id, { v: value }),
+        (error: unknown) => this.#answer(message.id, { e: error }),
       );
     } else answered.catch(() => {});
+  }
+
+  /** Answers call `id` with its value or its error, encoded inside the try: an answer #encode cannot carry (a cycle, a
+   *  promise inside it, past its depth) fails that call alone, in the words of one that cannot serialize (#send), never
+   *  this process. An error #encode cannot carry crosses as its data alone (#encodeData). */
+  #answer(id: number, outcome: { v: unknown } | { e: unknown }): void {
+    if (this.#closed) return;
+    let message: Message;
+    let handed: readonly number[] = [];
+    try {
+      // A thrown value that is not an Error is said as one, in its words (wordsOf: never a function's source).
+      ({ message, handed } = this.#encoded((): Message => ("e" in outcome ? { t: "err", id, e: this.#encode(outcome.e instanceof Error ? outcome.e : new Error(wordsOf(outcome.e))) } : { t: "ok", id, v: this.#encode(outcome.v) })));
+    } catch (error) {
+      // An error read as its data alone (#encodeData, which cannot throw); one whose name or message cannot be read either,
+      // and an answer, fail the call in the words of one that cannot cross. isError, as the try's instanceof may have thrown
+      // (a revoked Proxy thrown) and would again.
+      const asData = "e" in outcome && isError(outcome.e) ? this.#encodeData(outcome.e) : undefined;
+      message = { t: "err", id, e: asData ?? this.#encodeData(new TypeError(`an answer cannot cross to the other process: ${wordsOf(error)}`)) };
+    }
+    if (this.#send(message)) this.#letGo(handed);
   }
 
   #decodeSafe(value: unknown): unknown {
@@ -420,6 +582,7 @@ export class Channel {
   #hand(value: unknown): number {
     const h = this.#next++;
     this.#handles.set(h, value);
+    this.#handing?.push(h);
     return h;
   }
 
@@ -434,8 +597,15 @@ export class Channel {
     try {
       if (value instanceof Error) {
         const fields: Record<string, unknown> = {};
-        for (const key of Object.keys(value)) if (key !== "cause") fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
-        return { [TAG]: "error", name: value.name, message: value.message, ...(value.stack ? { stack: value.stack } : {}), fields } satisfies Tagged;
+        // Never its name, message or stack as a field: an own enumerable one (Object.assign) would be said over the text below.
+        for (const key of Object.keys(value)) if (!UNFIELDED.has(key)) fields[key] = this.#encodeData((value as unknown as Record<string, unknown>)[key]);
+        // Its name, message and stack as text alone (textOf): never a function's source, which a clone would quote. Its
+        // stack only beside a name and message that are text, and only under the first line they make (stackUnder).
+        const name: unknown = value.name;
+        const words: unknown = value.message;
+        const code = codeOf(value);
+        const stack = typeof name === "string" && typeof words === "string" ? stackUnder(value.stack, name, words, code) : undefined;
+        return { [TAG]: "error", name: typeof name === "string" ? name : "Error", message: textOf(words), ...(stack ? { stack } : {}), fields } satisfies Tagged;
       }
       if (value instanceof AbortSignal) {
         const h = this.#next++;
@@ -443,10 +613,13 @@ export class Channel {
         if (!signal.aborted) {
           const listener = () => {
             this.#handedSignals.delete(h);
-            this.post(h, ABORT, [this.#encodeData(signal.reason)]);
+            // From a listener, with no caller to tell: a reason that cannot cross (a cycle a clone keeps, one past the
+            // frame) aborts the other side's signal with one in fixed words, never a throw that reaches the process.
+            if (!this.tryPost(h, ABORT, [this.#encodeData(signal.reason)])) this.tryPost(h, ABORT, [this.#encodeData(new Error(ABORT_UNCARRIED))]);
           };
           signal.addEventListener("abort", listener, { once: true });
           this.#handedSignals.set(h, { signal, listener });
+          this.#handing?.push(h);
         }
         return { [TAG]: "signal", h, aborted: signal.aborted, ...(signal.aborted ? { reason: this.#encodeData(signal.reason) } : {}) } satisfies Tagged;
       }
@@ -463,7 +636,7 @@ export class Channel {
       }
       if (isPlain(value) || !hasMethods(value)) return data;
       const methods = methodsOf(value);
-      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods } satisfies Tagged;
+      return { [TAG]: "obj", h: this.#hand({ value, methods: new Set(methods) }), data, methods, ...(isAsyncIterator(value, methods) ? { ai: true as const } : {}) } satisfies Tagged;
     } finally {
       seen.delete(value);
     }
@@ -472,8 +645,10 @@ export class Channel {
   /** `value` as data alone: an error's fields and an abort's reason never carry a handle. */
   #encodeData(value: unknown): unknown {
     if (value === null || typeof value !== "object") return typeof value === "function" || typeof value === "symbol" ? undefined : value;
-    if (value instanceof Error) return { [TAG]: "error", name: value.name, message: value.message, fields: {} } satisfies Tagged;
+    // Never a throw: an error whose name or message cannot be read (a getter that throws), and a value that cannot be
+    // cloned, are no data.
     try {
+      if (value instanceof Error) return { [TAG]: "error", name: typeof value.name === "string" ? value.name : "Error", message: textOf(value.message), fields: {} } satisfies Tagged;
       return deserialize(serialize(value));
     } catch {
       return undefined;
@@ -507,13 +682,15 @@ export class Channel {
       return fn;
     }
     if (tag === "obj" && Number.isSafeInteger(h)) {
-      const { data, methods } = tagged as { data?: unknown; methods?: unknown };
+      const { data, methods, ai } = tagged as { data?: unknown; methods?: unknown; ai?: unknown };
       if (!data || typeof data !== "object" || !Array.isArray(methods)) throw new ChannelRefused("a handed object is not one");
       const out = this.#decode(data) as Record<string, unknown>;
       // One token every method holds: the object is let go of once neither it nor any of its methods is held here.
       const kept = {};
       for (const name of methods) if (typeof name === "string") own(out, name, (...args: unknown[]) => (void kept, quiet(this.call(h as number, name, args))));
       this.#released.register(kept, h as number);
+      // Its own async iterator there, its own here: `for await` calls the stand-in's next(), and an early break its return().
+      if (ai === true) Object.defineProperty(out, Symbol.asyncIterator, { value: function (this: unknown) { return this; }, writable: true, configurable: true });
       return out;
     }
     if (tag === "signal" && Number.isSafeInteger(h)) {

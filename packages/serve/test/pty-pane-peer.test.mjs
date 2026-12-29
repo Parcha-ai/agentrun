@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocket } from "ws";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { endsWith } from "./fixtures/endings.mjs";
 
 const { startPtyPane } = await import("../dist/runner/pty-pane.js");
 const { PTY_WIRE } = await import("../dist/runner/pty-host.js");
@@ -27,7 +28,7 @@ const skip = process.platform !== "linux" ? "the peer check reads Linux's /proc"
 
 const scratch = (t, name) => {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), `${name}-`));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   return dir;
 };
 async function until(check, what, ms = 30_000) {
@@ -43,18 +44,22 @@ const answerIn = (file) => until(() => existsSync(file) && readFileSync(file, "u
 
 /** A pane whose terminal runs the stand-in CLI, on a proxy that enforces its peer check; `jail` as the pane takes it. A
  *  viewer attaches, which starts the terminal; the CLI's answer, and the environment it was given. */
-async function paneWithCaller(t, jail) {
+async function paneWithCaller(t, jail, { serverFacts = () => ({ host: "127.0.0.1" }), proc, beforeAttach } = {}) {
   const before = process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK;
   process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = "enforce";
-  t.after(() => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
+  endsWith(t, () => (before === undefined ? delete process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK : (process.env.AGENTRUN_MODEL_PROXY_PEER_CHECK = before)));
   const base = scratch(t, "pty-pane-peer");
   const model = await fakeAnthropic({ reply: () => ({ text: "ok" }) });
-  t.after(() => model.close());
+  endsWith(t, () => model.close());
   const route = { model: MODEL, provider: { api: "anthropic-messages", origin: model.url, credential: () => "provider-key", auth: "x-api-key" } };
   const lines = [];
   let given;
+  let starts = 0;
   const pane = await startPtyPane({
     runId: "run-pane-peer",
+    serverFacts,
+    // In the refusal case, observe a premature launch directly instead of waiting for the CLI to exit.
+    ...(beforeAttach ? { spawn: () => { starts++; throw new Error("unexpected terminal start"); } } : {}),
     makeBox: async () => {
       throw new Error("no sandbox in this test");
     },
@@ -64,7 +69,7 @@ async function paneWithCaller(t, jail) {
     hand: { put: async () => true, drop: async () => undefined },
     cli: CLAUDE_CLI,
     tag: "pane-peer",
-    jailed: { probe: process.execPath, path: dirname(process.execPath), read: [dirname(process.execPath), dirname(CALLER)], write: [base] },
+    jailed: { proc, probe: process.execPath, path: dirname(process.execPath), read: [dirname(process.execPath), dirname(CALLER)], write: [base] },
     policy: () => claudePanePolicy(route, ["Bash"]),
     configure: async ({ proxy }) => async () => {
       // The stand-in jail runs on node from its PATH (#!/usr/bin/env node), and so does the CLI.
@@ -74,22 +79,44 @@ async function paneWithCaller(t, jail) {
     jail,
     log: (line) => lines.push(line),
   });
-  t.after(() => pane.stop());
+  endsWith(t, () => pane.stop());
+  beforeAttach?.();
   const ws = new WebSocket(`ws://127.0.0.1:${pane.host.port}`, { headers: { authorization: `Bearer ${pane.host.token}` } });
-  t.after(() => ws.terminate());
+  endsWith(t, () => ws.terminate());
   await once(ws, "open");
   ws.send(JSON.stringify({ t: "hello", v: PTY_WIRE, cols: 100, rows: 30 }));
+  if (beforeAttach) {
+    const [code] = await once(ws, "close");
+    assert.equal(starts, 0);
+    assert.equal(code, 1011);
+    assert.match(lines.join("\n"), /filesystem isolation/);
+    assert.equal(model.messages().length, 0);
+    return;
+  }
   const cli = await answerIn(join(base, "cli.json")).catch((error) => {
     throw new Error(`${error.message}; the pane said: ${lines.slice(-20).join(" | ")}`);
   });
   return { pane, model, base, given, cli, lines };
 }
 
+test("a shared terminal needs filesystem isolation even when only the CLI rules out tier B", { skip, timeout: 30_000 }, async (t) => {
+  const serverFacts = () => ({ runner: { placement: "separate" } });
+  await assert.rejects(paneWithCaller(t, STAND_IN_JAIL, { serverFacts, proc: "the CLI reads /proc/self" }), /filesystem isolation/);
+});
+
+test("a new terminal checks for additional callers since the pane opened", { skip, timeout: 30_000 }, async (t) => {
+  let apiKeys = 0;
+  await paneWithCaller(t, "/nonexistent/agentrun-jail", {
+    serverFacts: () => ({ host: "127.0.0.1", apiKeys }),
+    beforeAttach: () => { apiKeys = 1; },
+  });
+});
+
 /** The stand-in run as another local process (not the pane's), with the CLI's own environment: its answer. */
 async function outsider(t, { base, given }) {
   const out = join(base, "outsider.json");
   const child = spawn(process.execPath, [CALLER], { env: { ...given, CALLER_OUT: out }, stdio: "ignore" });
-  t.after(() => child.kill("SIGKILL"));
+  endsWith(t, () => child.kill("SIGKILL"));
   return answerIn(out);
 }
 
