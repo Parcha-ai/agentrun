@@ -277,7 +277,8 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
         keep(data);
       },
     });
-    const line = typeof command === "string" ? `${options.prelude ?? ""}${command}` : undefined;
+    // Merge at the shell so writes stay ordered. Keep the prefix on the same line for shell diagnostics.
+    const line = typeof command === "string" ? `${options.prelude ?? ""}exec 2>&1; ${command}` : undefined;
     const argvs = line !== undefined ? [["bash", "-c", line], ["sh", "-c", line]] : [[...command]];
     let ran: Awaited<ReturnType<typeof run>> | undefined;
     try {
@@ -301,6 +302,12 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
     }
     emit(decoders.stdout.decode(), "stdout");
     emit(decoders.stderr.decode(), "stderr");
+    // Said in the log too, which else reads as the whole output.
+    if (ran!.lost !== undefined) {
+      const said = noteLine(`${ran!.lost} bytes of this command's output were lost: it wrote faster than they could be read. Send the output to a file to keep all of it.`);
+      emit(said, "stderr");
+      keep(Buffer.from(said));
+    }
     if (ran!.note !== undefined) emit(noteLine(ran!.note), "stderr");
     flush();
     await flushing;
