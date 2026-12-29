@@ -7528,8 +7528,8 @@ the three, and `AGENTRUN_MESSAGE_FILES=1`) the agent's question tool takes `want
 one ready upload, `answers: [{"question": 0, "given": {"file": "<upload id>"}}]` with `question_asked_at`. The server
 refuses `given` where the question did not ask for it, a file of the wrong type, one that another caller uploaded, and
 one that already answered another question. The file is copied as a message's files are, and the agent is told which one
-it is. Words alone still answer such a question. A run's share leaves the given file out. What the agent wrote about it
-stays. Open: a server whose backend names no caller does not know who uploaded a file, so there the sender is not
+it is. Words alone still answer such a question. A run's share leaves the given file out. What the agent wrote or printed
+of it stays. Open: a server whose backend names no caller does not know who uploaded a file, so there the sender is not
 checked yet; and an upload that no answer used is not cleared yet. Unset, the tool, the routes and the served document
 are as without it.
 
