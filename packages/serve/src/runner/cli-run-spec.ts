@@ -87,7 +87,7 @@ import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
-import { ASK_TOOL, askPerson, type ToolHost } from "../tools.js";
+import { ASK_TOOL, askPersonWith, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
 import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
 import { atRunEnd } from "../learning-work.js";
@@ -1422,7 +1422,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call
   // answers what pi's does; the loop then cuts the CLI's turn at the question (adapter-loop.ts, turn-ending host tools),
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPerson as never, ctx) : undefined;
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? []) as never, ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
    *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read

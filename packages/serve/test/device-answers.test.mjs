@@ -1,0 +1,132 @@
+// Where the person is, given from their device as the answer to a question (deviceanswers/1). Off, none of it is there.
+import assert from "node:assert/strict";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { deviceAnswersFrom } from "../dist/device-answers.js";
+import { openapiDocument } from "../dist/openapi.js";
+import { askParameters, questionsOf } from "../dist/questions.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { traceOf } from "../dist/runner/learning-end.js";
+import { askPerson, askPersonWith } from "../dist/tools.js";
+import { agent, answered, follow, serve } from "./support.mjs";
+
+const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
+const WHERE = { faux, deviceAnswers: "location" };
+const where = { question: "Where are you?", wants: "location" };
+const place = { latitude: 52.52, longitude: 13.4, accuracy_m: 40, at: "2026-12-28T14:03:00Z" };
+
+async function setup(t, options) {
+  const server = await serve(t, options);
+  await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
+  const ask = async (...questions) => {
+    const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } }), 202)).body.run_id;
+    await follow(server.api, id, ["input_required", "failed"]);
+    const { pending } = (await server.api("GET", `/runs/${id}`)).body;
+    return { id, pending, post: (answers, headers) => server.api("POST", `/runs/${id}/messages`, { answers, question_asked_at: pending.asked_at }, headers) };
+  };
+  return { ...server, ask };
+}
+const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
+
+test("a place answers its question, and its run is not exported or learned from", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, WHERE);
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.device_answers, ["location"]);
+  const run = await ask({ question: "Where are you?", wants: "location", exact: "yes" }, { question: "Which photo?", wants: "photo" });
+  assert.deepEqual(run.pending.questions, [{ question: "Where are you?", multiSelect: false, wants: "location" }, { question: "Which photo?", multiSelect: false }]);
+  assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
+  const answers = [{ question: 0, given: place, text: "No fish." }];
+  const sent = await run.post(answers);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  assert.deepEqual(row.answers, answers);
+  // Rounded numbers are never told as better than their rounding.
+  assert.ok(row.text.includes("Given: where they were at 2026-12-28T14:03:00Z: latitude 52.52, longitude 13.4, within about 1000 m\n"), row.text);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, "location");
+  const shared = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([shared.status, shared.body.error?.code, shared.body.error?.details?.reason], [409, "not_exportable", "location"], JSON.stringify(shared.body));
+  assert.ok(!JSON.stringify(shared.body).includes("52.52"));
+  const [message] = await store.commands(run.id, 0);
+  assert.equal(message.body.learn, false);
+  await assert.rejects(traceOf(store, run.id, []), /where a person is/);
+});
+
+test("a question in words alone leaves its run as every other: exported, and read by learning", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, WHERE);
+  const run = await ask({ question: "Where are you?", wants: "location" });
+  assert.equal((await run.post([{ question: 0, text: "In Lisbon." }])).status, 202);
+  await follow(api, run.id, ["completed"]);
+  assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
+  assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
+  await traceOf(store, run.id, []);
+});
+
+test("a place finer than the question asked for is refused, and what is no place", { timeout: 120_000 }, async t => {
+  const { ask, store } = await setup(t, WHERE);
+  const run = await ask({ question: "Where?", wants: "location" }, { question: "Where exactly?", wants: "location", exact: true });
+  for (const [given, field, reason] of [
+    [{ ...place, latitude: 52.5201 }, ".latitude", "not_allowed"], [{ ...place, longitude: 13.401 }, ".longitude", "not_allowed"],
+    [{ ...place, latitude: 91 }, ".latitude", "wrong_type"], [{ ...place, longitude: "13" }, ".longitude", "wrong_type"], [{ ...place, accuracy_m: -1 }, ".accuracy_m", "wrong_type"],
+    [{ ...place, at: "now" }, ".at", "wrong_type"], [{ ...place, at: new Date(Date.now() + 3_600_000).toISOString() }, ".at", "not_allowed"], [{ ...place, at: undefined }, ".at", "missing"], [{ ...place, name: "x" }, "", "not_allowed"],
+    [{ place: "here" }, "", "not_allowed"], [{}, ".latitude", "missing"], [{ ...place, at: "x".repeat(5000) }, "", "too_long"],
+  ]) refused(await run.post([{ question: 0, given }]), `answers[0].given${field}`, reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  // Asked for exactly, the person may still give it rounded; the exact one is told as it is.
+  const sent = await run.post([{ question: 0, given: place }, { question: 1, given: { ...place, latitude: 52.520008 } }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.match((await store.commands(run.id, 0))[0].body.text, /latitude 52\.520008, longitude 13\.4, within about 40 m/);
+});
+
+test("given is refused where the question wants nothing, and beside a pick", { timeout: 120_000 }, async t => {
+  const { ask } = await setup(t, WHERE);
+  const run = await ask({ question: "Where?", options: [{ label: "Here" }, { label: "There" }], wants: "location" }, where);
+  assert.ok(!("wants" in run.pending.questions[0]), "never beside options");
+  refused(await run.post([{ question: 0, given: place }]), "answers[0].given", "not_allowed");
+  refused(await run.post([{ question: 1, picked: [], given: place }]), "answers[0].given", "not_allowed");
+});
+
+test("off, the tool, the questions, an answer and the document are as without it", { timeout: 120_000 }, async t => {
+  const { api, ask } = await setup(t, { faux });
+  assert.ok(!("device_answers" in (await api("GET", "/capabilities")).body.features));
+  const run = await ask({ ...where, exact: true });
+  assert.deepEqual(run.pending.questions, [{ question: where.question, multiSelect: false }]);
+  refused(await run.post([{ question: 0, given: place }]), "answers[0].given", "not_allowed");
+  assert.equal(askPerson.parameters, askParameters);
+  assert.ok(!JSON.stringify(askPerson.parameters).includes("wants"));
+  assert.deepEqual(questionsOf({ questions: [where] }), [{ question: where.question, multiSelect: false }]);
+  // A document served with it leaves the next one without it as it was.
+  const before = JSON.stringify(openapiDocument(() => undefined));
+  const on = JSON.stringify(openapiDocument(() => undefined, undefined, ["location"]));
+  assert.ok(["deviceanswers/1", "not_exportable\":{", "latitude"].every((word) => on.includes(word)));
+  assert.equal(JSON.stringify(openapiDocument(() => undefined)), before);
+  assert.ok(!before.includes("deviceanswers/1"));
+});
+
+test("a repeat of an answer taken while it was on gets its first answer once it is off", { timeout: 120_000 }, async t => {
+  const data = await mkdtemp(join(tmpdir(), "device-answers-"));
+  const on = await setup(t, { ...WHERE, data });
+  const run = await on.ask(where);
+  const [answers, headers] = [[{ question: 0, given: place }], { "idempotency-key": "kept" }];
+  const first = await run.post(answers, headers);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await follow(on.api, run.id, ["completed"]);
+  await on.close();
+  const off = await serve(t, { faux, data });
+  const again = await off.api("POST", `/runs/${run.id}/messages`, { answers, question_asked_at: run.pending.asked_at }, headers);
+  assert.deepEqual([again.status, again.body], [202, first.body]);
+  // What it was given stays with it, whatever the setting is now.
+  assert.equal((await off.api("GET", `/runs/${run.id}/export`)).body.error?.code, "not_exportable");
+  assert.equal((await off.api("GET", `/runs/${run.id}`)).body.not_exportable, "location");
+});
+
+test("the tool says when to ask for a place, and the setting names only kinds there are", () => {
+  const { wants, exact } = askPersonWith(["location"]).parameters.properties.questions.items.properties;
+  assert.deepEqual([wants.enum, exact.type], [["location"], "boolean"]);
+  assert.match(wants.description, /before you search/);
+  assert.deepEqual([deviceAnswersFrom(undefined), deviceAnswersFrom(" location, location")], [[], ["location"]]);
+  assert.throws(() => deviceAnswersFrom("location,mood"), /AGENTRUN_DEVICE_ANSWERS names "mood"/);
+  const launch = readLaunchBody(launchBody({ input: { content: "x" }, title: "x", place: { mode: "runner" } }));
+  assert.ok(launch && !("deviceAnswers" in launch));
+  assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["location", "mood"] })?.deviceAnswers, ["location"]);
+});

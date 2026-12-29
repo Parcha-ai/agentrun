@@ -905,3 +905,21 @@ test("a saved file goes through no link and no further than the count", async (t
   for (let n = 0; n < 200; n++) writeFileSync(join(dir, `team/f${n}`), "old");
   assert.match(await said("team/a/x"), /holds 200 files/);
 });
+
+test("where a person is, given to one run of a team, keeps every run of it from being exported, and no other", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), [undefined, undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["location", "location", "location"]);
+  assert.equal((await one.api("GET", `/runs/${beside}/export`)).body.error?.code, "not_exportable");
+  const other = await one.start("other");
+  await one.is(other);
+  assert.equal(await holds(other), undefined);
+  assert.equal((await one.api("GET", `/runs/${other}/export`)).status, 200);
+});

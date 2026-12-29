@@ -1,4 +1,4 @@
-import { type Answer, type Question, questionsOf } from "../questions.js";
+import { type Answer, type DeviceKind, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -417,6 +417,8 @@ export type TimelineOptions = {
   redact?: (text: string) => string;
   /** A choice preview can be longer than a row's text. */
   questionRedact?: (text: string) => string;
+  /** What a question may want from the person's device: any other `wants` a call names is left out. Default: none. */
+  deviceAnswers?: readonly DeviceKind[];
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1169,7 +1171,7 @@ function createProjector(options: TimelineOptions) {
    *  a nested one. */
   const useRow = (conv: number, rowId: string, callId: string, name: string, args: Obj, raw: Obj, fields: Partial<TimelineEvent>) => {
     if (name === "ask_person" && raw.questions !== undefined && !withheldArgs.has(args)) {
-      const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)));
+      const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)), options.deviceAnswers);
       const input = questions.length ? { questions } : {};
       return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
         tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });

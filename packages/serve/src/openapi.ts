@@ -1,5 +1,6 @@
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
+import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -5670,6 +5671,40 @@ const ANSWERS = {
   }),
 };
 
+/** `schemas` with what a question may want from the person's device and what an answer gives (device-answers.ts), and the
+ *  fields that says. */
+function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly DeviceKind[]): string[] {
+  const wants = { type: "string", enum: [...kinds], description: "What the person can hand over from their device as the answer; never beside options. A client shows a control for it only for a kind features.device_answers lists, and any other question of this kind as a question in words: words always answer it.", "x-agentrun-serve": "deviceanswers/1" };
+  const mark = { "x-agentrun-serve": "deviceanswers/1" };
+  const marked = (fields: object) => Object.fromEntries(Object.entries(fields).map(([name, schema]) => [name, { ...(schema as object), ...mark }]));
+  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})));
+  const shapes = kinds.map((kind) => kindSpec(kind).given) as Json[];
+  const given = shapes.length === 1 ? { ...shapes[0]!, ...mark } : { oneOf: shapes, description: "What the person gives from their device, for a question that `wants` it and never beside `picked`; `text` may stand beside it.", ...mark };
+  const add = (list: unknown, more: Record<string, Json>): Json => {
+    const copy = structuredClone(list) as { items: { properties: Json } };
+    Object.assign(copy.items.properties, more);
+    return copy as unknown as Json;
+  };
+  const fields: string[] = [];
+  const put = (name: string, at: Record<string, Json>, field: "answers" | "questions") => {
+    if (!at[field]) return;
+    const more: Record<string, Json> = field === "answers" ? { given: given as unknown as Json } : asks;
+    at[field] = add(at[field], more);
+    fields.push(...Object.keys(more).map((one) => `${name}.${field}.${one}`));
+  };
+  for (const name of ["MessageCreate", "TimelineRow"]) for (const field of ["answers", "questions"] as const) put(name, (schemas[name] as { properties: Record<string, Json> }).properties, field);
+  const run = (schemas.Run as { properties: Record<string, Json> }).properties;
+  const pending = structuredClone(run.pending) as { oneOf: { properties: Record<string, Json> }[] };
+  put("Run.pending", pending.oneOf[0]!.properties, "questions");
+  run.pending = pending as unknown as Json;
+  (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
+  if (kinds.some((kind) => kindSpec(kind).stays)) {
+    run.not_exportable = { const: "location", description: "Somebody gave the run where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
+    fields.push("Run.not_exportable");
+  }
+  return [...fields, "Features.device_answers"];
+}
+
 const QUESTIONS = {
   type: "array", minItems: 1, "x-agentrun-serve": "choices/1",
   description: "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
@@ -7285,7 +7320,7 @@ function editableField(properties: Record<string, Json>, key: string) {
   return copy;
 }
 
-export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS): Json {
+export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly DeviceKind[] = []): Json {
   const doc = structuredClone(contract()) as Json & { info: Json; paths: Record<string, Record<string, Json>> };
   const notServed: string[] = [];
   for (const [path, item] of Object.entries(doc.paths)) {
@@ -7342,6 +7377,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
       fields.push([name, ...down, field].join("."));
     }
   }
+  // deviceanswers/1: only on a server whose operator turned some on; any other serves the document without a word of it.
+  if (deviceAnswers.length) fields.push(...withDeviceAnswers(schemas, deviceAnswers));
   // pane-ceiling/1 is nested inside the budgets capability.
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.

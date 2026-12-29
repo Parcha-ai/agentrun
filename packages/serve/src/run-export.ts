@@ -558,6 +558,8 @@ export interface ExportReads {
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
   /** The run's cut set (run-cut.ts runCutValues). */
+  /** Whether a person gave the run what stays with it (device-kinds): where they are. */
+  stays(): Promise<boolean>;
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
 
@@ -570,6 +572,8 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   // Settled: terminal, its end in the store, and nothing more of it in flight (its view's poll_after_ms is 0).
   if (view.poll_after_ms !== 0) throw new ApiError("run_not_final", `The run ${runId} has not ended: a run exports once it has.`);
   if (await reads.withheld()) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // The agent says a place again in its searches and its answer, so no part of such a run is one to share.
+  if (await reads.stays()) throw new ApiError("not_exportable", `The run ${runId} was given where a person is: it can't be exported or shared.`, { details: { reason: "location" } });
   const rows = await reads.rows();
   const contexts = callContexts(await reads.calls());
   const graph = view.kind === "workflow" ? await reads.graph() : null;

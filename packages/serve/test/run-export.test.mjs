@@ -462,6 +462,7 @@ function readsOf({ rows = [], calls = rows, graph = null }) {
     calls: async () => calls,
     graph: async () => graph,
     files: async () => ({ files: [], truncated: false }),
+    stays: async () => false,
     agentName: async () => "Context agent",
     cut: async () => ({ values: [] }),
   };
