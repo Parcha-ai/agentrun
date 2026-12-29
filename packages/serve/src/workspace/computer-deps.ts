@@ -345,11 +345,15 @@ const OS_NAMES: Readonly<Record<string, string>> = { linux: "Linux", windows: "W
 export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "provider" | "kind">): string =>
   kind === "embedded" ? `Connecting to ${provider}…` : `Starting a ${kind} from ${provider}…`;
 
+/** Whether a new sandbox holds a copy of the run's folder (synced): it starts with what was last saved, so its words never
+ *  say the folder was kept. A desktop's or a phone's say it as they always have. */
+const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" && folder === "sync";
+
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
  *  replaced an earlier claim's (`replaced`) says it is a new one and the one before is gone with what was on it, never
- *  why the old one went (a lost runner, a crash, a server's stop, a park: the words fit each), and, where the run's
- *  folder is on Archil and mounted in it (`folderKept`), that the folder is kept. The one kept through the run's park
+ *  why the old one went (a lost runner, a crash, a server's stop, a park: the words fit each), and, where it is known
+ *  (`replaced.folder`), what became of the run's folder. The one kept through the run's park
  *  (`kept`) says it is the same; a new one after a kept one's time passed (`replaced.lapsed`) says why first, as does
  *  one after a kept one pinned to a runner that was gone by the resume (`replaced.lost`, computerLostWords), or still
  *  there and ending it itself (`replaced.elsewhere`, computerHeldWords), and one after the kept one's provider refused
@@ -373,13 +377,14 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
-  return `${ready}${why} It's a new ${kind}${before}${replaced.folderKept ? " The run folder is kept." : ""}`;
+  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : " The run folder is kept.";
+  return `${ready}${why} It's a new ${kind}${before}${folder}`;
 };
 
 /** What computerReadyWords' row tells (HostStep): the computer is ready; where the words say more, that it is the one kept,
  *  or replaced an earlier one, with or without the run's folder. */
 export const computerReadyTells = ({ replaced, kept }: ComputerSaid): HostStep =>
-  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folderKept ? "computer_replaced_folder_kept" : "computer_replaced";
+  kept ? "computer_kept" : !replaced ? "computer_ready" : replaced.folder ? "computer_replaced_folder_kept" : "computer_replaced";
 
 /** The run's timeline phase as its run parks with its computer kept (ClaimComputer.keeps), such as "The desktop is kept
  *  for up to 10 minutes while the run waits.": true of every park, and of a run ended early. */
@@ -388,11 +393,17 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
- *  `folderKept`: the folder is on Archil and mounted in the computer, so it is kept (on a sandbox, the one place that is). */
-export const computerReplacedNote = ({ kind, folderKept }: Replaced): string => {
+ *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it. */
+export const computerReplacedNote = (replaced: Replaced): string => {
+  const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folderKept ? " The run folder is kept." : ""}`;
-  return `${gone} files and processes. ${folderKept ? "The run folder is kept; anything outside it is gone." : "Check its files again before relying on them."}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? " The run folder is kept." : ""}`;
+  const left = !folder
+    ? "Check its files again before relying on them."
+    : savedCopy(replaced)
+      ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
+      : "The run folder is kept; anything outside it is gone.";
+  return `${gone} files and processes. ${left}`;
 };
 
 /** What the run's model is told, once in its run, when its desktop or phone holds none of the run's files (no folder of

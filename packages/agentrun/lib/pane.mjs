@@ -1045,7 +1045,7 @@ export const CANCEL_MS = 5_000;
 const COUNT_PAGES = 20;
 
 /** A person's message on a run's timeline: a `user_message` with words, never a grade's (an id ending `:feedback`). */
-const personMessage = (row) => row?.kind === "user_message" && typeof row.text === "string" && row.text.trim() !== "" && !String(row.id ?? "").endsWith(":feedback");
+export const personMessage = (row) => row?.kind === "user_message" && typeof row.text === "string" && row.text.trim() !== "" && !String(row.id ?? "").endsWith(":feedback");
 
 /** Cancels run `runId`, one this command started and never attached a terminal to (a refused attach), while it has no
  *  work but what this command gave it: read first (GET /runs/{run_id}), then its messages counted on its timeline (GET

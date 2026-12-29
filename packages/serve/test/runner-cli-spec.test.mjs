@@ -558,7 +558,7 @@ for (const [listed, launch, handed] of [
 
 // A sub-agent never sees the session's prompt on every harness, so on a computer that mounts the run's folder the adapter is
 // handed the words that name it, and, on one that replaced an earlier claim's, the note the main conversation gets.
-for (const replaced of [undefined, { kind: "sandbox", folderKept: true }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
+for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(`on a computer that mounts the run's folder${replaced ? " and replaced an earlier claim's" : ""}, an adapter is handed what its sub-agents are told`, async (t) => {
   const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
   t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
   writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);

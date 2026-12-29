@@ -337,6 +337,9 @@ export interface ComputerForClaimDeps {
    *  holds no run's folder, in either mode, on any provider (resolve-computer.ts resolveComputer noFolder), so nothing of
    *  this machine or the run's disk is mounted in it. */
   readonly noFolder?: true;
+  /** Mode 1: the run's folder was on this machine before this claim (run-workspace.ts folderFound), so a new sandbox that
+   *  binds it holds what the earlier one left there. Absent: not known, and nothing is said of the folder. */
+  readonly folderFound?: true;
   /** Told when the claim attaches a computer an earlier claim kept at its park, whose run folder is mounted under that
    *  claim's Archil mount credential (Mode 2): the credential is this claim's to remove now (archil-claim.ts inherit),
    *  since this claim mints none. Absent: nothing was minted (Mode 1). */
@@ -461,15 +464,16 @@ export type MadeKind = "desktop" | "sandbox" | "phone";
 /** The kinds of computer a park keeps. */
 export type KeptKind = Kept["kind"];
 
-/** A computer the claim made fresh in place of an earlier claim's: its kind, and `folderKept`, the run's folder is on
- *  Archil (Mode 2) and mounted in it, so the folder is kept. `lapsed`: the earlier one was kept at a park, and its time
+/** A computer the claim made fresh in place of an earlier claim's: its kind, and `folder`, how it holds the run's folder,
+ *  where the folder is known to outlive the earlier one (folderAfter): bound or mounted, it is the same folder; synced, it
+ *  is the folder as it was last saved. `lapsed`: the earlier one was kept at a park, and its time
  *  (KEEP_MS) passed before this claim. `lost`: the earlier one was kept at a park pinned to another runner (or another
  *  process of this runner's name), that runner was gone by this claim, and this claim could not reach it. `elsewhere`:
  *  the same, but that runner was still there (refusing claims, or its word late), so this claim gave the row back for
  *  that runner to end the machine (restoreKept). `refused`: the earlier one was kept at a park, and its provider refused
  *  to attach it again (a Docker computer made before its egress bridge, or bound from another runner's home); the
  *  provider's words went to the runner's log alone. */
-export type Replaced = { readonly kind: MadeKind; readonly folderKept: boolean; readonly lapsed?: true; readonly lost?: true; readonly elsewhere?: true; readonly refused?: true };
+export type Replaced = { readonly kind: MadeKind; readonly folder?: MountKind; readonly lapsed?: true; readonly lost?: true; readonly elsewhere?: true; readonly refused?: true };
 
 /** A computer that cannot be had, with the code the run fails with and the server's words. */
 const unavailable = (words: string): Error => Object.assign(new Error(words), { code: "computer_unavailable" });
@@ -2693,6 +2697,11 @@ export async function computerForClaim(
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
     if (said !== undefined && !deps.signal?.aborted && !startCut.signal.aborted) deps.onComputerNote?.(said);
   };
+  /** What a new `kind` computer that holds the run's folder as `folder` is said to have of it (Replaced.folder). A folder on
+   *  the run's disk (Mode 2) outlives every computer. One bound from this machine is said only of a sandbox, and only where
+   *  the claim found it here: a runner on another machine makes an empty one. */
+  const folderAfter = (kind: MadeKind, folder: MountKind | undefined): Pick<Replaced, "folder"> =>
+    folder !== undefined && (deps.mode === 2 || (kind === "sandbox" && deps.folderFound === true)) ? { folder } : {};
   /** Whether the run's journal says an earlier claim made it a computer of its own (deps.hadComputer), read once a claim.
    *  The journal is serve's own store: a read that fails is said in its words, never as the provider's. */
   let hadRead: Promise<boolean> | undefined;
@@ -2724,7 +2733,7 @@ export async function computerForClaim(
     const releaseAt = stepNow();
     const releasedOlder = !keptUnsure && (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes }, runs)).length > 0;
     stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
-    const replaced = releasedOlder || journalSays ? { kind: "sandbox" as const, folderKept: deps.mode === 2 && lazy.folder !== undefined } : undefined;
+    const replaced = releasedOlder || journalSays ? { kind: "sandbox" as const, ...folderAfter("sandbox", lazy.folder) } : undefined;
     outcome = launchResult({ source: "lazy", previous: outcome, reach, replaced });
     /** Whether the run's row still has this claim's epoch: one a later claim took, or that ended, has another, and a row
      *  that can't be read is no proof. */
@@ -3087,7 +3096,7 @@ export async function computerForClaim(
         launched = held;
         if (!pairedRow && (kind === "desktop" || kind === "phone" || kind === "sandbox")) keepable = { provider, entry: entry.id, kind, computer: held, pinned: pinnedHere(entry, configuration), dials: dialsHere(entry, configuration), epoch: launch.epoch, disk: undefined };
         if (!pairedRow && (releasedOlder || journalSays || provesReplacement(keptResult))) {
-          replaced = replacementOf(keptResult, kind as MadeKind, deps.mode === 2 && mount !== undefined);
+          replaced = replacementOf(keptResult, kind as MadeKind, folderAfter(kind as MadeKind, mount?.kind).folder);
         }
       }
       outcome = persistent

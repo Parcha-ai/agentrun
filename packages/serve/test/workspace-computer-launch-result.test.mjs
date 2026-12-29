@@ -13,7 +13,7 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 const request = "0123456789ab:1764547200000:run#3";
 const sandbox = { provider: "Modal", kind: "sandbox" };
 const hello = { os: "linux", arch: "amd64" };
-const replaced = { kind: "sandbox", folderKept: true };
+const replaced = { kind: "sandbox", folder: "bind" };
 const tail = ["release", "syncProject", "keepRow", "leave", "park"];
 const start = [["starting", sandbox], ["list"], ["create", request], ["connect", "c1"]];
 const spec = (network) => () => ({ image: "prepared", lifetimeMs: 60_000, network });
@@ -75,8 +75,9 @@ test("a lazy port follows the computer without publishing the launch twice", asy
   const result = await claim(3, { spec: spec("none"), hadComputer: async () => true });
   const { port } = result;
   const keys = ["computer", "replaced", "fresh", "reach", "keeps", "port", ...tail];
+  const mounted = { ...replaced, folder: "archil" };
   assert.deepEqual(Object.keys(result), keys);
-  assert.deepEqual(result.replaced, replaced);
+  assert.deepEqual(result.replaced, mounted);
   assert.equal(result.reach, "none");
   assert.equal((await port(8000)).error.code, "unsupported");
   assert.deepEqual(events, [["list"]]);
@@ -86,7 +87,7 @@ test("a lazy port follows the computer without publishing the launch twice", asy
   assert.deepEqual(Object.keys(result), keys);
   assert.deepEqual(events, [
     ["list"], ["starting", sandbox], ["create", request], ["connect", "c1"],
-    ["ready", { ...sandbox, hello, replaced }], ["made", "sandbox"],
+    ["ready", { ...sandbox, hello, replaced: mounted }], ["made", "sandbox"],
   ]);
   assert.equal(events.at(-2)[1].replaced, result.replaced);
   await result.release();

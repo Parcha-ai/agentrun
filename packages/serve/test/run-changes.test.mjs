@@ -49,6 +49,10 @@ test("a line is the same line with either line break, and a piece's last line wi
   assert.deepEqual(await stepsOf(call("edit", { path: "a", oldText: "one\r\ntwo\r\n", newText: "one\ntwo" })), [{ added: 0, removed: 0, whole: false, patch: "@@ -1,2 +1,2 @@\n one\n two\n" }]);
 });
 
+test("an edit whose texts are named old_text and new_text has its numbers", async () => {
+  assert.deepEqual(await stepsOf(call("edit", { path: "a", old_text: "1", new_text: "2" })), [{ added: 1, removed: 1, whole: false, patch: "@@ -1,1 +1,1 @@\n-1\n+2\n" }]);
+});
+
 test("a text cut or withheld gives no numbers, never those of its half, and takes no other step along", async () => {
   const unknown = { added: null, removed: null, whole: true };
   const good = { path: "a", oldText: "1", newText: "2" };

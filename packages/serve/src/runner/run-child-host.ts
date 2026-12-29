@@ -1335,6 +1335,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const firstWrite = { ...(letGo ? { signal: letGo } : {}), ...(reads.signal ? { claim: reads.signal } : {}) };
   /** The open made the run's folder (RunWorkspace.rootMade): the inputs look for nothing in it. */
   let rootMade = false;
+  /** The open found the run's folder on this machine (RunWorkspace.folderFound): the claim's computer is told. */
+  let folderFound = false;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
@@ -1345,6 +1347,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
+        folderFound = ws.folderFound === true;
         return ws;
       });
       releases.push(() => at.end());
@@ -1884,6 +1887,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(ask.startNow === true ? { startNow: true as const } : {}),
           // Read off the launch here, never the process's ask.
           ...(agentless ? { noFolder: true as const } : {}),
+          ...(folderFound ? { folderFound: true as const } : {}),
         } as never,
       );
       // The run's computer had by this runner (none included), its parts the computer.* marks inside it.

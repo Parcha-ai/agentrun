@@ -11,6 +11,7 @@ import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-serv
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import { FINAL_STATES, type Store } from "./store/index.js";
 import type { TimelineEvent } from "./timeline/index.js";
+import { named } from "./workspace/edit-arguments.js";
 
 /** One step's change of one file. `whole`: the file was written whole, or its texts are not there to compare. */
 export interface StepChange { tool_use_id: string; added: number | null; removed: number | null; whole: boolean; patch?: string }
@@ -72,8 +73,8 @@ function changeOf(tool: string, input: Record<string, unknown>, left: number): (
   const parts = input.edits === undefined ? [input] : listOf(input.edits);
   let [added, removed, patch] = [0, 0, ""];
   for (const part of parts) {
-    const { oldText, newText, old_string: before = oldText, new_string: after = newText } = (part ?? {}) as Record<string, unknown>;
-    const hunk = known(before) && known(after) ? hunkOf(before, after, until - performance.now()) : undefined;
+    const { oldText, newText } = named(part ?? {}) as Record<string, unknown>;
+    const hunk = known(oldText) && known(newText) ? hunkOf(oldText, newText, until - performance.now()) : undefined;
     if (!hunk) return unknown;
     added += hunk.added;
     removed += hunk.removed;
