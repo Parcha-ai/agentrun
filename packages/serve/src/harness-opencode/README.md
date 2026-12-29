@@ -107,7 +107,10 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
     or the answer was a 402, the turn ends, and its `turn_end` carries the limit (`planLimit`). Any other 429 is a limit
     on the rate, and OpenCode asks again.
   - An answer whose usage says the person's balance paid (`usage.opencode.billing_source: "balance"`) ends the turn at
-    that answer: no other request is sent, and the answer is booked.
+    that answer: no other request is sent, and the answer is booked. The other payers Go names (`go`, `go-plus`, `free`,
+    and `byok`, the person's own key at another provider, which spends their money there) end nothing.
+  - A turn the plan ended is over, with its end in the session's records. The next message, in the same process or after
+    a reopen, is a turn of its own: the ended one is not recovered, and its words stay in the conversation.
   - Go's docs do not say which status or body a request past a limit gets. The rules above are what the adapter assumes.
 
   AgentRun Server has the route (`src/opencode-go.ts`) and nothing that selects it: no run is on a Go plan yet.

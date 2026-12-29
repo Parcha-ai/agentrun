@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { startModelProxy } from "@parcha/agentrun-kernel/host";
+import { CredentialUnavailable, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { opencodeOf, OPENCODE_STANDIN_ENV } from "../dist/adapters.js";
 import { FETCH_USER_AGENT } from "../dist/fetch-user-agent.js";
@@ -161,13 +161,44 @@ for (const [what, status, usage, planLimit, words] of LIMITED) {
   });
 }
 
-test("a turn after one that met the limit says nothing of it", async (t) => {
-  const go = await fakeGo(t, [{ status: 402 }, { text: "Hello." }]);
-  const run = await onGo(t, go);
-  await run.turn("Hello?");
-  assert.equal((await run.turn("Hello again?")).status, "completed");
-  assert.deepEqual(run.ends().map((end) => end.planLimit), [{ status: "rejected" }, undefined]);
-});
+const LOOK = (calls = []) => ({ name: "look", description: "Look.", inputSchema: { type: "object", properties: {} }, replay: "never", call: async (_args, { callId }) => (calls.push(callId), { content: [{ type: "text", text: "seen" }] }) });
+/** The text of each user message in a request's input, in order. */
+const said = ({ body }) => body.input.filter((item) => item.role === "user").flatMap((item) => item.content.map((part) => part.text));
+// Every way the plan ends a turn, and how many model requests that turn makes.
+for (const [what, refusal, usage, requests] of [
+  ["a used-up limit (429)", { status: 429 }, meters({ rolling: used() }), 1],
+  ["a 402", { status: 402 }, meters(), 1],
+  ["a 403", { status: 403 }, meters(), 1],
+  ["a model the key has not", { status: 404, body: { error: { type: "invalid_request_error", code: "model_not_found", message: "The model `glm-5.3` does not exist" } } }, meters(), 1],
+  ["a login its host ended", { status: 401 }, meters(), 1],
+  ["an answer the balance paid for", { text: "Half", source: "balance" }, meters(), 1],
+  ["an answer the balance paid for, after a tool call the plan paid for", { call: "hands_look" }, meters(), 2],
+]) for (const reopened of [false, true]) {
+  test(`${what}, then a new message ${reopened ? "after a reopen in a new process" : "in the same session"}: it is a turn of its own, the ended one is never taken up again, and nothing is booked twice`, async (t) => {
+    const go = await fakeGo(t, [refusal, ...(requests === 2 ? [{ call: "hands_look", source: "balance" }] : []), { text: "Hello." }], { body: usage });
+    const calls = [];
+    const run = await onGo(t, go, { tools: [LOOK(calls)], refused: async () => { throw new CredentialUnavailable("the login ended", { endsTurn: true }); } });
+    assert.equal((await run.turn("FIRST")).status, "failed");
+    assert.equal(run.session.state, "idle", "the ended turn is not open");
+    const ranBefore = calls.length;
+    const bookedBefore = run.booked.length;
+    let session = run.session;
+    if (reopened) {
+      await session.close();
+      session = await run.open();
+      t.after(() => session.close());
+      assert.equal(session.state, "idle", "nor is it once the session is opened again");
+      assert.equal(go.asked.length, requests, "opening the session asks nothing");
+    }
+    assert.deepEqual(await run.turn("SECOND", session), { status: "completed" });
+    assert.equal(go.asked.length, requests + 1, "the new message is one request");
+    assert.deepEqual(said(go.asked.at(-1)), ["FIRST", "SECOND"], "each message once, and no recovery note");
+    assert.equal(calls.length, ranBefore, "no tool ran again");
+    assert.equal(run.booked.length, bookedBefore + 1, "the new answer alone is booked");
+    assert.deepEqual(run.ends().map(({ status }) => status), ["failed", "completed"]);
+    assert.equal(run.ends()[1].planLimit, undefined);
+  });
+}
 
 test("402 whose usage cannot be read still ends the turn on the limit, with none named", async (t) => {
   const go = await fakeGo(t, [{ status: 402 }], { status: 500 });
@@ -199,11 +230,10 @@ test("an answer paid from the person's balance ends the turn: nothing more is as
   assert.deepEqual(run.booked.map(({ billing, output, usd }) => ({ billing, output, usd })), Array(2).fill({ billing: "plan", output: 10, usd: null }));
 });
 
-test("an answer paid by Go Plus, or free, is no limit: the run goes on", async (t) => {
-  const go = await fakeGo(t, [{ text: "a", source: "go-plus" }, { text: "b", source: "free" }]);
+test("an answer paid by Go Plus, free, or by the person's own provider key is no limit: the run goes on", async (t) => {
+  const go = await fakeGo(t, [{ text: "a", source: "go-plus" }, { text: "b", source: "free" }, { text: "c", source: "byok" }]);
   const run = await onGo(t, go);
-  assert.equal((await run.turn("One.")).status, "completed");
-  assert.equal((await run.turn("Two.")).status, "completed");
+  for (const text of ["One.", "Two.", "Three."]) assert.equal((await run.turn(text)).status, "completed");
 });
 
 test("a listed model runs with its own limits, and a session's window never raises them", async (t) => {

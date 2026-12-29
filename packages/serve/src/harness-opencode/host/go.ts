@@ -12,7 +12,7 @@
 //  - a 429 with none, or whose usage can't be read: a limit on the rate, which OpenCode waits out and asks again.
 import { createHash } from "node:crypto";
 import { PLAN_LIMIT_CODE, type PlanLimit, type PlanRefusal } from "@parcha/agentrun-kernel";
-import type { ProviderPolicy } from "@parcha/agentrun-kernel/host";
+import { CREDENTIAL_UNAVAILABLE, MODEL_REFUSED, type ProviderPolicy } from "@parcha/agentrun-kernel/host";
 import { textUpTo } from "../../answer-text.js";
 
 /** The header Go routes and caches a conversation by. */
@@ -107,6 +107,10 @@ function paidFromBalance(data: string): boolean {
     return false;
   }
 }
+
+/** The codes the session's proxy ends a turn with (ModelProxyOptions.onFinal) where the plan refused it, or stopped paying
+ *  for it: such a turn is over, and nothing takes it up again. */
+export const GO_ENDS: ReadonlySet<string> = new Set([PLAN_LIMIT_CODE, MODEL_REFUSED, CREDENTIAL_UNAVAILABLE]);
 
 /** What Go adds to the session's proxy policy. */
 export const goRules: Required<Pick<ProviderPolicy, "finalError" | "finalEvent" | "pastPlan">> = Object.freeze({

@@ -268,14 +268,16 @@ test("twenty follow-ups on the pinned OpenCode, every drive's process on the SAM
   assert.equal(seen.length, 20, "one request per turn");
 });
 
-test("on the pinned OpenCode, on an OpenCode Go plan: a turn runs its tool and answers, and waits out a limit on the rate; one that meets a limit of the plan, and one the person's balance paid for, end after that request, with none sent again", { skip, timeout: 120_000 }, async () => {
+test("on the pinned OpenCode, on an OpenCode Go plan: a turn runs its tool and answers, and waits out a limit on the rate; one that meets a limit of the plan, and one the person's balance paid for, end after that request, and a new message after each, in the same session or after a reopen, is a turn of its own", { skip, timeout: 120_000 }, async (t) => {
   const paid = (step, i, source) => new Response(answer(step, i).replace(/"total_tokens":\d+/, (total) => `${total},"cost":0.1,"opencode":{"billing_source":"${source}"}`), { status: 200, headers: { "content-type": "text/event-stream" } });
   const call = (callId) => ({ call: "hands_lookup", callId, args: { q: "x" } });
   const refused = () => new Response("{}", { status: 429 });
-  const answers = [(i) => paid(call("call_a"), i, "go"), (i) => paid({ text: "Found it." }, i, "go"), refused, refused, (i) => paid({ text: "At last." }, i, "go"), (i) => paid(call("call_b"), i, "balance")];
+  const bodies = [];
+  const answers = [(i) => paid(call("call_a"), i, "go"), (i) => paid({ text: "Found it." }, i, "go"), refused, refused, (i) => paid({ text: "At last." }, i, "go"), (i) => paid(call("call_b"), i, "balance"), (i) => paid({ text: "Back." }, i, "go")];
   let asked = 0;
-  const fetch = async (url) => {
+  const fetch = async (url, init) => {
     if (String(url).endsWith("/v1/usage")) return new Response(JSON.stringify({ usage: { weekly: { status: asked === 3 ? "rate-limited" : "ok", percent: 100 } } }));
+    bodies.push(JSON.parse(init.body));
     return (answers[asked] ?? refused)(asked++);
   };
   const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: { q: { type: "string" } }, required: ["q"] }, replay: "safe", call: async () => ({ content: [{ type: "text", text: "found: x" }] }) };
@@ -283,13 +285,25 @@ test("on the pinned OpenCode, on an OpenCode Go plan: a turn runs its tool and a
   const store = memorySessionStore();
   const ends = [];
   const booked = [];
-  const session = await a.open({ key: "go", label: "task", system: ["You look things up."], tools: [lookup], context: "fresh", effort: "medium" }, { writer: await store.open("go"), models: { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.billing) }, signal: new AbortController().signal, cwd: mkdtempSync(join(ROOT, "go-work-")), onEvent: (e) => { if (e.type === "turn_end") ends.push([e.status, e.planLimit, asked]); } });
+  const open = async () => a.open({ key: "go", label: "task", system: ["You look things up."], tools: [lookup], context: "fresh", effort: "medium" }, { writer: await store.open("go"), models: { beforeRequest: async () => {}, afterRequest: async (usage) => void booked.push(usage.billing) }, signal: new AbortController().signal, cwd: mkdtempSync(join(ROOT, "go-work-")), onEvent: (e) => { if (e.type === "turn_end") ends.push([e.status, e.planLimit, asked]); } });
+  const session = await open();
+  t.after(() => session.close());
   for (const text of ["Look up x.", "And now?", "Once more.", "And again."]) {
     await session.send(text);
     await session.turnEnd();
   }
+  assert.equal(session.state, "idle");
   await session.close();
-  assert.deepEqual(ends, [["completed", undefined, 2], ["failed", { limit: "weekly", status: "rejected", usedPercent: 100 }, 3], ["completed", undefined, 5], ["failed", { status: "rejected", paidFrom: "balance" }, 6]]);
-  assert.equal(asked, 6, "nothing was asked again after a turn ended");
-  assert.equal(booked.filter((billing) => billing === "plan").length, 4, "each answer is booked as the plan's");
+  const again = await open();
+  t.after(() => again.close());
+  assert.deepEqual([again.state, asked], ["idle", 6], "the ended turn is not taken up again");
+  await again.send("After a reopen.");
+  await again.turnEnd();
+  await again.close();
+  const said = (body) => body.input.filter((item) => item.role === "user").flatMap((item) => item.content.map((part) => part.text));
+  assert.deepEqual(said(bodies[3]), ["Look up x.", "And now?", "Once more."], "no recovery note");
+  assert.deepEqual(said(bodies[6]), ["Look up x.", "And now?", "Once more.", "And again.", "After a reopen."]);
+  assert.deepEqual(ends, [["completed", undefined, 2], ["failed", { limit: "weekly", status: "rejected", usedPercent: 100 }, 3], ["completed", undefined, 5], ["failed", { status: "rejected", paidFrom: "balance" }, 6], ["completed", undefined, 7]]);
+  assert.equal(asked, 7, "nothing was asked again after a turn ended");
+  assert.equal(booked.filter((billing) => billing === "plan").length, 5, "each answer is booked as the plan's");
 });

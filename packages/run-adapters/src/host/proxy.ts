@@ -82,7 +82,7 @@ export class CredentialUnavailable extends Error {
 }
 
 /** The code a request is refused with where its credential is gone (CredentialUnavailable). */
-const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
+export const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
 
 /** What one provider-native web search costs, in USD, beside the tokens: $10 per 1,000 searches (Anthropic's "Web search tool"
  *  and OpenAI's "Web search (all models)" list the same price). The one figure every fee reads: the proxy policies of the
