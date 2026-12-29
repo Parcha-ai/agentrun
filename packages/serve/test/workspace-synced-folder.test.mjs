@@ -171,7 +171,9 @@ test("a sync the disk fails once is made again before the call answers: the call
 
 test("each save that fails is one log line in the middle of a run too: the run, the provider and a code, never a path or the disk's words; one that lands on its second try is none", async () => {
   const disk = new FakeArchilDisk();
-  const computer = loopback(scratch(), { exec: () => (computer.plant.file("/workspace/out.txt", `${Math.random()}`), undefined) });
+  // Longer each time: a file rewritten at the same size in the same millisecond is read again only a second later.
+  let writes = 0;
+  const computer = loopback(scratch(), { exec: () => (computer.plant.file("/workspace/out.txt", "x".repeat(++writes)), undefined) });
   const lines = [];
   const run = await (await resolveComputer(DAYTONA, 2, KINDS, claim(() => computer))).start({ ...startOf(archilWorkspace(disk, ROOT)), tell: { runId: "run-saves", log: (line) => lines.push(line) } });
   const said = () => lines.filter((line) => line.includes("event=folder_save_failed"));
