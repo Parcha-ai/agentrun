@@ -905,7 +905,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           computer,
           sync: record,
           final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved())).then((made) => {
-            if (!made.ok) told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code: String(made.error.code) }));
+            if (made.ok) return made;
+            try {
+              told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code: String(made.error.code) }));
+            } catch {
+              // The save's own answer stands, whatever became of its line.
+            }
             return made;
           })) : last ?? { ok: true, value: undefined }),
           copyLeft: () => void (left = true),

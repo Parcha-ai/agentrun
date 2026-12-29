@@ -196,7 +196,7 @@ test("each save that fails is one log line in the middle of a run too: the run, 
 
 test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; given up, it is not asked again; a park asks none", async () => {
   const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
-  for (const [exits, ok, givenUp] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1], false, true]]) {
+  for (const [exits, ok, givenUp, logThrows] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1, 124], false, false, true], [[1], false, true]]) {
     const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
     const left = [...exits];
     let asked = 0;
@@ -205,7 +205,10 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async () => ({ id: computer.id, client, readBack: computer.readBack, groups, hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups }, release: async () => {} }) };
     const workspace = archilWorkspace(new FakeArchilDisk(), ROOT);
     const lines = [];
-    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }), tell: { runId: "run-mounted", log: (line) => lines.push(line) } });
+    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }), tell: { runId: "run-mounted", log: (line) => {
+      lines.push(line);
+      if (logThrows && line.includes("folder_save_failed")) throw new Error("the log is closed");
+    } } });
     assert.equal((await run.final()).ok, true);
     assert.equal(asked, 0, "a park keeps the computer, which holds the folder");
     const last = run.final({ last: true });
