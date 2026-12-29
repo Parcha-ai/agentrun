@@ -56,7 +56,7 @@ import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
-import type { RunNotice } from "./webhooks.js";
+import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake } from "./team-workers.js";
@@ -1249,8 +1249,10 @@ export class Triggers {
     // One whose turn broke off waits for its person now. A cancelled one has ended, and is told as that.
     const brokeOff = run?.state === "stopped" && run.outcome === "stopped" && ((await newestRootEntryOf(this.store.readJournal(runId), [KINDS.end], BACKGROUND_CONTEXT))?.data as EndData | undefined)?.brokeOff === true;
     if (!run || (run.state !== "ended" && !brokeOff)) return;
-    // Now's time as the marker: this end is news however long ago the run's turn ended.
-    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, new Date().toISOString(), brokeOff ? "stopped" : undefined)
+    // Now's time as the marker: this end is news however long ago the run's turn ended. One that broke off is told under the
+    // mark every other telling of it has (held-waits.ts), one after a restart too: the lead hears of it once.
+    const marker = brokeOff && run.endedAt !== null ? stopMarkerOf(run.endedAt) : new Date().toISOString();
+    await this.ranNews({ run_id: runId, agent_id: agentId, agent_name: "", status: brokeOff ? "input_required" : (run.outcome ?? "completed"), title: "" }, marker, brokeOff ? "stopped" : undefined)
       .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 

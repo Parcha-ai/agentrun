@@ -179,6 +179,12 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   assert.equal(await told(run), 1);
   assert.ok((await one.messages(one.lead)).some((text) => text.includes(`Run ${run} waits: stopped.`)), "in the words of any stopped worker");
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
+  // A server that starts reads every stopped run again: that is the same news.
+  await one.restart();
+  const last = await one.worker("c");
+  await until(async () => (await one.tick(), (await told(last)) > 0), 60_000, "the lead hears of one more");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.equal(await told(run), 1, "once, over a restart");
 });
 
 test("a worker whose turn broke off is cancelled as it sleeps: its lead hears that once, and not that it waits", { timeout: 240_000 }, async (t) => {
