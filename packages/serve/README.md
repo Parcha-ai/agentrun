@@ -7558,7 +7558,9 @@ The server, the store's relay and the runner carry ciphertext alone.
      open TCP to two loopback ports and nothing else: the run's model proxy, and the server of the run's tools in the same
      process. OpenCode listens on one port, which only the run's own process can reach. Beyond item 10's needs, this one
      needs Linux x64, a kernel built with `CONFIG_TCP_MD5SIG`, and an `agentrun-jail` of this release. Each runner says
-     apart whether it holds OpenCode. One that can't refuses the run, as for Codex.
+     apart whether it holds OpenCode. One that can't refuses the run, as for Codex. No run on such a login starts OpenCode
+     outside the jail. The server's own check of its install is outside it, at the server's start and again if the binary
+     changes: once the binary's sha256 matched, it runs `--version`, with no key and nothing of a run.
 
 #### A sealed model login kept on the workspace's disk
 

@@ -327,13 +327,33 @@ test("a run on its host's ChatGPT login and its follow-up complete under AGENTRU
   }
 });
 
+/** Each `opencode --version` a process this one started is running: a run's own process, never this server's startup check,
+ *  which is this process's own child. Its environment names no folder of the runner's, so appServers can't see it. */
+function versionStarts() {
+  const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
+  const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
+  return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
+    const argv = read(pid, "cmdline").split("\0");
+    if (!argv[0].endsWith("/opencode") || argv[1] !== "--version") return [];
+    let up = parentOf(pid);
+    if (up === String(process.pid)) return [];
+    while (up && up !== "0" && up !== String(process.pid)) up = parentOf(up);
+    return up === String(process.pid) ? [argv] : [];
+  });
+}
+
 const noHeldOpenCode = (!real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") || (process.arch !== "x64" && "OpenCode's sha256 is pinned for x64 alone") || (!findOpenCode() && "no pinned OpenCode here");
 test("a run on its host's OpenCode Go login and its follow-up complete under AGENTRUN_LOGIN_EGRESS=required, the pinned OpenCode never outside the jail, and the key in nothing but the requests to Go", { skip: noHeldOpenCode, timeout: 180_000 }, async (t) => {
   const { start, end, say, go, markers, data, runnerData, rows, lines, handed, close } = await openCodeServer(t, { pinned: true, env: { AGENTRUN_LOGIN_EGRESS: "required" }, go: { replies: [{ text: "Forty-two.", afterMs: 1_500 }] } });
-  const seen = [];
-  // Any start of it, a look at its version among them.
-  const look = setInterval(() => seen.push(...appServers(runnerData, (argv) => /\/opencode$/.test(argv[0]))), 50);
+  const [seen, versions] = [[], []];
+  const look = setInterval(() => {
+    seen.push(...appServers(runnerData, (argv) => /\/opencode$/.test(argv[0])));
+    versions.push(...versionStarts());
+  }, 25);
   t.after(() => clearInterval(look));
+  const asked = spawn("/bin/sh", ["-c", '"$0" --version; :', findOpenCode().path], { stdio: "ignore" });
+  await once(asked, "exit");
+  assert.ok(versions.splice(0).length > 0, "positive control: a child's look at its version is seen");
   const runId = await start("conn-ok");
   const first = await end(runId);
   assert.equal(first.view.status, "completed", `${JSON.stringify(first.view.error)}\n${lines.join("\n")}`);
@@ -342,6 +362,7 @@ test("a run on its host's OpenCode Go login and its follow-up complete under AGE
   assert.equal(second.view.status, "completed", JSON.stringify(second.view.error));
   assert.ok(go.requests.length >= 2 && go.tokens().every((token) => token === "a"), JSON.stringify(go.tokens()));
   assert.match(JSON.stringify(go.requests.at(-1).body.input), /Do the task\..*And again\?/s);
+  assert.deepEqual(versions, [], "neither claim started it for its version");
   assert.ok(seen.length > 0, "positive control: OpenCode was seen");
   for (const chain of seen) {
     const parent = chain.at(-1);
