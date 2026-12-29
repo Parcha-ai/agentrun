@@ -789,15 +789,15 @@ const shellWord = (word) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${
  *  path it resolved to (cli.mjs targetOf resolves it so). Never a token, which no flag carries. As cli.mjs's targetFlags. */
 export const targetFlags = (values) => ["base-url", "data"].flatMap((name) => (typeof values[name] === "string" ? [` --${name} ${shellWord(name === "data" ? resolve(values[name]) : values[name])}`] : [])).join("");
 
-/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags), with the
- *  --effort it was given (never one it read elsewhere, as Codex's own config): by the pane's name when it was given one
- *  (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the default), so the command reaches
- *  the same pane from any folder, and the --max-cost-usd given, so a pane started again by it once this one ended has
- *  the same cap and effort), else by its run (whose cap is its own). */
+/** The command a pane command's exit line gives to attach again, on the server the command named (targetFlags): by the
+ *  pane's name when it was given one (--pane, with `agent`, the agent the start resolved (--agent, the checkout's, or the
+ *  default), so the command reaches the same pane from any folder, and the --max-cost-usd and --effort given, never one
+ *  read elsewhere as Codex's own config, so a pane started again by it once this one ended has the same cap and effort),
+ *  else by its run (whose cap and effort are its own, so neither flag is repeated). */
 export const againCommand = (say, values, runId, agent = values.agent) => {
-  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
-  if (values.pane === undefined) return `${say} --run ${runId}${effort}${targetFlags(values)}`;
+  if (values.pane === undefined) return `${say} --run ${runId}${targetFlags(values)}`;
   const cap = values["max-cost-usd"] !== undefined ? ` --max-cost-usd ${Number(values["max-cost-usd"])}` : "";
+  const effort = values.effort !== undefined ? ` --effort ${shellWord(values.effort)}` : "";
   return `${say}${agent !== undefined ? ` --agent ${shellWord(agent)}` : ""} --pane ${shellWord(values.pane)}${cap}${effort}${targetFlags(values)}`;
 };
 
