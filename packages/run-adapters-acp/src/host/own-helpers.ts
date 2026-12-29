@@ -153,6 +153,16 @@ function patternOf(template: string, home: string, agent: number, given: Readonl
   return new RegExp(`^${source.join("")}$`);
 }
 
+/** Whether an argument is what a helper's entry says of it, for this start; each pattern made once. */
+function matcher(home: string, agent: number, given: Readonly<Record<string, string>>): (arg: string, template: string) => boolean {
+  const patterns = new Map<string, RegExp>();
+  return (arg, template) => {
+    let pattern = patterns.get(template);
+    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent, given)));
+    return pattern.test(arg);
+  };
+}
+
 const sha256 = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** Whether `argv` is `want`'s, all of it: each string by its pattern (`matches`), each sha256 by its digest, and a rest by
@@ -214,12 +224,7 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
   if (helpers.length === 0) return found;
   let agentEnv: ReadonlySet<string> | undefined;
   const named = new Map(helpers.map((helper) => [helper.name, helper]));
-  const patterns = new Map<string, RegExp>();
-  const matches = (arg: string, template: string) => {
-    let pattern = patterns.get(template);
-    if (!pattern) patterns.set(template, (pattern = patternOf(template, home, agent, given)));
-    return pattern.test(arg);
-  };
+  const matches = matcher(home, agent, given);
   /** The helpers started by one of `parents` that the process read as `p` is. One whose file is not its shape's
    *  (`again`: once) is read again and matched as it is now. */
   const helpersOf = (p: Read, parents: readonly string[], again = true): string[] => {
@@ -289,4 +294,61 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
     if (was !== undefined && was.start === p.start) origins.set(p.pid, { ...was, names });
   }
   return found;
+}
+
+/** What of one read of a process is not what a helper's entry says, for the log: never an argument's text or a value. */
+export interface HelperMiss {
+  /** The helper it is nearest to. */
+  readonly helper: string;
+  /** Not its parent, not its file's path, not that file (or "unread"): each only when so. */
+  readonly parent?: true;
+  readonly path?: true;
+  readonly file?: "other" | "unread";
+  /** The first argument that is not the entry's, by its number, and how many there are. */
+  readonly argument?: number;
+  readonly arguments?: number;
+  /** The loader variables it holds that neither the agent nor the entry gives it: a name some entry pins, as it is, any
+   *  other as "another name" (whoever starts a process names its variables). "unread": its own or the agent's could not
+   *  be read. */
+  readonly variables?: readonly string[] | "unread";
+}
+
+/** Why the process read as `p`, started by the helpers named `parents`, is none of `helpers`: the entry the fewest parts
+ *  of it miss, and those parts. For the log alone: nothing is allowed by it. Undefined with no entry to compare it with. */
+export function missOf(p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">, parents: readonly string[], agent: number, helpers: readonly ResolvedHelper[], home: string, agentEnv: readonly string[] | undefined, given: Readonly<Record<string, string>> = {}): HelperMiss | undefined {
+  const matches = matcher(home, agent, given);
+  const named = new Map(helpers.map((helper) => [helper.name, helper]));
+  const own = new Set(agentEnv);
+  const known = new Set(helpers.flatMap((h) => Object.keys(h.env ?? {})));
+  let nearest: { miss: HelperMiss; parts: number } | undefined;
+  for (const h of helpers) {
+    const wrong = argsMatch(p.argv, h.argv, named, matches) ? undefined : p.argv.findIndex((_, i) => !argsMatch(p.argv.slice(0, i + 1), h.argv.slice(0, i + 1), named, matches));
+    const variables = agentEnv && p.environ?.filter((entry) => !loadsNothingElse([entry], own, h.env)).map((entry) => entry.split("=", 1)[0]!).map((name) => (known.has(name) ? name : "another name"));
+    const miss: HelperMiss = {
+      helper: h.name,
+      ...(parents.includes(h.parent) ? {} : { parent: true }),
+      ...(h.exe !== undefined && h.exe === p.exe ? {} : { path: true }),
+      ...(p.file === undefined ? { file: "unread" } : h.file?.dev === p.file.dev && h.file.ino === p.file.ino ? {} : { file: "other" }),
+      ...(wrong === undefined ? {} : { argument: wrong < 0 ? p.argv.length : wrong, arguments: p.argv.length }),
+      ...(variables === undefined ? { variables: "unread" } : variables.length ? { variables: [...new Set(variables)] } : {}),
+    };
+    const parts = [miss.parent, miss.path, miss.file, miss.argument, miss.variables].filter((part) => part !== undefined).length;
+    if (!nearest || parts < nearest.parts || (parts === nearest.parts && (miss.argument ?? Infinity) > (nearest.miss.argument ?? Infinity))) nearest = { miss, parts };
+  }
+  return nearest?.miss;
+}
+
+/** What the log says of `stray`, a process that ends the run: the file it runs, why it is none of `helpers`
+ *  (missOf), and what one more read of it says ("gone", "fits" one of them, or its own miss). Read while the agent and
+ *  the process are still there, for the log alone: nothing it finds lets a process be. A read that fails says so. */
+export function strayWords(stray: OwnProcess, parents: readonly string[], agent: number, helpers: readonly ResolvedHelper[], home: string, given: Readonly<Record<string, string>> = {}, reads: ProcessReads = PROC_READS): Record<string, unknown> {
+  // Read of an agent that has ended, an environment is empty: no words of what it had.
+  const read = reads.environ(agent);
+  const env = read?.length ? read : undefined;
+  const now = reads.again(stray.pid, stray.start);
+  const said = (p: Pick<OwnProcess, "exe" | "file" | "environ" | "argv">) => {
+    const miss = missOf(p, parents, agent, helpers, home, env, given);
+    return miss && Object.keys(miss).length === 1 ? "fits" : miss;
+  };
+  return { file: stray.exe?.replace(/[^\x20-\x7e]/g, "?").slice(0, 100), miss: said(stray), again: now ? said(now) : "gone" };
 }
