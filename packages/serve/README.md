@@ -5505,7 +5505,7 @@ turned off is not missed. A wake on a pull request whose `until` passes with no 
 as `at`.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
-check, the merge or the close of a pull request. A wake is 60 s away or more. One that repeats goes on until `until`, when
+check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
 the run names it, or until the run or a person removes it. A run has at most 10 wakes at once, since those due together
 are one message of 20,000 characters at most.
 
@@ -5535,6 +5535,12 @@ For whoever runs the server:
   the tool's `list` shows. The host then sends what happens to `POST /v2/runs/{run_id}/pull-request-events`, and it alone
   judges whose review counts. It may send no failed checks, so the tool tells such a run to set a time as well and to
   look. `GET /v2/openapi.json` has both shapes.
+- **Connections in a workspace** (a calendar, a mailbox) need a launch hook too, whose host hears of their events. The
+  server asks the host whether the run may wait for the event it names (kind `connection`), and the host sends each one to
+  `POST /v2/runs/{run_id}/wake-events`: its name, its time and its id, no more. The run is told these and reads the rest
+  itself. Events that come within a minute are one turn; once three turns in a row were begun by such events alone, those
+  within 15 minutes are, until a person writes or an hour passes without one. Such a wake names its last day, 30 days
+  ahead at most, and the run is told when it comes. An older server turns such a wake off.
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 

@@ -13,19 +13,20 @@ import type { Source } from "../trigger-adapter.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import type { PullRequestAsk } from "../learning-judge.js";
+import type { WakeAsk } from "../learning-judge.js";
 import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from "../wake-pull-request.js";
+import { CONNECTION_DAYS_MAX, connectionOf, connectionSource, instant, sameConnection, watchedConnection } from "../wake-connection.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 
 /** The last instant a date-time of this server names. */
 const DATE_LAST_MS = Date.parse("9999-12-31T23:59:59Z");
 const TIMES = ["in_s", "at", "every_s", "cron"] as const;
-const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
+const FIELDS: Readonly<Record<string, readonly string[]>> = { set: ["action", "reason", ...TIMES, "pull_request", "connection", "timezone", "until"], list: ["action"], remove: ["action", "id"] };
 
 export type WakeRun = {
   readonly runId: string; readonly agentId: string; readonly labels?: Readonly<Record<string, string>>;
-  /** Asks the launch hook's host whether a pull request is the run's own. */
-  readonly askPull?: PullRequestAsk;
+  /** Asks the launch hook's host whether the run may wait for a pull request, or for an event at a connection. */
+  readonly ask?: WakeAsk;
 };
 
 const NOT_HEARD = "on this server a run can't wait for this pull request: set a time and look at it then.";
@@ -39,22 +40,25 @@ const NOT_CLAIMED: Readonly<Record<string, (code: string) => string>> = {
   taken: () => "another run waits for it already.",
   try_later: () => "GitHub could not be asked just now. Try once more, or set a time and look at it then.",
 };
+const NOT_OFFERED = "this server hears of no such event at a connection: set a time and look then.";
+/** Why the host did not claim a connection's event for the run, by the host's code; any other is NOT_OFFERED. */
+const CONNECTION_NOT_CLAIMED: Readonly<Record<string, string>> = {
+  no_connection: "there is no such connection.",
+  no_access: "that connection is not yours to use.",
+  unknown_event: "that connection has no such event to wait for. Set a time and look then.",
+  no_thread: "that thread is not one you began, or it can't be read. Set a time and look then.",
+  try_later: "the connection could not be asked just now. Try once more, or set a time and look then.",
+};
 type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "wakesAtHost" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
-/** An RFC 3339 date-time with its offset, in ms. */
-const instant = (value: unknown): number | undefined => {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i.test(value)) return undefined;
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? at : undefined;
-};
 
 /** A wake as the run reads it. */
 const viewOf = (row: TriggerRow) => {
   const { kind: _, start_at: _start, accept: _accept, ...source } = row.source as Json;
   const wake = wakeOf(row.target)!;
-  return { id: row.id, reason: wake.reason, ...source, until: wake.until, next_at: row.nextAt === null ? null : iso(row.nextAt) };
+  return { id: row.id, reason: wake.reason, ...source, until: wake.until, next_at: row.nextAt === null || connectionOf(row.source) ? null : iso(row.nextAt) };
 };
 
 /** The clock source `args` name, with its first time after `now`: or why there is none. */
@@ -119,13 +123,16 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   const given = TIMES.filter((field) => args[field] !== undefined && args[field] !== null);
   const pull = args.pull_request == null ? undefined : watchedPull(args.pull_request);
   if (args.pull_request != null && !pull) return refuse('pull_request is { repository: "owner/name", number }.');
-  if (given.length + (pull ? 1 : 0) !== 1) return refuse("give exactly one of in_s, at, every_s, cron and pull_request.");
+  const place = args.connection == null ? undefined : watchedConnection(args.connection);
+  if (args.connection != null && !place) return refuse("connection is { name, event, thread? }: the connection's and the event's short names in lower case, and the thread's id.");
+  if (given.length + (pull ? 1 : 0) + (place ? 1 : 0) !== 1) return refuse("give exactly one of in_s, at, every_s, cron, pull_request and connection.");
   if (args.timezone != null && given[0] !== "cron") return refuse("timezone goes with cron.");
-  const repeats = pull !== undefined || given[0] === "every_s" || given[0] === "cron";
-  if (args.until != null && !repeats) return refuse("until goes with every_s, cron or pull_request.");
+  const repeats = pull !== undefined || place !== undefined || given[0] === "every_s" || given[0] === "cron";
+  if (args.until != null && !repeats) return refuse("until goes with every_s, cron, pull_request or connection.");
   const until = args.until == null ? Infinity : instant(args.until);
   if (until === undefined) return refuse("until is an ISO date-time with an offset.");
   if (until <= now + WAKE_MIN_S * 1000) return refuse(`until is more than ${WAKE_MIN_S} s from now.`);
+  if (place && until > now + CONNECTION_DAYS_MAX * 86_400_000) return refuse(`a wake on a connection needs until, its last day, ${CONNECTION_DAYS_MAX} days from now at most: you are told when it comes.`);
   let source: Source;
   let next: number | null = null;
   if (pull) {
@@ -134,6 +141,11 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     // that is.
     if (workspace == null && !(await store.triggerSettings.get("github", GITHUB_SCOPE)).some((row) => row.field === GITHUB_FIELDS.webhookSecret)) return refuse("this server has no GitHub App connected, so it hears of no pull request: set a time and look at it then.");
     source = pullSource(pull);
+  } else if (place) {
+    if (live.some((row) => sameConnection(connectionOf(row.source), place))) return refuse("you have a wake for this already: list shows it.");
+    if (workspace == null) return refuse(NOT_OFFERED);
+    source = connectionSource(place);
+    next = until;
   } else {
     const when = timed(args, now, until);
     if ("refused" in when) return refuse(when.refused);
@@ -149,8 +161,12 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
   // Asked last, so a call refused for any other reason claims nothing.
   if (pull && workspace != null) {
     const code = branchCode(run.runId);
-    const said = await run.askPull?.({ kind: "pull_request", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace, repository: pull.repository, number: pull.number, branch_code: code });
+    const said = await run.ask?.({ kind: "pull_request", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace, repository: pull.repository, number: pull.number, branch_code: code });
     if (!said?.claimed) return refuse((said?.code !== undefined && Object.hasOwn(NOT_CLAIMED, said.code) ? NOT_CLAIMED[said.code]!(code) : undefined) ?? NOT_HEARD);
+  }
+  if (place) {
+    const said = await run.ask?.({ kind: "connection", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels }, workspace: workspace!, wake: id, ...place, until: iso(until) });
+    if (!said?.claimed) return refuse(said?.code !== undefined && Object.hasOwn(CONNECTION_NOT_CLAIMED, said.code) ? CONNECTION_NOT_CLAIMED[said.code]! : NOT_OFFERED);
   }
   // Its ended wakes past the last few to end go, but those a person ended: a run that wakes itself each hour leaves no
   // thousand rows.
