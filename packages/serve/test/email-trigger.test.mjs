@@ -62,6 +62,27 @@ test("an agent in a workspace has no email trigger on the server's account: its 
   assert.equal(again.status, 422, JSON.stringify(again.body));
 });
 
+test("an email trigger aimed at another agent is judged by the agent it moves to: refused into a workspace, taken out of one", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await serve(t, { triggerClock: fakeClock(T0), runner: false });
+  await saved(api, await mailbox(t));
+  await made(api, "mail");
+  await made(api, "apart");
+  const target = (agent) => emailTrigger(agent).target;
+  const on = await trigger(api, emailTrigger("mail"));
+  const within = await trigger(api, emailTrigger("apart"));
+  assert.equal((await api("PATCH", `/triggers/${within.id}`, { enabled: false })).status, 200);
+  await store.agents.adoptWorkspace("apart", "sample-workspace");
+  // On, and moved into a workspace with nothing else changed.
+  const into = await api("PATCH", `/triggers/${on.id}`, { target: target("apart") });
+  assert.equal(into.status, 422, JSON.stringify(into.body));
+  assert.match(into.body.error.message, /in a workspace doesn't use this server's email account/);
+  assert.equal((await api("GET", `/triggers/${on.id}`)).body.target.agent_id, "mail", "it stays where it was");
+  // Turned on and moved out of the workspace in one call.
+  const out = await api("PATCH", `/triggers/${within.id}`, { enabled: true, target: target("mail") });
+  assert.equal(out.status, 200, JSON.stringify(out.body));
+  assert.deepEqual([out.body.target.agent_id, out.body.enabled], ["mail", true]);
+});
+
 test("its creation fires nothing and says so; one new message then starts one run, its payload whole and marked untrusted, its title the sender and subject; every read is a PEEK", { timeout: 120_000 }, async (t) => {
   const clock = fakeClock(T0);
   const { api, baseUrl, data } = await serve(t, { triggerClock: clock });

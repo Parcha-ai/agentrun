@@ -1061,11 +1061,11 @@ export class Triggers {
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
     const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
-    if (enabled && (!trigger.enabled || source)) await this.needAvailable(scopeSource.kind, trigger.agentId);
-    if (enabled) await this.scopeFree(scopeSource, trigger.id);
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.
     const agentId = target ? await this.agentOf(target) : trigger.agentId;
+    if (enabled && (!trigger.enabled || source || agentId !== trigger.agentId)) await this.needAvailable(scopeSource.kind, agentId);
+    if (enabled) await this.scopeFree(scopeSource, trigger.id);
     if (deviceSource(scopeSource) && (enabled || target || source)) await this.needDeviceTarget(agentId, target ?? trigger.target, scopeSource);
     // Moved to an agent being deleted, off too, or turned on for one: never (the store's own refusal is the backstop).
     if (agentId !== trigger.agentId || (enabled && !trigger.enabled)) await this.needNotDeleting(agentId);
