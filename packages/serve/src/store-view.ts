@@ -816,9 +816,11 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
   // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
-  // A run opened again since its end asks nobody, so there a trigger's message counts too: it is the one that opened it.
-  // Not once it parked since, for what no message answers. A subagent's entries, which come after the root's, say nothing here.
-  const openedAgain = stored.state === "running" && records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)))?.kind === KINDS.end;
+  // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
+  // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
+  // the root's, say nothing here.
+  const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
+  const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
   const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
