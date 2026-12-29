@@ -33,6 +33,8 @@ async function viewerServer(token) {
   const received = [];
   const sockets = new Set();
   let pageStatus = 200;
+  let reached = true;
+  let turnedAway = 0;
   const policy = { "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'", "referrer-policy": "no-referrer" };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
@@ -46,6 +48,7 @@ async function viewerServer(token) {
   server.on("upgrade", (req, socket) => {
     const url = new URL(req.url, "http://x");
     if (url.pathname !== `/v/${id}/ws`) { socket.destroy(); return; }
+    if (!reached) { turnedAway += 1; socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); return; }
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${createHash("sha1").update(`${req.headers["sec-websocket-key"]}${GUID}`).digest("base64")}\r\n\r\n`);
     sockets.add(socket);
     let buffer = Buffer.alloc(0);
@@ -75,6 +78,9 @@ async function viewerServer(token) {
     sendFrame: (jpeg, w, h) => { for (const s of sockets) s.write(frameOf(2, encodeFrame(jpeg, w, h))); },
     /** What the page's own address answers from now on: 200 is the page, 503 a server that is away, 404 a session that is gone. */
     answerPage: (status) => { pageStatus = status; },
+    /** Whether the server reaches the run: while it does not, the page is served and its WebSocket is answered 502. */
+    reachRun: (yes) => { reached = yes; },
+    turnedAway: () => turnedAway,
     closeSockets: () => { for (const s of sockets) s.end(Buffer.from([0x88, 0x00])); },
     close: () => new Promise((resolve) => { for (const s of sockets) s.destroy(); server.closeAllConnections?.(); server.close(() => resolve()); }),
   };
@@ -513,7 +519,7 @@ test("once the connection has closed for good, input leaves the disconnect notic
   }
 });
 
-test("a connection lost with the session still going comes back by itself: it waits out a server that is away, connects again with the same link, takes input again, and input made meanwhile is never sent", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+test("a connection lost with the session still going comes back by itself: it waits out a server that is away and one that does not reach the run yet, connects again with the same link, takes input again, and input made meanwhile is never sent", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
   const TOKEN = randomBytes(32).toString("base64url");
   const web = await viewerServer(TOKEN);
   const root = await mkdtemp(path.join(tmpdir(), "lv-viewer-"));
@@ -543,8 +549,13 @@ test("a connection lost with the session still going comes back by itself: it wa
   assert.equal(web.received.length, 1, "and neither connects nor sends the click made meanwhile");
   assert.match((await notice()).text, /reconnecting/i);
 
+  web.reachRun(false);
   web.answerPage(200);
-  assert.ok(await until(() => web.received.length === 2, 15_000), "once the server is back it connects again");
+  assert.ok(await until(() => web.turnedAway() >= 2, 25_000), "a server that serves the page before it reaches the run is asked again");
+  assert.equal(web.received.length, 1);
+
+  web.reachRun(true);
+  assert.ok(await until(() => web.received.length === 2, 15_000), "once the run is reached it connects again");
   assert.deepEqual(web.received[1], hello, "with the same link");
   assert.equal(await viewer.evaluate(`location.hash`), "", "whose token is off the address bar again");
   web.send({ type: "ready", drive: "idle" });

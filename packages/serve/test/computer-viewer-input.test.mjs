@@ -33,8 +33,9 @@ class FakeElement {
   getBoundingClientRect() { return { left: 0, top: 0, width: 100, height: 100 }; }
 }
 
-/** The viewer's script on a fake page, its WebSocket open and ready for `input` with the person holding the computer. */
-function viewer(input, hash = "#t=token", globals = {}) {
+/** The viewer's script on a fake page, its WebSocket open and ready for `input` with the person holding the computer
+ *  (`ready` false: never opened). */
+function viewer(input, hash = "#t=token", globals = {}, ready = true) {
   const elements = new Map();
   const el = (id) => { if (!elements.has(id)) elements.set(id, new FakeElement(id)); return elements.get(id); };
   const sent = [];
@@ -61,8 +62,8 @@ function viewer(input, hash = "#t=token", globals = {}) {
     ...globals,
   });
   vm.runInContext(computerViewerAssets.js, context);
-  socket.onopen();
-  socket.onmessage({ data: JSON.stringify({ type: "ready", kind: input === "desktop" ? "desktop" : "phone", input, held: true, drive: "person" }) });
+  if (ready) socket.onopen();
+  if (ready) socket.onmessage({ data: JSON.stringify({ type: "ready", kind: input === "desktop" ? "desktop" : "phone", input, held: true, drive: "person" }) });
   sent.length = 0;
   const sink = el("sink");
   /** A key as a browser delivers it to the focused sink: keydown, then (unless it was cancelled) beforeinput. */
@@ -270,7 +271,7 @@ test("a connection lost while the session goes on: the page asks for itself unti
   assert.match(back.said, /Reconnecting/);
   assert.deepEqual(back.asked, [here, here, here]);
   assert.equal(back.reloads, 1);
-  assert.equal(back.urls.at(-1), `${here}#t=token&hands=page`, "the same link, its token in the fragment alone");
+  assert.match(back.urls.at(-1), /^\/v2\/runs\/r\/computer\/live\/v\/x\?viewer=c#t=token&hands=page&until=\d+$/, "the same link, its token in the fragment alone, and when to stop");
   assert.deepEqual(back.sent, [], "nothing is sent on the way");
   for (const status of [401, 403, 404]) {
     const over = await run([status]);
@@ -280,4 +281,39 @@ test("a connection lost while the session goes on: the page asks for itself unti
   }
   const refused = await run([200], (v) => { v.socket.onmessage({ data: JSON.stringify({ type: "refused", reason: "released" }) }); v.socket.onclose(); });
   assert.deepEqual([refused.asked.length, refused.reloads], [0, 0], "a refusal is final");
+});
+
+test("a page that came back goes on trying until the time it carries, whether the run is not reached yet or drops it at once; a connection that held starts that time over, and a link's first load that never got through is not tried again", async () => {
+  /** A load of the page at `now`, its link carrying `until`: ready or not, then lost after `held` ms. */
+  const load = async ({ until, ready, held = 0 }) => {
+    let now = 1_000_000;
+    let reloads = 0;
+    let url;
+    const hash = `#t=token&hands=page${until === undefined ? "" : `&until=${until}`}`;
+    const page = viewer("desktop", hash, {
+      location: { hash, pathname: "/v", search: "", protocol: "http:", host: "h", reload: () => void (reloads += 1) },
+      history: { replaceState: (_state, _title, to) => void (url = to) },
+      AbortSignal,
+      Date: { now: () => now },
+      setTimeout: (fn) => setImmediate(fn),
+      fetch: async () => ({ status: 200, redirected: false }),
+    }, ready);
+    now += held;
+    page.socket.onclose();
+    for (let i = 0; i < 10; i += 1) await new Promise((r) => setImmediate(r));
+    return { reloads, until: Number(new URLSearchParams(url.split("#")[1]).get("until")), said: page.notice.textContent };
+  };
+  const unreached = await load({ until: 1_050_000, ready: false });
+  assert.deepEqual([unreached.reloads, unreached.until], [1, 1_050_000], "not reached yet: tried again, by the same time");
+  const dropped = await load({ until: 1_050_000, ready: true, held: 1_000 });
+  assert.deepEqual([dropped.reloads, dropped.until], [1, 1_050_000], "ready and lost at once: the same time still");
+  const steady = await load({ until: 1_050_000, ready: true, held: 40_000 });
+  assert.deepEqual([steady.reloads, steady.until], [1, 1_160_000], "one that held gets two minutes of its own");
+  const far = await load({ until: 9_000_000_000, ready: false });
+  assert.equal(far.until, 1_120_000, "a link never carries more than two minutes");
+  for (const over of [{ until: 999_999, ready: false }, { until: 999_999, ready: true, held: 1_000 }, { until: "x", ready: false }, { ready: false }]) {
+    const page = await load(over);
+    assert.equal(page.reloads, 0, JSON.stringify(over));
+    assert.match(page.said, /Open the live view again/, JSON.stringify(over));
+  }
 });

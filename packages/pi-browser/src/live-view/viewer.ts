@@ -90,8 +90,8 @@ body.over #stage { opacity: 0.35; }
 const js = `"use strict";
 (function () {
   // Kept in memory alone, for the page to load itself anew after a lost connection (comeBack).
-  var fragment = location.hash.slice(1);
-  var params = new URLSearchParams(fragment);
+  var params = new URLSearchParams(location.hash.slice(1));
+  var link = new URLSearchParams(params);
   var token = params.get("t");
   // The fragment never stays in the address bar, the history or a screenshot of it.
   history.replaceState(null, "", location.pathname + location.search);
@@ -143,6 +143,7 @@ const js = `"use strict";
   var ws = new WebSocket(proto + location.host + location.pathname.replace(/\\/$/, "") + "/ws");
   ws.binaryType = "arraybuffer";
   var ready = false;
+  var readyAt = 0;
   var closed = false;
   var CONNECTING = "Connecting to the browser. Input is not sent until it is ready.";
   var WAITING = "Still connecting: that input was not sent. Try again when this message goes away.";
@@ -253,7 +254,7 @@ const js = `"use strict";
     }
     var m;
     try { m = JSON.parse(event.data); } catch (e) { return; }
-    if (m.type === "ready") { ready = true; readOnly = m.readOnly === true; takeOver = !readOnly && m.takeOver === true; holding = takeOver && m.held === true; heldThisTake = holding; if (readOnly) viewOnly(); showHands(); setDrive(m.drive); say(""); focusScreen(); expectPicture(); }
+    if (m.type === "ready") { ready = true; readyAt = Date.now(); readOnly = m.readOnly === true; takeOver = !readOnly && m.takeOver === true; holding = takeOver && m.held === true; heldThisTake = holding; if (readOnly) viewOnly(); showHands(); setDrive(m.drive); say(""); focusScreen(); expectPicture(); }
     else if (m.type === "hold") {
       var started = heldThisTake;
       holding = m.held === true;
@@ -279,15 +280,19 @@ const js = `"use strict";
   // The connection was lost with the session still going: the server behind this page was replaced, or the network dropped.
   // Once this page is served again it loads itself anew with the same link, so nothing of the old connection is kept and
   // no input is sent twice. A page that is gone (404) or no longer this person's (401, 403) is not waited for.
+  // The server can serve this page before it reaches the run again, so a page that came back and does not get through goes
+  // on trying. The time all of it ends is carried from load to load in the fragment (until), and only a connection that
+  // held for STEADY_MS starts it over: no page loads itself forever.
   var RETURN_MS = 120000;
-  function comeBack() {
-    var until = Date.now() + RETURN_MS;
-    var wait = 500;
+  var STEADY_MS = 30000;
+  var carried = params.has("until") ? Math.min(Number(params.get("until")) || 0, Date.now() + RETURN_MS) : null;
+  function comeBack(until) {
+    var wait = carried === null ? 500 : 2000;
     var here = location.pathname + location.search;
     say("Connection lost. Reconnecting...", true);
     function ask() {
       fetch(here, { cache: "no-store", signal: AbortSignal.timeout(10000) }).then(function (r) { return r.redirected ? 401 : r.status; }, function () { return 0; }).then(function (status) {
-        if (status === 200) { history.replaceState(null, "", here + "#" + fragment); location.reload(); return; }
+        if (status === 200) { link.set("until", String(until)); history.replaceState(null, "", here + "#" + link); location.reload(); return; }
         if (status === 401 || status === 403 || status === 404 || Date.now() > until) { say(DISCONNECTED, true); return; }
         wait = Math.min(wait * 2, 5000);
         setTimeout(ask, wait);
@@ -296,11 +301,12 @@ const js = `"use strict";
     setTimeout(ask, wait);
   }
   ws.onclose = function () {
-    var wasReady = ready;
+    var steady = ready && Date.now() - readyAt >= STEADY_MS;
+    var until = steady || (ready && carried === null) ? Date.now() + RETURN_MS : carried;
     closed = true; ready = false; holding = false; handsEl.disabled = true; setDrive("");
     if (fatal) return;
-    // One that never got through is not tried again: it would load itself forever.
-    if (wasReady) comeBack(); else say(DISCONNECTED, true);
+    // The first load of a link that never got through is not tried again.
+    if (until !== null && Date.now() <= until) comeBack(until); else say(DISCONNECTED, true);
   };
 
   // Input: the page's CSS pixels, from the canvas's own box and the latest frame's width and height.
