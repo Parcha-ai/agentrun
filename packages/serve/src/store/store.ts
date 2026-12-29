@@ -67,9 +67,13 @@ export const STOPPED_WHILE_SENDING = "the run was stopped as this message was be
  *  takes no more. */
 export const UNANSWERED_AT_CANCEL = "The run was cancelled before this message was answered: send it in a new run.";
 
-/** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), or a
- *  person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
-export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING || refused === UNANSWERED_AT_CANCEL));
+/** Why a message is refused that no turn could take, claim after claim (run-patch.ts messageWait): the run stays
+ *  ended, or waiting, as it was. */
+export const NEVER_DELIVERED = "this message could not be delivered to the run, so it did not run: send it again";
+
+/** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), a
+ *  message no claim could deliver (NEVER_DELIVERED), or a person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
+export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || refused === NEVER_DELIVERED || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING || refused === UNANSWERED_AT_CANCEL));
 
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last
@@ -2844,8 +2848,10 @@ export interface Store {
    *  which the next claim of the turn counts as such (Claim.selfCloses). `messagesWait`: the run waits for what no
    *  message answers (a raise of its cap, an approval its harness's turn holds): each one still untaken is marked
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
+   *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
+   *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
    *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<void>;
+  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

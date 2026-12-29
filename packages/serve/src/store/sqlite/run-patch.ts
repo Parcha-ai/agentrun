@@ -3,7 +3,7 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, GOAL_WAKE_OPENS, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { NOT_A_LEARNING_RUN, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -307,6 +307,38 @@ export const REOPEN_SET = "state = 'running', runner = NULL, claimed_until = NUL
 export const reopenableWhere = (d: Dialect, failedAt?: number): string =>
   reopenableRun(d.jsonText(readableJson(d, "run_launch.body"), ["harness"]), failedAt === undefined ? "" : ` OR (state = 'failed' AND epoch = ${Number(failedAt)})`);
 
+/** The pauses before a run is opened again for a message its last end left untaken too: the first such end opens it at once
+ *  (the message came as the run was ending), and the end after the last pause refuses the message. */
+const MESSAGE_WAITS_MS: readonly number[] = [0, 5_000, 15_000, 45_000, 120_000];
+
+/** How long the run waits before the claim that tries its oldest waiting message again, that message counted (its row's
+ *  `tries`) in the end's own transaction: only an end that left it counts, never a claim a runner lost or handed back. One
+ *  past its tries is refused here (NEVER_DELIVERED), and the message behind it is the oldest, on a count of its own.
+ *  No `wait`: none is left. `refused`: the ones it refused. `opens`: which rows open the run, over `commands`, with its `binds`. */
+async function messageWait(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, now: number, opens: string, ...binds: string[]): Promise<{ readonly wait?: number; readonly refused: readonly number[] }> {
+  const refused: number[] = [];
+  for (;;) {
+    const oldest = await tx.get<{ id: number; tries: number }>(`SELECT id, tries FROM commands WHERE run_id = ? AND taken_at IS NULL AND ${opens} ORDER BY id LIMIT 1`, runId, ...binds);
+    if (!oldest) return { refused };
+    const wait = MESSAGE_WAITS_MS[Number(oldest.tries)];
+    if (wait !== undefined) {
+      await tx.run("UPDATE commands SET tries = tries + 1 WHERE id = ?", oldest.id);
+      return { wait, refused };
+    }
+    await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = ?", now, NEVER_DELIVERED, oldest.id);
+    refused.push(oldest.id);
+  }
+}
+
+/** The same at a park that waits for a message (release `forMessage`): the one that would wake the run at once, left untaken
+ *  by the claim that parks, wakes it after its pause, and past its tries it is refused and the run stays parked as it was.
+ *  `wakes`: which rows wake a parked run, over `commands` (store.ts claimableIn). */
+export async function waitAtPark(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, now: number, wakes: string, ...binds: string[]): Promise<readonly number[]> {
+  const { wait, refused } = await messageWait(tx, runId, now, `kind = 'steer' AND ${wakes}`, ...binds);
+  if (wait) await tx.run("UPDATE runs SET backoff_until = ? WHERE id = ?", now + wait, runId);
+  return refused;
+}
+
 /** After a write that made the run final has taken its own rows: every command row of the run still untaken is refused
  *  with the end's reason, in that same transaction. The store takes no new row on a final run (RunFinal), so a row the
  *  end left untaken would stay so for good, as it would if the runner died right after the end.
@@ -314,7 +346,8 @@ export const reopenableWhere = (d: Dialect, failedAt?: number): string =>
  *  or before its end: the adapter loop leaves it untaken), opens a run that ended completed again, in this same
  *  transaction, as main answers such a message once the end is in (runs.ts message: a completed run opens again, its
  *  message the next turn): the run is back to running and released (REOPEN_SET), the message waits untaken for the next
- *  claim, which runs it as a new turn, and only the run's other rows are refused. Every message so lands on one path: in
+ *  claim (after a pause when the end before left it too: messageWait), which runs it as a new turn, and only the run's
+ *  other rows are refused. Every message so lands on one path: in
  *  before the end, it opens the run here; after it, the store refuses a new row (RunFinal) and runs.reopen takes it.
  *  A person's stop is the same (reopenableWhere): a message waiting at it is the run's next turn, as main's stop leaves one
  *  submitted before it to run, but not when the stop came before the turn began (turnBegan): then the person's messages
@@ -357,13 +390,16 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
   // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
+    const opens = dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"]);
+    const { wait } = await messageWait(tx, runId, now, `kind = 'steer' AND ${opens}`);
     const reopened = await tx.get<{ id: string }>(
       `UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(dialect)}
         AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind = 'steer'
-          AND ${dialect.jsonNotFalse(readableJson(dialect, "commands.body"), ["reopens"])}) RETURNING id`,
+          AND ${opens}) RETURNING id`,
       runId,
     );
     if (reopened) {
+      if (wait) await tx.run("UPDATE runs SET backoff_until = ? WHERE id = ?", now + wait, runId);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       return;
     }

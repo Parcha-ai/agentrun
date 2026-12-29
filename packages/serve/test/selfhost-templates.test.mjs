@@ -1,5 +1,5 @@
 // The Coolify and Dokploy templates (deploy/coolify/agentrun.yaml, deploy/dokploy/agentrun/), with neither platform: each
-// runs the image the release pins, the way the image runs itself, with no Docker socket and its data on a volume at
+// runs the newest release's image, the way the image runs itself, with no Docker socket and its data on a volume at
 // /data; and each platform's own generators, written here from its source, make a token and a seal key this server
 // takes. deploy/selfhost/walk.sh deploys them on the platforms themselves.
 import assert from "node:assert/strict";
@@ -82,9 +82,14 @@ function renderDokploy(toml, service, domain) {
   );
 }
 
-test("both templates pin this release's image (the tag a release bumps, as render.yaml's and the chart's)", async () => {
-  const { version } = JSON.parse(await read("packages/serve/package.json"));
-  for (const [name, compose] of Object.entries(templates)) assert.equal(only(compose).image, `ghcr.io/parcha-ai/agentrun-server:v${version}`, name);
+test("both templates run the newest release's image, never the old version main holds", () => {
+  for (const [name, compose] of Object.entries(templates)) {
+    const { image, pull_policy } = only(compose);
+    // The tag moves, so a deploy has to pull it. Coolify's deploy does by itself, and its plain restart must not; Dokploy's
+    // does not unless the file says so.
+    const pull = name === "dokploy" ? "always" : undefined;
+    assert.deepEqual({ image, pull_policy }, { image: "ghcr.io/parcha-ai/agentrun-server:beta", pull_policy: pull }, name);
+  }
 });
 
 test("the image's own command, its data on a volume at /data, its health check, and nothing of the host's", async () => {

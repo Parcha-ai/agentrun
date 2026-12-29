@@ -5447,7 +5447,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // No message resumes a run at its cap, nor one waiting on an approval: the session holds the asked call, so the row
     // stays untaken, and would wake the run again at once. (A person's own message there is a deny: runs-over-store.)
     const messagesWait = cause === "cap" || cause === "refusal" || cause === "approval";
-    return { state: "parked", ...(messagesWait ? { messagesWait: true as const } : {}) };
+    return { state: "parked", ...(messagesWait ? { messagesWait: true as const } : {}), ...(cause === "answer" || cause === "idle" ? { forMessage: true as const } : {}) };
   }
 
   /** At a park for `cause`, before its seal: a pass whose spec keeps its computer (AdapterRunSpec.keptWords) has it kept

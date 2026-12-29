@@ -146,7 +146,7 @@ Open `https://<app name>.fly.dev/` and paste the setup code. To read it again la
 `curl -sS -X POST https://<app name>.fly.dev/v2/setup/code` prints a new one there. Set your password, then Continue
 with ChatGPT or add a model key in the console.
 
-Run the script again to upgrade to the release `fly.toml` pins. It keeps the app, the secrets and the volume, and
+Run the script again to upgrade to the newest release. To stay on one, put its tag (`:v<version>`) in `fly.toml`. It keeps the app, the secrets and the volume, and
 deploys in the volume's region; naming another region stops it, since a Machine there would start on a new, empty
 volume. Keep the app to one Machine: the store is SQLite on its one volume, and `fly scale count 2` would start a second
 server on a new, empty volume. Fly snapshots each volume daily ([snapshots](https://docs.fly.io/volumes/snapshots)).
@@ -241,7 +241,7 @@ volume).
 
 ## On Coolify or Dokploy
 
-Each template runs the release's image as one service, the server with its runner beside it, with its data on a
+Each template runs the newest release's image (`:beta`) as one service, the server with its runner beside it, with its data on a
 volume at `/data` and a 2 GB memory limit, which the runner budgets runs by (set `AGENTRUN_MEMORY` to change it). The
 platform generates the token and the seal key once, with its own secret generator, and gives the service its domain.
 Neither template mounts the Docker socket, which would hand agents the host: they get file tools and `web_fetch`, no
@@ -285,7 +285,7 @@ code at the first visit. Dokploy's generated domain is http. If you give the ser
 ## On Northflank
 
 One deployment service in a project of its own, from [`northflank/template.json`](northflank/template.json), a
-Northflank template (spec v1.2). It runs the release's image as one instance, the server with its runner beside it, on
+Northflank template (spec v1.2). It runs the newest release's image (`:beta`) as one instance, the server with its runner beside it, on
 the 1 vCPU / 2 GB plan (`nf-compute-100-2`) with a 10 GB volume at `/data`. Its health check is `GET /v2/health` on
 port 7340, which Northflank serves at the service's own Northflank domain over HTTPS. Northflank gives the service no
 Docker, so its agents get file tools and `web_fetch` but no shell, as on Render. No model key is needed.
