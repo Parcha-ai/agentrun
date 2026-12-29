@@ -13,8 +13,9 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { agent, client, FAUX, follow, runDir, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, client, FAUX, follow, runDir, runsFolders, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { saveArchilSettings } = await import("../dist/archil-settings.js");
@@ -42,6 +43,13 @@ async function upload({ baseUrl, token }, path, bytes) {
   const body = await response.json();
   assert.equal(response.status, 201, JSON.stringify(body));
   return body.file;
+}
+
+/** A request's answer, a 202. */
+async function answered(first) {
+  const answer = await first;
+  assert.equal(answer.status, 202, JSON.stringify(answer.body));
+  return answer;
 }
 
 /** A finished run of an agent that reads files. */
@@ -618,4 +626,38 @@ test("a harness module whose spec cannot place files: a message with files is re
   end({ status: "completed" });
   await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 10_000);
   assert.deepEqual(sent, ["Find it."], "the agent was handed its input alone, in one turn");
+});
+
+test("on the store these tests run on, a file sent with a message is copied once, into that message's run alone, and the message sent again adds nothing", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const server = await serve(t);
+  const { api, store, data } = server;
+  assert.equal(existsSync(join(data, "store.sqlite")), !onPostgres, "the server's store is this run's: Postgres or SQLite");
+  const runId = await finished(api, "message-files-once");
+  const other = (await answered(api("POST", "/agents/message-files-once/runs", { input: { content: "Another." } }))).body.run_id;
+  await follow(api, other, ["completed"]);
+  const spent = async () => (await api("GET", `/runs/${runId}`)).body.cost.tokens.requests;
+  const before = await spent();
+  // Found on the disk: runDir reads the agent from store.sqlite, which a server on Postgres doesn't have.
+  const work = async (id) => join(runsFolders(data).find((runs) => existsSync(join(runs, id))), id, "work");
+  const inputs = async (id) => (await readdir(join(await work(id), "inputs"), { recursive: true })).sort();
+  const [had, otherHad] = [await inputs(runId), await inputs(other)];
+  const file = await upload(server, "a.txt", Buffer.from("once"));
+  const send = () => api("POST", `/runs/${runId}/messages`, { content: "Read it.", file_ids: [file.file_id] }, { "idempotency-key": "once" });
+  const sent = await answered(send());
+  assert.ok((await said(api, runId, "Read it.")).includes(`inputs/${sent.body.message_id}/a.txt`));
+  const messages = await store.commands(runId, 0);
+  assert.deepEqual(messages.map((one) => messageFileIds(one)), [[file.file_id]]);
+  const copy = join(sent.body.message_id, "a.txt");
+  const once = [...had, sent.body.message_id, copy].sort();
+  assert.deepEqual(await inputs(runId), once);
+  assert.equal(await readFile(join(await work(runId), "inputs", copy), "utf8"), "once");
+  const again = await send();
+  assert.deepEqual([again.status, again.body], [202, sent.body], "the first answer");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  assert.deepEqual(await store.commands(runId, 0), messages, "no second message");
+  assert.deepEqual(await inputs(runId), once, "no second copy");
+  assert.equal(await spent(), before + 1, "one turn");
+  assert.deepEqual(await inputs(other), otherHad, "nothing of it in another run");
+  assert.deepEqual(await store.commands(other, 0), []);
 });

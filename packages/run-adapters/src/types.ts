@@ -323,6 +323,8 @@ export interface ModelRequest {
   thread?: string;
   /** The share of a follow-up's input its provider reads from its cache (ProviderPolicy.cachedAcrossTurns). */
   cachedAcrossTurns?: number;
+  /** Whether what the last answer reported cached counts where it is more (ProviderPolicy.cachedAsReported). */
+  cachedAsReported?: true;
   /** What its client's next request adds to its input when this one is refused for the cap's room and asked again
    *  (ProviderPolicy.againOf: agy keeps the refusal's words as the model's turn, and its person sends the prompt again):
    *  the refusal names the cap that sends that next request, not this one. */
