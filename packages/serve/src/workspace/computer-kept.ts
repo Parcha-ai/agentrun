@@ -614,8 +614,9 @@ export async function sweepKept(deps: {
   /** The runner this sweep runs in (its name and presence incarnation): the rows pinned to it are its own to end. */
   readonly self?: KeptHolder;
   /** Removes run `runId`'s Archil mount credentials of the row's claim epoch and earlier, by their names: asked after
-   *  the delete of a row whose computer held the run's folder on Archil, within the same bound. No claim removes that
-   *  credential once the janitor ends the row (a stop takes no row; a resume that starts no computer never reads it).
+   *  the delete of a row whose computer held the run's folder on Archil, one that failed too, within a bound of its
+   *  own. No claim removes that credential once the janitor ends the row (a stop takes no row; a resume that starts no
+   *  computer never reads it).
    *  One that throws leaves the row ending, for the next pass. Handed a signal aborted once that bound passes, cutting its
    *  calls to Archil. */
   readonly revokeMount?: KeptMountRevoke;
@@ -659,12 +660,17 @@ export async function sweepKept(deps: {
         failed.push(`${kept.name} of run ${runId}: this server can't reach ${kept.provider} to end it`);
         continue;
       }
-      const cut = new AbortController();
-      const proven = async (): Promise<void> => {
-        if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
-        if (kept.folder === "archil") await deps.revokeMount?.(runId, kept, cut.signal);
-      };
-      const deleted = await endKept(deps.settings, runId, kept, () => bounded(deps.deleteMs ?? KEPT_DELETE_MS, proven()).finally(() => cut.abort(new Error("the janitor's bound on the delete passed"))));
+      const deleteMs = deps.deleteMs ?? KEPT_DELETE_MS;
+      const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
+        () => bounded(deleteMs, (async () => {
+          if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
+        })()),
+        async () => {
+          if (kept.folder !== "archil") return;
+          const cut = new AbortController();
+          await bounded(deleteMs, Promise.resolve(deps.revokeMount?.(runId, kept, cut.signal))).finally(() => cut.abort(new Error("the janitor's bound on the remove passed")));
+        },
+      ));
       if (deleted) ended.push(kept.name);
       if (deleted && over && (await deps.settings.removeIf(row.key, rowOf(kept, "ended")))) await deps.settings.remove(capKeepKeyOf(runId));
     } catch (error) {
@@ -682,6 +688,19 @@ export async function deleteKept(provider: Pick<ComputerProvider, "release">, ke
   const released = await provider.release({ id: kept.id, name: kept.name }, "delete");
   if (!released.ok && released.error.code !== "not_found" && released.error.code !== "gone") throw new Error(released.error.message);
   return released.ok;
+}
+
+/** A kept computer's delete, then its mount credential's remove. The credential ends with the keep, whether or not the
+ *  delete worked: the row reads ending by now, so no claim takes the computer back. Throws the delete's failure first, so
+ *  the row stays ending for the next pass. */
+export async function endedOrRevoked(end: () => Promise<void>, revoke: () => Promise<void>): Promise<void> {
+  const [failed] = await end().then(() => [], (error: unknown) => [{ error }]);
+  try {
+    await revoke();
+  } catch (error) {
+    if (!failed) throw error;
+  }
+  if (failed) throw failed.error;
 }
 
 /** `work`, or its timeout in words after `ms`, or `signal`'s abort, whichever is first: a delete that hangs is left to

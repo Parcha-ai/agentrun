@@ -716,19 +716,53 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 	return { ...read, exclusive: served, ...(view ? { view: true } : {}) };
 }
 
+/**
+ * Every process of the tool user ended, as root through the provider's own exec: [uid]. computerd's init runs as that user
+ * and goes with the rest, so nothing here tells one program from another, and the computer answers no connection after
+ * it: only for a computer about to be deleted. A program can start another meanwhile, so it looks again until none is
+ * left: exit 0. Some left after 50 looks (about 5 s) exits 4, and a look that does not even find root's own shell exits 3.
+ */
+export const END_PROGRAMS = [
+	"# agentrun-computer: end-programs",
+	"set -u",
+	"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+	'[ "$(id -u)" = 0 ] || { echo "run it as root" >&2; exit 2; }',
+	`left() { cat /proc/[0-9]*/status 2>/dev/null | awk -v uid="$1" '$1 == "State:" { state = $2 } $1 == "Pid:" { pid = $2 } $1 == "Uid:" && $2 == uid && state != "Z" && state != "X" { print pid }'; }`,
+	'[ -n "$(left 0)" ] || { echo "cannot read the process list" >&2; exit 3; }',
+	"looks=0",
+	"while :; do",
+	'	pids=$(left "$1")',
+	'	[ -n "$pids" ] || exit 0',
+	"	looks=$((looks + 1))",
+	'	[ "$looks" -le 50 ] || { echo "still running:" $pids >&2; exit 4; }',
+	"	kill -KILL $pids 2>/dev/null || :",
+	"	sleep 0.1",
+	"done",
+].join("\n");
+
+/** END_PROGRAMS run in a computer with an Archil mount: ok once no process of the tool user runs there. */
+export async function endPrograms(root: ArchilRoot, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+	const ran = await root.run(["sh", "-c", END_PROGRAMS, "sh", String(ARCHIL_TOOL_UID)], { timeoutMs, ...(signal ? { signal } : {}) });
+	if (!ran.ok) return ran;
+	return ran.value.exitCode === 0 ? ok(undefined) : fail("vendor", `its programs were not all ended (exit ${ran.value.exitCode}): ${ran.value.output.trim().slice(0, 300)}`);
+}
+
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
 const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
 
 /**
- * The folder let go at release: a final sync through computerd (when the computer still answers), then checkin as root,
+ * The folder let go at release: a final sync through computerd (when the computer still answers; as root where its
+ * programs were ended, computerd among them: `programsEnded`), then checkin as root,
  * which takes serve's socket away first. Nothing mounted (the helper's exit 3), or a hold already forced off, is let go
  * already. A failed final sync is said, since writes after the last sync may be lost, and checkin still runs; the caller
  * deletes the computer whatever this answers.
  */
-export async function archilRelease({ root, client, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+export async function archilRelease({ root, client, programsEnded, timeoutMs, signal }: { root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	let syncWords: string | undefined;
-	if (client !== undefined) {
-		const synced = await client.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
+	const synced = programsEnded
+		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
+		: await client?.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
+	if (synced !== undefined) {
 		if (!synced.ok) syncWords = synced.error.message;
 		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
 	}
