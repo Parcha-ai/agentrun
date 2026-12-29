@@ -286,13 +286,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const told = new Set();
   const tools = new Map();
   const waiting = new Set(); // the calls drawn with no result yet, by id
-  // Each pending turn's start time for the person (`{ at, uuid }`, oldest first), and when the previous turn ended.
-  const turnStarts = [];
+  // When each message no answer has named yet was typed or sent, by its id; when the turn now answered began for the
+  // person; and when the turn before it ended.
+  const typedAt = new Map();
+  let turnBegan;
   let lastTurnEnd;
-  const dropTurnStart = (entry) => {
-    const i = turnStarts.indexOf(entry);
-    if (i >= 0) turnStarts.splice(i, 1);
-  };
   const timestampMs = (value) => {
     if (typeof value !== "string") return undefined;
     const ms = Date.parse(value);
@@ -424,24 +422,29 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // One typed here is known since it was sent.
     if (text && !typed.has(message.uuid)) known.push({ type: message.type, text: words });
     const drawn = text ? here.findIndex((one) => one.type === message.type && isTextOf(one.text, words)) : -1;
-    if (drawn >= 0) return void here.splice(drawn, 1);
+    if (drawn >= 0) {
+      // Sent as an answer or to an ended run, it comes back under the run's own id.
+      const [mine] = here.splice(drawn, 1);
+      if (typedAt.has(mine.uuid) && typeof message.uuid === "string") typedAt.set(message.uuid, typedAt.get(mine.uuid));
+      return;
+    }
     if (text && message.type === "assistant") said = text;
     let shown = shownAs(message, tools);
     if (isLive) {
-      if (shown.type === "user" && !toolOutput(shown)) {
-        if (typeof shown.uuid !== "string" || !turnStarts.some((one) => one.uuid === shown.uuid)) turnStarts.push({ at: timestampMs(shown.timestamp), uuid: shown.uuid });
-      } else if (shown.type === "assistant" && Array.isArray(shown.user_message_uuids)) {
-        const named = new Set(shown.user_message_uuids);
-        for (let i = turnStarts.length - 1; i > 0; i--) if (turnStarts[i].uuid !== undefined && named.has(turnStarts[i].uuid)) turnStarts.splice(i, 1);
-      } else if (shown.type === "result") {
+      if (shown.type === "user" && !toolOutput(shown) && typeof shown.uuid === "string" && !typedAt.has(shown.uuid)) typedAt.set(shown.uuid, timestampMs(shown.timestamp));
+      // An answer names the messages it took: the first of them began the turn. One passed over is never named later.
+      const named = shown.type === "assistant" && Array.isArray(shown.user_message_uuids) ? shown.user_message_uuids.filter((id) => typedAt.has(id)) : [];
+      if (named.length > 0) {
+        turnBegan ??= typedAt.get([...typedAt.keys()].find((id) => named.includes(id)));
+        const last = [...typedAt.keys()].findLastIndex((id) => named.includes(id));
+        for (const id of [...typedAt.keys()].slice(0, last + 1)) typedAt.delete(id);
+      }
+      if (shown.type === "result") {
         const now = Date.now();
-        const start = turnStarts.shift();
-        const began = start?.at === undefined ? undefined : lastTurnEnd === undefined ? start.at : Math.max(start.at, lastTurnEnd);
+        const waited = turnBegan === undefined ? 0 : now - Math.max(turnBegan, lastTurnEnd ?? 0);
+        if (shown.duration_ms > 0 && waited > shown.duration_ms) shown = { ...shown, duration_ms: waited };
         lastTurnEnd = now;
-        if (began !== undefined && typeof shown.duration_ms === "number" && shown.duration_ms > 0) {
-          const elapsed = now - began;
-          if (elapsed > shown.duration_ms) shown = { ...shown, duration_ms: elapsed };
-        }
+        turnBegan = undefined;
       }
     }
     if (shown.type === "assistant" && typeof shown.message?.model === "string" && MODEL_NAME.test(shown.message.model)) {
@@ -489,12 +492,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       }
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();
-      if (frame.open === false) {
-        turnStarts.length = 0;
-        if (last !== "result") idle();
-      } else if (frame.open === true && lastUser && turnStarts.length === 0) {
-        turnStarts.push({ at: timestampMs(lastUser.timestamp), uuid: lastUser.uuid });
-      }
+      if (frame.open === false && last !== "result") idle();
+      turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
@@ -693,17 +692,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (Array.isArray(payload.message?.content) && payload.message.content.some((block) => block?.type !== "text")) return TEXT_ONLY;
     if (Buffer.byteLength(JSON.stringify(payload)) > MAX_EVENT) return "agentrun: too large to send";
     const mine = (typings += 1);
-    const began = { at: Date.now(), uuid: payload.uuid };
-    const by = began.at + holdMs;
-    return keeping ? answeredBy(behind(payload, mine, by, began), by) : turn(payload, mine, by, began);
+    if (typeof payload.uuid === "string") typedAt.set(payload.uuid, Date.now());
+    const by = Date.now() + holdMs;
+    return keeping ? answeredBy(behind(payload, mine, by), by) : turn(payload, mine, by);
   };
   // A turn typed while a message is kept goes in after it, or not at all.
-  const behind = async (payload, mine, by, began) => {
+  const behind = async (payload, mine, by) => {
     held.set(payload, firstWords(payload.message?.content));
     await keeping;
     if (shut) return "agentrun: closed";
     held.delete(payload);
-    return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by, began);
+    return mine <= givenBack ? BEHIND_WORDS : turn(payload, mine, by);
   };
   // What the TUI waits for: `handed`'s words, or, past `by`, nothing: the turn is answered, and a refusal is said then.
   const answeredBy = async (handed, by, late) => {
@@ -715,21 +714,21 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     void handed.then((refusal) => refusal && !shut && (note(refusal), idle()));
     return undefined;
   };
-  const turn = async (payload, mine, by, began) => {
-    if (away?.words) return answeredBy(sayAway(payload, false, began), by);
+  const turn = async (payload, mine, by) => {
+    if (away?.words) return answeredBy(sayAway(payload), by);
     const now = !live.length && !paused && socket?.readyState === 1;
-    const sent = now ? await hand(payload, false, began) : undefined;
+    const sent = now ? await hand(payload) : undefined;
     if (now && !sent?.lost) return sent;
     // A woken run, or one whose line was cut, can take longer to come back than the TUI waits for this answer: after 30 s
     // it says that the message was not delivered. So past `holdMs` the turn is answered, goes in once the run is back, and
     // a refusal is said as a notice, with the TUI's wait for a reply ended.
-    const handed = goesIn(payload, mine, now, began);
+    const handed = goesIn(payload, mine, now);
     if (paused) wake?.(true);
     return answeredBy(handed, by, () => held.has(payload) && !keeping && note(`agentrun: the run is still ${paused ? "waking" : "out of reach"}: your message goes in as soon as it is back. Keep this terminal open until then.`));
   };
   // A turn that waits until the run is back, or is read as ended, asking or at its cap. `again`: it was sent and a closing
   // connection took the answer, so it goes once more under its id, and only if nothing was typed since `mine`.
-  const goesIn = async (payload, mine, again, began) => {
+  const goesIn = async (payload, mine, again) => {
     let busy;
     for (let tries = 0; ; ) {
       // Not named by `unsent` once it was sent: the run may have it.
@@ -746,8 +745,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (again && (paused || away || !takesAgain || typings !== mine)) return LOST_WORDS;
       if (mine <= givenBack) return BEHIND_WORDS;
       if (paused) return `agentrun: the run ${atCap}`;
-      if (away) return sayAway(payload, true, began);
-      const answer = await hand(payload, again, began);
+      if (away) return sayAway(payload, true);
+      const answer = await hand(payload, again);
       if (answer?.lost) (again = true), (busy = undefined);
       else if (answer?.busy !== undefined) busy = answer.busy;
       else return answer;
@@ -755,7 +754,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   };
   // A turn typed while the run has no session: its answer to the run's question (never one typed `before` it was shown), or
   // the message an ended run goes on with.
-  const sayAway = async (payload, before = false, began) => {
+  const sayAway = async (payload, before = false) => {
     const was = away;
     if (before ? !was.ended : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
     const text = textOf(payload.message?.content);
@@ -806,34 +805,29 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       return `agentrun: ${refused ?? `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
-    if (began) {
-      if (id) began.uuid = id;
-      if (!turnStarts.includes(began)) turnStarts.push(began);
-    }
     known.push({ type: "user", text: text.trim() });
-    here.push({ type: "user", text: text.trim() });
+    here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
     wake?.(false);
     return undefined;
   };
   // A turn handed to the run: undefined once its door took it; `{ lost }` when it may go once more; `{ busy }` when this
   // second sending is to wait that long; else why not.
-  const hand = async (payload, again = false, began) => {
+  const hand = async (payload, again = false) => {
     const ack = ACK_ID();
     // The server it goes to must know it by its id too: else a second sending could be written twice.
     const takes = takesAgain && UUID.test(payload.uuid);
     // Kept before it is sent: one whose answer is lost may still have reached the run, and be refused there.
     if (typeof payload.uuid === "string") typed.set(payload.uuid, firstWords(payload.message?.content));
     known.push({ type: "user", text: textOf(payload.message?.content).trim() });
-    if (began && !turnStarts.includes(began)) turnStarts.push(began);
     const answer = await new Promise((resolve) => {
       const timer = setTimeout(() => resolve({ error: { message: "agentrun: the run did not answer in time; it may still take this message" } }), ackMs);
       acks.set(ack, (frame) => (clearTimeout(timer), resolve(frame)));
       if (!sendFrame({ event: payload, ack, ...(again ? { again } : {}) })) acks.get(ack)({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     });
     acks.delete(ack);
-    if (answer.lost && takes) return dropTurnStart(began), { lost: true };
-    if (answer.error && again) return dropTurnStart(began), BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
-    if (answer.error) return dropTurnStart(began), typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
+    if (answer.lost && takes) return { lost: true };
+    if (answer.error && again) return BUSY.has(answer.error.data?.error?.code) ? { busy: answer.error.data.error.retry_after_ms ?? 0 } : LOST_WORDS;
+    if (answer.error) return typeof answer.error.message === "string" && answer.error.message ? answer.error.message : "agentrun: the run refused the message";
     if (typeof payload.uuid === "string") uuids.add(payload.uuid);
     return undefined;
   };

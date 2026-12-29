@@ -31,7 +31,7 @@ const isNotice = (message: Frame): boolean => message.type === "system" && messa
 /** The run's background commands, as the hub says them live. */
 const isBackground = (message: Frame): boolean => message.type === "system" && message.subtype === "background_tasks_changed";
 /** The fields a message keeps in its withheld shape: what names and places it, never words of the run's. */
-const KEPT = new Set(["type", "subtype", "level", "uuid", "session_id", "parent_tool_use_id", "timestamp", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
+const KEPT = new Set(["type", "subtype", "level", "uuid", "session_id", "parent_tool_use_id", "role", "id", "tool_use_id", "request_id", "stop_reason", "is_error"]);
 /** The most one live message may take, as sent: past it, its words are withheld (it is sent in its shape). The hub sends
  *  a history far smaller (HISTORY_MAX), and the front drops a client left this far past twice behind (ATTACH_SEND_MAX). */
 export const CLAUDE_FRAME_MAX = 4 << 20;
