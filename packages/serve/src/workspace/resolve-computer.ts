@@ -41,7 +41,7 @@ import type { Recording, RecordWatch } from "../computer-record.js";
 import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { stderrLog } from "./computer-intervals.js";
@@ -870,7 +870,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark, told.runId);
+        const synced = syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })));
         sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
@@ -904,7 +904,10 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         return {
           computer,
           sync: record,
-          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved()))) : last ?? { ok: true, value: undefined }),
+          final: async (how) => (how?.last ? (last ??= saved().then((first) => (first.ok || left ? first : saved())).then((made) => {
+            if (!made.ok) told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code: String(made.error.code) }));
+            return made;
+          })) : last ?? { ok: true, value: undefined }),
           copyLeft: () => void (left = true),
           moves: () => (looks += 1),
           async release() {

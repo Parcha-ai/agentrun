@@ -2793,7 +2793,7 @@ export class HostedProvider implements ComputerProvider {
 		return daemonWatch(this, ref, handlers, options);
 	}
 
-	async connect(ref: ComputerRef, { daemonVersion = DAEMON_VERSION }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
+	async connect(ref: ComputerRef, { daemonVersion = DAEMON_VERSION, onSaveFailed }: ConnectContext = {}): Promise<Result<ComputerConnection>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		// The computer's first connect after its create here takes create's own connection, its daemon checked there (#kept):
@@ -2815,7 +2815,7 @@ export class HostedProvider implements ComputerProvider {
 		const drifted = helloDrift(connection.hello, { version: daemonVersion, kind, groups, arch: this.host.facts.arch, fence: true });
 		// An Archil computer's client syncs the run's folder after every call that may change it, before it answers. A synced
 		// folder's sync is its runner's (the sink is serve's), which wraps the client itself.
-		if (drifted.length === 0) return ok(archil ? { ...connection, client: syncingClient(connection.client, archilSync(connection.client)) } : connection);
+		if (drifted.length === 0) return ok(archil ? { ...connection, client: syncingClient(connection.client, archilSync(connection.client, onSaveFailed)) } : connection);
 		await connection.close();
 		return stood(this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`), "other");
 	}
