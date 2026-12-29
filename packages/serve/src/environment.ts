@@ -7,6 +7,7 @@
 //
 // The line carries no hour: it changes once a day, so a prompt cache holds within the day. The hour comes from the
 // model's clock tool or a trigger's own line (triggers.ts inputOf).
+import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
 
@@ -54,3 +55,10 @@ export function environmentLine(now: Date = new Date(), zone: string = serverZon
     : `your workspace is your working directory, ${folder}, and file paths are relative to it. Only files under ${folder} are the run's files: save what the run keeps there, not in your home directory.`;
   return `${dayLine(now, zone)} You are running on AgentRun; ${where}`;
 }
+
+/**
+ * What a sub-agent of the run is told as it starts, where its harness gives it a system prompt of its own: that prompt has
+ * no environment line, and names the run's folder only by its path on the runner (`alias`).
+ */
+export const subagentFolderNote = (folder: string, alias: string): string =>
+  `${SERVER_NOTE_LABEL}you work in ${folder}, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with ${folder}: only files under it are the run's files.`;
