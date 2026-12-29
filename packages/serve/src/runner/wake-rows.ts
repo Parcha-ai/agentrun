@@ -9,8 +9,9 @@ import { saidByHost } from "../goal-says.js";
 import { forModel } from "../result.js";
 import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKE_RESTS, wakeEndedAt, wakeOf, WAKES_MAX, WAKES_SPENT_KEPT, wakeTarget } from "../run-wakes.js";
 import { originOf } from "../timeline/index.js";
-import { AgentArchived, AgentDeleting, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
+import { AgentArchived, AgentDeleting, type RunRow, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
+import { goesOn } from "../run-wake-view.js";
 import { goalRowId } from "../store/goal-row.js";
 import { commandRequest } from "./loop.js";
 import { schedule } from "../trigger-schedule.js";
@@ -20,6 +21,8 @@ import type { WakeAsk } from "../learning-judge.js";
 import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from "../wake-pull-request.js";
 import { CONNECTION_DAYS_MAX, connectionOf, connectionSource, instant, sameConnection, watchedConnection } from "../wake-connection.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
+import { anyOpen, teamWakeId, type Workers } from "../team-workers.js";
+import { RUN } from "../wake-run.js";
 
 /** The last instant a date-time of this server names. */
 const DATE_LAST_MS = Date.parse("9999-12-31T23:59:59Z");
@@ -52,7 +55,7 @@ const CONNECTION_NOT_CLAIMED: Readonly<Record<string, string>> = {
   no_thread: "that thread is not one you began, or it can't be read. Set a time and look then.",
   try_later: "the connection could not be asked just now. Try once more, or set a time and look then.",
 };
-type Rows = { readonly triggers: Pick<Store["triggers"], "list" | "create" | "remove" | "pending" | "wakesAtHost" | "get">; readonly runs: Pick<Store["runs"], "workspace">; readonly triggerSettings: Pick<Store["triggerSettings"], "get">; readonly commands: Store["commands"] };
+type Rows = Pick<Store, "triggers" | "runs" | "triggerSettings" | "commands" | "runOfOrigin">;
 
 const refuse = (words: string): ToolExecutionResult => forModel(`${WAKE_TOOL}: ${words}`, { isError: true });
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -91,14 +94,25 @@ function timed(args: Record<string, unknown>, now: number, until: number): { sou
 }
 
 /** The wakes `run` set on itself (never the server's own, Wake.goal), `all` of them and those still `live`: set, or their last time come and not told yet. */
-async function wakesOf({ triggers }: { readonly triggers: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost"> }, run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<{ all: TriggerRow[]; live: TriggerRow[]; waiting: Set<string> }> {
+async function wakesOf(store: Workers & { readonly triggers: Pick<Store["triggers"], "list" | "pending" | "wakesAtHost"> }, run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<{ all: TriggerRow[]; live: TriggerRow[]; waiting: Set<string> }> {
+  const { triggers } = store;
   const all = (await triggers.list(run.agentId)).filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && (row.target as { run_id?: unknown }).run_id === run.runId);
   // Its time has come and it is not told yet: it waits here, or its host has it.
   const waiting = new Set([...(await triggers.pending()).filter((firing) => firing.status === "due"), ...(await triggers.wakesAtHost(run.runId))].map((firing) => firing.triggerId));
-  return { all, waiting, live: all.filter((row) => (row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null)) };
+  // A lead's wake for its workers stands while one is open or its news is untold, on or off: nothing else would end it.
+  const team = all.some((row) => row.id === teamWakeId(run.runId) && row.disabled === null) && (await anyOpen(store, run.runId, now));
+  return { all, waiting, live: all.filter((row) => (row.id === teamWakeId(run.runId) ? team : row.enabled && lastOf(wakeOf(row.target)!) > now) || (waiting.has(row.id) && row.disabled === null)) };
 }
 /** Whether `run` has a wake standing: one the wake tool's list shows. */
 export const wakeStands = async (store: Parameters<typeof wakesOf>[0], run: Pick<WakeRun, "runId" | "agentId">, now: number): Promise<boolean> => (await wakesOf(store, run, now)).live.length > 0;
+
+/** Whether `run`, whose turn is over, goes on by itself: a wake of its own stands, or the server's, its goal still open
+ *  (run-wake-view.ts goesOn), which opens a failed or broken-off end too. */
+export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs" | "runOfOrigin">, run: Pick<RunRow, "id" | "agentId" | "state" | "outcome">, now: number): Promise<boolean> {
+  if (run.state === "ended" && (await wakeStands(store, { runId: run.id, agentId: run.agentId }, now))) return true;
+  const status = run.state === "ended" ? "completed" : run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
+  return goesOn(store, { run_id: run.id, agent_id: run.agentId, status });
+}
 
 /** What run `runId`'s journal does not say of its goal (going-on.ts Aside). `stopped`: when a person last stopped it as it
  *  slept, as its goal's row keeps it (Triggers.stoppedAsleep), or by a stop its end took no more, one behind the host's own

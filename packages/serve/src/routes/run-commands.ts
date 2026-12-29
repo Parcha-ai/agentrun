@@ -23,6 +23,7 @@ import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision
 import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
+import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runGoesOn, runWakes } from "../env-switch.js";
@@ -40,7 +41,7 @@ const HOST_REVISION_ONLY = "revision and effort are taken only from the launch h
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface RunCommandDeps<Handed> extends MessageGuards {
-  readonly store: RunsStore & Pick<Store, "agents" | "runners" | "mutationReceipt" | "fenceMessage" | "toolAdmissions" | "settings" | "triggers">;
+  readonly store: Store;
   readonly beside: BesideRunner;
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
@@ -62,6 +63,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
    *  that version is; throws its refusal, nothing written. `keys` and `ownModelKey`: what the message hands. */
   revisionMove(run: RunMoment, asked: { readonly revision: string; readonly content: string; readonly effort?: string; readonly keys: readonly string[]; readonly ownModelKey: boolean }): Promise<RevisionMove>;
   beforeSubmit(): ((runId: string, content: string) => Promise<void> | void) | undefined;
+  /** For the cut of a worker's stop, as its lead's is made (team-stop.ts). */
+  readonly sealKey: Buffer | undefined;
   /** The server's environment: whose harness table says what a run weighs. */
   readonly env: NodeJS.ProcessEnv;
   /** A person's message put to the launch hook's host before it is written (message-check.ts): throws its refusal. Nothing
@@ -89,7 +92,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
-  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -137,6 +140,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     if ((!stopped || atRest) && !request.byHost && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
+    // A lead's workers end with it (team-stop.ts).
+    await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed };
   }
@@ -210,6 +215,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return endOnce(req, res, url, run, "cancel", async (request) => {
       let { requested, replayed } = await cancel(store, run, request);
       await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED, replayed?.sentAt);
+      await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
       if (!requested) ({ requested, replayed } = (await endWoken(run, request, (now, asked) => cancel(store, now, asked))) ?? { requested, replayed });
       return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
     });
@@ -327,7 +333,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const now = versioned ? await needRun(run.id) : run;
           const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
           const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
-          return targets.message({ kind: "message_run", run_id: run.id, input: {} }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
         });
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };

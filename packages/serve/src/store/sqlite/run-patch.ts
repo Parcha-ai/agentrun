@@ -352,7 +352,7 @@ export async function waitAtPark(tx: Pick<SqliteExecutor, "run" | "get">, runId:
  *  A person's stop is the same (reopenableWhere): a message waiting at it is the run's next turn, as main's stop leaves one
  *  submitted before it to run, but not when the stop came before the turn began (turnBegan): then the person's messages
  *  sent before that stop are refused with WITHDRAWN_BY_STOP, and one sent after it still opens the run. A cancel's refuses it.
- *  A person's stop refuses the messages of the run's own wakes, whenever they came: it ended those wakes.
+ *  A person's stop refuses the messages of the run's own wakes, whenever they came: it ended those wakes. A team's too.
  *  A run left final here has its launch secrets erased (its
  *  launch row's `sealed`); a run opened again keeps the ones its waiting message wrote.
  *  An end that keeps its job's end (`keepsEnd`: a look-back's, RunPatch.keepsEnd) is that end, which every reader served
@@ -453,10 +453,11 @@ async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all"
   if (stop?.id === null || stop?.id === undefined) return;
   // A stop ends the run's own wakes (triggers.ts restWakes), so one whose message no turn took is refused with them, whether
   // a turn had begun or not, and one that came between the stop and this end too: none opens the run after a stop.
+  // A team's message is refused so too: a stopped worker waits for its person, and no other agent's words open it.
   // The run may have deleted the wake's row since: then a deleted trigger's message in the server's own words is one.
   const trigger = dialect.jsonText(body, ["origin", "trigger_id"]);
   await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
-    AND (EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger} AND ${dialect.jsonText("triggers.target", ["wake", "by"])} = 'run')
+    AND (EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger} AND (${dialect.jsonText("triggers.target", ["wake", "by"])} = 'run' OR ${dialect.jsonText("triggers.target", ["team", "lead"])} IS NOT NULL))
       OR (${trigger} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM triggers WHERE triggers.id = ${trigger}) AND (${[WAKE_OPENS, GOAL_WAKE_OPENS].map((opens) => `substr(${dialect.jsonText(body, ["text"])}, 1, ${opens.length}) = ?`).join(" OR ")})))`, now, endedReason("stopped"), runId, WAKE_OPENS, GOAL_WAKE_OPENS);
   // A person's untaken message before the stop: a steer naming no origin and no feedback. An answer to a question (`reopens:
   // false`) is one too, but only a marked send refuses it here; the others are the end's usual handling.

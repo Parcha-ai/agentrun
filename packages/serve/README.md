@@ -5577,6 +5577,48 @@ on their sign-in by none: its ends count as unread, and the wake comes. A key a 
 unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
 server says so in the run's `review` and sets no more wakes.
 
+#### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
+
+Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
+other agents (its workers), reads what they did, messages and stops them, through the tool `team`.
+
+**Who leads.** An agent whose definition grants `team` and lists the agents its runs may start:
+
+```json
+{ "tools": ["team", "wake"], "tool_settings": { "team": { "agents": ["researcher", "writer"] } } }
+```
+
+The list is 1 to 20 agent ids of the same workspace, never the agent itself, and only its own definition sets it: a run's
+`tool_settings` and the server's can't. The list read is that of the revision the run is on. A grant with no list saves
+with a warning, and the tool starts nobody.
+
+**A worker never has more than its lead.** A start is refused, naming what is too much, when the worker's revision
+grants anything the lead's run lacks: a tool (one it would get by default too), an MCP server or a tool not as the lead's
+revision saved it, another computer than the lead's (none at all is fine) or one it keeps between runs, a model of another
+provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
+a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
+back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
+don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+that is denied the tool `wake`: no wake would tell it of their end.
+
+A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
+alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
+is its revision's `repo`, never one the lead's words name: it must be the lead's own (the start's, its agent's, or the
+one its event or first message names), and a worker with a `checkout` or a GitHub App server needs a `repo`. A worker
+names a model, and the tier models, wherever the lead does. A lead started with `raises: "never"` has workers started so.
+
+The worker runs the version of its agent that was compared, and stays on it: an edit reaches the next worker, a
+message's `revision` is refused for a worker's run, and a launch hook is told that version's `revision_id`.
+
+**How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
+ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
+a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
+
+At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
+each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
+person's stop of the lead ends its workers.
+
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
 Off by default, and for runners in processes of their own (`agentrun-serve runner`). Some providers' computers can't be
@@ -6915,6 +6957,14 @@ opened that names no person (no `AgentRun-Caller`). A key made in the console, a
 token sent with `AgentRun-Caller` is refused with 403 `forbidden` at `trigger_firing`, and nothing is written. (A host's
 RunCreate with `trigger_firing` may still name the person it starts the run for.) A firing handed as `kind: "message"`
 starts no run: RunCreate given it is 422 `not_due`.
+
+A team (`AGENTRUN_RUN_TEAMS=1`) goes to the host too, with `team`, which the server writes from its own row and no request
+can set. A lead's start of a worker carries `team: { "lead": <the lead's run>, "name": <the worker's> }`, and a message to
+a worker the same with `from`, `"lead"` or the name of the worker that wrote it. Its `input` is the writer's words as they
+are: the host marks them as another agent's before it delivers them. The host decides on each start and message. Its final
+no ends that one, and the lead is told that something didn't start or arrive and reads the answer's `code` and `message` in
+its list of the team. `{"code": "run_asks"}` on a message means that its run waits on its person: the same firing is handed
+again after a minute, then after as long as it has waited, a quarter of an hour at most. Once a person stopped the lead, a start or message the host still holds is refused with 422 `not_due`.
 
 A run's own wake (`AGENTRUN_RUN_WAKES=1`) is handed the same way, with `made_by_run: true`, which the server writes from
 its own row and no request can set. All of a run's wakes that are due are one message, under the first one's firing. A

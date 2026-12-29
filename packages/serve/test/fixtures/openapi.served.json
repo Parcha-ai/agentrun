@@ -666,6 +666,7 @@
         "DefinitionInput.tool_settings.web_fetch.jev",
         "DefinitionInput.tool_settings.fal.models",
         "DefinitionInput.tool_settings.fal.only_listed",
+        "DefinitionInput.tool_settings.team.agents",
         "Run.host_scope",
         "Run.learning_work.dropped",
         "Run.learning_work.shadow",
@@ -32812,6 +32813,7 @@
                           "email_file",
                           "calendar_events",
                           "wake",
+                          "team",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -33059,6 +33061,7 @@
                         "email_file",
                         "calendar_events",
                         "wake",
+                        "team",
                         "browser",
                         "subagent",
                         "pdf_pages",
@@ -33310,6 +33313,20 @@
                     }
                   },
                   "wake": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "ask",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
+                  "team": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -33592,6 +33609,7 @@
                           "email_file",
                           "calendar_events",
                           "wake",
+                          "team",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -42896,6 +42914,24 @@
                                     "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
                                   }
                                 }
+                              },
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "kind",
+                                  "run"
+                                ],
+                                "properties": {
+                                  "kind": {
+                                    "const": "run"
+                                  },
+                                  "run": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                                    "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                                  }
+                                }
                               }
                             ],
                             "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -43273,9 +43309,10 @@
                                       "github",
                                       "composio",
                                       "device",
-                                      "connection"
+                                      "connection",
+                                      "run"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -45399,6 +45436,24 @@
                               "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "run"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "run"
+                            },
+                            "run": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -45776,9 +45831,10 @@
                                 "github",
                                 "composio",
                                 "device",
-                                "connection"
+                                "connection",
+                                "run"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -46877,6 +46933,24 @@
                               "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "run"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "run"
+                            },
+                            "run": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -47254,9 +47328,10 @@
                                 "github",
                                 "composio",
                                 "device",
-                                "connection"
+                                "connection",
+                                "run"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -49362,6 +49437,24 @@
                               "description": "The connection and the event the run waits for. The server alone makes such a source, from the run's own `wake` tool."
                             }
                           }
+                        },
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "kind",
+                            "run"
+                          ],
+                          "properties": {
+                            "kind": {
+                              "const": "run"
+                            },
+                            "run": {
+                              "type": "string",
+                              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+                              "description": "The id of the run it waits for, or \"any\" for every run it started. The server alone makes such a source, from the run's own `wake` tool."
+                            }
+                          }
                         }
                       ],
                       "description": "When it fires: a cron line in a zone, one time, every N seconds (60 or more), or a signed request to /hooks/{trigger_id} (`webhook`) that its `accept` takes, or a GitHub event the server's GitHub App delivers to /hooks/github that its `accept` takes (`github`), or an event of a saved Composio server's toolkit that Composio delivers to /hooks/composio/{hook} for the trigger's instance, that its `accept` takes (`composio`), or each new message in the server's email account's mailbox (`email`), read every every_s seconds, that its `accept` takes, or each new or updated item in its feeds (`feed`: RSS, Atom, JSON Feed or a JSON list), read every every_s seconds, that its `accept` takes, or on a double clap or a reading that crosses above the threshold. Each next time is reckoned from the last nominal one, never from when the timer woke. Times missed while the server was down, or more than a minute late, are one `missed` firing with their count, and the schedule goes on from now."
@@ -49739,9 +49832,10 @@
                                 "github",
                                 "composio",
                                 "device",
-                                "connection"
+                                "connection",
+                                "run"
                               ],
-                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                              "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                             },
                             "nominal_at": {
                               "type": "string",
@@ -50079,9 +50173,10 @@
                         "github",
                         "composio",
                         "device",
-                        "connection"
+                        "connection",
+                        "run"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50205,9 +50300,10 @@
                         "github",
                         "composio",
                         "device",
-                        "connection"
+                        "connection",
+                        "run"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50556,9 +50652,10 @@
                             "github",
                             "composio",
                             "device",
-                            "connection"
+                            "connection",
+                            "run"
                           ],
-                          "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                          "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                         },
                         "nominal_at": {
                           "type": "string",
@@ -50710,9 +50807,10 @@
                         "github",
                         "composio",
                         "device",
-                        "connection"
+                        "connection",
+                        "run"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -50901,9 +50999,10 @@
                               "github",
                               "composio",
                               "device",
-                              "connection"
+                              "connection",
+                              "run"
                             ],
-                            "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                            "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                           },
                           "nominal_at": {
                             "type": "string",
@@ -51082,9 +51181,10 @@
                         "github",
                         "composio",
                         "device",
-                        "connection"
+                        "connection",
+                        "run"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -51387,9 +51487,10 @@
                         "github",
                         "composio",
                         "device",
-                        "connection"
+                        "connection",
+                        "run"
                       ],
-                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                      "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                     },
                     "nominal_at": {
                       "type": "string",
@@ -56192,9 +56293,10 @@
                                       "github",
                                       "composio",
                                       "device",
-                                      "connection"
+                                      "connection",
+                                      "run"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -56388,9 +56490,10 @@
                                   "github",
                                   "composio",
                                   "device",
-                                  "connection"
+                                  "connection",
+                                  "run"
                                 ],
-                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                               },
                               "nominal_at": {
                                 "type": "string",
@@ -56610,9 +56713,10 @@
                                       "github",
                                       "composio",
                                       "device",
-                                      "connection"
+                                      "connection",
+                                      "run"
                                     ],
-                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                                    "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                                   },
                                   "nominal_at": {
                                     "type": "string",
@@ -56780,9 +56884,10 @@
                                   "github",
                                   "composio",
                                   "device",
-                                  "connection"
+                                  "connection",
+                                  "run"
                                 ],
-                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day."
+                                "description": "`webhook`: a signed request to /hooks/{trigger_id}, its key from the trigger and what the request's signature covers: its `webhook-id` (`standard`), the SHA-256 of its body (`github`), or its body's `interaction_id` (`stream`). `github`: an event the server's GitHub App delivered that the trigger's accept took, its key from the trigger and the SHA-256 of the signed body. `composio`: an event Composio delivered for the trigger's instance (the delivery's metadata.trigger_id) that its accept took, its key from the trigger and the delivery's `webhook-id`. `email`: a message found in the email account's mailbox, its key from the trigger and the message's Message-ID (else its UIDVALIDITY and UID). `feed`: an item new to one of its feeds, or one seen before with a later updated time, its key from the trigger, the feed's URL, the item's key and its updated time. `connection`: an event at a connection a run waits for with its own wake, handed over by the launch hook's host, or that wake's last day. `run`: a run that a run started ended or waits, told to the one that waits for it with its own wake."
                               },
                               "nominal_at": {
                                 "type": "string",
@@ -68471,6 +68576,7 @@
                     "email_file",
                     "calendar_events",
                     "wake",
+                    "team",
                     "browser",
                     "subagent",
                     "pdf_pages",
@@ -68814,6 +68920,32 @@
                       "deny"
                     ],
                     "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  }
+                }
+              },
+              "team": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "ask",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                  },
+                  "agents": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 20,
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                    },
+                    "description": "An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.",
+                    "x-agentrun-serve": "runteams/1"
                   }
                 }
               },
@@ -78035,7 +78167,8 @@
                   "email",
                   "feed",
                   "device",
-                  "connection"
+                  "connection",
+                  "run"
                 ],
                 "description": "What fired it, by the trigger's definition."
               },
