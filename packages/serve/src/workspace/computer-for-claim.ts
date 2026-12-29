@@ -2391,7 +2391,7 @@ export async function computerForClaim(
     return disk && holds ? fencedStore(disk, holds) : disk;
   };
   /** The claim's synced folder, held at the start and again by each new sandbox in place of a lost one. */
-  const folderHeld: HeldFolder = {};
+  const folderHeld: HeldFolder = { cut: new AbortController() };
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
   const paired = deps.attached ? await deps.attached.rows() : [];
@@ -3551,6 +3551,8 @@ export async function computerForClaim(
         await release();
         return false;
       }
+      // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.
+      if (cause === "shutdown") folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
       keeps.computer.keep?.();
       const ref = keeps.computer.ref;
       const row: Kept = kept.row;

@@ -25,6 +25,7 @@ import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../
 import { capKeepKeyOf, capKeepOf, computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
+import { syncTally } from "../dist/workspace/sync-tally.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { ARCHIL_API_KEY_ROW, agentDiskKey, clearArchilSettings, saveArchilSettings } from "../dist/archil-settings.js";
 import { archilMount, MOUNT_TTL_MS } from "../dist/workspace/archil-claim.js";
@@ -3298,12 +3299,13 @@ async function cutShort(count, landed, extra = {}, launch = {}) {
   const put = one.disk.putObject;
   const stuck = [];
   let puts = 0;
-  one.disk.putObject = (...args) => ((puts += 1) <= landed ? put.apply(one.disk, args) : new Promise((resolve, reject) => stuck.push(() => put.apply(one.disk, args).then(resolve, reject))));
+  const cuts = [];
+  one.disk.putObject = (...args) => ((puts += 1) <= landed ? put.apply(one.disk, args) : new Promise((resolve, reject) => (cuts.push(syncTally.getStore()?.cut), stuck.push(() => put.apply(one.disk, args).then(resolve, reject)))));
   const notes = [];
   const commit = async (fn) => fn({ appendEntry: async (_root, entry) => void notes.push(entry) });
   await finalSyncRelease(a.finalSync, { runId: "run-1", log: () => {}, deadlineMs: 300 })({ commit });
   assert.ok(stuck.length > 0, "the sync still runs");
-  return { one, a, notes, on: () => { one.disk.putObject = put; }, late: () => Promise.allSettled(stuck.map((go) => go())) };
+  return { one, a, notes, cuts, on: () => { one.disk.putObject = put; }, late: () => Promise.allSettled(stuck.map((go) => go())) };
 }
 
 test("a runner's shutdown while its last sync still runs keeps the computer, and the next claim saves the folder whole: all 400 files, each one whole, and one deleted since stays deleted", async () => {
@@ -3404,6 +3406,22 @@ for (const [how, breaks] of [
     await b.release();
   });
 }
+
+test("a shutdown that hands the computer over cuts the writes its last sync still has out, once the next runner can find the computer; a park that keeps nothing cuts none", async () => {
+  const { one, a, cuts, on } = await cutShort(40, 5);
+  assert.ok(cuts.length > 0 && cuts.every((cut) => cut?.aborted === false), "out, and not cut before the hand-over");
+  assert.equal(await a.park("shutdown"), true);
+  assert.ok((await readKept(one.store.settings, "run-1")) !== undefined, "the next runner finds it");
+  assert.ok(cuts.every((cut) => cut.aborted), "each write out is cut");
+  on();
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(b.savedWhole, "c1");
+  await b.release();
+  const other = await cutShort(40, 5);
+  other.on();
+  assert.equal(await other.a.park("approval"), false);
+  assert.ok(other.cuts.every((cut) => cut.aborted === false));
+});
 
 test("the old runner's cut sync sends nothing more once the next claim has the run", async () => {
   const { one, a, on, late } = await cutShort(40, 5);

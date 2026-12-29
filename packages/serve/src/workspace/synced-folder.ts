@@ -255,6 +255,9 @@ export type HeldFolder = {
   /** A kept computer's folder was pulled whole at the claim's start (pullFolder): what the store holds is what the computer
    *  held. */
   whole?: boolean;
+  /** Aborted once the computer is handed to another runner (computer-for-claim.ts park): this runner's syncs send nothing
+   *  more, and a write they still have out is cut, so none lands after the next runner has saved the folder whole. */
+  cut?: AbortController;
   /** How often its syncs got further (FolderSync.sync's `moved`), counted up: two reads that differ, and one moved. */
   moves?: number;
   /** Told each time `moves` counts one more, while someone waits for the syncs (earlyAnswers' `open`). */
@@ -462,7 +465,8 @@ export const claimHolds = (run: (runId: string) => Promise<{ readonly epoch: num
 /**
  * `store` fenced by the run's claim (Q1): each write asks `holds` (claimHolds) first, and once a later claim has taken the
  * run it is refused in words and never sent; one whose check fails is not sent either. Reads are not fenced. What is left is
- * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight.
+ * a write sent before the other claim landed in the store: it lands, at most one write's flight per write in flight. A
+ * runner that hands its computer over cuts those first (HeldFolder.cut).
  * Writes asked while a check is out share the next one, begun after each was asked.
  */
 export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): FolderStore {
@@ -522,7 +526,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string): Fold
         const why = asked?.why ?? "claim";
         const coalesced = (asked?.calls ?? 1) > 1 ? 1 : 0;
         let listed = 0;
-        const tally = new SyncTally();
+        const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         try {
           const once = () => syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } }));
