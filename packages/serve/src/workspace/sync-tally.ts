@@ -1,6 +1,7 @@
 // What a sync of a run's folder tells its own step line (synced-folder.ts syncOf) of the calls and checks made for it:
 // numbers, codes and kinds from the fixed list below, never an error's words, a path, an address or a key.
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ComputerClient } from "@parcha/agentrun-computer";
 import { type StepFields, stepNow } from "../step-marks.js";
 
 /** How a try broke off, by the first of these its error's words match, at most five causes deep; else `other`. */
@@ -36,6 +37,8 @@ export class SyncTally {
   readonly #why = new Map<string, number>();
   readonly #breaks: string[] = [];
   readonly #checks = { files: 0, bytes: 0, waitMs: 0, ms: 0 };
+  /** The bytes read out of the computer, the time at least one such read was out, how many are, and since when. */
+  readonly #fetched = { bytes: 0, ms: 0, out: 0, since: 0 };
 
   /** A try of the store call `call` begins. */
   asked(call: string): void {
@@ -67,12 +70,26 @@ export class SyncTally {
     this.#checks.ms += ms;
   }
 
-  /** `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
+  /** A read of files' bytes out of the computer is sent; what it answers is called once with the bytes it brought. */
+  fetching(): (bytes: number) => void {
+    const fetched = this.#fetched;
+    if (fetched.out++ === 0) fetched.since = stepNow();
+    return (bytes) => {
+      fetched.bytes += bytes;
+      if (--fetched.out === 0) fetched.ms += stepNow() - fetched.since;
+    };
+  }
+
+  /** `fetch_bytes`, what the computer's answers brought of its files (as a tar, or a file on its own), and `fetch_ms`, the
+   *  time at least one of those reads was waited for: several at once count once. None where none ended.
+   *  `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
    *  last answered / which try / its kind) where a try broke off. Where large files were to be checked (checks-apart.ts): `checks`, how many files
    *  or pieces of one a check started on, `check_bytes`, `check_ms`, and `check_wait_ms`, the sum of what each waited, several at once. */
   fields(): StepFields {
     const { files, bytes, waitMs, ms } = this.#checks;
+    const fetched = this.#fetched;
     return {
+      ...(fetched.bytes === 0 && fetched.ms === 0 ? {} : { fetch_bytes: fetched.bytes, fetch_ms: Math.round(fetched.ms) }),
       ...(this.#why.size === 0 ? {} : { broke: [...this.#why.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...this.#why.keys()].join(","), broke_at: this.#breaks.join(",") }),
       ...(files === 0 && waitMs === 0 ? {} : { checks: files, check_bytes: bytes, check_ms: Math.round(ms), check_wait_ms: Math.round(waitMs) }),
     };
@@ -81,3 +98,24 @@ export class SyncTally {
 
 /** The tally of the sync a call or a check is made for, where one is. */
 export const syncTally = new AsyncLocalStorage<SyncTally>();
+
+/** `client`, its reads of files' bytes told to the tally of the sync that makes them. */
+export function fetchTallied(client: ComputerClient): ComputerClient {
+  return {
+    async call(method, params, options) {
+      const ended = method === "tar.pull.read" || method === "files.read" ? syncTally.getStore()?.fetching() : undefined;
+      if (ended === undefined) return client.call(method, params, options);
+      let bytes = 0;
+      try {
+        const answer = await client.call(method, params, options);
+        const data = answer.ok ? (answer.value as { readonly data?: unknown }).data : undefined;
+        if (typeof data === "string") bytes = Buffer.byteLength(data, "base64");
+        return answer;
+      } finally {
+        ended(bytes);
+      }
+    },
+    close: () => client.close(),
+    brought: () => client.brought?.(),
+  };
+}
