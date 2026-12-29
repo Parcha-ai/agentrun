@@ -70,6 +70,30 @@ test('failed installation revokes enrollment and deletes its private connection'
   assert.equal(JSON.stringify(f.stderr).includes('fake-connection-secret'), false);
 });
 
+test('a refused connection says the server\'s reason, and its status where the server gives none', async (t) => {
+  const f = await fixture(t);
+  const refuse = (response) => { f.io.fetch = async (url, init) => init.method === 'POST' ? response : Response.json({ connections: [] }); };
+  refuse(Response.json({ error: { code: 'agent_not_runnable', message: 'No model is set up on this server.' } }, { status: 409 }));
+  assert.equal(await learningMain(f.args('connect'), f.io), 2);
+  assert.equal(f.stderr.at(-1), 'agentrun learning: Server refused the learning connection (HTTP 409): No model is set up on this server.');
+  for (const [body, status] of [['<html>', 502], ['null', 500], ['{"error":{"message":7}}', 400]]) {
+    refuse(new Response(body, { status }));
+    assert.equal(await learningMain(f.args('connect'), f.io), 2);
+    assert.equal(f.stderr.at(-1), `agentrun learning: Server refused the learning connection (HTTP ${status}).`);
+  }
+  await assert.rejects(readFile(f.privateFile), { code: 'ENOENT' });
+});
+
+test('a refused setup sync on a connected project says the server\'s reason', async (t) => {
+  const f = await fixture(t);
+  assert.equal(await learningMain(f.args('connect'), f.io), 0);
+  const connected = f.io.fetch;
+  f.io.sourceConsent = async () => ({ version: 1, scope: 'a'.repeat(64) });
+  f.io.fetch = async (url, init) => init.method === 'POST' ? Response.json({ error: { code: 'forbidden', message: 'The source is on another machine.' } }, { status: 403 }) : connected(url, init);
+  assert.equal(await learningMain(f.args('connect').filter((arg) => arg !== '--no-sync'), f.io), 2);
+  assert.match(f.stderr.at(-1), /^agentrun learning: Capture is connected, but setup sync was refused \(HTTP 403\): The source is on another machine\. Check the source and server/);
+});
+
 test('offline disconnect removes hooks but retains revocation receipt for retry', async (t) => {
   const f = await fixture(t);
   await learningMain(f.args('connect'), f.io);
