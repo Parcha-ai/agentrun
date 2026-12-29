@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: feature
----
-On a self-hosted server with no model gateway, Claude Agents, Codex, opencode and Goose now run another vendor's model through OpenRouter, for example `openrouter/moonshotai/kimi-k2.5` or `openrouter/openai/gpt-6.1-sol` on Claude Agents, or `openrouter/anthropic/claude-sonnet-5.5` on Codex. Before, these were refused with "claude-agent runs Anthropic models" or "codex runs OpenAI models". The runner's model route translates each request from the harness's wire (Anthropic's Messages or OpenAI's Responses) onto OpenRouter's chat completions, on the server's `OPENROUTER_API_KEY`, as it already did for Ollama models. The harness's proxy holds no key, and the run is priced by OpenRouter's catalog entry for the model. The harness's own web search does not run on such a model. The wire's own vendor's model (`openrouter/anthropic/...` on Claude Agents, `openrouter/openai/...` on Codex) still goes to OpenRouter's endpoint for that wire, untranslated. The model picker is unchanged: a definition names the model. Behind a gateway (`AGENT_MODEL_BASE_URL`) nothing changes.
