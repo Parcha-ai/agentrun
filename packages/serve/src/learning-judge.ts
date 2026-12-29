@@ -223,6 +223,13 @@ export async function readLearningJudge(settings: Pick<Settings, "get">): Promis
   return { judged: row.judged, relay: row.relay, ...(row.email === true ? { email: true } : {}), ...(row.message_check === true ? { message_check: true } : {}) };
 }
 
+/** Whether the server has a launch hook, whose host may bring a wake's model key. A row that can't be read counts as one: its
+ *  wake is set, and the reopen refuses it where no key comes. */
+export const hooked = async (settings: Pick<Settings, "get">): Promise<boolean> => {
+  const row = await readLearningJudge(settings);
+  return row === "unreadable" || row?.relay === true;
+};
+
 const LONE_SURROGATES = new RegExp(LONE_SURROGATE.source, "gu");
 /** The host's words for a refusal as a refusal says them: on one line, whole characters, at most MAX_HOST_WORDS of them;
  *  undefined for none (not text, or nothing left). */

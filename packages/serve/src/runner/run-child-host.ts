@@ -140,7 +140,7 @@ import { heldJev } from "./held-jev.js";
 import { needsOf } from "../run-secrets.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
-import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion, wakeAskOf } from "../learning-judge.js";
+import { emailModeOf, type EmailSendQuestion, emailSendOf, hooked, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion, wakeAskOf } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { type RunCompiled, runCompiled } from "./run-compiled.js";
 import { RUN_COMPILED_ENV } from "./run-compiled-env.js";
@@ -321,13 +321,6 @@ const HOLD_STOPS = ["/usr/bin/env", "--block-signal=TERM,INT,HUP"] as const;
 let holding: readonly string[] | undefined;
 const holdStops = (): readonly string[] =>
   (holding ??= process.platform === "linux" && spawnSync(HOLD_STOPS[0], [HOLD_STOPS[1], "true"], { env: { PATH: "/usr/bin:/bin" } }).status === 0 ? HOLD_STOPS : []);
-
-/** Whether the server has a launch hook, whose host may bring a wake's model key. A row that can't be read counts as one: its
- *  wake is set, and the reopen refuses it where no key comes. */
-const hooked = async (settings: Pick<Store["settings"], "get">): Promise<boolean> => {
-  const row = await readLearningJudge(settings);
-  return row === "unreadable" || row?.relay === true;
-};
 
 /** Slot `slot`'s lock under `dir`, taken for as long as the process it returns lives: an exclusive flock (util-linux's
  *  flock) its holder keeps until its stdin closes, which the runner's end closes too, so a runner that dies holds no
