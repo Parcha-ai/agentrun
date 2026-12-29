@@ -1373,12 +1373,13 @@ test("agentrun codex outside a GitHub checkout, on a server with no agent codex:
   mkdirSync(join(dir, "plain"));
   const none = await cli(env, ["codex", "--base-url", base, "--codex", codex], { cwd: join(dir, "plain") });
   assert.equal(none.code, 1, none.err);
-  assert.match(none.err, /no agent codex\. Run agentrun codex in a checkout whose origin is on GitHub \(its agent is made for you\), or name an agent with --agent AGENT_ID \(or AGENTRUN_CODEX_AGENT\)\./);
-  // An agent the person named: that it isn't there, the server's words, then how to find an id.
+  assert.match(none.err, /there is no agent codex on this server, so no run was started\. Run agentrun codex in a checkout whose origin is on GitHub \(its agent is made for you\), or name an agent with --agent AGENT_ID \(or AGENTRUN_CODEX_AGENT\)\./);
+  assert.doesNotMatch(none.err, /not_found:/);
+  // An agent the person named: that it isn't there, then how to find an id, with no server code behind it.
   const named = await cli(env, ["codex", "--base-url", base, "--codex", codex, "--agent", "named"], { cwd: join(dir, "plain") });
   assert.equal(named.code, 1, named.err);
-  assert.match(named.err.replaceAll(base, "BASE"), /agentrun codex: there is no agent named on this server, so no run was started\. not_found: no agent named\. `agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID\./);
-  assert.doesNotMatch(named.err, /GitHub/);
+  assert.match(named.err.replaceAll(base, "BASE"), /agentrun codex: there is no agent named on this server, so no run was started\. `agentrun agents list --base-url BASE` shows the ids, or name another with --agent AGENT_ID\./);
+  assert.doesNotMatch(named.err, /GitHub|not_found:/);
 });
 
 // On AgentRun cloud (its capabilities' `hosted`), which binds no agent to a repo and scopes agent ids to the workspace:
