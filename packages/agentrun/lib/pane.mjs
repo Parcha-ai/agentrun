@@ -970,7 +970,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     starting.off();
     return { runId, existing: true };
   }
-  return { runId, existing: false, ownRun, starting };
+  return { runId, existing: false, ownRun, starting, cap: made.answer.cost?.cap_usd };
 }
 
 /** A new run of pane CLI `name`'s agent on `harness` (`label` names the agent made for it): `{ runId, made, agent, model }`,
@@ -988,6 +988,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
  *  task never picks another. */
 export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, madeOn, extra = {} }) {
   const say = `agentrun ${name}`;
+  io.stderr.write(`${say}: creating a run\n`);
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
   const fallback = env[variable] || name;
   const hosted = values.agent === undefined && (repo || !env[variable]) ? await hostedCapabilities({ cli, target, io }) : undefined;
@@ -1006,7 +1007,8 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
   };
   const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
   const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values) });
-  io.stderr.write(`${say}: run ${started.runId}\n`);
+  const limit = Number.isFinite(started.cap) ? `, spend cap $${started.cap.toFixed(2)} (use --max-cost-usd to set a different cap)` : "";
+  io.stderr.write(`${say}: run ${started.runId}${limit}\n`);
   return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}), ...(started.ownRun ? { ownRun: started.ownRun, starting: started.starting } : {}) };
 }
 
@@ -1301,6 +1303,49 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
   return `This run is on ${runs.tool}, which \`agentrun ${name}\` can't open. Use \`agentrun ${runs.command} --run ${runId}${flags}\`.`;
 }
 
+// Prefer the server's explanation (including the number ahead) to a generic phase.
+// A running job alone says nothing about which part of its session is starting.
+const phases = new Map([
+  ["queued", "waiting for a free runner"],
+  ["computer_starting", "starting the computer"],
+  ["runner_claimed", "starting"],
+  ["starting", "starting"],
+]);
+
+export function waitWords(run) {
+  const message = run?.waiting?.message;
+  if (typeof message === "string" && spoken(message)) return spoken(message);
+  if (run?.waiting?.for === "runner") return phases.get("queued");
+  const phase = typeof run?.phase === "string" && spoken(run.phase);
+  return phase ? phases.get(phase) ?? phase : phases.get(run?.status) ?? "starting";
+}
+
+/** The clock only draws. A change of phase keeps the start time, a pause for input resets it. */
+export function waitProgress(draw, clear = () => {}) {
+  let since;
+  let timer;
+  let words;
+  const tick = (options) => draw(`${words}, ${Math.floor((Date.now() - since) / 1000)} s`, options);
+  return {
+    show(run, options) {
+      const next = waitWords(run);
+      if (words === next && !options) return;
+      words = next;
+      if (!timer) {
+        since = Date.now();
+        timer = setInterval(tick, 1000);
+      }
+      tick(options);
+    },
+    stop() {
+      if (!timer) return;
+      clearInterval(timer);
+      timer = words = undefined;
+      clear();
+    },
+  };
+}
+
 /** Waits until the run's session answers a handshake at `path` (the server's route wakes a parked pane and waits for
  *  it), saying the run's phase as it changes (`say`, else on stderr as `agentrun <name>`). Fails when the run ended
  *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
@@ -1319,7 +1364,11 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   // What the run waits for a person to do, in words, by its last read: READY_MS does not run meanwhile.
   let asked = "";
   let said = "";
-  let waiting = "";
+  const erase = "\r\x1b[2K";
+  const progress = io.stderr.isTTY ? waitProgress(
+    (line) => io.stderr.write(`${erase}agentrun ${name}: ${line}`),
+    () => io.stderr.write(erase),
+  ) : undefined;
   // The read that is out, its outcome once it has one, when the last one started, and when the next may.
   let reading;
   let outcome;
@@ -1329,6 +1378,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   let last;
   const stop = new AbortController();
   const kept = () => keepLastRun(env, name, target, runId);
+  progress?.show();
   try {
     for (;;) {
       if (signal?.aborted) return;
@@ -1340,6 +1390,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // left to wait out a run that then ends unattached.
       if (refusal(status)) {
         // What a refusal leaves to undo (`refused`: a run this command started, cancelled), before it is said.
+        progress?.stop();
         await refused?.();
         throw cli.fail(1, attachRefusal(status, message ?? (status === 403 ? await otherTool({ cli, target, io, runId, name, flags, signal }) : undefined)));
       }
@@ -1364,6 +1415,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       if (error || (patient && (read.refused?.status === 502 || read.refused?.status === 504))) {
         nextAt = readAt + READ_MS;
         asked = "";
+        progress?.stop();
         if (said !== "unreachable") say((said = "unreachable"));
         continue;
       }
@@ -1385,13 +1437,13 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // 503: a server still starting (its store opening), waited for like a session not yet up.
       if (read.refused && read.refused.status !== 503) throw cli.fail(1, `GET /runs/${runId}: ${spoken(read.refused.code)}: ${spoken(read.refused.message)}`);
       const run = read.answer ?? {};
-      if (typeof run.waiting?.message === "string" && run.waiting.message !== waiting) say((waiting = printable(run.waiting.message)));
       const over = endOf(run);
       if (over) {
         if (sent?.(run)) {
           nextAt = readAt + READ_MS;
           continue;
         }
+        progress?.stop();
         if (ended) return kept(), ended(over);
         const back = `agentrun ${name} --run ${runId}${flags}`;
         if (joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY) {
@@ -1400,6 +1452,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           const content = await typedHere(io);
           if (content) {
             sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content });
+            progress?.show();
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;
@@ -1415,14 +1468,21 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
       // A question's line is not cut as a whole, or a long question would take the command that answers it.
       const waitsOn = waitingOn(run.pending, spoken);
       asked = run.pending?.kind === "question" ? `the run asks: ${spoken(run.pending.question)} To answer: agentrun runs message ${runId} --content TEXT${flags}` : waitsOn ? `the run ${waitsOn}` : "";
-      const phase = asked || (read.refused ? "starting" : typeof run.phase === "string" ? run.phase : run.status ?? "");
-      if (phase && phase !== said) say((said = phase), asked ? Infinity : undefined);
+      if (progress && !asked) {
+        said = "";
+        progress.show(run);
+      } else {
+        progress?.stop();
+        const words = asked || waitWords(run);
+        if (words !== said) say((said = words), asked ? Infinity : undefined);
+      }
       const now = JSON.stringify([run.status, run.phase, run.waiting?.message]);
       nextAt = readAt + (read.refused || (last !== undefined && now !== last) ? READ_MS : SAME_READ_MS);
       if (!read.refused) last = now;
       await sleep(PROBE_MS);
     }
   } finally {
+    progress?.stop();
     // A read still out holds nothing once the wait is over.
     stop.abort();
   }

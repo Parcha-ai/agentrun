@@ -19,7 +19,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
-import { RUN_PAUSED, wokenOf } from "./pane.mjs";
+import { RUN_PAUSED, waitWords, wokenOf } from "./pane.mjs";
 import { inert, inertPlain } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
@@ -699,11 +699,11 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
     }
     drop?.();
   };
-  const wake = (asked) => {
+  const wake = (asked, answer) => {
     if (!parked) return;
     turn++;
     screen.park = undefined;
-    screen.setLink(asked === true ? "waking" : asked ? "sending" : "reconnecting");
+    screen.setLink(typeof asked === "object" ? "sending" : waitWords(answer));
     parked.resolve(asked);
   };
   pausing?.({
@@ -721,7 +721,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
         over = to?.park === "completed" && screen.synced;
         if (closing) return;
         if (to) pause(to.park, to);
-        else if (wokenOf(answer)) wake(false);
+        else if (wokenOf(answer)) wake(false, answer);
       };
     },
   });

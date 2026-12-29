@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -192,14 +192,23 @@ export const PI = {
       const second = await sendOnce(send, signal, again);
       return second && { ...second, say: second.words ?? second.say };
     };
-    const attach = async ({ signal, say: link, wake, send }) => {
+    const attach = async (options) => {
+      const progress = waitProgress(options.say);
+      try {
+        return await connect(options, progress);
+      } finally {
+        progress.stop();
+      }
+    };
+    const connect = async ({ signal, say: link, wake, send }, progress) => {
       const on = AbortSignal.any([signal, unheard.signal]);
       if (send) {
         const why = await post(send, on);
         if (signal.aborted) return;
         if (why) return { park: send.park, id: send.id, at: send.at, restore: send.raw, kind: "error", ...why };
-        link("reconnecting", { sent: true });
+        progress.show(undefined, { sent: true });
       }
+      if (wake) progress.show();
       const beforeAnswer = send ? lastAnswer : undefined;
       let stale = send ? 5 : 0;
       for (;;) {
@@ -246,9 +255,18 @@ export const PI = {
         if (status) unsaid.push(...refused(read.answer)), end(status);
         else {
           waiting = waitingOn(read?.answer?.pending, shown);
-          if (waiting) holdUnheard();
-          else armUnheard();
-          link(waiting ?? "reconnecting", { blocked: Boolean(waiting) });
+          if (waiting) {
+            progress.stop();
+            holdUnheard();
+            link(waiting, { blocked: true });
+          } else {
+            armUnheard();
+            if (read?.answer || read?.refused?.status === 503) progress.show(read.answer);
+            else if (!read) {
+              progress.stop();
+              link("reconnecting");
+            }
+          }
         }
         await sleep(awayMs, undefined, { signal: on }).catch(() => {});
       }
@@ -307,7 +325,7 @@ export const PI = {
       io.stderr.write(`${say}: run ${runId} ${waiting ?? "waits for you in the console"}, and goes on once it has your answer. To attach again then: ${back}\n`);
       return done(0);
     }
-    io.stderr.write(`${say}: run ${runId} holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: ${back}\n`);
+    io.stderr.write(`${say}: run ${runId} keeps its conversation, so you can continue with ${back}\n`);
     return done(0);
   },
 };
