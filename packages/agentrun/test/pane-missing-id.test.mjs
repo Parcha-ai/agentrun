@@ -58,7 +58,7 @@ function terminals(bin) {
   return [
     { name: "claude", entry: CLAUDE, extra: ["--claude", bin] },
     { name: "codex", entry: CODEX, extra: ["--codex", bin] },
-    { name: "pi", entry: PI, extra: [] },
+    { name: "pi", entry: { ...PI, loadTui: async () => ({ inertPlain: (s) => String(s), parkOf: () => undefined, runPiTui: () => { throw new Error("unexpected TUI"); } }) }, extra: [] },
     { name: "grok", entry: fakeTui(GROK, "grok", "Grok Build", "grok", "AGENTRUN_GROK_AGENT"), extra: [] },
     { name: "muse", entry: fakeTui(MUSE, "muse", "Muse Code", "muse", "AGENTRUN_MUSE_AGENT"), extra: [] },
   ];
