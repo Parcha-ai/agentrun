@@ -21,6 +21,9 @@ function setup(onCreate) {
 	if (onCreate) vendor.onCreate = onCreate;
 	return { vendor, host: new ArchilHost(new vendor.Archil({ apiKey: KEY, region: REGION })) };
 }
+async function waitFor(done, ms = 2_000) {
+	for (const from = Date.now(); !done(); await new Promise((next) => setTimeout(next, 10))) assert.ok(Date.now() - from < ms, "it never came");
+}
 /** The one sandbox the vendor made, and why its create failed. */
 async function refused(vendor, host, ctx = CTX) {
 	const error = await host.create(request({ only: HOSTS }), ctx).then(() => assert.fail("it was made"), (error) => error);
@@ -122,6 +125,30 @@ test("a rule no read gives, a sandbox that never runs and a caller who stops eac
 	const left = setup((made) => (made.status = "pending"));
 	const stopped = await refused(left.vendor, left.host, { ...CTX, signal: AbortSignal.timeout(100) });
 	assert.deepEqual([stopped.error.code, stopped.made.status], ["aborted", "deleted"]);
+});
+
+test("the create itself is in the bound: one that hangs is given up, and its sandbox is deleted if Archil answers with it after all", async () => {
+	const { vendor, host } = setup();
+	const release = vendor.fail("create", { hang: true });
+	const late = await host.create(request({ only: HOSTS }), { timeoutMs: 200 }).then(() => assert.fail("it was made"), (error) => error);
+	assert.equal(late.code, "timeout");
+	assert.match(late.message, /had no answer within 0\.2 s; it is deleted if Archil still answers with it/);
+	release();
+	await waitFor(() => [...vendor.records.values()].some(({ status }) => status === "deleted"));
+	assert.deepEqual([...vendor.records.values()].map(({ status }) => status), ["deleted"]);
+
+	// The read back has what the create left of the bound, not a new one.
+	const slow = setup((made) => (made.status = "pending"));
+	const answer = slow.vendor.fail("create", { hang: true });
+	setTimeout(answer, 300);
+	const from = Date.now();
+	await assert.rejects(slow.host.create(request({ only: HOSTS }), { timeoutMs: 500 }), { code: "timeout" });
+	assert.ok(Date.now() - from < 750, `${Date.now() - from} ms`);
+	assert.deepEqual([...slow.vendor.records.values()].map(({ status }) => status), ["deleted"]);
+
+	const stopped = setup();
+	await assert.rejects(stopped.host.create(request({ only: HOSTS }), { ...CTX, signal: AbortSignal.abort() }), { code: "aborted" });
+	assert.equal(stopped.vendor.named("create").length, 0, "a caller who stopped already sends nothing");
 });
 
 test("one read that fails is read again; a delete that fails too is said, with what ends the sandbox then", async () => {

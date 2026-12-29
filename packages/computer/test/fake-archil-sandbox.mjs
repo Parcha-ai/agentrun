@@ -519,20 +519,21 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	}
 
 	const sandboxes = {
-		async create(request = {}, options = {}) {
-			calls.push(["create", structuredClone(request), structuredClone(options)]);
-			const labels = Object.entries(request.labels ?? {});
-			if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
-			for (const [key, value] of labels) {
-				if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
-			}
-			const id = randomUUID();
-			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
-			records.set(id, rec);
-			held.created?.(rec);
-			return sandboxOf(rec);
-		},
+		create: (request = {}, options = {}) =>
+			faulty("create", async () => {
+				calls.push(["create", structuredClone(request), structuredClone(options)]);
+				const labels = Object.entries(request.labels ?? {});
+				if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
+				for (const [key, value] of labels) {
+					if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
+				}
+				const id = randomUUID();
+				const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
+				const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
+				records.set(id, rec);
+				held.created?.(rec);
+				return sandboxOf(rec);
+			}),
 		get: (id) =>
 			faulty("get", async () => {
 				calls.push(["get", id]);

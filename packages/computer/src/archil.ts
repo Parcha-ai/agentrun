@@ -14,7 +14,7 @@
 //
 // Live (12-03, aws-us-east-1): processes run as root; label values are 1 to 63 of letters, digits and ._- (so they are
 // packed); the sandbox id is the wire's sandbox_id.
-import { ArchilLasting } from "./archil-lasting.js";
+import { ArchilLasting, bounded, Late } from "./archil-lasting.js";
 import { onlyHosts, readsAs } from "./archil-rule.js";
 import { codeOf, type SdkClient, type SdkRule, type SdkSandbox, statusOf } from "./archil-sdk.js";
 import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
@@ -262,12 +262,15 @@ export class ArchilHost implements MachineHost {
 	 * under init's own. No native mount: the run's folder is the helper's (mount kind archil).
 	 *
 	 * With a list of hosts the rule goes out with the create too, and the id is answered only once the sandbox runs and
-	 * Archil reads that rule back. No sandbox is left otherwise.
+	 * Archil reads that rule back, all of it within ctx's bound. No sandbox is left otherwise: one that Archil answers with
+	 * later is deleted then, and one it never answers with ends at its time limit.
 	 */
 	async create(req: ArchilRequest, ctx: HostCall): Promise<{ id: string }> {
 		const listed = typeof req.egress === "object" ? onlyHosts(req.egress.only) : undefined;
 		const rule = listed ?? (req.egress ? undefined : { default: "deny" as const });
-		const sandbox = await this.#client.sandboxes.create(
+		if (listed !== undefined && ctx.signal?.aborted) throw new HostError("aborted", "the caller stopped before a sandbox was made");
+		const started = Date.now();
+		const making = this.#client.sandboxes.create(
 			{
 				name: req.name,
 				baseImage: req.image,
@@ -281,23 +284,35 @@ export class ArchilHost implements MachineHost {
 			},
 			{ wait: false },
 		);
+		const sandbox = await (listed === undefined ? making : this.#inTime(making, ctx));
 		this.#sandboxes.set(sandbox.id, sandbox);
-		if (listed !== undefined) await this.#heldTo(sandbox.id, listed, ctx);
+		if (listed !== undefined) await this.#heldTo(sandbox.id, listed, ctx, Math.max(1, ctx.timeoutMs - (Date.now() - started)));
 		return { id: sandbox.id };
+	}
+
+	/** The sandbox a create answers with within ctx's bound. One it answers with after that is nobody's, and is deleted. */
+	async #inTime(making: Promise<SdkSandbox>, ctx: HostCall): Promise<SdkSandbox> {
+		try {
+			return await bounded(making, ctx);
+		} catch (error) {
+			if (!(error instanceof Late)) throw error;
+			making.then((late) => this.delete(late.id, { timeoutMs: ctx.timeoutMs })).catch(() => {});
+			throw new HostError(ctx.signal?.aborted ? "aborted" : "timeout", `the create of a sandbox ${error.message}; it is deleted if Archil still answers with it, and ends at its time limit otherwise`);
+		}
 	}
 
 	/**
 	 * Reads the rule of a sandbox just made, once it runs: Archil answers none before. One that reads otherwise, or that no
-	 * read settles within the bound, is deleted, and the create fails.
+	 * read settles in the ms left, is deleted, and the create fails.
 	 */
-	async #heldTo(id: string, rule: Required<SdkRule>, { timeoutMs, signal }: HostCall): Promise<void> {
+	async #heldTo(id: string, rule: Required<SdkRule>, { timeoutMs, signal }: HostCall, leftMs: number): Promise<void> {
 		const read = await waitUntil(
 			async () => {
 				const sandbox = await this.#client.sandboxes.get(id);
 				return { status: sandbox.status, network: sandbox.status === "running" ? await sandbox.getNetwork() : undefined };
 			},
 			({ status }) => status !== "pending",
-			{ boundMs: timeoutMs, ...START_POLL_MS, what: "a sandbox that runs, and its rule", ...(signal === undefined ? {} : { signal }) },
+			{ boundMs: leftMs, ...START_POLL_MS, what: "a sandbox that runs, and its rule", ...(signal === undefined ? {} : { signal }) },
 		);
 		if (read.ok && readsAs(read.value.network, rule)) return;
 		const why = !read.ok ? read.error.message : read.value.status === "running" ? `it reads ${JSON.stringify(read.value.network)}` : `the sandbox is ${read.value.status}`;
