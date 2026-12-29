@@ -233,7 +233,13 @@ export function helpersAmong(below: readonly OwnProcess[], way: ReadonlySet<numb
     // such a file: one that can be read must be read. What it starts is still matched as any other.
     if (p.sealed) return helpers.filter((h) => h.sealed && parents.includes(h.parent) && argsMatch(p.argv, h.argv, named, matches)).map((h) => h.name);
     const shaped = helpers.filter((h) => parents.includes(h.parent) && h.exe !== undefined && h.exe === p.exe && argsMatch(p.argv, h.argv, named, matches));
-    if (shaped.length === 0) return [];
+    if (shaped.length === 0) {
+      // Its file read before an exec and its arguments after it (env, then the shell it runs in the same pid): the file of
+      // one helper of this parent and the exact arguments of another. That alone is read again; anything else is no helper.
+      const torn = again && helpers.some((h) => parents.includes(h.parent) && h.exe !== undefined && h.exe === p.exe) && helpers.some((h) => parents.includes(h.parent) && argsMatch(p.argv, h.argv, named, matches));
+      const now = torn ? reads.again(p.pid, p.start) : undefined;
+      return now ? helpersOf({ ...p, ...now }, parents, false) : [];
+    }
     // A file or an environment the walk could not read is no helper's, unless the process ended while the walk read it
     // (gone, its pid another's, or a zombie, by its start): it runs no more, and is judged without it. Best effort for a
     // process that lives under a few ms; one that still runs and cannot be read is no helper.
