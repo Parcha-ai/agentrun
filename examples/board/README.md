@@ -4,8 +4,10 @@ Pair a simulated M5Stack StackChan K151 with AgentRun on the same machine. The e
 
 ## Run a dance
 
+The driver needs Node 24.22.3 or newer and the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through `pnpm install --frozen-lockfile`. To start a server from the checkout, continue through `pnpm run build`, then run `pnpm exec agentrun-serve` and open the link it prints. A live dance needs a model key. For a scripted dance without a key, see [Verify a whole job](#verify-a-whole-job).
+
 1. Use a local, unscoped AgentRun server with the runner in the same process. As the operator, open **Settings → Computers → Pair a computer** to get a one-use code.
-2. From the repository root after `pnpm install --frozen-lockfile`, run the following command. Change the port if needed.
+2. In another terminal at the repository root, run the following command. Change the port if needed.
 
    ```sh
    node examples/board/virtual.mjs http://127.0.0.1:7340
@@ -23,6 +25,8 @@ Pair a simulated M5Stack StackChan K151 with AgentRun on the same machine. The e
 For a simulated mail notification, submit [mail.wat](./mail.wat) with the label `mail`. It requests the same light and pan sequence with clip `1` as a placeholder for a local cue. The simulator plays no audio and the cue contains no mail speech.
 
 ## Use in a local test
+
+Put this in a test file (`.mjs`) in the repository root. Set `server` to the local server URL and `code` to a fresh pairing code before calling `startVirtualBoard`. The CLI above already used its code.
 
 ```js
 import { startVirtualBoard } from "./examples/board/virtual.mjs";
@@ -45,7 +49,7 @@ events under that path. Use the same URL as the CLI argument to connect without 
 
 ## Simulate a double clap
 
-Create a `device` trigger for `board.double_clap` on the paired computer. Only the local test can arm the virtual microphone. The Wasm guest cannot arm it.
+Create a `device` trigger for `board.double_clap` on the paired computer. Put the snippet below inside the local test's `try` block, after creating the trigger and before closing the board. Only the local test can arm the virtual microphone. The Wasm guest cannot arm it.
 
 ```js
 const id = "0123456789abcdef0123456789abcdef"; // Choose a fresh ID per event.
@@ -72,9 +76,9 @@ Run the offline protocol and CLI tests from the repository root with `node --tes
 After building the workspace packages, run these tests from the repository root. Each starts a temporary local server, uses a scripted model and checks the actual Code Mode and device receipts.
 
 ```sh
-node --test packages/serve/test/virtual-board.test.mjs
-node --test packages/serve/test/board-triggers.test.mjs
-node --test packages/serve/test/board-workspace.test.mjs
+node --test --import=./packages/serve/test/fixtures/sqlite-guard-register.mjs packages/serve/test/virtual-board.test.mjs
+node --test --import=./packages/serve/test/fixtures/sqlite-guard-register.mjs packages/serve/test/board-triggers.test.mjs
+node --test --import=./packages/serve/test/fixtures/sqlite-guard-register.mjs packages/serve/test/board-workspace.test.mjs
 ```
 
 The first recovers from a guest trap. The second posts a signed synthetic mail notification and a native clap, checking that mail redelivery and a reused clap ID create no second job. The third pairs a reserved board on an API-only server and checks the clap handoff. It also runs workspace jobs with and without a separate runner.

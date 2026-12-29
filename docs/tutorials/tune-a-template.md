@@ -1,18 +1,27 @@
 # Tune a template on your own code
 
 This is how we got `code-review` to [catch 1.6x the real bugs Greptile did](../case-studies/code-review.md). Code
-review is the example, but it works for any template.
+review is the example, but it works for any template. That result is version 0.4.0's, which sent out eight reviewers;
+today's `code-review` is one reviewer.
 
 ## 1. Apply it
 
-In the console, **Templates → Apply → code-review**. Pick the repo and tick the GitHub tools. It sets up its own PR
-trigger and posts comment-only reviews. It needs a box (Docker, on by default) for its read-only shell.
+First connect GitHub and add its MCP server with [the built-in GitHub App](../connect-tools.md#2-github-through-the-built-in-github-app):
+the template's tools and its trigger use them. You also need a model, or applying creates nothing: an Anthropic or
+OpenRouter key runs the template's own, and the template offers other choices, one on a ChatGPT sign-in. Then, in
+the console, open **Templates** and press **Configure** on
+**Code review**. Fill in `owner` and `repo` and tick the GitHub tools. **Run** hands the setup to your coding agent. To
+apply it yourself, press the arrow beside **Run**, choose **API playground**, and press **Apply** there.
+
+It sets up its own PR trigger and posts comment-only reviews. Where Docker is running (or Archil is on), it reads a
+checkout of the pull request with a read-only shell. Without either, it reads the change through the GitHub tools.
 
 ## 2. Tell it about your repo
 
-- `docs/CODEREVIEW.md`: what matters, what to never flag. Every reviewer reads it.
-- `.agents/skills/code-review-knowledge/SKILL.md`: rules by path, like "anything under `billing/` must...".
-- `"learning": true`: every review's words become one line of its `corrections.md`, given whole to every later run.
+- `docs/CODEREVIEW.md`: what matters, what to never flag, and rules by path, like "anything under `billing/` must...".
+  The reviewer follows the base branch's.
+- Learning, which the template leaves off: turn it on in the agent's **Learning** tab. What you tell it after a review
+  (a message on that run) becomes one line of its `corrections.md`, given whole to every later run.
 
 That alone gets you most of the way.
 
@@ -36,8 +45,9 @@ to drop, effort per reviewer, and the `CODEREVIEW.md`.
 ## 6. Lock it in
 
 Copy the template's folder, [`packages/serve/templates/code-review/`](../../packages/serve/templates/code-review/), into
-your repo, keeping its name: a template's folder and the `name` in its `agent.md` have to match. Turn every PR that
-taught you something into an eval case under its `evals/`, then run:
+your repo (from a clone of AgentRun), keeping its name: a template's folder and the `name` in its `agent.md` have to match. Turn every PR that
+taught you something into an eval case under its `evals/`, then run this. The cases are real runs, so it needs a key
+for the template's model (`ANTHROPIC_API_KEY` or an OpenRouter key) and it costs money:
 
 ```sh
 npx @parcha/agentrun template eval ./code-review

@@ -171,7 +171,7 @@ export interface ComputerRun {
  *  launch's box_allow), which no provider option carries. The computer package's providers, or a test's stand-in. */
 export type ProviderMakers = Readonly<Partial<Record<string, (options: Readonly<Record<string, unknown>>, extras: ProviderExtras) => ComputerProvider | Promise<ComputerProvider>>>>;
 /** What a provider is made with beside its options: the store's ledger, and the claim's box_allow when a claim makes it. */
-export type ProviderExtras = { readonly ledger: ProviderLedger; readonly boxAllow?: readonly string[] | "none" };
+export type ProviderExtras = { readonly ledger: ProviderLedger; readonly boxAllow?: readonly string[] | "none"; /** The claim that makes the provider, for a provider whose calls the server makes (phone-calls.ts): its run and epoch. */ readonly claim?: { readonly runId: string; readonly epoch: number } };
 
 /** Why a live view ends: the computer was released, the run ended, or the run parked with its computer kept (ParkedEnd:
  *  why it parked, and until when it is kept). */
@@ -2455,7 +2455,7 @@ export async function computerForClaim(
     const options = providerOptions(entry.id, keys, deps.settings ?? {}, table);
     // The key table's own words (computer-keys.ts): serve's, naming the setting.
     if (!options.ok) throw ownWords(options.error.message);
-    return passingOn(await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal);
+    return passingOn(await make({ ...options.options, ...configuration.options }, { ledger: storeLedger(store.computerLedger, entry.id), claim: { runId: launch.runId, epoch: launch.epoch }, ...(launch.boxAllow === undefined ? {} : { boxAllow: launch.boxAllow }) }), deps.passOn, deps.signal);
   };
   /** What a computer of `kind` from `entry` is made with under this claim, but its mount: the deps' spec, within what
    *  `provider` declares it makes, from the image it prepares (readyImage) or the spec's, under the claim's labels. */

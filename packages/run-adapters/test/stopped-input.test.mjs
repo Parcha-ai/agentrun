@@ -276,6 +276,29 @@ test("a cached share: warm at 239 s, uncached at 241 s, with a clock gone back, 
   }
 });
 
+test("what the last answer reported cached counts where the policy goes by it: the same conversation's, within the cache's time, never less than the share", async () => {
+  const REPORTED = { cachedAcrossTurns: 0.79, cachedAsReported: true };
+  /** A request of `billed` tokens, `cached` of them from the cache, then the stop of the next one in a new process. */
+  const after = async (reported, extra = REPORTED, { seconds = 0, n = 1_010, base = {} } = {}) => {
+    const s = await setup();
+    const p = await s.next();
+    await p.answer(await p.ask(1_000, base), reported);
+    s.clock.at += seconds * 1_000;
+    return stopAfter(s, n, extra);
+  };
+  const hit = { input: 10, cacheRead: 990 };
+  assert.deepEqual(await after(hit), { input: 20, cacheRead: 990 });
+  assert.deepEqual(await after({ input: 10, cacheRead: 600, cacheWrite: 390 }, { ...REPORTED, cachedAcrossTurns: 0.1 }), { input: 20, cacheRead: 990 }, 'read and written');
+  assert.deepEqual(await after({ input: 940, cacheRead: 60 }), { input: 213, cacheRead: 797 }, 'after a miss: the share, as without it');
+  assert.deepEqual(await after(hit, { cachedAcrossTurns: 0.5 }), { input: 505, cacheRead: 505 }, 'a policy that does not go by it: the share alone');
+  assert.deepEqual(await after(hit, REPORTED, { seconds: 241 }), uncached(1_010), "past the cache's time: none, as before");
+  assert.deepEqual(await after(hit, REPORTED, { base: { conversation: 'child' } }), uncached(1_010), "another conversation's answer");
+  assert.deepEqual(await after(hit, REPORTED, { n: 900 }), uncached(900), 'a request that shrank');
+  assert.deepEqual(await after({ input: 0, cacheRead: BOUND + 5_000 }), { input: 0, cacheRead: BOUND }, "never more than this request's own input");
+  // A long conversation's follow-up, its answer before read nearly whole from the cache.
+  assert.deepEqual(await after({ input: 320, cacheRead: 268_640 }, { ...REPORTED, inputTokensMax: 1_162_552 }, { n: 1_000 }), { input: 320, cacheRead: 268_640 });
+});
+
 test('an expected cached part stands; a gateway count gains the share; an input the answer reported is not touched', async () => {
   const fresh = async () => { const s = await setup(); await billed(s); return s; };
   assert.deepEqual(await stopAfter(await fresh(), 1_400, SHARE, { cachedInput: 9_999 }), { input: 0, cacheRead: 350 });

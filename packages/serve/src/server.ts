@@ -199,6 +199,7 @@ import { keyMoveOf, signInMoveOf } from "./model-access-move.js";
 import { revisionMoveOf } from "./run-revision-move.js";
 import { hostLoginAnswers, type HostLoginProvider, modelAccessBody, modelAccessBodyIssues, modelLoginServed } from "./model-access.js";
 import { modelLoginCheck } from "./model-login-claim.js";
+import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
 import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
@@ -518,6 +519,9 @@ export type ServeOptions = {
   /** AGENTRUN_MESSAGE_CHECK=1 with the launch hook (message-check.ts): each person's message is put to the hook's host
    *  before it is written. Taken only with launchHook. */
   messageCheck?: boolean;
+  /** AGENTRUN_PHONE_CALLS=1 (phone-calls.ts): this server alone holds a phone provider's key and makes the calls to its
+   *  vendor that its runners ask for. Off: a runner calls the vendor itself. */
+  phoneCalls?: boolean;
   /** The email hook (AGENTRUN_EMAIL_HOOK_URL and _SECRET, email-hook.ts): each email_send call of a run is handed to the
    *  host, which sends it, and the tools that read a mailbox are not offered. None, the tools run on the server's account. */
   emailHook?: LaunchHook;
@@ -1647,7 +1651,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   };
   // And what it holds of the host's model price map (how many models and a fingerprint, never a price): a runner compares
   // its own with it (runner-check.ts priceMapRow), as a run is priced, and its cap kept, by the runner's map; this one only decides whether it may start.
-  await recordRunEnv(store, runFacingNames((name) => startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name], Object.keys(base)), priceMapNote(base) ?? null);
+  // The key of a provider whose calls this server makes (AGENTRUN_PHONE_CALLS) is left out: its runners are to go without it.
+  const serversAlone = options.phoneCalls ? phoneCallKeys() : [];
+  await recordRunEnv(store, runFacingNames((name) => (serversAlone.includes(name) ? undefined : startedWith[name] ?? secret(name) ?? (base as NodeJS.ProcessEnv)[name]), Object.keys(base)), priceMapNote(base) ?? null);
   // Its runners on other hosts (AGENTRUN_RUNNER_HOSTS): a viewer's row naming one of their hosts is dialled there, with
   // the proxy's proofs (live-reach.ts): an HMAC under the seal key, and a signature where the server has its signing key
   // (AGENTRUN_RELAY_SIGNING_KEY, a secret, so read as the launcher hands it over; a bad one stops the start); any other
@@ -1793,12 +1799,19 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // use: a server secret (its secret stores, below), so nothing this server writes or serves carries it.
   const operatorTokens = new Map<string, number>();
   const seenOperatorToken = (token: string, expiresAt: number) => void operatorTokens.set(token, expiresAt);
-  if (options.launchHook || options.emailHook) {
+  // The phone calls (phone-calls.ts): the server holds the provider's key and answers its runners' asks. The row says so, read
+  // by a runner at each claim; a server that makes them with no key stops here, in words.
+  const phoneKeys = (name: string) => keyReader(store, seal.key, withSecrets(process.env, "all", storedKeys))(name);
+  const phoneGap = options.phoneCalls ? await phoneCallsKeyGap(phoneKeys) : undefined;
+  if (phoneGap) throw new Error(phoneGap);
+  await writePhoneCalls(store.settings, options.phoneCalls === true);
+  const phone = options.phoneCalls ? phoneCallsOf({ store, keyOf: phoneKeys, sealKey: seal.key, log: (line) => (log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`)) }) : undefined;
+  if (options.launchHook || options.emailHook || phone) {
     // A verdict on a person's message that is not an allow forgets their attach probe (message-check.ts).
     const answeredCheck = (ask: { kind: string; caller?: string | null }, verdict: object) => void (ask.kind === "message_check" && !("keep" in verdict) && messageChecks.forget(ask.caller ?? null));
     const loginCheck = modelLoginCheck(store);
-    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken, answeredCheck, seal.key, loginCheck);
-    const relay = startLearningRelay({ settings: store.settings, hook: options.launchHook, emailHook: options.emailHook, loginCheck, sealKey: seal.key, seen: seenOperatorToken, answered: answeredCheck, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
+    const unbeside = besideLearningJudge(data, options.launchHook, options.emailHook, seenOperatorToken, answeredCheck, seal.key, loginCheck, phone);
+    const relay = startLearningRelay({ settings: store.settings, ...(phone ? { phone } : {}), hook: options.launchHook, emailHook: options.emailHook, loginCheck, sealKey: seal.key, seen: seenOperatorToken, answered: answeredCheck, log: (line, level) => (log ? log(logLine("learning_judge", { line, ...(level ? { level } : {}) })) : void process.stderr.write(`agentrun-serve: ${line}\n`)) });
     learningJudgeStop = async () => {
       unbeside();
       await relay.close();
