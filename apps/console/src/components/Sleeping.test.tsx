@@ -115,6 +115,12 @@ it("the run page says that a person can still write to a run whose wake didn't r
   expect(header(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain("It couldn't be woken. You can still write to it.");
 });
 
+it("a run whose agent was archived says that its wake is off, and offers no message: it takes none", () => {
+  const text = header(run({ archived_at: MISSED, wake_missed: { at: AT, reason: "Its agent was archived, so this wake was turned off." } }));
+  expect(text).toContain(`Its wake at ${when(AT)}: Its agent was archived, so this wake was turned off.`);
+  expect(text).not.toContain("You can still write to it");
+});
+
 describe("a sleeping run's page", () => {
   const files = { run_id: "r1", files: [], complete: true, truncated: false };
   const page = (r: Run, text: string | null): TimelinePage => ({

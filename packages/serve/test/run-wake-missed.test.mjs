@@ -15,8 +15,9 @@ const wake = (id, firings, { disabled = null, enabled = false, updatedAt = firin
   row: { id, agentId: "a", source, enabled, nextAt: enabled && source.kind === "schedule" ? now + HOUR : null, disabled, updatedAt, target: wakeTarget("run-1", { by: "run", reason: "See.", ...(until === null ? {} : { until: iso(until) }) }) },
   firings: firings.map(([status, nominalAt, reason = null, error = null], n) => ({ triggerId: id, key: `${id}-${n}`, status, nominalAt, at: nominalAt, reason, error })),
 });
-/** `wake_missed` of the run whose wakes are `wakes` and whose messages came at `messages`. */
-async function missed(wakes, messages = [], given = run(), values = [], read = []) {
+/** `wake_missed` of the run whose wakes are `wakes` and whose messages came at `messages`; `runArchivedAt`, when a person
+ *  archived the run itself. */
+async function missed(wakes, messages = [], given = run(), values = [], read = [], runArchivedAt = null) {
   const store = {
     triggers: {
       list: async () => wakes.map((one) => one.row),
@@ -24,6 +25,7 @@ async function missed(wakes, messages = [], given = run(), values = [], read = [
       wakesAtHost: async () => [],
       firings: async (id) => (read.push(id), wakes.find((one) => one.row.id === id).firings),
     },
+    runs: { get: async () => ({ archivedAt: runArchivedAt }) },
     commands: async () => messages.map((one, id) => ({ id, body: { message_id: `m-${id}` }, refused: null, createdAt: one, ...(typeof one === "object" ? one : {}) })),
   };
   return (await runWakesOf(store, [given], async () => ({ values }))).get("run-1")?.wake_missed;
@@ -142,4 +144,44 @@ test("a pull-request wake a person or an archive ended, and a repeating wake, ar
 
 test("a later wake that was sent leaves a quiet pull-request wake unsaid", async () => {
   assert.equal(await missed([pull(), wake("x", [["sent", DUE + HOUR]])]), undefined);
+});
+
+const ARCHIVED = now - HOUR;
+const GONE = "Its agent was archived, so this wake was turned off.";
+const off = { enabled: false, disabled: { at: iso(ARCHIVED), reason: "agent_archived", detail: "The agent a is archived: unarchive it, then turn the trigger on." } };
+const at = (ms) => ({ kind: "schedule", at: iso(ms) });
+/** A run whose agent was archived, as every read serves it. */
+const shelved = run({ archived_at: iso(ARCHIVED) });
+
+test("a wake its agent's archive turned off is said from the archive on, whatever it waited for", async () => {
+  const time = now + 5 * HOUR;
+  assert.deepEqual(await missed([wake("w", [], { ...off, source: at(time) })], [], shelved), { at: iso(time), reason: GONE }, "one time, still to come");
+  for (const [what, source] of [
+    ["again and again", { kind: "schedule", every_s: 3600 }], ["a pull request", PULL],
+    ["a connection", { kind: "connection", connection: { name: "calendar", event: "calendar_change" } }],
+  ]) assert.deepEqual(await missed([wake("w", [], { ...off, source })], [], shelved), { at: iso(ARCHIVED), reason: GONE }, what);
+  assert.deepEqual(await missed([wake("w", [], { ...off, source: at(time) })]), { at: iso(time), reason: GONE }, "its agent brought back, the wake still off");
+});
+
+test("a run whose agent was archived says one wake, however many stood", async () => {
+  const two = [wake("w", [], { ...off, source: at(now + HOUR) }), wake("x", [], { ...off, source: PULL })];
+  assert.deepEqual(await missed(two, [], shelved), { at: iso(now + HOUR), reason: GONE });
+  assert.deepEqual(await missed(two.toReversed(), [], shelved), { at: iso(now + HOUR), reason: GONE });
+});
+
+test("a message after the archive takes it away, one before does not", async () => {
+  const one = wake("w", [], { ...off, source: at(now + HOUR) });
+  assert.equal((await missed([one], [ARCHIVED - 1], shelved))?.reason, GONE);
+  assert.equal(await missed([one], [ARCHIVED + 1], shelved), undefined);
+});
+
+test("an archived agent's run says nothing of a wake that was taken away, came before, or whose run a person archived", async () => {
+  const source = at(now + HOUR);
+  for (const [what, wakes] of [
+    ["none was set", []],
+    ["removed", [wake("w", [], { source, disabled: { at: iso(DUE), reason: REMOVED_BY_PERSON } })]],
+    ["turned off", [wake("w", [], { source, disabled: { at: iso(DUE), reason: OFF_BY_PERSON } })]],
+    ["came and was told", [wake("w", [["sent", DUE]], { source: at(DUE) })]],
+  ]) assert.equal(await missed(wakes, [], shelved), undefined, what);
+  assert.equal(await missed([wake("w", [], { ...off, source })], [], shelved, [], [], DUE), undefined, "the run itself was archived");
 });

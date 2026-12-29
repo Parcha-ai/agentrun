@@ -1,11 +1,11 @@
 // A run's `wake` (runwake/1): the next wake a completed run set on itself, so a reader tells a run that sleeps from one
-// that is done; and its `wake_missed`: its newest wake's time came and no turn did, or its wait for a pull request ended
-// with no news. Both read from the triggers at each
+// that is done; and its `wake_missed`: its newest wake's time came and no turn did, its wait for a pull request ended
+// with no news, or its agent was archived while it slept. Both read from the triggers at each
 // answer, never kept with the run's view or its listing: a wake is set, removed or spent with no change of the run.
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -13,7 +13,7 @@ import { connectionOf } from "./wake-connection.js";
 import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null; /** Every pull request its live wakes wait for, the next one's or not. */ pull_requests?: WatchedPull[] };
-/** `at`: when the wake was due. `reason`: why it did not wake the run, as its firing keeps it: a sentence, or its host's code. */
+/** `at`: when the wake was due, or, for one its agent's archive turned off that had no one time, that archive. `reason`: why it did not wake the run, as its firing keeps it: a sentence, or its host's code. */
 export type MissedWake = { at: string; reason: string };
 /** What a wake's reason reads as while this server can't read back what to cut from it. */
 const WHY_WITHHELD = "Its reason is withheld: this server can't read now what has to be cut from it.";
@@ -26,13 +26,22 @@ export async function shownReason(reason: string, runId: string, cut: ((runId: s
 }
 
 type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown };
-/** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. */
-export async function runWakesOf(store: Pick<Store, "triggers" | "commands">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, { wake?: NextWake; wake_missed?: MissedWake }>> {
-  const asleep = new Map((runs as readonly Shown[]).filter((run) => run.status === "completed" && !run.archived_at).map((run) => [String(run.run_id), String(run.agent_id)]));
+/** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
+ *  that its agent's archive turned off, and only where nobody archived the run itself. */
+export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, { wake?: NextWake; wake_missed?: MissedWake }>> {
+  const asleep = new Map((runs as readonly Shown[]).filter((run) => run.status === "completed").map((run) => [String(run.run_id), String(run.agent_id)]));
+  const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
   if (asleep.size === 0) return new Map();
   const agents = [...new Set(asleep.values())];
-  const rows = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
-    .filter((row) => wakeOf(row.target) && asleep.has((row.target as { run_id: string }).run_id));
+  const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
+  const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
+    .filter((row) => wakeOf(row.target) && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
+  // A run reads as archived with its agent: whether a person archived the run itself is on its row alone.
+  const itself = new Set<string>();
+  await Promise.all([...new Set(wakes.map(runOf))].filter((id) => shelved.has(id)).map(async (id) => {
+    if ((await store.runs.get(id))?.archivedAt != null) itself.add(id);
+  }));
+  const rows = wakes.filter((row) => !itself.has(runOf(row)));
   if (rows.length === 0) return new Map();
   // Still to come too: one a launch hook's host took and has not brought to the run yet.
   const [pending, atHost] = await Promise.all([store.triggers.pending(), store.triggers.wakesAtHost()]);
@@ -96,6 +105,14 @@ function worthReading(rows: readonly TriggerRow[], waiting: readonly FiringRow[]
   })];
 }
 
+/** Whether the archive of its agent turned the wake `row` off. */
+const agentArchived = (row: TriggerRow): boolean => offReason(row.disabled) === AGENT_ARCHIVED;
+/** When such a wake `row` was due: its one time, else the archive's. */
+function archivedDue(row: TriggerRow): number {
+  const once = (row.source as { at?: unknown }).at;
+  return typeof once === "string" ? Date.parse(once) : wakeEndedAt(row);
+}
+
 /** Whether `row`, with these `firings`, waited for a pull request until its last time and heard nothing of it. */
 function unheard(row: TriggerRow, firings: readonly FiringRow[], now: number): boolean {
   return row.enabled && row.disabled === null && watchedPull((row.source as { pull_request?: unknown }).pull_request) !== undefined && lastOf(wakeOf(row.target)!) <= now && firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
@@ -103,20 +120,20 @@ function unheard(row: TriggerRow, firings: readonly FiringRow[], now: number): b
 
 /** Each run's newest wake, of `rows`, whose time came and that ended with no turn, while nothing has gone on since: no
  *  message, a person's or another wake's, is newer than its end. One that waited for a pull request and heard nothing has
- *  no firing: its time, and its end, are its last time. */
+ *  no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that archive. */
 async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, MissedWake>> {
   const newest = new Map<string, { row: TriggerRow; at: number; firing?: FiringRow }>();
   const now = Date.now();
   await Promise.all(worthReading(rows.filter((row) => !endedByPerson(row)), waiting).map(async (row) => {
     const runId = (row.target as { run_id: string }).run_id;
     const firings = await store.triggers.firings(row.id);
-    const came = unheard(row, firings, now) ? [{ row, at: lastOf(wakeOf(row.target)!) }] : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
+    const came = agentArchived(row) ? [{ row, at: archivedDue(row) }] : unheard(row, firings, now) ? [{ row, at: lastOf(wakeOf(row.target)!) }] : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
     for (const one of came) if (one.at > (newest.get(runId)?.at ?? -Infinity)) newest.set(runId, one);
   }));
   const missed = new Map<string, MissedWake>();
   await Promise.all([...newest].map(async ([runId, { row, at, firing }]) => {
-    let endedAt = at;
-    let reason = WAKE_UNHEARD;
+    let endedAt = agentArchived(row) ? wakeEndedAt(row) : at;
+    let reason = agentArchived(row) ? WAKE_AGENT_ARCHIVED : WAKE_UNHEARD;
     if (firing) {
       if (firing.status !== "skipped" && firing.status !== "failed") return;
       // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
