@@ -107,7 +107,8 @@ _KEY_START = re.compile(
 _KEY_BACK_CHAR = r"(?:/\\{0,8}|(?!(?:[nrt]|2912u)\\)[A-Za-z0-9+])"
 _KEY_BACK_BREAK = r"(?:\n\r?|\r|n\\{1,8}r\\{1,8}|[nr]\\{1,8})"
 _KEY_BACK_LEAD = r"(?:[\s\d:>|\u2192+\"'`-]|(?:t|2912u)\\{1,8}){0,24}(?:[:-]\d{1,7}[:-][^\s:\\]{1,100})?"
-_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"[\"'`,+ \t]{0,8}(?:n\\{1,8})?"
+# A "+" that ends a string literal's line stands after a quote or a blank; after base64 it is the line's own.
+_KEY_BACK_NEXT = _KEY_BACK_LEAD + _KEY_BACK_BREAK + r"(?:[\"'`, \t]|\+(?![A-Za-z0-9+/])){0,8}(?:n\\{1,8})?"
 # As above: a run shorter than 40 is a line where only a lead stands before it on its line, or in its string.
 _KEY_BACK_RUN = (
     "={0,2}(?:" + _KEY_BACK_CHAR + "{40,16384}|" + _KEY_BACK_CHAR + "{%s,39}(?=" + _KEY_BACK_LEAD + "(?:" + _KEY_BACK_BREAK + r"|[\"'`]|\Z)))"

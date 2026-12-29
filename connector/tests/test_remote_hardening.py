@@ -206,6 +206,17 @@ class CleanRedactsShippedShapesTest(TestCase):
             for start in range(0, len(body) - len(end) - 1, 5):
                 self.assert_no_line(clean(body[start:], ()), lines, (name, start))
 
+    def test_a_private_keys_line_that_ends_in_a_plus_is_redacted_to_its_last_character(self):
+        end = "-----END " + "PRIVATE " + "KEY-----"
+        for row, at in (("a middle line", 1), ("the last line", 3)):
+            for tail in ("/+", "a+", "++"):
+                lines = [four * 16 for four in ("Q2Fz", "b3Nh", "bGFt", "cGVu")]
+                lines[at] = lines[at][:-2] + tail
+                text = "earlier output\n" + "\n".join([*lines, end]) + "\nthe rest stays.\n"
+                self.assertEqual(clean(text, ()), f"earlier output\n[redacted]\n{end}\nthe rest stays.\n", (row, tail))
+                for layout, write in LAYOUTS.items():
+                    self.assert_no_line(clean(write([*lines, end]), ()), lines, (row, tail, layout))
+
     def assert_no_line(self, cleaned, lines, row):
         flat = cleaned.replace("\\/", "/")
         for line in lines:

@@ -79,6 +79,16 @@ for (const [layout, write] of Object.entries(LAYOUTS)) {
   });
 }
 
+for (const [which, at] of [["a middle line", 1], ["the last line", 3]]) {
+  test(`a private key's line is read to its last character, a "+" after a "/" too: ${which}`, () => {
+    const lines = ["Q2Fz", "b3Nh", "bGFt", "cGVu"].map((four) => four.repeat(16));
+    lines[at] = `${lines[at].slice(0, -2)}/+`;
+    const end = `${dashes}END ${WORDS}${dashes}`;
+    assert.equal(cut(`earlier output\n${[...lines, end].join("\n")}\nthe rest stays.\n`), `earlier output\n[redacted]\n${end}\nthe rest stays.\n`);
+    for (const [layout, write] of Object.entries(LAYOUTS)) showsNone(cut(`${write([...lines, end])}\n`), [dashes, ...lines, end].join("\n"), layout);
+  });
+}
+
 test("a private key cut at any character of its body shows none of what is left", () => {
   for (const [name, pem] of Object.entries(KEYS)) {
     const from = pem.indexOf("\n") + 1;
