@@ -687,6 +687,30 @@ test('prompts a stop left unread, said again in one message: the clients that dr
   }
 });
 
+test('a message sent again under a new id, its turn having failed before the model had it, is drawn once, by the clients that drew it and by one that joins later', async () => {
+  for (const sent of ['66666666-6666-4666-8666-666666666666', 'agentrun:command:7']) {
+    const again = `${sent}:77777777-7777-4777-8777-777777777777`;
+    const lines = [];
+    const ids = submissionsByUuid([sent, again]);
+    const hub = hubOn({ history: async () => ({ lines: [...lines], submissionOf: (one) => ids.get(one) }) });
+    const here = client();
+    hub.join(here, door());
+    await tick();
+    for (const id of [sent, again]) hub.message({ type: 'user', message: { role: 'user', content: 'one more' }, parent_tool_use_id: null, uuid: uuidFrom(id), session_id: 's' }, id, [id]);
+    const drawn = (one) => one.frames.flatMap((f) => [...(f.history ?? []), f.message]).filter((m) => m?.type === 'user');
+    assert.equal(drawn(here).length, 1, `drawn once: ${sent}`);
+    for (const held of [false, true]) {
+      if (held) lines.push({ type: 'user', uuid: uuidFrom(again), sessionId: 's', message: { role: 'user', content: 'one more' } });
+      const later = client();
+      hub.join(later, door());
+      await tick();
+      assert.equal(drawn(later).length, 1, `a later client, held by the journal ${held}: ${sent}`);
+      assert.equal(drawn(later)[0].uuid, drawn(here)[0].uuid, `a client that drew it and comes back knows it by its id, held by the journal ${held}: ${sent}`);
+      if (sent.startsWith('6')) assert.equal(drawn(later)[0].uuid, sent, 'under the id its client typed it with');
+    }
+  }
+});
+
 test('the list of tasks holds each sub-agent while it works, beside the commands, and none past the turn', async () => {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
   const seen = [];
