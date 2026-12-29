@@ -814,7 +814,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
           const stopped = io.attached && stopping && record.status === "unanswered" && record.reason === "aborted";
           const status: TurnStatus = record.status === "done" ? "completed" : stopped ? "interrupted" : "failed";
           io.onEvent({ type: "turn_end", status });
-          return { status, ...(status === "failed" && record.status === "unanswered" ? { reason: record.reason } : {}) };
+          return { status, ...(status === "failed" && record.status === "unanswered" && record.reason !== undefined ? { reason: record.reason } : {}) };
         };
         // Where the runner captures content, the answer pi kept is said first, inside the turn; a read that fails says
         // nothing and never fails the turn. Unset, the turn ends as it always did.
