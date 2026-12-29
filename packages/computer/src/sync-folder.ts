@@ -747,11 +747,15 @@ export class FolderSync {
 		}
 		// One large tree would come a piece at a time: it is cut at its directories, so several come at once.
 		const partTrees = new Set<string>();
+		const partFiles = new Set<string>();
 		for (const [dir, wanted] of [...wantedIn]) {
 			const parts = treesOf(dir, wanted);
 			if (parts === undefined) continue;
 			wantedIn.delete(dir);
-			for (const path of wanted.keys()) treed.delete(path);
+			for (const path of wanted.keys()) {
+				treed.delete(path);
+				partFiles.add(path);
+			}
 			for (const [part, files] of parts) {
 				wantedIn.set(part, files);
 				partTrees.add(part);
@@ -858,7 +862,7 @@ export class FolderSync {
 			const tree = partTrees.has(dir) ? partPulls.run(pull) : pull();
 			tasks.push(tree.then((left) => Promise.all(left.map(([path, entry]) => alone(path, entry)))));
 		}
-		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(alone(path, entry));
+		for (const [path, entry] of files) if (!treed.has(path)) tasks.push(partFiles.has(path) ? partPulls.run(() => alone(path, entry)) : alone(path, entry));
 		await Promise.all(tasks);
 
 		// Directories and links carry no bytes. An empty directory is recorded (new, or emptied since: a file or directory
