@@ -1,6 +1,7 @@
 // A model that makes a list of tool calls in each of its turns, one after another, then answers "Turn <n> over.". The list
 // is a line `Turns <json>`, a list of [tool, args] pairs for each turn, in the run's first message (pi's faux model, the
 // default export) and in the agent's instructions (`script`, the faux harness's: faux-table.mjs).
+import { appendFileSync } from "node:fs";
 import { personOf, personText } from "./faux-model.mjs";
 
 const plan = (text) => JSON.parse(/^Turns (\[.*\])$/m.exec(text)?.[1] ?? "[]");
@@ -11,6 +12,13 @@ export default async function reply(context, faux) {
   const calls = plan(personText(people[0]))[people.length - 1] ?? [];
   const made = context.messages.slice(context.messages.lastIndexOf(people.at(-1))).filter((one) => one.role === "toolResult").length;
   if (made < calls.length) return faux.message(faux.toolCall(...calls[made]), { stopReason: "toolUse" });
+  // Record the answer in Pi's model input in the same format as faux-table's adapter answers.
+  const file = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
+  const result = context.messages.findLast((one) => one.role === "toolResult");
+  if (file && made && result.toolName === "wake") {
+    const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("");
+    appendFileSync(file, JSON.stringify({ answer: { tool: result.toolName, text } }) + "\n");
+  }
   return faux.message(over(people.length));
 }
 
