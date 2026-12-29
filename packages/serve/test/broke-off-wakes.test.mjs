@@ -11,9 +11,10 @@ import { until } from "./trigger-support.mjs";
 
 const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 3600 }]])}`;
 
-/** A run whose every turn sets a wake an hour off and ends as `more` says. */
-async function broken(t, harness, more, options = {}) {
+/** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
+async function broken(t, harness, more, { up, ...options } = {}) {
   const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
+  up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
   const { api, store, lines } = at;
   /** Its end after `n` messages. */
@@ -77,6 +78,25 @@ for (const [by, query, stays] of [["host", "?by_host=true", true], ["person", ""
     assert.deepEqual(goalOf(await runEntries(store, run), { stopped, host: new Set() }).goal.map(({ text }) => text.split("\n")[0]), [...(stays ? [GOAL] : []), "Go on."]);
   });
 }
+
+test("a turn that broke off, its run ended by the runner that took it up: nobody there saw who ended it, so no wake opens it", { timeout: 150_000 }, async (t) => {
+  // The first runner is lost as it writes the run's end: the turn's own end is on the record by then.
+  let at, lost = 0;
+  const { store, run, wake, view, ends } = await broken(t, "claude-agent", "End interrupted.", {
+    up: (made) => (at = made),
+    runnerTiming: { leaseMs: 5_000, renewEveryMs: 1_000, stopMarginMs: 1_000, pollMs: 20, commandPollMs: 30 },
+    failJournalCommit: (_n, batches) => {
+      if (lost > 0 || !JSON.stringify(batches).includes('"agentrun.end"')) return undefined;
+      lost += 1;
+      void at.crashRunner();
+      return new Error("the runner is lost");
+    },
+  });
+  assert.equal(lost, 1);
+  assert.deepEqual((await ends()).map(({ state, brokeOff }) => [state, brokeOff]), [["stopped", undefined]]);
+  assert.deepEqual([(await view()).wake, await wake()], [undefined, ["skipped", RUN_STOPPED]]);
+  assert.deepEqual((await store.commands(run, 0)).filter(({ kind }) => kind === "steer"), []);
+});
 
 test("a person who writes just as a wake looks at the run stops nothing: the wake comes after that turn", { timeout: 150_000 }, async (t) => {
   // The server's own store: `between` runs once the run was read for the wake that came due, before the store is asked
