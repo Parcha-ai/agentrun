@@ -325,7 +325,8 @@ export interface RunnerOptions {
   endWaitMs?: number;
   /** How long close() lets each held run go on to its own end (a turn in flight finishes, its outcome journaled, as a
    *  run's own process drained on the server's stop) before it stops the rest for a shutdown, to resume. Its commands
-   *  still reach it meanwhile (a person's stop ends it at once). Default 0: every loop stopped at once. */
+   *  still reach it meanwhile (a person's stop ends it at once). One its clients hold open with no turn working is not
+   *  waited for (Loop.heldForClients). Default 0: every loop stopped at once. */
   drainMs?: number;
   /** For tests: DRAIN_CLAIM_LEFT_MS. */
   drainClaimLeftMs?: number;
@@ -515,9 +516,10 @@ export interface Runner {
    *  processes gone: true when it ended for the machine's cause, false when it ended on its own terms first. */
   endable(): EndableRun[];
   /** Stops claiming (but for a run whose computer is kept here and that is answered during the drain:
-   *  DRAIN_CLAIM_LEFT_MS), lets each held run go on to its own end for up to drainMs, then stops every loop left where it
-   *  can resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the close or
-   *  once the drain is over and every loop left has been told to stop, whichever comes first, with the end of a whole
+   *  DRAIN_CLAIM_LEFT_MS), lets each held run go on to its own end for up to drainMs (one that only its clients hold is
+   *  stopped as soon as no turn of it works, at once or in the drain: Loop.heldForClients), then stops every loop left
+   *  where it can resume, flushes and releases their runs. `loopsStopping`: told once, RUNNER_RENEWALS_SERVED_MS into the
+   *  close or once the drain is over and every loop left has been told to stop, whichever comes first, with the end of a whole
    *  window from then (epoch ms; none told on a close already made): a run that drain lets finish may still need what
    *  its caller stops there (a ChatGPT renewal: stopRenewals), and what the caller waits for from then ends by that end,
    *  inside RUNNER_RENEWAL_BOUND_MS. */
@@ -2262,6 +2264,10 @@ export function startRunner(options: RunnerOptions): Runner {
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
       closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
+      // At rest with a client attached (Loop.heldForClients): a runner that drains hands the run on now (Runner.close).
+      heldForClients: (on) => {
+        if (on && heldNow) cameToRest(heldNow);
+      },
     });
     const held: Held = {
       passed: new Set(),
@@ -2513,6 +2519,8 @@ export function startRunner(options: RunnerOptions): Runner {
   /** The runs the drain held, each by its newest hold (its `drained` event): those it began with, and those claimed in it. */
   const heldInDrain = new Map<string, Held>();
   const drainClaims = (): boolean => shutdown.draining && Date.now() < drainClaimsUntil;
+  /** Told as a held run comes to rest with a client attached (LoopDeps.heldForClients): nothing to do until a close drains. */
+  let cameToRest: (held: Held) => void = () => {};
   const claimMore = async () => {
     // A poll begun before the close gives back what it claimed, but for a run the drain goes on with (goesOnHere); one begun
     // in the drain claims the runs kept here alone, and gives them back once the drain is over.
@@ -3043,18 +3051,25 @@ export function startRunner(options: RunnerOptions): Runner {
       // them), its claims renewed, for up to drainMs from the close's start; a turn in flight then finishes, never cut
       // and paid again on the resume. Whatever is still going at the bound is stopped below, for a shutdown, where it can
       // resume.
-      // A run held for clients (a TUI's session) ends only when they let it go, so a drain would hold it to its bound and
-      // its clients on a runner going away: it is stopped for the shutdown now instead, its computer kept for the next
-      // claim (spec-holds.ts), which its clients reconnect to. A turn in flight is cut and resumed there.
+      // A run at rest that its clients hold (a TUI's session, no turn working) ends only when they let it go, so a drain
+      // would hold it to its bound and its clients on a runner going away: it is stopped for the shutdown now instead, its
+      // computer kept for the next claim (spec-holds.ts), which its clients reconnect to. One whose turn works is drained as
+      // any other, so the turn ends here, and is handed on the same way when it then comes to rest (cameToRest).
       const going = [...runs.values()].filter((held) => !held.fence.state.lost && !held.fence.state.ending);
       const handedOn = shutdown.draining ? going.filter((held) => !held.fence.state.stopping && held.loop.heldForClients?.() === true) : [];
+      /** The runs handOn is reading the rows of. */
+      const reading = new Set<Held>();
+      // Hands on each of `resting`, and answers what the drain still waits for of them.
       // A stop or cancel a person sent that no delivery has handed on yet is such a run's end, never a hand-back: read first,
       // beside the drain and inside its bound (a read still out there is left to the one after it).
       // Its end is waited for as a drained run's is, so a stop that keeps the computer for its owner is not cut by a shutdown
       // before that end is written.
-      const handingOn = closingEnds(handedOn).then((ends) => {
+      const handOn = async (resting: readonly Held[]): Promise<(Promise<void> | undefined)[]> => {
+        for (const held of resting) reading.add(held);
+        const ends = await closingEnds(resting);
         const ended: (Promise<void> | undefined)[] = [];
-        for (const held of handedOn) {
+        for (const held of resting) {
+          reading.delete(held);
           if (!shutdown.draining || held.fence.state.stopping || held.fence.state.ending || held.fence.state.lost) continue;
           const end = ends.get(held.claim.runId);
           if (end) {
@@ -3065,11 +3080,22 @@ export function startRunner(options: RunnerOptions): Runner {
             ended.push(held.done);
             continue;
           }
+          // A turn began while its rows were read, or its last client left: one more run of the drain, handed on once it
+          // rests with a client again.
+          if (held.loop.heldForClients?.() !== true) {
+            heldInDrain.set(held.claim.runId, held);
+            ended.push(held.done);
+            continue;
+          }
           held.handedOnBy = monotonicAt(runnerStopBy(closedAt, Date.now(), leaseMs, stopMarginMs, cleanupMs, releaseMarginMs) - runnerReserveMs(stopMarginMs, releaseMarginMs));
           stopLoop(held, { kind: "shutdown" });
         }
-        return Promise.all(ended);
-      });
+        return ended;
+      };
+      const handingOn = handOn(handedOn).then((ended) => Promise.all(ended));
+      cameToRest = (held) => {
+        if (shutdown.draining && !reading.has(held) && !held.fence.state.stopping && !held.fence.state.ending && !held.fence.state.lost) void handOn([held]);
+      };
       const drained = going.filter((held) => !handedOn.includes(held));
       for (const held of drained) heldInDrain.set(held.claim.runId, held);
       const drainFrom = Date.now();

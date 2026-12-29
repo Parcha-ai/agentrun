@@ -1314,8 +1314,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
             alive: () => backgroundWatched(tools.hands),
             ...(bounds?.attachBackgroundMs ? { backgroundMs: bounds.attachBackgroundMs } : {}),
             ...pauseBounds(bounds),
-            // No `onClients`: a runner that closes hands a run held for its clients on at once, its turn cut, and pi's
-            // next claim ends such a run failed. Not told of them, the runner drains the run: its turn finishes.
+            // No `onClients`: a runner that closes hands a run at rest with a client attached on at once, stopped, and
+            // pi's next claim ends such a run failed. Not told of them, the runner drains the run as any other.
           },
           log,
         });

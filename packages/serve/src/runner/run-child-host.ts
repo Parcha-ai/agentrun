@@ -2538,8 +2538,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
-  /** Whether a client is attached to the front of the run's process (a TUI's session), as that process last said. */
-  let attached = false;
+  /** Whether the run is at rest with a client attached (Loop.heldForClients), as its process last said. */
+  let heldByClients = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -3062,7 +3062,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // it a second margin.
                 return void (await endWaits.settled());
               case "clients":
-                return void (attached = args[0] === true);
+                heldByClients = args[0] === true;
+                return void loopDeps.heldForClients?.(heldByClients);
               case "releaseHeld": {
                 // Its release still gets further (LoopDeps.releaseHeld): a stop's grace moves by it, never past the most a
                 // last copy waits, however often its process asks.
@@ -3310,7 +3311,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       return reason.kind === "command" && reason.cancel !== true && keeps;
     },
     heldForClients(): boolean {
-      return attached;
+      return heldByClients;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once
