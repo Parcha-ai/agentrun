@@ -431,13 +431,22 @@ test("mountsOf: a descriptor's mounts with the operator's keys, the kinds of mou
 	assert.deepEqual(mountsOf(daytona, (name) => name === "DAYTONA_ARCHIL_EGRESS"), { mounts: ["archil", "sync"], unmounted: {} }, "with an egress: the Archil mount too");
 	assert.deepEqual(mountsOf(daytona, (name) => name === "DAYTONA_API_KEY"), mountsOf(daytona, () => false), "only the key mountsWith names turns it on");
 	// No other provider has a mount its keys turn on: each one's mounts are its descriptor's, whatever is set.
-	for (const one of DESCRIPTORS.filter((d) => d.id !== "daytona")) {
+	for (const one of DESCRIPTORS.filter((d) => d.id !== "daytona" && d.id !== "groundbox")) {
 		assert.equal(one.mountsWith, undefined, one.id);
 		assert.deepEqual(mountsOf(one, () => true).mounts, mountsOf(one, () => false).mounts, one.id);
 	}
 	// The registry's entry carries it, for a server to read without loading the provider.
 	assert.deepEqual(PROVIDERS.find((one) => one.id === "daytona").mountsWith, { archil: "DAYTONA_ARCHIL_EGRESS" });
 	assert.deepEqual(mountsOf({ mounts: ["bind"], unmounted: { archil: "why" }, mountsWith: { archil: "K" }, capabilities: [] }, () => true), { mounts: ["bind", "archil"], unmounted: {} });
+});
+
+test("Groundbox takes Archil only with GROUNDBOX_ARCHIL_MOUNT", () => {
+	const groundbox = DESCRIPTORS.find((one) => one.id === "groundbox");
+	assert.deepEqual(groundbox.mountsWith, { archil: "GROUNDBOX_ARCHIL_MOUNT" });
+	assert.deepEqual(PROVIDERS.find((one) => one.id === "groundbox").mountsWith, groundbox.mountsWith);
+	assert.deepEqual(mountsOf(groundbox, () => false), { mounts: ["sync"], unmounted: { archil: groundbox.unmounted.archil } });
+	assert.deepEqual(mountsOf(groundbox, (name) => name === "GROUNDBOX_API_KEY"), mountsOf(groundbox, () => false));
+	assert.deepEqual(mountsOf(groundbox, (name) => name === "GROUNDBOX_ARCHIL_MOUNT"), { mounts: ["archil", "sync"], unmounted: {} });
 });
 
 test("mountsOf with dial: machines that dial the server take no Archil mount, even with the key that turns it on, and say why in one sentence", () => {

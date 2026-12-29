@@ -71,7 +71,10 @@ const textOf = async (stream) => Buffer.concat(await Array.fromAsync(stream, (ch
 
 test("the descriptor: a sandbox under GROUNDBOX_API_KEY, every network form through init, the run's folder a synced folder, no default image but the box image prepareImage() answers", async () => {
 	assert.deepEqual([GROUNDBOX.id, GROUNDBOX.label, GROUNDBOX.metered], ["groundbox", "Groundbox", true]);
-	assert.deepEqual(GROUNDBOX.keys, [{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true }]);
+	assert.deepEqual(GROUNDBOX.keys, [
+		{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true },
+		{ name: "GROUNDBOX_ARCHIL_MOUNT", option: "archilMount", required: false },
+	]);
 	assert.equal(GROUNDBOX.defaultImage, undefined);
 	assert.equal(GROUNDBOX.prepareImage, true);
 	assert.equal(GROUNDBOX_OWN_IMAGE, "default");
@@ -88,6 +91,37 @@ test("the descriptor: a sandbox under GROUNDBOX_API_KEY, every network form thro
 	// A day unless the provider is given another, up to Groundbox's 30 days less the backstop's margin.
 	assert.equal(capabilities.maxLifetimeMs, 24 * 3_600_000);
 	assert.deepEqual([host.facts.lifetime, host.facts.arch, host.facts.vendorAgentPorts, host.facts.maxLifetimeMs], ["janitor", "amd64", [], (30 * 24 * 60 - 6) * 60_000]);
+});
+
+const ARCHIL_SPEC = {
+	image: "agentrun-debian", lifetimeMs: 600_000, network: "none",
+	labels: { "agentrun.run": "r1", "agentrun.epoch": "3" },
+	mount: { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token: "tok-groundbox-archil-0123456789abcdef" },
+};
+
+test("without the opt-in Groundbox refuses Archil before any request", async () => {
+	const { calls, fetch } = recorder(() => undefined);
+	const provider = new GroundboxProvider({ apiKey: KEY, fetch });
+	const message = "Groundbox uses a synced folder unless the operator sets GROUNDBOX_ARCHIL_MOUNT=1 to allow Archil mounts";
+	assert.deepEqual(provider.check(ARCHIL_SPEC), [{ field: "mount", message }]);
+	const made = await provider.create(ARCHIL_SPEC, { requestId: "r-archil" });
+	assert.equal(made.error.code, "refused");
+	assert.ok(made.error.message.includes(message));
+	assert.deepEqual(calls, []);
+});
+
+test("archilMount enables Archil alongside sync only on the configured Groundbox provider", () => {
+	const provider = new GroundboxProvider({ apiKey: KEY, archilMount: "1" });
+	assert.deepEqual(provider.capabilities().mount, ["archil", "sync"]);
+	assert.deepEqual(provider.host.descriptor.unmounted, {});
+	assert.deepEqual(provider.check(ARCHIL_SPEC), []);
+	assert.deepEqual(new GroundboxProvider({ apiKey: KEY }).capabilities().mount, ["sync"]);
+});
+
+test("Groundbox rejects any archilMount other than the string 1 at construction", () => {
+	for (const archilMount of ["", "0", "true", " 1", 1, true, null]) {
+		assert.throws(() => new GroundboxProvider({ apiKey: KEY, archilMount }), /archilMount.*GROUNDBOX_ARCHIL_MOUNT.*1/);
+	}
 });
 
 test("the options are checked in words that never hold the key: the key, the API URL, the disk, and a daemon user that is the sandbox's own", async () => {
@@ -423,6 +457,8 @@ test("the exec passes every check of the exec pre-check, over the command stream
 test("the conformance module reads COMPUTER_GROUNDBOX_* alone, after its live switch; the sweep's host needs none and its scope never shows the key", async () => {
 	assert.throws(() => settingsFromEnv({ GROUNDBOX_API_KEY: KEY }), (error) => /set COMPUTER_GROUNDBOX_API_KEY/.test(error.message) && !error.message.includes(KEY));
 	const env = { [ENV.key]: KEY };
+	assert.deepEqual(settingsFromEnv({ ...env, GROUNDBOX_ARCHIL_MOUNT: "1" }), { apiKey: KEY });
+	assert.deepEqual(settingsFromEnv({ ...env, COMPUTER_GROUNDBOX_ARCHIL_MOUNT: "1" }), { apiKey: KEY, archilMount: "1" });
 	assert.deepEqual(settingsFromEnv({ ...env, [ENV.apiUrl]: API, [ENV.user]: "3000:3000" }), { apiKey: KEY, apiUrl: API, daemonUser: "3000:3000" });
 	assert.deepEqual(settingsFromEnv({ ...env, [ENV.kind]: "desktop" }), { apiKey: KEY, kind: "desktop" });
 	await assert.rejects(createProvider({ env }), /set AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1/);
