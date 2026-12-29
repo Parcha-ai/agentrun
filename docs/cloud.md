@@ -7,7 +7,16 @@ from Cloud's own public answers, so it says what Cloud said on the date it names
 
 ## Sign in
 
-Create an account in the [console](https://console.agentrun.ai/), then connect the CLI with a device code:
+Create an account in the [console](https://console.agentrun.ai/). If you don't have the `agentrun` command yet, install
+it alone, with no server (macOS or Linux):
+
+```sh
+curl -fsSL https://agentrun.ai/install | sh -s -- --no-start
+export PATH="$HOME/.agentrun/bin:$PATH"   # for this terminal; a new one has it already
+```
+
+It needs no Node.js and no sudo: it writes to `~/.agentrun` and adds one `PATH` line to your shell's startup file.
+Then connect the CLI with a device code:
 
 ```sh
 agentrun login --to cloud
@@ -209,7 +218,8 @@ agentrun runs start "$AGENT" --body '{"input": {"companies": [{"name": "Acme"}, 
 
 One run carries the whole job, so its spend cap, timeline and cancel cover every item. A map takes at most 10,000
 items. With `onItemFailure: "collect"`, a failed item lands in `failed` (`null` in its slot of `findings`) and the
-others still finish. The workflow language reference (`agentrun skill read`) has the details.
+others still finish. The [workflow language reference](../packages/dsl/skills/author/references/language.md) has the
+details.
 
 **Separate runs.** To fan out over agents of their own, start one run per input and give the combining agent the
 results as a file. `agentrun team run` does it in one command, each line of a JSONL file one run's `input` (a JSON
@@ -243,7 +253,8 @@ input's hash>` too, the reducer's run `team-results:<the results' hash>`. A line
 `--retry-failed` gives each such line one new, paid run, and prints how many before it starts any. `--json` prints the
 batch for a script: each line's run and status, the results file and the reducer's run.
 
-Without the CLI, the same steps as a script (it hands a failed run to the reducer, as `collect` does):
+Without `team run`, the same steps as a script (it hands a failed run to the reducer, as `collect` does). Besides
+`agentrun`, it needs `jq` and `shasum`:
 
 ```sh
 #!/bin/sh
