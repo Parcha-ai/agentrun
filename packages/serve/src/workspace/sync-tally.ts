@@ -81,15 +81,17 @@ export class SyncTally {
   }
 
   /** `fetch_bytes`, what the computer's answers brought of its files (as a tar, or a file on its own), and `fetch_ms`, the
-   *  time at least one of those reads was waited for: several at once count once. None where none ended.
+   *  time at least one of those reads was waited for: several at once count once, and one still out counts up to now. None
+   *  where none was sent.
    *  `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
    *  last answered / which try / its kind) where a try broke off. Where large files were to be checked (checks-apart.ts): `checks`, how many files
    *  or pieces of one a check started on, `check_bytes`, `check_ms`, and `check_wait_ms`, the sum of what each waited, several at once. */
   fields(): StepFields {
     const { files, bytes, waitMs, ms } = this.#checks;
     const fetched = this.#fetched;
+    const fetchMs = fetched.ms + (fetched.out > 0 ? stepNow() - fetched.since : 0);
     return {
-      ...(fetched.bytes === 0 && fetched.ms === 0 ? {} : { fetch_bytes: fetched.bytes, fetch_ms: Math.round(fetched.ms) }),
+      ...(fetched.bytes === 0 && fetchMs === 0 ? {} : { fetch_bytes: fetched.bytes, fetch_ms: Math.round(fetchMs) }),
       ...(this.#why.size === 0 ? {} : { broke: [...this.#why.values()].reduce((sum, tries) => sum + tries, 0), broke_why: [...this.#why.keys()].join(","), broke_at: this.#breaks.join(",") }),
       ...(files === 0 && waitMs === 0 ? {} : { checks: files, check_bytes: bytes, check_ms: Math.round(ms), check_wait_ms: Math.round(waitMs) }),
     };

@@ -465,3 +465,19 @@ test("a read that failed is waited for but brings no bytes, and a tar's pieces a
   await assert.rejects(client.call("tar.pull.read", { id: "1" }), /no more/);
   assert.equal(tally.fields().fetch_bytes, 741);
 });
+
+test("a read still out when the line is written counts up to then, and its time is not counted again once it ends", async () => {
+  const { SyncTally } = await import("../dist/workspace/sync-tally.js");
+  const tally = new SyncTally();
+  assert.deepEqual(tally.fields(), {}, "nothing was read");
+  const began = performance.now();
+  const ended = tally.fetching();
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const out = tally.fields();
+  assert.equal(out.fetch_bytes, 0);
+  assert.ok(out.fetch_ms >= 59 && out.fetch_ms <= Math.ceil(performance.now() - began), `counted ${out.fetch_ms} ms`);
+  ended(10);
+  const over = tally.fields();
+  assert.equal(over.fetch_bytes, 10);
+  assert.ok(over.fetch_ms >= out.fetch_ms && over.fetch_ms <= Math.ceil(performance.now() - began), `counted ${over.fetch_ms} ms`);
+});
