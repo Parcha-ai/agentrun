@@ -895,7 +895,7 @@ const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? 
  *  otherwise (a 500, a 429) stops the start too, nothing posted (paneReadFailed). A refused start fails the command
  *  with the server's words on a line led by `say` ("agentrun codex"). If the server has no such agent, the line ends
  *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
- *  the body `again` makes. A new run also gives `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
+ *  the body `again` makes. A new run also gives its returned `cap`, `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
  *  the request on cancels the run, or says one may have been started when no clear answer came). */
 export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
@@ -1313,8 +1313,8 @@ const phases = new Map([
 ]);
 
 export function waitWords(run) {
-  const message = run?.waiting?.message;
-  if (typeof message === "string" && spoken(message)) return spoken(message);
+  const message = typeof run?.waiting?.message === "string" && spoken(run.waiting.message);
+  if (message) return message;
   if (run?.waiting?.for === "runner") return phases.get("queued");
   const phase = typeof run?.phase === "string" && spoken(run.phase);
   return phase ? phases.get(phase) ?? phase : phases.get(run?.status) ?? "starting";
@@ -1325,7 +1325,7 @@ export function waitProgress(draw, clear = () => {}) {
   let since;
   let timer;
   let words;
-  const tick = (options) => draw(`${words}, ${Math.floor((Date.now() - since) / 1000)} s`, options);
+  const tick = (options) => draw(words, `, ${Math.floor((Date.now() - since) / 1000)} s`, options);
   return {
     show(run, options) {
       const next = waitWords(run);
@@ -1366,7 +1366,17 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
   let said = "";
   const erase = "\r\x1b[2K";
   const progress = io.stderr.isTTY ? waitProgress(
-    (line) => io.stderr.write(`${erase}agentrun ${name}: ${line}`),
+    (words, elapsed) => {
+      // Reserve the clock even for a long phase. UTF-8 byte length bounds the columns of printable text.
+      let room = (io.stderr.columns || 80) - elapsed.length;
+      let line = "";
+      for (const char of `agentrun ${name}: ${words}`) {
+        room -= Buffer.byteLength(char);
+        if (room < 0) break;
+        line += char;
+      }
+      io.stderr.write(`${erase}${line}${elapsed}`);
+    },
     () => io.stderr.write(erase),
   ) : undefined;
   // The read that is out, its outcome once it has one, when the last one started, and when the next may.
@@ -1452,7 +1462,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           const content = await typedHere(io);
           if (content) {
             sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content });
-            progress?.show();
+            if (sent) progress?.show();
             until = Date.now() + READY_MS;
             nextAt = 0;
             last = undefined;

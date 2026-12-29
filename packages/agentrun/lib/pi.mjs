@@ -193,7 +193,7 @@ export const PI = {
       return second && { ...second, say: second.words ?? second.say };
     };
     const attach = async (options) => {
-      const progress = waitProgress(options.say);
+      const progress = waitProgress((words, elapsed, flags) => options.say(words + elapsed, flags));
       try {
         return await connect(options, progress);
       } finally {

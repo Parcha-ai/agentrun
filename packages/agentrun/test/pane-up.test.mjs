@@ -694,3 +694,14 @@ for (const isTTY of [true, false]) test(`session progress on ${isTTY ? "a termin
   t.mock.timers.tick(2_000);
   assert.equal(writes.length, count);
 });
+
+test("a long server wait stays on one terminal row with room for elapsed time", async (t) => {
+  const base = await saying(t, 200, { status: "queued", waiting: { message: "Waiting for a free runner. Runs ahead of it: 123." } });
+  const { env } = scratch("pane-narrow");
+  const writes = [];
+  const io = { stdout: { write: () => true }, stderr: { isTTY: true, columns: 44, write: (text) => writes.push(text) } };
+  assert.equal(await runLocal(waitAs("pi"), ["wait", "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io), 0);
+  const line = writes.find((text) => text.includes("Waiting for a free runner"));
+  assert.match(line, /^\r\x1b\[2Kagentrun pi: Waiting for a free runner.*, \d+ s$/);
+  assert.ok(line.slice("\r\x1b[2K".length).length <= 44, line);
+});

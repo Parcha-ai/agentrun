@@ -1087,13 +1087,16 @@ test("stopped while its run is made: SIGHUP is silent, a 402 or existing run is 
     });
     const job = piProcess(t, base);
     await until(() => seen.creates.length === 1 && release !== undefined, "SIGHUP: create in flight");
+    await until(() => job.err.length > 0, "the creation notice");
+    const before = job.err;
+    assert.equal(before, "agentrun pi: creating a run\n");
     job.child.kill("SIGHUP");
     await sleep(80);
     release();
     const [code] = await job.closed;
     assert.equal(code, 128 + osConstants.signals.SIGHUP, job.err);
     assert.equal(seen.cancels, 1, "SIGHUP: one cancel");
-    assert.equal(job.err, "", "SIGHUP: nothing printed on stderr");
+    assert.equal(job.err, before, "SIGHUP: nothing more printed on stderr");
     assert.equal(job.out, "", "SIGHUP: nothing printed on stdout");
     assert.equal(seen.upgrades.length, 0, "SIGHUP: no TUI started");
   }
@@ -1180,6 +1183,9 @@ test("stopped while its run is made: a lost connection or 500 prints the list li
     });
     const job = piProcess(t, base);
     await until(() => seen.creates.length === 1 && release !== undefined, `${label}: create in flight`);
+    await until(() => job.err.length > 0, "the creation notice");
+    const before = job.err;
+    assert.equal(before, "agentrun pi: creating a run\n");
     job.child.kill(signal);
     await sleep(80);
     release();
@@ -1187,7 +1193,7 @@ test("stopped while its run is made: a lost connection or 500 prints the list li
     assert.equal(code, 128 + osConstants.signals[signal], `${label}: ${job.err}`);
     assert.equal(seen.cancels, 0, `${label}: no cancel`);
     if (expected) assert.match(job.err, expected, `${label}: ${job.err}`);
-    else assert.equal(job.err, "", `${label}: silent on SIGHUP`);
+    else assert.equal(job.err, before, `${label}: silent on SIGHUP`);
   }
 });
 

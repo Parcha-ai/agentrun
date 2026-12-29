@@ -490,7 +490,7 @@ export class PiScreen {
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
     if (!this.synced && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.say(this.attached ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
+      return this.say(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
     if (!this.synced) {
       this.editor.setText(text);
