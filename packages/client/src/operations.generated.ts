@@ -879,6 +879,7 @@ export type RunError = {
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
     model?: string;
+    runner_lost?: true;
     spec?: true;
     provider?: string;
     status?: number;
