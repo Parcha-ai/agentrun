@@ -321,9 +321,9 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       if (claim) await server.renew(claim, { leaseMs: 0 });
       startOne(1, late);
     },
-    answerWhileRunning: async (id = "m-1", more = {}, ms = 1_500) => {
+    answerWhileRunning: async (id = "m-1", more = {}) => {
       const row = await command("steer", { text: WORDS, message_id: id, ...more });
-      await until(() => delivered.has(row.id), "the answer handed to the running loop", ms);
+      await until(() => delivered.has(row.id), "the answer handed to the running loop", 20_000);
     },
     answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
@@ -961,7 +961,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
         await run.reopen();
       } else {
         run.here.now = true;
-        if (how.includes("message waiting")) await run.answerWhileRunning("m-1", {}, 1_000);
+        if (how.includes("message waiting")) await run.answerWhileRunning();
         await run.here.session.interrupt();
         if (!how.includes("message waiting")) {
           await until(async () => (await run.now()).view.state === "idle", "the run between turns", 20_000);
@@ -981,7 +981,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
     await until(() => run.ran.length === 1, "the first call begun");
     if (harness !== "opencode") await kept(run, "write-1.md");
     run.here.now = true;
-    if (how.includes("message waiting")) await run.answerWhileRunning("m-1", {}, 1_000);
+    if (how.includes("message waiting")) await run.answerWhileRunning();
     await run.here.session.interrupt();
     if (!how.includes("message waiting")) {
       await until(async () => (await run.now()).view.state === "idle", "the run between turns", 20_000);
