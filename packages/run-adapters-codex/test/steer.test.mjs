@@ -163,6 +163,22 @@ for (const [said, steers, refused, requests, end] of [
   await a.close();
 });
 
+for (const [mode, lost] of [['lost', true], ['late', false]]) test(`after a failed turn, a steer Codex ${lost ? 'took and never recorded' : 'recorded'} is ${lost ? '' : 'not '}said lost`, { timeout: 60_000 }, async () => {
+  let answer;
+  const s = await session(['', '', ''], [], { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_STEER: mode }, new Promise((resolve) => (answer = resolve)), [1, 2]);
+  const a = await s.open();
+  await a.send('go');
+  await until(() => s.requests.length === 1, 'the first request');
+  await a.steer('check the totals', 'steer-1');
+  await until(() => s.sent().includes('turn/steer'), 'Codex has the steer');
+  assert.equal(await a.lost('steer-1'), false, 'not while the turn runs');
+  answer();
+  assert.equal((await a.turnEnd()).status, 'failed');
+  assert.equal(await a.lost('steer-1'), lost);
+  assert.equal(await a.lost('never-placed'), false);
+  await a.close();
+});
+
 test('a steer that comes after the turn\'s inbox read empty and before its drive ends is a turn of its own, tracked, never left pending', { timeout: 60_000 }, async () => {
   // The stand-in lingers once its stdin closes (the drive is past its inbox and waiting on app-server's exit).
   const s = await session(['say done', 'say the steer'], [], { FAKE_CODEX_LINGER: '1' });

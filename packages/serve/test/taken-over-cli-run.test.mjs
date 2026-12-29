@@ -51,8 +51,9 @@ function standIn(turns, sent, opened) {
 /** Runs the turns; with `lost`, the first runner dies once turn `lost`'s end is stored (`when`: once an entry it names
  *  is; `by`: once that says so) and a second one takes over. `spec` gives each claim's own fields of the run's spec, and
  *  `after` is what is done to the run once a runner has it. */
-async function play(t, turns, { lost = 0, by, when, between, after, endOfRun, spec } = {}) {
+async function play(t, turns, { lost = 0, by, when, between, after, endOfRun, spec, opened: given } = {}) {
   const opened = await stores({ runners: 2 });
+  given?.(opened);
   await queue(opened.server, "run-1");
   const sent = [];
   const own = await spec?.(t, sent);
@@ -418,7 +419,7 @@ for (const [program, name, spec, answered] of [
 // No runner is lost below: a message sent while a model request is in flight, whose turn then fails.
 const WORDS = "and one more thing";
 /** Runs `replies`, the message sent while the first request waits for its reply. */
-async function steeredRun(t, program, replies, spec) {
+async function steeredRun(t, program, replies, spec, lost = 0) {
   const [asked, running] = [[], Promise.withResolvers()];
   let store;
   const first = async () => {
@@ -429,7 +430,8 @@ async function steeredRun(t, program, replies, spec) {
     return replies[0];
   };
   const own = (program === "claude" ? claude([first, ...replies.slice(1)], undefined, asked) : codex([first, ...replies.slice(1)], asked));
-  const over = await play(t, [], { spec: spec ? spec(own) : own, after: (opened) => running.resolve(opened) });
+  // With `lost`, the store is known before the run starts playing: the runner that takes over is never asked for it first.
+  const over = await play(t, [], { spec: spec ? spec(own) : own, lost, opened: (opened) => running.resolve(opened), after: (opened) => running.resolve(opened) });
   const message = (await store.commands("run-1", 0)).find((one) => one.kind === "steer");
   // How often each request holds the message.
   return { ...over, message, held: asked.map((body) => body.split(WORDS).length - 1) };
@@ -465,6 +467,10 @@ for (const [program, answered] of [["claude", "Five."], ["codex", "Four."]]) {
     const over = await steeredRun(t, program, [halfFiltered[program], good2[program]]);
     assert.deepEqual([over.state, over.status, over.answer, over.turnEnds.at(-1), over.ends], ["ended", "completed", answered, "completed", 1]);
     assert.deepEqual([over.held, over.message.takenAt != null, over.message.refused ?? null], [[0, 1], true, null]);
+  });
+  test(`${program}: the runner lost after the failed turn's end, the message handed over and unread: answered once`, options, async (t) => {
+    const over = await steeredRun(t, program, [halfFiltered[program], good2[program]], undefined, 1);
+    assert.deepEqual([over.state, over.status, over.answer, over.held, over.message.takenAt != null, over.message.refused ?? null], ["ended", "completed", answered, [0, 1], true, null]);
   });
   test(`${program}: a message's own turn fails too, with nothing waiting: the run ends failed`, options, async (t) => {
     const over = await steeredRun(t, program, [halfFiltered[program], halfFiltered[program]]);
