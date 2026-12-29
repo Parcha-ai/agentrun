@@ -261,9 +261,9 @@ export type TriggerDeps = {
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
   store: Pick<Store, "triggers" | "runs" | "agents" | "commands"> & Partial<Pick<Store, "pairedComputers">>;
-  /** The refusal of a trigger of source `kind` made or turned on here, when it cannot be (the connection it needs is not
-   *  there: GitHub not connected). Undefined, or no such dep, when it can. */
-  unavailable?(kind: string): ApiError | undefined | Promise<ApiError | undefined>;
+  /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
+   *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
+  unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
   /** The credentials of a polled source of `agentId`'s trigger, read as it polls (the email account, opened); undefined
    *  when there are none it may use. */
   credentials?(kind: string, agentId: string): Promise<unknown>;
@@ -649,7 +649,7 @@ export class Triggers {
     // None for an agent being deleted, off too, told before anything is minted or registered upstream (the store's own
     // refusal is the backstop): the delete has listed its triggers already.
     await this.needNotDeleting(agentId);
-    if (enabled) await this.needAvailable(source.kind);
+    if (enabled) await this.needAvailable(source.kind, agentId);
     // Never made on for an archived agent: told before anything is minted (the store's own refusal is the backstop).
     if (enabled) await this.needAgentOn(agentId);
     // A scope belongs to one trigger: told before anything is minted or written (the store's scope rows are the backstop).
@@ -807,8 +807,8 @@ export class Triggers {
   }
 
   /** Refused as its connection says when a trigger of `kind` cannot be on here (unavailable). */
-  private async needAvailable(kind: string): Promise<void> {
-    const refusal = await this.deps.unavailable?.(kind);
+  private async needAvailable(kind: string, agentId: string): Promise<void> {
+    const refusal = await this.deps.unavailable?.(kind, agentId);
     if (refusal) throw refusal;
   }
 
@@ -1061,7 +1061,7 @@ export class Triggers {
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
     const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
-    if (enabled && (!trigger.enabled || source)) await this.needAvailable(scopeSource.kind);
+    if (enabled && (!trigger.enabled || source)) await this.needAvailable(scopeSource.kind, trigger.agentId);
     if (enabled) await this.scopeFree(scopeSource, trigger.id);
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.

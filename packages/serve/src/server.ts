@@ -347,6 +347,7 @@ import { computerToolDefs, hostToolDefs } from "@parcha/agentrun-kernel/kernel";
 import { freeModelRequestsOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { type ArchilRoutesOptions, createArchilRoutes, liveRunsOnDisk } from "./archil-routes.js";
 import { noAccount, openAccount } from "./email/account.js";
+import { WORKSPACE_NO_EMAIL_TRIGGER } from "./email/names.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
@@ -3160,9 +3161,16 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   /** The providers a run's allowance may name (a run create's, a trigger target's, a raise's): read from this process's
    *  settings at each check, as GET /settings/prices reads them. */
   const knownProviders: KnownProviders = () => budgetProviders(process.env);
+  const agentWorkspaceOf = async (agentId: string) => (options.store ?? store).agents.workspace(agentId);
   /** Why a trigger of `kind` can't be on here now (its connection), or undefined: what a create of an enabled one is
    *  refused with, and what an apply's plan says of the triggers it would make. */
-  const triggerUnavailable = async (kind: string): Promise<ApiError | undefined> => (kind === "github" && !githubConnection() ? new ApiError("github_not_connected", "This server has no GitHub App: Connect GitHub in Settings, then make the trigger (or turn it on).") : kind === "email" && (workspaceNow() !== undefined || !(await openAccount(store, sealKey))) ? noAccount() : undefined);
+  const triggerUnavailable = async (kind: string, agentId?: string): Promise<ApiError | undefined> => {
+    if (kind === "github" && !githubConnection()) return new ApiError("github_not_connected", "This server has no GitHub App: Connect GitHub in Settings, then make the trigger (or turn it on).");
+    if (kind !== "email") return undefined;
+    // The agent's own workspace, whichever scope asks; one not made yet is made in the request's.
+    if ((agentId === undefined ? workspaceNow() ?? null : await agentWorkspaceOf(agentId)) !== null) return noAccount(WORKSPACE_NO_EMAIL_TRIGGER);
+    return (await openAccount(store, sealKey)) ? undefined : noAccount();
+  };
   const triggers: Triggers = new Triggers({
     // The server's own store (the one it opened) holds the triggers a person writes and reads; a test may inject another
     // (startServe's `store`).
@@ -3177,7 +3185,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // the operator's: an agent in a workspace has none.
     // A feed trigger's reach: where its reads may go, as an MCP server's requests may (mcp-oauth.ts feedAt), and a test's
     // or an eval's route to its fake feeds (feedsAt).
-    credentials: async (kind, agentId) => (kind === "email" ? ((await (options.store ?? store).agents.workspace(agentId)) === null ? openAccount(store, sealKey) : undefined) : kind === "feed" ? { ...(await mcpServers.outboundReach()), ...(options.feedsAt ? { route: options.feedsAt } : {}) } : undefined),
+    credentials: async (kind, agentId) => (kind === "email" ? ((await agentWorkspaceOf(agentId)) === null ? openAccount(store, sealKey) : undefined) : kind === "feed" ? { ...(await mcpServers.outboundReach()), ...(options.feedsAt ? { route: options.feedsAt } : {}) } : undefined),
     say: sayTrigger,
     // The trigger target policy (what a trigger may start or message, and in what words it is refused) is the one store's
     // (trigger-targets.ts, over the run write half and the run view): targetIssues, start, message, statusOf, runOf. The

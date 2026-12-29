@@ -38,7 +38,7 @@ test("no account: an email trigger is refused, naming Settings → Email; a sour
   assert.deepEqual(fields, ["source.account", "source.accept[0].event", "source.every_s", "source.folder"].sort(), JSON.stringify(bad.body));
 });
 
-test("an agent in a workspace has no email trigger on the server's account: its poll reads nothing", { timeout: 60_000 }, async (t) => {
+test("an agent in a workspace has no email trigger on the server's account: its poll reads nothing, and none is made or turned on", { timeout: 60_000 }, async (t) => {
   const clock = fakeClock(T0);
   const { api, store } = await serve(t, { triggerClock: clock, runner: false });
   const faux = await mailbox(t);
@@ -53,6 +53,13 @@ test("an agent in a workspace has no email trigger on the server's account: its 
   assert.equal(view.last_check.ok, false, JSON.stringify(view.last_check));
   assert.match(view.last_check.message, /no email account/);
   assert.equal(faux.commands().length, before, "the mailbox was asked nothing");
+  // The call names no workspace; the agent's own decides, for a trigger made and for one turned on again.
+  const another = await api("POST", "/triggers", emailTrigger("mail"));
+  assert.equal(another.status, 422, JSON.stringify(another.body));
+  assert.match(another.body.error.message, /in a workspace doesn't use this server's email account/);
+  assert.equal((await api("PATCH", `/triggers/${created.id}`, { enabled: false })).status, 200);
+  const again = await api("PATCH", `/triggers/${created.id}`, { enabled: true });
+  assert.equal(again.status, 422, JSON.stringify(again.body));
 });
 
 test("its creation fires nothing and says so; one new message then starts one run, its payload whole and marked untrusted, its title the sender and subject; every read is a PEEK", { timeout: 120_000 }, async (t) => {

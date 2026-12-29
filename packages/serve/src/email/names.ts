@@ -87,6 +87,9 @@ export const RELAYED_SEND_DESCRIPTION = "Send an email, as plain text, through t
 /** Why the email tools do nothing for a run in a workspace: the saved account is the server's operator's. */
 export const WORKSPACE_NO_MAILBOX = "a workspace doesn't use this server's email account: connect a mail app (such as Gmail) to read and send mail";
 
+/** Why an agent in a workspace has no email trigger. */
+export const WORKSPACE_NO_EMAIL_TRIGGER = "An agent in a workspace doesn't use this server's email account, so it can't have an email trigger.";
+
 /** Why a tool that reads or changes a mailbox does nothing on a server that sends through its host (email-hook.ts): it
  *  has no mailbox of its own. */
 export const RELAYED_NO_MAILBOX = "this server sends mail through its host and has no mailbox to read, draft in or file in: connect a mail app (such as Gmail) to read and file mail";
