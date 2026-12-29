@@ -24,6 +24,7 @@ import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
 import { computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
 import { VERSION } from "../../computer/test/fake-host.mjs";
+import { folderValues } from "../dist/workspace/folder-values.js";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { ARCHIL_API_KEY_ROW, agentDiskKey, clearArchilSettings, saveArchilSettings } from "../dist/archil-settings.js";
@@ -1772,6 +1773,26 @@ test("a kept computer's mounted folder has its links read at its delete, for a r
   await pass("archil", async () => undefined);
   await pass("archil");
   assert.deepEqual([passed, told], [[true, false, false, false], [["run-1", "../up"]]]);
+});
+
+test("the janitor's sweep counts the links of a kept computer that mounted the folder last, not of one another mount replaced", async () => {
+  for (const replaced of [false, true]) {
+    const archil = archilControlFetch();
+    const one = await server({ archil });
+    const provider = { ...one.account.provider, release: (ref, how, context) => (context?.links?.([Buffer.from("a.md")]), one.account.provider.release(ref, how)) };
+    const values = folderValues(one.store.settings, one.sealKey, () => one.store.sealedKeys.clock());
+    one.store.runs.take("run-1", 1);
+    const at = { runId: "run-1", agentId: (await one.store.runs.get("run-1")).agentId, disk: DISK };
+    await values.add(at, ["fake-canary"], "m-1");
+    await values.mounted(at, "m-1", "c9");
+    // The same claim's next mount, so its number tells the two apart no more.
+    if (replaced) await values.add(at, [], "m-2");
+    one.account.computers.set("c9", { id: "c9", labels: {} });
+    await one.store.settings.put(keptKeyOf("run-1"), { provider: "e2b", kind: "sandbox", id: "c9", name: "c9", epoch: 1, until: T0 - 1, folder: "archil", disk: DISK });
+    const swept = await sweepKeptComputers({ store: one.store, computers: { kinds: KINDS, providers: { e2b: () => provider }, keyOf: async () => "fake-test-key" }, env: { AGENTRUN_FOLDER_SEARCH: "1" }, sealKey: one.sealKey, mountControl: { baseUrl: archil.baseUrl, fetch: archil.fetch }, leftStart: {} });
+    assert.deepEqual([swept.ended, swept.failed], [["c9"], []]);
+    assert.deepEqual((await values.read(at)).read, replaced ? undefined : { links: 1, found: false });
+  }
 });
 
 test("the janitor's wake at a kept computer's time, come while a provider sweep runs, ends it as soon as that sweep is done", async () => {
