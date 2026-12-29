@@ -135,6 +135,11 @@ describe("the page of a run that leads a team", () => {
     await clocked({ listTriggers }, async (pass) => {
       const state = () => document.querySelector<HTMLElement>('[data-start="start-stock"]')?.dataset.state;
       expect(state()).toBe("starting");
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      const seen = listTriggers.mock.calls.length;
+      await pass(20);
+      expect(listTriggers.mock.calls.length, "a hidden page asks nothing").toBe(seen);
+      hidden.mockRestore();
       refused = true;
       await pass(6);
       expect(state()).toBe("not_started");

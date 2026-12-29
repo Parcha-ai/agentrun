@@ -89,7 +89,7 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
   useEffect(() => {
     if (!on) return;
     let mine = true;
-    const read = async () => { const { triggers } = await v2.listTriggers(); if (mine) setRows(triggers); };
+    const read = async () => { if (starting && document.hidden) return; const { triggers } = await v2.listTriggers(); if (mine) setRows(triggers); };
     const stop = starting ? pollSettled(read, SOON_MS) : readOnce(read);
     return () => { mine = false; stop(); };
   }, [lead, on, live, more, starting, again]); // eslint-disable-line react-hooks/exhaustive-deps
