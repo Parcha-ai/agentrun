@@ -1,6 +1,6 @@
 // The release workflow's job graph (.github/workflows/release.yml): which job waits for which, which ones the npm-release
 // approval holds, and how AgentRun Server's image is built and released. The publish step itself is run in
-// release-publish-step.test.mjs; the pypi and box jobs' own steps in python-release.test.mjs and box-recipe.test.mjs.
+// release-publish-step.test.mjs; the pypi, box and browser-image jobs' own steps in python-release.test.mjs, box-recipe.test.mjs and listed-browser-image.test.mjs.
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -160,7 +160,7 @@ test('a job holding the OIDC token runs every action pinned by commit, and resol
 // beside the other packages under a holding tag nobody installs from, and the next step moves its own tag to it.
 test('the publish job publishes everything, the launcher at next while hosted is below its floor: no job after it publishes to npm, and the fresh install covers every package', async () => {
   const { publish } = jobs;
-  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-index', 'image-release', 'box', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
+  assert.deepEqual(Object.keys(jobs), ['gate', 'verify', 'publish', 'fresh-install', 'pypi-build', 'pypi-smoke', 'pypi', 'pypi-watchdog', 'image', 'image-index', 'image-release', 'box', 'browser-image', 'chart', 'chart-public', 'github-release', 'website'], 'the jobs of the release');
   const writesNpm = Object.keys(jobs).filter(name => (jobs[name].steps ?? []).some(step => /\bnpm (publish|dist-tag)\b/.test(step.run ?? '')));
   assert.deepEqual(writesNpm, ['publish'], 'publish alone writes to npm');
   assert.equal(publish.outputs, undefined, 'publish hands nothing on: nothing is left for a later job');
@@ -209,7 +209,7 @@ test('the publish job publishes everything, the launcher at next while hosted is
   assert.match(launcher, /^ *echo "The launcher \$1 went out under \$tag\."$/m);
   const { env } = jobs['pypi-watchdog'].steps.find(step => step.env?.NPM_JOBS);
   assert.equal(env.NPM_JOBS, 'publish');
-  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release chart chart-public', 'box is watched, not waited for');
+  assert.equal(env.OTHER_JOBS, 'gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release browser-image chart chart-public', 'box is watched, not waited for');
 });
 
 test('the server image is built natively per architecture from the start, pushed by digest alone, made one image of the commit at once, and tagged as the release once npm lists its serve', async () => {
@@ -246,7 +246,7 @@ test('the server image is built natively per architecture from the start, pushed
   assert.match(buildx.with['driver-opts'], /@sha256:[0-9a-f]{64}$/, 'BuildKit by digest');
   // Docker Hub refused the runners' anonymous pulls (beta.956's image never reached ghcr): every builder's own image comes
   // from mirror.gcr.io, and each build reads Docker Hub images (its FROM lines) through it.
-  for (const name of ['image', 'image-index', 'image-release', 'box']) {
+  for (const name of ['image', 'image-index', 'image-release', 'box', 'browser-image']) {
     const setup = jobs[name].steps.find(step => /^docker\/setup-buildx-action@/.test(step.uses ?? ''));
     assert.match(setup.with['driver-opts'], /^image=mirror\.gcr\.io\/moby\/buildkit:[^@]+@sha256:[0-9a-f]{64}$/, `${name}: BuildKit from the mirror`);
     if (name === 'image-index' || name === 'image-release') continue;
@@ -386,6 +386,27 @@ test('Move beta forward: only the registry\'s not found leaves beta to the newer
   const unread = await moveBeta({ targets: [] });
   assert.notEqual(unread.code, 0, 'npm unreadable: image-beta.mjs exits 1 and the step fails');
   assert.deepEqual(unread.moves, []);
+});
+
+test('the listed browser\'s image is published only for a release whose computer package npm serves as verified, with this run\'s token alone, and nothing waits for it', () => {
+  const job = jobs['browser-image'];
+  assert.deepEqual(needs('browser-image'), ['publish'], 'after the job the approval holds');
+  assert.equal(job.if, `${jobs.publish.if} && !cancelled() && (needs.publish.result == 'success' || needs.publish.result == 'failure')`, 'one refused package keeps no image back, as in image-release');
+  assert.equal(job.environment, undefined, 'it asks for no approval of its own, and can read none of the environment\'s secrets');
+  assert.deepEqual(job.permissions, { contents: 'read', packages: 'write' });
+  assert.deepEqual([...new Set(JSON.stringify(job).match(/secrets\.\w+/g))], ['secrets.GITHUB_TOKEN']);
+  assert.deepEqual(job.concurrency, { group: 'browser-image-release', 'cancel-in-progress': false, queue: 'max' });
+  for (const name of Object.keys(jobs)) assert.ok(!upstream(name).has('browser-image'), `${name} never waits for it`);
+  pinned(job.steps.filter(step => !step.uses?.startsWith('./')));
+  const checkout = job.steps.find(step => /^actions\/checkout@/.test(step.uses ?? ''));
+  assert.deepEqual(checkout.with, { ref: '${{ inputs.tag }}', 'persist-credentials': false });
+  // Only an approved publish job makes npm serve these bytes, so nothing is logged in, built or pushed before that is read.
+  const at = pattern => stepAt('browser-image', pattern);
+  const served = at(/^node scripts\/verify-published\.mjs --package computer --allow-absent$/);
+  assert.ok(served > at(/^test "\$\(git rev-parse HEAD\)" = "\$GITHUB_SHA"$/));
+  assert.ok(served > job.steps.findIndex(step => step.with?.name === 'release-verified' && step.with.path === '.release'), 'against the archives the verify job checked');
+  assert.ok(job.steps.slice(0, served + 1).every(step => step.if === undefined && step['continue-on-error'] === undefined), 'and its refusal ends the job');
+  assert.ok(served < at(/^docker\/login-action@/) && served < at(/^docker\/build-push-action@/) && served < at(/imagetools create/));
 });
 
 test('the Helm chart is packaged from Chart.yaml as it stands and pushed once its image is tagged, with this run\'s token; its logged-out read holds nothing', () => {

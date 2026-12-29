@@ -3299,7 +3299,11 @@ AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chrom
 programs are this package's own (`src/listed-browser`). No provider here starts it yet: you make the sandbox, start the
 browser in it and delete the sandbox.
 
-Build it from this repository's root, after `pnpm run build`. The tag is the recipe's hash, so a changed recipe is a new image:
+Releases publish it for linux/amd64 as `ghcr.io/parcha-ai/agentrun-browser:<recipe hash>`. The hash is the one
+`node node_modules/@parcha/agentrun-computer/browser/recipe.mjs` prints, so an installed package names the image made of its own
+files. A changed recipe is a new image.
+
+To build it yourself, from this repository's root after `pnpm run build`:
 
 ```sh
 docker build -t "agentrun-browser:$(node packages/computer/browser/recipe.mjs)" -f packages/computer/browser/Dockerfile packages/computer

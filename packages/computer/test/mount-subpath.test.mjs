@@ -69,7 +69,7 @@ test("a pack holds dist, box, the media, documents and listed browser images' re
 	const { stdout } = await exec("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: PACKAGE, maxBuffer: 16 * 1024 * 1024 });
 	const [{ files }] = JSON.parse(stdout);
 	const paths = files.map((file) => file.path);
-	for (const path of paths) assert.match(path, /^(?:package\.json|README\.md|LICENSE|NOTICE|dist\/.+|box\/.+|media\/Dockerfile|documents\/(?:Dockerfile|documents\.sh)|browser\/(?:Dockerfile|install\.sh|recipe\.mjs))$/, `${path} is outside dist, box, media/Dockerfile, documents/, browser/, the README, LICENSE and NOTICE`);
+	for (const path of paths) assert.match(path, /^(?:package\.json|README\.md|LICENSE|NOTICE|dist\/.+|box\/.+|media\/Dockerfile|documents\/(?:Dockerfile|documents\.sh)|browser\/(?:Dockerfile|install\.sh|licenses\.json|recipe\.mjs))$/, `${path} is outside dist, box, media/Dockerfile, documents/, browser/, the README, LICENSE and NOTICE`);
 	for (const path of paths) assert.doesNotMatch(path, /\.(?:map|tsbuildinfo)$/, path);
 	assert.deepEqual(paths.filter((path) => path.startsWith("dist/conformance/archil-live/")), [], "the live Archil checks run from the repository and stay out of the pack");
 	for (const path of ["README.md", "LICENSE", "NOTICE", "dist/index.js", "dist/index.d.ts", "dist/mount.js", "dist/mount.d.ts", "box/agentrun-archil", "box/Dockerfile", "box/install.sh", "media/Dockerfile", "documents/Dockerfile", "documents/documents.sh", "browser/Dockerfile", "browser/install.sh", "browser/recipe.mjs"]) assert.ok(paths.includes(path), `the pack holds ${path}`);
