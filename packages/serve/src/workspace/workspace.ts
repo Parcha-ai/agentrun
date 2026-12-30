@@ -239,9 +239,10 @@ export interface Workspace {
   /** Optional, on a backend that lists a whole folder in one call a page (a disk's file API): everything under directory
    *  `dir` ("" for the root), files and folders, flat, a page at a time, each entry's `name` its path under `dir`, in the
    *  backend's key order (UTF-8 bytes), the paths after `after` alone when it is given. A backend may answer paths up to
-   *  `after` too (one that ignores it); the caller passes them by. A list of a folder not there is empty. Without it, a
+   *  `after` too (one that ignores it); the caller passes them by. With `shallow`, `dir`'s own files and folders alone,
+   *  in the same order, a folder where its name and "/" sorts. A list of a folder not there is empty. Without it, a
    *  whole folder is listed one folder at a time (run-files.ts listFiles). */
-  listDeep?(dir: string, options?: { readonly after?: string }): AsyncIterable<readonly Entry[]>;
+  listDeep?(dir: string, options?: { readonly after?: string; readonly shallow?: boolean }): AsyncIterable<readonly Entry[]>;
   /** Directory `dir` made, with its parents (mkdir -p); one already there is fine. */
   mkdir(dir: string): Promise<void>;
   /** Lines matching the regex `pattern` (JavaScript syntax), in files under `options.path`, binary files skipped. */
