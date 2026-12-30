@@ -1405,3 +1405,70 @@ test('an ask_person call whose arguments cannot be read stays as it is', async (
   const s = await askedHub([{ id: 'tu-1', status: 'interrupted', items: [call] }]);
   assert.deepEqual((await s.tui.ask('thread/read', {})).result.thread.turns[0].items, [call]);
 });
+
+const QUESTION = { type: 'dynamicToolCall', id: 'call_ask', tool: 'ask_person', arguments: { question: 'Which colour?' }, status: 'completed', success: true };
+const LATER = { type: 'dynamicToolCall', id: 'call_run', tool: 'run', arguments: {}, status: 'completed', success: true };
+
+/** A hub with a drive linked, whose thread reads back one interrupted turn `t1` of a question and a later call. */
+function questionHub(kept = [], status = 'interrupted') {
+  const hub = new CodexAttachHub({ asked: (args) => args.question, questionTurns: () => kept });
+  const turn = { id: 't1', status, itemsView: 'full', items: [QUESTION, LATER] };
+  hub.link({ init: {}, threadId: 'run-thread', keepQuestionTurn: async (record) => void kept.push(record), request: async () => ({ thread: { id: 'run-thread', turns: [turn] } }) });
+  const join = async () => {
+    const got = [];
+    const attached = hub.join({ send: (message) => got.push(message) }, { submit: async () => {}, interrupt: async () => {} });
+    let next = 0;
+    const ask = async (method) => {
+      const id = ++next;
+      attached.receive({ id, method, params: {} });
+      for (;;) {
+        const answer = got.find((message) => message.id === id);
+        if (answer) return answer.result;
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    };
+    await ask('thread/resume');
+    return { ask, told: () => got.filter((m) => m.method === 'item/completed' && m.params.item.agentrunAsked), ended: () => got.filter((m) => m.method === 'turn/completed').map((m) => m.params.turn.status) };
+  };
+  const notify = (method, params) => hub.notify({ method, params: { threadId: 'run-thread', ...params } });
+  const asksAndRuns = () => {
+    notify('turn/started', { turn: { id: 't1' } });
+    for (const item of [QUESTION, LATER]) for (const method of ['item/started', 'item/completed']) notify(method, { turnId: 't1', item });
+  };
+  const interrupted = () => notify('turn/completed', { turn: { id: 't1', status: 'interrupted' } });
+  return { hub, join, asksAndRuns, interrupted, kept };
+}
+
+test('a held question is told once, to the clients that heard its turn end and have not read the thread since', async () => {
+  const q = questionHub();
+  const stays = await q.join();
+  const reads = await q.join();
+  q.asksAndRuns();
+  await q.hub.cutAtQuestion();
+  q.interrupted();
+  await reads.ask('thread/read');
+  const joins = await q.join();
+  q.hub.questionHeld();
+  q.hub.questionHeld();
+  assert.deepEqual([stays, reads, joins].map((one) => one.told().length), [1, 0, 0]);
+  assert.deepEqual(stays.told()[0].params.item.text, 'Which colour?');
+  assert.deepEqual(stays.ended(), ['completed']);
+});
+
+test("a cut turn reads completed to a later hub from the run's log; a stopped one reads interrupted", async () => {
+  for (const [end, status] of [['cutAtQuestion', 'completed'], ['stopping', 'interrupted']]) {
+    const q = questionHub();
+    const live = await q.join();
+    q.asksAndRuns();
+    await q.hub[end]();
+    q.interrupted();
+    assert.deepEqual(live.ended(), [status], end);
+    const later = await questionHub(q.kept).join();
+    assert.equal((await later.ask('thread/read')).thread.turns[0].status, status, end);
+  }
+});
+
+test('a cut turn a later app-server reads back as still in progress reads completed', async () => {
+  const later = await questionHub([{ turn: 't1' }], 'inProgress').join();
+  assert.equal((await later.ask('thread/read')).thread.turns[0].status, 'completed');
+});

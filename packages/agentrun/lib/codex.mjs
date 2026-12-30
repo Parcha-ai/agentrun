@@ -390,7 +390,8 @@ export function waitsFor(answer) {
   if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: true } };
   if (answer?.status !== "input_required") return undefined;
   const { kind, question, asked_at: at } = answer.pending ?? {};
-  if (kind === "question" && at) return { words: `The run asks: ${printable(question ?? "").slice(0, 1_000)} Your next message here is the answer.`, takes: { at } };
+  // `short`: for a terminal that was already shown the question as the agent's message (codex-gap.mjs).
+  if (kind === "question" && at) return { words: `The run asks: ${printable(question ?? "").slice(0, 1_000)} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at } };
   const words = waitingOn(answer.pending, (tool) => printable(tool ?? "").slice(0, 100));
   return words && { words: `The run ${words}.` };
 }

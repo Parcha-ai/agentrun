@@ -45,7 +45,13 @@ app-server.
    passes. Every other method is refused.
    **A question to the person** (`ask_person`) ends the turn by the harness's own interrupt. A turn that ended at
    one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
-   the question and its choices. Live, `agentrun codex` says the question in its own line.
+   the question and its choices. That holds whichever call of the turn came last: the host says which turns it cut at
+   their question, and the run's log keeps that, and keeps a stop, which reads as interrupted.
+   **Live**, a run that parks on the question closes its session, and `agentrun codex` says the question in its own
+   line. A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
+   agent's message, to the clients that heard the turn end and have not read the thread since. That message is marked
+   (`agentrunAsked`): should the session close later, `agentrun codex` asks for the answer without saying the question
+   again.
 4. **Notifications fan out; requests stay with the harness.** Every app-server notification goes to every client
    that has resumed the run's thread or started a turn, as app-server sends a connection only the threads it
    subscribed to, so the TUI streams each turn, whoever sent it. App-server's own requests (dynamic tool calls,

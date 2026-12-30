@@ -47,7 +47,7 @@ import {
 } from './host/process.js';
 import { acknowledgeInDrive, attachInDrive, cliPath, CODEX_CLI, DriveFiles, SANDBOX_DOC } from './host/sandbox.js';
 import { AppServer, type AppServerOptions, RpcError, type RpcNotification, type RpcServerRequest, within } from './app-server.js';
-import type { AttachLink, AttachPoint } from './attach.js';
+import { type AttachLink, type AttachPoint, QUESTION_STREAM } from './attach.js';
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
@@ -1917,6 +1917,10 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           init,
           threadId,
           children: () => children?.threads() ?? new Map(),
+          keepQuestionTurn: async (record) => {
+            journal.append(QUESTION_STREAM, record);
+            await journal.flush();
+          },
           // One of the main thread's own calls out is stopped by the host's stop alone, and that ends everything.
           interrupt: async () => {
             const t = active;
