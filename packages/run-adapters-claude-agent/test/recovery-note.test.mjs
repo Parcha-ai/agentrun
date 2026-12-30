@@ -212,6 +212,28 @@ for (const settle of ['first', 'second']) test(`a message sent into a turn that 
   assert.match(users.at(-1), /and check the totals[^]*what is new$/);
 });
 
+for (const settle of ['first', 'second']) test(`a message that comes while its turn is being stopped is refused, the settle asked ${settle}: no turn begins, and sent again it has its turn, once`, async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const spec = { key: 'chat:while-stopping', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  const over = session.turnEnd();
+  const settled = settle === 'first' ? over.then(() => session.stopCalls()) : undefined;
+  const stopping = session.interrupt();
+  await assert.rejects(session.steer('what is new', 'second'), /the session is pausing; no new message/);
+  await stopping;
+  await (settled ?? session.stopCalls());
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(systems.length, 1, 'no turn began by itself');
+  await session.steer('what is new', 'second');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
+});
+
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
   const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
   const store = memorySessionStore();
