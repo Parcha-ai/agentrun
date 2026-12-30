@@ -5,6 +5,7 @@
 // on a computer is not offered.
 import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
+import { builtinHarness } from "./harness-table.js";
 import type { RunLaunch } from "./run-launch.js";
 import { refusedOnMachine } from "./tool-list.js";
 import { isObject } from "./validate.js";
@@ -22,7 +23,7 @@ export function existingComputerIssues(revision: { readonly kind: string; readon
   const issues: ExistingComputerIssue[] = [];
   const no = (field: string, message: string): void => void issues.push({ field, message });
   const harness = launch.harness ?? harnessOfBody(body);
-  if (harness !== DEFAULT_HARNESS || [launch, body].some((one) => one.native !== undefined || one.sdk !== undefined || one.cli_learning !== undefined)) {
+  if (!builtinHarness(harness)?.worksOnExisting || [launch, body].some((one) => one.native !== undefined || one.sdk !== undefined || one.cli_learning !== undefined)) {
     no("harness", `only a run on the ${DEFAULT_HARNESS} harness works on a computer that exists already`);
   }
   const own = settingOfDefinition(body)?.computer.kind ?? "none";
