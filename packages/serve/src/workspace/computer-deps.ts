@@ -311,10 +311,14 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
+    // Give the runner a minute to release a hosted phone before its provider ends it.
+    const lifetimeMs = kind === "phone" && entry.calls && run.holdSeconds !== undefined
+      ? Math.min(run.holdSeconds + 60, entry.calls.maxSessionSeconds) * 1000
+      : COMPUTER_LIFETIME_MS;
     return {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
-      lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
+      lifetimeMs: Math.min(lifetimeMs, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
       network,
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
       // listed image's size over it (listedImagesOf); a vendor's sizes itself.
@@ -467,15 +471,20 @@ export const claimComputer = async (
     return existingForClaim(identified, named.existingComputer, row, store, deps);
   }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
+  // Use the original duration on every retry of a create, even when its deadline is close.
+  const holdSeconds = named?.hold?.cap?.seconds;
+  const claimDeps: ComputerForClaimDeps = holdSeconds === undefined ? deps : {
+    ...deps,
+    spec: (entry, kind, run, image) => deps.spec(entry, kind, { ...run, holdSeconds }, image),
+  };
+  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, claimDeps);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
   if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
-  const body = readLaunchBody(kept);
-  const boxAllow = body?.boxAllow;
+  const boxAllow = named?.boxAllow;
   // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
-  const egress = body?.egress ? { egress: body.egress } : {};
-  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
+  const egress = named?.egress ? { egress: named.egress } : {};
+  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(named?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, claimDeps);
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer

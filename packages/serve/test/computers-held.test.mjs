@@ -400,7 +400,7 @@ for (const [seconds, through, expected] of [[180, false, 240], [1800, false, 180
     const { create } = await import("../../computer/dist/phone-harness.js");
     const { fakePhoneHarness, KEY, PHONED_JAR, stubPhoned } = await import("../../computer/test/fake-phone-harness.mjs");
     const provider = "phone-harness";
-    const routes = fakeRoutes({ kind: "phone", ready: [provider], providers: async () => PROVIDERS, table: [], script: { [provider]: [UP] } });
+    const routes = fakeRoutes({ now: () => new Date(Date.now() - 30_000), kind: "phone", ready: [provider], providers: async () => PROVIDERS, table: [], script: { [provider]: [UP] } });
     const body = { kind: "phone", provider, ...(seconds === undefined ? {} : { limits: { max_seconds: seconds } }) };
     const started = await heldComputersRoute("startHeldComputer", routes.call, { ...routes.deps({}), maxSeconds: seconds ?? 300 }, { body, query: new URLSearchParams() });
     const id = started.body.id;
