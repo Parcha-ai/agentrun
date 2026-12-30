@@ -2561,9 +2561,9 @@ export async function computerForClaim(
   const lastHeard = new Map<string, number>();
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
   /** Up to when time this claim's ledger refused, run to `to`, is owed: `to` itself until a keep can be written. */
-  let owedTo = async (to: number): Promise<number> => to;
+  let owedTo = async (_providerId: string, to: number): Promise<number> => to;
   const owed: IntervalWrites["owed"] = async (provider, providerId, from, to, priced) => {
-    const until = await owedTo(to);
+    const until = await owedTo(providerId, to);
     if (until > from) await written.owed(provider, providerId, from, until, priced);
   };
   const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed, custody: intervals.custody } : {}), now, silentFor: async (provider, providerId) => signs.get(signOf(provider, providerId))?.(), ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
@@ -3586,9 +3586,9 @@ export async function computerForClaim(
   const nextHasIt = async (row: Kept): Promise<boolean> => !(withdrawn = await keepWithdrawn(store.settings!, launch.runId, row));
   // A later claim that took the kept computer back counts its time from there. What this one's ledger refused is owed up
   // to when its row was last written, while it held the run: each second of the computer is one claim's.
-  owedTo = async (to) => {
+  owedTo = async (providerId, to) => {
     const reserved = await closing.reserved();
-    if (!reserved || !store.settings || withdrawn) return to;
+    if (reserved?.row.id !== providerId || !store.settings || withdrawn) return to;
     const row = await readKept(store.settings, launch.runId).catch(() => undefined);
     const own = row?.id === reserved.row.id && row.until === reserved.row.until && row.taking === undefined;
     return own ? to : Math.min(to, reserved.stamped);
