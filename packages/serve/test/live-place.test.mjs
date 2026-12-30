@@ -5,6 +5,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
 import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
@@ -556,6 +558,37 @@ test("a terminal's turn and its command end it too, unless the server names the 
     await begin(store, id, "token:t/ada", { ...gate(), live: true }, Date.now());
     await go(id, name && { caller: name, proof: callerProof(key, id, name) });
     assert.deepEqual([(await store.settings.get(liveKey(id))) === undefined, await store.settings.get(liveOverKey(id))], [why !== undefined, why], id);
+  }
+});
+
+test("a stored result with no name shows no text until its call comes, to who follows the stream and to a GET in between; then a place's says so, and any other's shows its own", { timeout: 60_000 }, async (t) => {
+  const { store, api, baseUrl, token } = await serve(t, { ...ON, runner: false });
+  await store.agents.create({ id: "one", name: "One" }, { id: "rev-one", kind: "agentic", body: { instructions: "Answer." } });
+  const read = "The newest, from 12 seconds ago: where they were at 2026-12-30T12:00:00.000Z: latitude 52.52, longitude 13.38, within about 39 m";
+  for (const [tool, text, shows] of [["person_location", read, "Shown to the agent alone."], ["read_notes", "Three notes.", "Three notes."]]) {
+    const id = `run-nameless-${tool}`;
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: { input: { content: "Where am I?" }, title: "t", place: { mode: "runner" }, device_answers: ["location", "live_location"] } });
+    const journal = store.journal(await store.claim(id, "runner-a", { leaseMs: 30_000 }));
+    const write = async (...entries) => commitWrites(journal, await Promise.all(entries.map(async ({ kind, model }) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, model } }))), BACKGROUND_CONTEXT);
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+    await write(stored.user("Where am I?", 0));
+    const ended = new AbortController();
+    t.after(() => ended.abort());
+    const stream = await fetch(`${baseUrl}/runs/${id}/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${token}` }, signal: ended.signal });
+    assert.match(stream.headers.get("content-type"), /event-stream/);
+    let followed = "";
+    void (async () => { for await (const chunk of stream.body) followed += Buffer.from(chunk).toString("utf8"); })().catch(() => {});
+    const result = async () => (await api("GET", `/runs/${id}/timeline?calls=whole`)).body.rows.find((row) => row.kind === "tool_result");
+    await write(stored.result("p1", undefined, text, 1));
+    await until(() => followed.includes("tool_result"));
+    const [between, sent] = [await result(), followed];
+    assert.deepEqual([between.tool_result_preview, between.tool_result_text ?? null], [null, null]);
+    assert.doesNotMatch(JSON.stringify(between) + sent, /52\.52|13\.38|Three notes/);
+    await write(stored.assistant([stored.call("p1", tool)], 2));
+    await until(() => followed.slice(sent.length).includes(shows));
+    assert.deepEqual([(await result()).tool_name, (await result()).tool_result_preview], [tool, shows]);
+    assert.doesNotMatch(followed, /52\.52|13\.38/);
+    ended.abort();
   }
 });
 

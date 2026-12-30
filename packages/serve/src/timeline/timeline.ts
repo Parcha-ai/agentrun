@@ -393,6 +393,7 @@ export const LOOP_TURN_END = "agentrun.turn.end";
  *  (`known` their own figures, `bounded`/`atMost` cut ones at their hold, `unpriced` those with none). */
 export type SideSpend = { readonly requests: number; readonly known: number; readonly bounded: number; readonly atMost: number; readonly unpriced: number };
 
+const UNSAID = { text: "", isError: false, details: undefined };
 export type TimelineOptions = {
   /** Requests booked beside the entries (SideSpend), joined to the usage row's count and cost by its one rule. */
   side?: SideSpend;
@@ -436,6 +437,8 @@ export type TimelineOptions = {
   questionRedact?: (text: string) => string;
   /** What a question may want from the person's device: any other `wants` a call names is left out. Default: none. */
   deviceAnswers?: readonly Offer[];
+  /** The run has the tool that reads a shared place: a result with no name and no call yet may be its, and shows no text. */
+  live?: boolean;
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1473,8 +1476,9 @@ function createProjector(options: TimelineOptions) {
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
             if (fresh.wake) before.row.wake = fresh.wake;
             else delete before.row.wake;
-            // One stored without a name was made as any tool's: a place's row is made whole again, so it shows none.
-            if (labelled(name) === LIVE_TOOL) Object.assign(before.row, fresh);
+            // One stored without a name was made as any tool's, or with no text (options.live): it is made whole again, so a
+            // place's shows none and any other's shows its own.
+            if (options.live || labelled(name) === LIVE_TOOL) Object.assign(before.row, fresh);
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
             rows.splice(rows.indexOf(before.row), 1);
             rows.splice(rows.indexOf(use) + 1, 0, before.row);
@@ -1506,7 +1510,8 @@ function createProjector(options: TimelineOptions) {
         call.use.summary = clean(named, caps.summary);
         touch(call.use);
       }
-      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id, cutBy(obj(entry.data)?.diagnostics));
+      const nameless = options.live === true && !call && str(message.toolName) === undefined && !view.isError;
+      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, nameless ? nameFor(name, args, UNSAID, UNSAID) : named, nameless ? UNSAID : view, nameless ? UNSAID : shown, call?.use.parent_tool_use_id, cutBy(obj(entry.data)?.diagnostics));
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
