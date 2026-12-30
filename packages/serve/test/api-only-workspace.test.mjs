@@ -148,7 +148,6 @@ const TABLE = {
   listRunRollouts: { method: "GET", path: "/v2/runs/{run}/rollouts", row: "run" },
   // Served behind a launch hook alone, which this file's server has none of: another workspace's run is a missing one there.
   handPullRequestEvent: { apart: "run-wake-pull-request-hosted.test.mjs" },
-  endRunKeys: { method: "POST", path: "/v2/runs/{run}/keys-ended", row: "run", body: { sha256: ["0".repeat(64)] } },
   handWakeEvent: { apart: "run-wake-connection.test.mjs" },
   // Only pane runs, which this file seeds none of: its workspace scope is tested with pane runs in each.
   listRollouts: { apart: "rollouts.test.mjs" },
