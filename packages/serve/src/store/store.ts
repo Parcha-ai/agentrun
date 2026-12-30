@@ -505,6 +505,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
   return out;
 }
 
+/** A census as an end writes it (RunPatch.census), and what its launch held when it was made. */
+export type CensusWrite = { readonly json: string } & ({ readonly sealed: Uint8Array } | { readonly sealed: null; readonly before: string });
+
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
@@ -529,8 +532,9 @@ export interface RunPatch {
   readonly keepsEnd?: boolean;
   /** A final patch's census (run-census.ts): where in the run's files the secrets its launch holds sit, made under the
    *  launch's `sealed` bytes as they were then. The end that erases them writes it as the launch's census when its sealed
-   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. */
-  readonly census?: { readonly json: string; readonly sealed: Uint8Array };
+   *  bytes are still those, else the marker "unscanned" (refuseLeftovers), as it does for an end with none. `sealed` null:
+   *  one made for a launch that held none, written while it holds none and its census is still `before`. */
+  readonly census?: CensusWrite;
   /** A final patch whose end could not read its cost or metrics in time (written unknown: loop.ts END_PATCH_UNKNOWN): its
    *  repair's mark (store/end-repair-mark.ts), pending, written in this same commit under endRepairKey at the ended row's
    *  epoch, from the store's clock to `forMs` on. So no reader sees the end without it, and a runner gone before its
@@ -1643,8 +1647,10 @@ export interface Runs {
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
    *  marker has not landed yet), or that end landed as this looked, so another try writes; "moved" otherwise (a message
-   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census. */
-  recensus(runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved">;
+   *  sealed secrets again, a later end or another count wrote the census, the run is gone): a count made for one marker never replaces another census.
+   *  `follows`: `census` is `over.json`, itself a census, with more files counted for the values that end erased, so it is
+   *  written whatever the launch holds sealed since. */
+  recensus(runId: string, census: string, over: { readonly json: string; readonly follows?: true } & (CensusWrite | { readonly sealed?: undefined })): Promise<"written" | "waiting" | "moved">;
   /** The learning deadlines (ms) of those of `runIds` that are learning children (a check's replay run, an audit's shadow
    *  run): its launch's replay or audit `deadline_at` (run-launch.ts Replay.deadlineAt). One read for every id, projecting
    *  the deadline and collecting the IDs that opted into live time samples in the same batch. A run that is no

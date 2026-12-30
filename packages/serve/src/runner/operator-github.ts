@@ -36,6 +36,7 @@ import { bashPolicyOf } from "../bash-read-only.js";
 import { GITHUB_API } from "../github.js";
 import { githubTokenOf } from "../learning-judge.js";
 import { MIN_SECRET } from "../redact/secrets.js";
+import { keyEnded, keySum, sha256Of } from "../run-keys-ended.js";
 import { held } from "./held.js";
 import { keepValue, type KeepDeps } from "./kept-values.js";
 
@@ -286,7 +287,12 @@ export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runI
     hold,
     keep: (token) => keepValue(deps, run, token),
     run: run.runId,
-    revoke: (token) => revokeInstallationToken(token, deps.githubApi),
+    revoke: async (token) => {
+      const why = await revokeInstallationToken(token, deps.githubApi);
+      // Its later turns' files need not wait for one that opens nothing any more.
+      if (why === undefined && deps.sealKey) await keyEnded(deps.store, run.runId, [keySum(deps.sealKey, run.runId, sha256Of(token))]).catch(() => undefined);
+      return why;
+    },
     identify: (token) => installationIdentity(token, deps.githubApi),
   });
 }
