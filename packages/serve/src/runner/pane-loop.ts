@@ -677,7 +677,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // A workspace's trusted repository operations use the claim's operator tokens even when commands get
             // none. Keep their redaction and release independent of the command environment.
             const operatorGithub = paneGetsOperatorToken(launch.github, (revision.body as { toolSettings?: unknown }).toolSettings)
-              ? runOperatorGithub(host, { runId: claim.runId, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
+              ? runOperatorGithub(host, { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId, labels: run.labels }, (token) => deps.redact!.carry(claim.runId, [token]))
               : undefined;
             holds.hold({ github: operatorGithub });
             const onepassword = await onepasswordAtClaim;

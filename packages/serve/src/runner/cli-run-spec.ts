@@ -930,7 +930,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A computer that replaced an earlier claim's holds its acts to what it showed, as the pi spec's does. Its read answers a
   // path under .agents/skills/ from the claim's skills, as the pi spec's does.
   // Hold the claim's credentials independently of whether a command may receive them.
-  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
+  const github = launch.github === GITHUB_OPERATOR && !agentless ? runOperatorGithub(deps, { runId: claim.runId, epoch: claim.epoch, agentId: runRow.agentId, labels: runRow.labels }, (token) => { cut.hold([token]); run.redact.carry(claim.runId, [token]); }) : undefined;
   holds.hold({ github });
   const onepassword = await onepasswordAtClaim;
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
