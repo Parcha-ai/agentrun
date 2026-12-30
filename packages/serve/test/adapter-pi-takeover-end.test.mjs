@@ -7,16 +7,17 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { backgroundWatched, createRegistry } from "@parcha/agentrun-kernel/kernel";
 import { closeOpenSessions, MODEL, openSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { queue, STEADY_LEASE, stores, until, within } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
-const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { createAdapterLoop, hostLifecycle } = await import("../dist/runner/adapter-loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
-const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { runUsageOverStore } = await import("../dist/run-usage.js");
+const { computeMeter } = await import("../dist/compute-cost.js");
 const { runViewOverStore } = await import("../dist/store-view.js");
 
 after(closeOpenSessions);
@@ -558,5 +559,198 @@ for (const fails of [true, false]) {
     assert.deepEqual(takenOver, noLoss);
     assert.equal(takenOver.status, fails ? "failed" : "completed");
     assert.equal(takenOver.ends, 2);
+  });
+}
+
+function computerClock() {
+  let now = Date.UTC(2026, 0, 1);
+  let from = now;
+  return {
+    advance(ms) { now += ms; },
+    lifecycle(run) {
+      const life = hostLifecycle();
+      let starting = true;
+      const meter = computeMeter({
+        ledger: run.ledger,
+        env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001" },
+        now: () => starting ? from : now,
+        every: () => () => {},
+        booked: async (_provider, _id, ms) => { from += ms; },
+      });
+      life.register.beforeResume(async () => {
+        await meter.start("daytona", "box", { cpus: 1, memoryMb: null, gpuType: null, gpuCount: null, diskGb: null });
+        starting = false;
+      });
+      life.register.settle({
+        ending: () => meter.ending(),
+        settle: () => meter.stopAll(),
+      });
+      return life;
+    },
+  };
+}
+
+async function atRest(server, requests) {
+  await until(async () => {
+    const row = await server.runs.get("run-1");
+    return ["ended", "failed", "stopped"].includes(row.state) && row.runner === null;
+  }, "run end", 20_000);
+  const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
+  const ends = entries.filter((entry) => entry.kind === KINDS.end);
+  const marker = ends[0]?.data.modelKeySpent;
+  if (marker) assert.ok(Number.isFinite(Date.parse(marker.at)));
+  const usage = await runUsageOverStore(server, "run-1");
+  const compute = usage.lines.filter((line) => line.meter === "compute_time");
+  return { ...await readOutcome(server, requests), said: marker?.said, computer: eight(compute.reduce((sum, line) => sum + line.usd, 0)) };
+}
+
+for (const when of ["after", "never", "between"]) {
+  test(`taken over after the first turn, next message: ${when}`, async (t) => {
+    const { noLoss, takenOver } = await runPair(t, when, async (t, lost) => {
+      const opened = await stores({ runners: 2 });
+      const { server, runners: [one, two] } = opened;
+      await queue(server, "run-1");
+      const clock = computerClock();
+      const requests = [];
+      const script = [{ say: "Next answer." }];
+      const answer = scriptedOrigin(script, requests);
+      const fetch = (url, init) => {
+        clock.advance(10_000);
+        if (requests.length) return answer(url, init);
+        requests.push(JSON.parse(init.body));
+        return Response.json({ error: { type: "budget_exceeded", message: "Budget has been exceeded" } }, { status: 400 });
+      };
+      const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch, price: () => ANSWER_USD });
+      const ending = Promise.withResolvers();
+      const proceed = Promise.withResolvers();
+      const inner = createAdapterLoop((claim, run) => {
+        const lifecycle = clock.lifecycle(run);
+        if (claim.epoch === 1) lifecycle.register.beforeEnd(() => {
+          ending.resolve();
+          return proceed.promise;
+        });
+        return {
+          ...base(claim, run),
+          lifecycle,
+          waitsOnSpentKey: true,
+          modelKey: { everHeld: () => true, fresh: async () => {} },
+          runCap: { capUsd: () => 5, modelOf: () => PRICED },
+        };
+      });
+      let runner = startRunner({ store: one, createLoop: inner, name: "runner-a", ...TIMING });
+      t.after(async () => {
+        proceed.resolve();
+        await runner.close();
+      });
+      await within(ending.promise, "first turn", 20_000);
+      const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
+      const recorded = entries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data.keySpent;
+      if (lost) runner.kill();
+      clock.advance(120_000);
+      const next = { kind: "steer", body: { text: "Continue." } };
+      if (when === "between") await sendCommand(server, "run-1", next);
+      if (lost) {
+        opened.clock.skewMs += 120_000;
+        runner = startRunner({ store: two, createLoop: inner, name: "runner-b", ...TIMING });
+      }
+      proceed.resolve();
+      const first = await atRest(server, requests);
+      if (recorded) {
+        const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
+        assert.deepEqual(entries.find((entry) => entry.kind === KINDS.end).data.modelKeySpent, recorded);
+      }
+      if (when !== "after" || first.state !== "stopped") return { first };
+      await server.runs.reopen("run-1", next);
+      await server.flush?.();
+      return { first, last: await atRest(server, requests) };
+    });
+    assert.deepEqual(takenOver, noLoss);
+    assert.equal(noLoss.first.said, "Budget has been exceeded");
+    if (when !== "between") {
+      assert.deepEqual([noLoss.first.state, noLoss.first.status, noLoss.first.requests], ["stopped", "input_required", 1]);
+      assert.equal(noLoss.first.computer, 0.0013);
+    }
+    if (when !== "never") {
+      const end = noLoss.last ?? noLoss.first;
+      assert.deepEqual([end.state, end.answer, end.requests, end.ends], ["ended", "Next answer.", 2, 2]);
+      assert.equal(end.computer, 0.0014);
+    }
+  });
+}
+
+for (const later of [false, true]) for (const client of ["present", "returning", "gone"]) {
+  test(`taken over after a client stops the ${later ? "next" : "first"} turn, client ${client}`, async (t) => {
+    const { noLoss, takenOver } = await runPair(t, client, async (t, lost) => {
+      const opened = await stores({ runners: 2 });
+      const { server, runners: [one, two] } = opened;
+      await queue(server, "run-1");
+      const clock = computerClock();
+      const requests = [];
+      const script = later ? [{ say: "First answer." }, { stall: true }] : [{ stall: true }];
+      const origin = originOf(script, requests);
+      const streamed = origin.waitStreamed(later ? 1 : 0);
+      const base = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: origin.fetch, price: () => ANSWER_USD });
+      let session;
+      let holds = 0;
+      let checks = 0;
+      let here = true;
+      let grace = false;
+      const inner = createAdapterLoop((claim, run) => {
+        const spec = base(claim, run);
+        return {
+          ...spec,
+          adapter: { ...spec.adapter, open: async (...args) => (session = await spec.adapter.open(...args)) },
+          lifecycle: clock.lifecycle(run),
+          runCap: { capUsd: () => 5, modelOf: () => PRICED },
+          attached: {
+            held() { checks++; return here || grace; },
+            used() { holds++; },
+          },
+        };
+      });
+      let runner = startRunner({ store: one, createLoop: inner, name: "runner-a", ...TIMING });
+      t.after(async () => {
+        here = grace = false;
+        await runner.close();
+      });
+      if (later) {
+        await until(() => holds === 1, "first hold", 20_000);
+        await sendCommand(server, "run-1", { kind: "steer", body: { text: "Next turn.", message_id: CLIENT_ID } });
+      }
+      await within(streamed, "streaming", 20_000);
+      clock.advance(10_000);
+      await session.interrupt();
+      const heldEntries = await until(async () => {
+        const { entries } = await journalRecords(server.readJournal("run-1"), ctx);
+        return entries.filter((entry) => entry.kind === HOLD_TURN).length === (later ? 2 : 1) && entries;
+      }, "hold after stop", 20_000);
+      const recorded = heldEntries.findLast((entry) => entry.kind === KINDS.turnEnd)?.data.status;
+      if (lost) runner.kill();
+      clock.advance(120_000);
+      checks = 0;
+      here = client === "present";
+      grace = client === "returning";
+      if (lost) {
+        opened.clock.skewMs += 120_000;
+        runner = startRunner({ store: two, createLoop: inner, name: "runner-b", ...TIMING });
+      }
+      const holding = async () => {
+        await until(async () => checks >= 3 || (await server.runs.get("run-1")).runner === null, "hold or end", 20_000);
+        return checks >= 3 && (await server.runs.get("run-1")).state === "running";
+      };
+      const held = client !== "gone" && await holding();
+      if (grace && held) {
+        checks = 0;
+        here = true;
+        grace = false;
+        assert.ok(await holding());
+      }
+      here = grace = false;
+      return { held, recorded, ...await atRest(server, requests) };
+    });
+    assert.deepEqual(takenOver, noLoss);
+    assert.deepEqual([noLoss.held, noLoss.state, noLoss.status, noLoss.requests, noLoss.ends], [client !== "gone", "stopped", "input_required", later ? 2 : 1, 1]);
+    assert.equal(noLoss.recorded, "interrupted");
+    assert.equal(noLoss.computer, 0.0013);
   });
 }
