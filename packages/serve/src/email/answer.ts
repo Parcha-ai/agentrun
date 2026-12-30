@@ -80,6 +80,7 @@ function fieldsCut(m: Message): Message {
         out[key] = cutOrNull(value, key === "from" ? CUT.address : CUT.id);
         break;
       case "from_name":
+      case "from_uncertain":
         out[key] = cutOrNull(value, CUT.name);
         break;
       case "subject":
@@ -210,7 +211,7 @@ export function fittedPayload(whole: Record<string, unknown>, bound: number): Re
   for (let room = 1000; !fits(withText(0), bound); room = Math.floor(room / 2)) {
     const list = (value: unknown) => (Array.isArray(value) ? value.slice(0, Math.max(1, Math.floor(room / 20))).map((one) => (typeof one === "string" ? clipped(one, Math.min(320, room)) : one)) : value);
     const attachments = Array.isArray(whole.attachments) ? whole.attachments.slice(0, Math.max(0, Math.floor(room / 20))).map((a: Record<string, unknown>) => ({ ...a, name: clipped(a?.name, Math.min(200, room)) })) : whole.attachments;
-    rest = { ...whole, from: clipped(whole.from, Math.min(998, room)), message_id: clipped(whole.message_id, Math.min(998, room)), in_reply_to: clipped(whole.in_reply_to, Math.min(998, room)), subject: clipped(whole.subject, room), from_name: clipped(whole.from_name, Math.min(320, room)), to: list(whole.to), cc: list(whole.cc), attachments };
+    rest = { ...whole, from: clipped(whole.from, Math.min(998, room)), message_id: clipped(whole.message_id, Math.min(998, room)), in_reply_to: clipped(whole.in_reply_to, Math.min(998, room)), subject: clipped(whole.subject, room), from_name: clipped(whole.from_name, Math.min(320, room)), ...(whole.from_uncertain === undefined ? {} : { from_uncertain: clipped(whole.from_uncertain, Math.min(320, room)) }), to: list(whole.to), cc: list(whole.cc), attachments };
     if (room === 0) break;
   }
   let lo = 0;

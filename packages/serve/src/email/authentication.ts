@@ -84,15 +84,15 @@ export function resultsOf(value: string): { authservId: string; results: Result[
 }
 
 /** Whether the receiving server said DMARC passed for a message's From: `results`, the message's Authentication-Results
- *  values, topmost first; `from`, every address of its From header (exactly one, or no verdict); `authservId`, the
+ *  values, topmost first; `from`, its sender's address (sender.ts; empty when uncertain: no verdict); `authservId`, the
  *  account's provider's (undefined: none known, no verdict). Only the topmost header is read, and only when its
  *  authserv-id is the provider's: one lower down may be the sender's own. It passes when that header has a dmarc result,
  *  every dmarc result it has is `pass`, and each one's header.from is the From's domain (ASCII case-blind). dkim=pass or
  *  spf=pass alone is no pass. */
-export function dmarcPassed(results: readonly string[], from: readonly string[], authservId: string | undefined): boolean {
-  if (!authservId || from.length !== 1) return false;
-  const at = from[0]!.lastIndexOf("@");
-  const domain = at > 0 ? folded(from[0]!.slice(at + 1)) : "";
+export function dmarcPassed(results: readonly string[], from: string, authservId: string | undefined): boolean {
+  if (!authservId || !from) return false;
+  const at = from.lastIndexOf("@");
+  const domain = at > 0 ? folded(from.slice(at + 1)) : "";
   const [top] = results;
   const read = domain && top !== undefined ? resultsOf(top) : undefined;
   if (!read || read.authservId !== folded(authservId)) return false;

@@ -44034,7 +44034,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -48054,7 +48054,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
