@@ -76,9 +76,9 @@ describe("the page of a run that leads a team", () => {
     const why = "The key's budget is spent. It goes on once a message brings a new model key.";
     await page(spent(t.lead), [spent(t.asks)]);
     const worker = await tile("refund-copy");
-    expect(worker.textContent).toContain(`Needs you`);
+    expect(worker.textContent).toContain("Needs you");
     expect(worker.textContent).toContain(why);
-    expect(document.body.textContent!.split(why)).toHaveLength(3);
+    expect(document.querySelector('[aria-label="The lead needs you"]')?.textContent).toContain(why);
   });
   it("shows no run as a worker by its labels alone, on the wall or on its own page", async () => {
     const forged = { ...t.asks, run_id: "run-forged", labels: { started_by: "lead", worker: "cart-totals" }, team: undefined } as Run;
