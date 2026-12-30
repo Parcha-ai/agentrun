@@ -104,6 +104,11 @@ private final class FakeServer: @unchecked Sendable {
 	/// The same without the connections' ends, which come when they come.
 	var said: [[String]] { seen.map { $0.filter { $0 != "end" } } }
 
+	/// The server closes socket n.
+	func close(_ n: Int, _ code: UInt16) {
+		queue.sync { lines[n].send(content: frame(8, Data([UInt8(code >> 8), UInt8(code & 255)])), completion: .idempotent) }
+	}
+
 	func stop() {
 		queue.sync {
 			listener?.cancel()
@@ -228,6 +233,20 @@ final class StopTests: XCTestCase {
 		XCTAssertEqual(running(mark), 0)
 		XCTAssertEqual(kill(app, 0), 0, "the app itself goes on")
 		XCTAssertEqual(Leftovers.of(getpid()), [], "an app that another one is responsible for ends nothing of that one's")
+	}
+
+	/// The computer was removed at the server: what an agent runs here ends with it, and nothing dials again.
+	func testRemovedAtTheServerEndsACommandAndWhatItLeftBehind() async throws {
+		let mark = "64\(Int.random(in: 10_000...99_999))"
+		let server = FakeServer()
+		try server.start(first: #"{"jsonrpc":"2.0","id":1,"method":"exec.run","params":{"argv":["/bin/sh","-c","nohup sleep \#(mark) >/dev/null 2>&1 & (sleep \#(mark) &) ; sleep \#(mark)"],"timeoutMs":60000}}"#)
+		defer { server.stop() }
+		AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: { MacPlatform.driver(.local) }) { _ in }.start()
+		await until("the three commands") { self.running(mark) == 3 }
+		server.close(0, 4401)
+		await until("their end", 8) { self.running(mark) == 0 }
+		try await Task.sleep(nanoseconds: 1_500_000_000)
+		XCTAssertEqual(server.said.count, 1, "it dials no more")
 	}
 
 	/// The server can't be told: the Mac is stopped all the same, and the old line goes without waiting for it for ever.
