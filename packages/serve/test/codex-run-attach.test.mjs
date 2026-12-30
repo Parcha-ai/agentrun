@@ -13,6 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { raw } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { until, codexServe, talked, dial, read, pausedSoon, askedWith, answered, GATEWAY_KEY, IDLE, IDLE_AGAINST } from "./codex-attach-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
@@ -1734,6 +1735,23 @@ test("a request refused because the run parked is shown to a Codex terminal as a
   const read = { type: "mcpToolCall", error: { message: words }, result: { structuredContent: { error: { message: words } } } };
   assert.deepEqual(codexCapWords({ method: "item/completed", params: { item: read } }).params.item, read);
   assert.deepEqual(codexCapWords({ id: 1, result: { thread: { turns: [{ items: [read], error: { message: words } }] } } }).result.thread.turns, [{ items: [read], error: { message: said } }]);
+});
+
+test("a run stopped for good for another reason than its cap is shown to a Codex terminal as stopped, never the cap's doing, in an error and in a resumed thread's turns", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const words = `refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}`;
+  const said = "The run stopped before this request was sent.";
+  const live = { method: "error", params: { error: { message: words, codexErrorInfo: null, additionalDetails: words }, willRetry: false } };
+  assert.deepEqual(codexCapWords(live).params.error, { message: said, codexErrorInfo: null, additionalDetails: null });
+  const resumed = { id: 1, result: { thread: { turns: [{ id: "t", error: { message: words } }] } } };
+  assert.deepEqual(codexCapWords(resumed).result.thread.turns.map((turn) => turn.error.message), [said]);
+});
+
+test("a run waiting for its host to raise its model key is shown as paused at its cap; the same key's stop for good is shown as stopped", async () => {
+  const { codexCapWords } = await import("../dist/runner/cap-terminal.js");
+  const shown = (rest) => codexCapWords({ error: { message: `refused before it was sent: The run's budget for model requests ($1) has $0 left, less than one more request on m needs${rest}${CAP_FINAL}` } }).error.message;
+  assert.equal(shown(". It goes on once its host raises the run's budgets."), "Paused at the run's cap.");
+  assert.equal(shown(", and raising the run's cap does not add to it."), "The run stopped before this request was sent.");
 });
 
 /** The reads a host makes of a paused run, over and over: each says it is paused (the light list from the moment it
