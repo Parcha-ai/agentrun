@@ -7886,11 +7886,14 @@ Such a question can also ask to follow the person while the agent works (experim
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
 start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
-for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
-beside a server is. A runner started apart is not told, so its agents read none. The
-question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
-one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
-`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+for a single place. A runner started apart (`agentrun-serve runner`) takes both settings from its own environment:
+without them its agents are not offered this, a question that asks for it all the same is not asked, no shared place is
+read there, and one that is on ends as such a runner takes the run or the answer. Set both on the runners first and on
+the server last; to turn it off, begin with the server. Turn it on only once no runner of a build from before this
+setting works on the store: one that ends a run leaves the shared place there, and a message that opens the run again
+would find it, till its time is over. The question then carries `live: true`, and only an answer whose `given` has
+`live: true` too begins it: one without gives the one place. From then on the client that answered sends
+`PUT /v2/runs/{id}/location` with `latitude`, `longitude`, `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
 answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
