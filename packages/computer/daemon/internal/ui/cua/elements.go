@@ -30,13 +30,45 @@ type row struct {
 	} `json:"frame"`
 }
 
-// secure is whether a row's value must not be read: it says it is a password, or it is a text field that does not say it
-// is not one. The program says "not a password" only of Edit controls.
+// secure is whether a row's value must not be read: it says it is a password, or it takes text and does not say it is
+// not one. The program (0.87.0) sends is_password when it is true, and when it is false only for an Edit control: of every
+// other type, a combo box, a custom field or a grid's cell that is no password says nothing, so each counts as one.
 func (r *row) secure() bool {
 	if r.Password != nil {
 		return *r.Password
 	}
-	return r.Role == "Edit"
+	return r.takesText()
+}
+
+// takesText is whether a row holds typed text. A Document is left out, or no text could be read in a word processor; so
+// are the types whose value is a state, a number or an address, and the ones that only show words.
+func (r *row) takesText() bool {
+	switch r.Role {
+	case "Edit", "ComboBox":
+		return true
+	case "Document", "CheckBox", "RadioButton", "Slider", "Spinner", "ScrollBar", "ProgressBar", "Button", "SplitButton",
+		"Hyperlink", "Image", "Text", "ToolTip":
+		return false
+	case "Custom":
+		return r.Value != nil || slices.Contains(r.Actions, "set_value") || slices.Contains(r.Actions, "text")
+	}
+	// The text pattern alone is how words are read, not how they are taken.
+	return slices.Contains(r.Actions, "set_value")
+}
+
+// shut is a password field nothing inside of which is read: one that says it is a password, or an Edit that does not say.
+func (r *row) shut() bool { return r.secure() && (r.Password != nil || r.Role == "Edit") }
+
+// reached is whether a row inside a field only taken for a password is still shown: what can be pressed or chosen, what
+// takes text itself (and is judged by the same rule), and the lists that hold the choices. Words are not.
+func (r *row) reached() bool {
+	switch {
+	case r.Index == nil || r.Role == "Text" || r.Role == "ToolTip":
+		return false
+	case r.Role == "List" || r.Role == "Tree" || r.Role == "Menu" || r.takesText():
+		return true
+	}
+	return slices.ContainsFunc(r.Actions, func(action string) bool { return slices.Contains(performable, action) })
 }
 
 // reading is what a step needs of the look it runs against.
@@ -86,11 +118,28 @@ func role(r *row) string {
 // branch is one row on the way to becoming an element.
 type branch struct {
 	row      *row
-	element  ui.Element
 	children []*branch
 	// identity is what a later reading finds the element by: its kind, id, name and place under its parents.
 	identity string
-	dropped  bool
+}
+
+// cover takes out what must not be read from inside password fields: everything in one that is shut, and the words in one
+// only taken for a password. What a row taken out held goes where it was.
+func cover(nodes []*branch, inside bool) []*branch {
+	var out []*branch
+	for _, n := range nodes {
+		if n.row.shut() {
+			n.children = nil
+		} else {
+			n.children = cover(n.children, inside || n.row.secure())
+		}
+		if inside && !n.row.reached() {
+			out = append(out, n.children...)
+		} else {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // name is a row's name. The program's label falls back to the value, the automation id and the help text: the value is
@@ -196,6 +245,8 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 		}
 	}
 
+	top = cover(top, false)
+
 	// Each element's identity, and how often each is there.
 	count := map[string]int{}
 	var identify func(nodes []*branch, parent string)
@@ -203,10 +254,7 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 		for _, n := range nodes {
 			n.identity = identity(n.row, parent)
 			count[n.identity]++
-			// Nothing inside a password field is read.
-			if !n.row.secure() {
-				identify(n.children, n.identity)
-			}
+			identify(n.children, n.identity)
 		}
 	}
 	identify(top, "")
@@ -237,9 +285,7 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 			e.Inner = grid || n.row.Role == "DataItem"
 			out = append(out, e)
 			native.elements[e.Key] = &known{token: n.row.Token, control: n.row.Role, actions: n.row.Actions}
-			if !n.row.secure() {
-				walk(n.children, e.Key, e.Inner || n.row.Role == "DataGrid" || n.row.Role == "Table", e.Alike)
-			}
+			walk(n.children, e.Key, e.Inner || n.row.Role == "DataGrid" || n.row.Role == "Table", e.Alike)
 		}
 	}
 	walk(top, "", false, false)

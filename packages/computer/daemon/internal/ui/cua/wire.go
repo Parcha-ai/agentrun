@@ -27,8 +27,8 @@ const (
 	methodCall        = "tools/call"
 )
 
-// The program's tools the source may call: these and no other. It starts, stops and configures nothing, reads no
-// clipboard, records nothing, drives no browser and has the program write no file.
+// The program's tools the source may call: these and no other. It starts, stops and configures nothing, brings no window
+// forward, reads no clipboard, records nothing, drives no browser and has the program write no file.
 const (
 	toolListWindows = "list_windows"
 	toolWindowState = "get_window_state"
@@ -37,17 +37,15 @@ const (
 	toolTypeText    = "type_text"
 	toolPressKey    = "press_key"
 	toolScroll      = "scroll"
-	toolToFront     = "bring_to_front"
 	toolAgentCursor = "set_agent_cursor"
 )
 
 var allowedTools = []string{
-	toolListWindows, toolWindowState, toolClick, toolSetValue, toolTypeText, toolPressKey, toolScroll, toolToFront,
-	toolAgentCursor,
+	toolListWindows, toolWindowState, toolClick, toolSetValue, toolTypeText, toolPressKey, toolScroll, toolAgentCursor,
 }
 
 // The tools that act on or read one window: a call of one names the process and the window.
-var windowTools = []string{toolWindowState, toolClick, toolSetValue, toolTypeText, toolPressKey, toolScroll, toolToFront}
+var windowTools = []string{toolWindowState, toolClick, toolSetValue, toolTypeText, toolPressKey, toolScroll}
 
 // The tools that send input: once one is written, it may have run whatever happens next.
 var inputTools = []string{toolClick, toolSetValue, toolTypeText, toolPressKey, toolScroll}

@@ -682,6 +682,106 @@ func TestAPasswordsValueNeverLeavesTheSource(t *testing.T) {
 	}
 }
 
+// The program says "no password" of Edit controls alone, so what takes text and does not say so is taken for one.
+func TestAFieldThatDoesNotSayCountsAsAPassword(t *testing.T) {
+	no := obj{"is_password": false}
+	for name, row := range map[string]struct {
+		control string
+		actions []string
+		more    obj
+		secure  bool
+	}{
+		"an Edit that does not say":            {"Edit", []string{"set_value", "text"}, nil, true},
+		"a combo box that does not say":        {"ComboBox", []string{"set_value", "expand"}, nil, true},
+		"a Document that does not say":         {"Document", []string{"set_value", "text"}, nil, false},
+		"a custom field with a value":          {"Custom", []string{"set_value"}, nil, true},
+		"a custom field with text alone":       {"Custom", []string{"text"}, nil, true},
+		"a custom field with no pattern":       {"Custom", []string{"invoke"}, nil, true},
+		"a group that takes a value":           {"Group", []string{"set_value"}, nil, true},
+		"a grid cell that takes a value":       {"DataItem", []string{"select", "set_value"}, nil, true},
+		"an Edit that says it is none":         {"Edit", []string{"set_value"}, no, false},
+		"a combo box that says it is none":     {"ComboBox", []string{"set_value"}, no, false},
+		"a check box":                          {"CheckBox", []string{"toggle", "set_value"}, obj{"selected": false}, false},
+		"a radio button":                       {"RadioButton", []string{"select", "set_value"}, obj{"selected": false}, false},
+		"a slider":                             {"Slider", []string{"set_value"}, nil, false},
+		"a spinner":                            {"Spinner", []string{"set_value"}, nil, false},
+		"a progress bar":                       {"ProgressBar", []string{"set_value"}, nil, false},
+		"a scroll bar":                         {"ScrollBar", []string{"set_value"}, nil, false},
+		"a link, whose value is where it goes": {"Hyperlink", []string{"invoke", "set_value"}, nil, false},
+		"a button":                             {"Button", []string{"invoke", "set_value"}, nil, false},
+		"a text":                               {"Text", []string{"text"}, nil, false},
+		"a pane that only gives its text":      {"Pane", []string{"text", "scroll"}, nil, false},
+	} {
+		r := newRig(t)
+		more := obj{"value": "hunter2"}
+		for key, value := range row.more {
+			more[key] = value
+		}
+		r.fake.locked(func() {
+			r.fake.trees[1001].elements = append(r.fake.trees[1001].elements, el(row.control, "Field", 300, 40, row.actions, more))
+		})
+		got := node(t, r.observe(`{"full":true}`), "Field")
+		secure := slices.Contains(got.Flags, "secure")
+		if secure != row.secure || secure != (got.Value == nil) {
+			t.Errorf("%s: secure %v, value shown %v", name, secure, got.Value != nil)
+		}
+		view, err := r.source.Look(context.Background(), &ui.Target{Window: "1001"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.secure && strings.Contains(asJSON(view.Elements), "hunter2") {
+			t.Errorf("%s: the source holds its value", name)
+		}
+	}
+}
+
+// A drop-down is taken for a password when it does not say, and its list can still be chosen from.
+func TestWhatIsInsideAFieldTakenForAPassword(t *testing.T) {
+	r := newRig(t)
+	const combo, list = 9, 10
+	r.fake.locked(func() {
+		tree := r.fake.trees[1001]
+		tree.elements = append(tree.elements,
+			el("ComboBox", "Style", 300, 40, []string{"set_value", "expand"}, obj{"value": "hunter2"}),
+			el("List", "Styles", 300, 70, []string{"scroll"}, obj{"parent_index": combo, "depth": 2}),
+			el("ListItem", "Plain", 300, 90, []string{"select"}, obj{"parent_index": list, "depth": 3, "selected": false}),
+			el("Text", "hunter3", 300, 40, []string{"text"}, obj{"parent_index": combo, "depth": 2}),
+			el("Edit", "Typed", 300, 40, []string{"set_value"}, obj{"parent_index": combo, "depth": 2, "value": "hunter4"}))
+		tree.observations = append(tree.observations,
+			obj{"role": "Text", "depth": 2, "label": "hunter5", "parent_index": combo},
+			obj{"role": "Text", "depth": 4, "label": "hunter6", "parent_index": list + 1})
+	})
+	seen := r.observe(`{"full":true}`)
+	if out := asJSON(seen); strings.Contains(out, "hunter") {
+		t.Fatalf("what was typed in it left the source: %s", out)
+	}
+	if node(t, seen, "Plain").Parent != node(t, seen, "Styles").Ref || node(t, seen, "Styles").Parent != node(t, seen, "Style").Ref {
+		t.Fatalf("its list is gone: %s", asJSON(seen.Nodes))
+	}
+	step(t, r.on(`{"press":"`+node(t, seen, "Plain").Ref+`"}`), "semantic", false)
+	// Its value cannot be read back, so a set of it is never verified.
+	step(t, r.on(`{"set":"`+node(t, seen, "Style").Ref+`","value":"Plain"}`), "semantic", false)
+}
+
+// Nothing at all inside a field that says it is a password, or an Edit that does not say, is read, pressable or not.
+func TestNothingInsideAPasswordFieldIsRead(t *testing.T) {
+	for name, said := range map[string]obj{"one that says it is": {"is_password": true}, "an Edit that does not say": nil} {
+		r := newRig(t)
+		r.fake.locked(func() {
+			tree := r.fake.trees[1001]
+			tree.elements = append(tree.elements,
+				el("Edit", "PIN", 300, 40, []string{"set_value"}, said),
+				el("Button", "hunter2", 300, 40, []string{"invoke"}, obj{"parent_index": 9, "depth": 2}),
+				el("Text", "hunter3", 300, 40, []string{"text"}, obj{"parent_index": 9, "depth": 2}))
+			tree.observations = append(tree.observations, obj{"role": "Text", "depth": 2, "label": "hunter4", "parent_index": 9})
+		})
+		seen := r.observe(`{"full":true}`)
+		if !named(seen, "PIN") || strings.Contains(asJSON(seen), "hunter") {
+			t.Errorf("%s: %s", name, asJSON(seen.Nodes))
+		}
+	}
+}
+
 func TestAProgramThatEndsInTheMiddleOfAnAct(t *testing.T) {
 	r := newRig(t)
 	save := r.ref("Save")
@@ -798,7 +898,7 @@ func TestACallOutsideTheListCannotBeMade(t *testing.T) {
 		{Method: "tools/call", Params: toolCall{Name: "click", Arguments: obj{"pid": 1}}},
 		{Method: "tools/call", Params: toolCall{Name: "press_key", Arguments: obj{"window_id": 2}}},
 	}
-	for _, name := range []string{"launch_app", "kill_app", "clipboard_read", "clipboard_write", "start_recording", "browser_navigate", "set_config", "check_for_update", "run_steps", "drag", "get_desktop_state", "invoke_menu", ""} {
+	for _, name := range []string{"launch_app", "kill_app", "clipboard_read", "clipboard_write", "start_recording", "browser_navigate", "set_config", "check_for_update", "run_steps", "drag", "get_desktop_state", "invoke_menu", "bring_to_front", ""} {
 		refused = append(refused, message{Method: "tools/call", Params: toolCall{Name: name, Arguments: window}})
 	}
 	for _, m := range refused {
@@ -809,7 +909,7 @@ func TestACallOutsideTheListCannotBeMade(t *testing.T) {
 	if written.Len() != 0 {
 		t.Fatalf("written: %s", written.String())
 	}
-	want := []string{"list_windows", "get_window_state", "click", "set_value", "type_text", "press_key", "scroll", "bring_to_front", "set_agent_cursor"}
+	want := []string{"list_windows", "get_window_state", "click", "set_value", "type_text", "press_key", "scroll", "set_agent_cursor"}
 	if !slices.Equal(allowedTools, want) {
 		t.Fatalf("the list is %v", allowedTools)
 	}
