@@ -815,6 +815,42 @@ test("a runner closes while the provider never answers the second one's delete: 
   await turns(() => over);
 });
 
+for (const [what, isReached] of [["up", true], ["still being reached", false]]) test(`a run ends with files not saved while its second computer is ${what}: the own one is kept and its kept minutes are its alone, the second goes at once and is billed ${isReached ? "once" : "nothing"}`, async (t) => {
+  const one = await setUp(t);
+  const connect = one.account.provider.connect;
+  let answer;
+  if (!isReached) one.account.provider.connect = (ref) => new Promise((resolve) => (answer = () => resolve(connect(ref))));
+  const written = intervalWrites(one.store, () => {}, () => one.clock.at);
+  const own = computeMeter({ env: PRICES, ledger: one.run.ledger, booked: written.booked, owed: written.owed, now: () => one.clock.at, every: one.time.every, log: () => {} });
+  const small = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+  await written.opened("daytona", "own-1", "run-1", "sandbox", small);
+  await own.start("daytona", "own-1", small);
+  one.clock.at += MINUTE;
+  const claim = await one.claim();
+  const taking = claim.offload.take(4);
+  if (isReached) assert.equal((await taking).ok, true);
+  else await until(() => answer !== undefined, "it is being reached");
+  one.clock.at += MINUTE;
+  const { withOffload } = await import("../dist/workspace/offload-computer.js");
+  const closing = withOffload({ settle: () => own.stop("daytona", "own-1"), ending() {}, parkUnsaved: async () => true, release: async () => {} }, claim.offload);
+  await closing.settle();
+  answer?.();
+  assert.equal(await closing.parkUnsaved(), true, "kept");
+  assert.equal((await taking).ok, isReached);
+  assert.equal(one.account.machines.size, 0, "the second one is gone");
+  await closing.release();
+  one.clock.at += 10 * MINUTE;
+  await written.ended("daytona", "own-1");
+  assert.equal(one.account.names().filter((name) => name === "release").length, 1);
+  assert.deepEqual((await one.rows()).map((row) => [row.provider, row.bookedMs, row.endedAt]).sort(), [["daytona", 2 * MINUTE, T0 + 12 * MINUTE], ["modal", isReached ? MINUTE : 0, T0 + 2 * MINUTE]]);
+  assert.ok(Math.abs(one.run.spent() - usd(2, 4, 120) - (isReached ? usd(4, 16, 60) : 0)) < 1e-9, `${one.run.spent()}`);
+  assert.equal(one.run.held(), 0, "nothing stays held");
+  const at = { attempt: null, billable: null };
+  const lines = computeLinesOf(await one.rows(), one.clock.at, new Map(), (from, to) => [{ at, ms: to - from }]);
+  const second = isReached ? 0 : 1;
+  assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity]).sort(), [["daytona", "memory", 2880, 2400], ["daytona", "vcpu", 1440, 1200], ["modal", "memory", 960, 960 * second], ["modal", "vcpu", 240, 240 * second]]);
+});
+
 test("one listing is no proof: a row whose computer is missing from it is deleted by its id where its labels fit, and only that answer closes the row", async (t) => {
   const answers = [];
   const one = await setUp(t, { on: { list: async () => ({ ok: true, value: [] }), release: async (ref, machines) => answers.shift() ?? (machines.delete(ref.id) ? { ok: true, value: undefined } : { ok: false, error: { code: "not_found", message: "none" } }) } });
