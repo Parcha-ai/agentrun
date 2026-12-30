@@ -1,18 +1,25 @@
-import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_FINAL, CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { BUDGET_PAUSED } from "../run-view.js";
 
 /** The words a park refuses the request about to leave with (adapter-loop.ts). */
 export const PARKED_BEFORE_SEND = "the run parked before the request could be sent";
 
+/** Whether a refusal holds the cap's code outside its closing CAP_FINAL and outside the `code` field of the model proxy's
+ *  answer, which pi keeps whole as its error: both are there for a stop for good of any reason. */
+const namesCapInWords = (text: string): boolean => text.replaceAll(CAP_FINAL, "").replaceAll(`"code":"${SPEND_CAP_REACHED}"`, "").includes(SPEND_CAP_REACHED);
+
 /** What an attached terminal is shown for a model request a park or the run's cap refused, or undefined when `text` is no
  *  such refusal. A park may be for a cap, a question, an approval or a wait, so its words name no reason. For the cap, the
  *  engine's figures are not always the cap its person set (a host may give the run a share of it), so none is shown: a
  *  refusal for room says the run paused, in the timeline's words; one no raise fixes says only that the cap stopped it.
+ *  A refusal that holds the code only in the closing CAP_FINAL, which ends a stop for good of any reason, names no cap.
  *  The journal, the run's read and the model keep the engine's words. */
 export const capSaid = (text: unknown): string | undefined =>
   typeof text !== "string" ? undefined
     : text.includes(PARKED_BEFORE_SEND) ? "The run paused before this request was sent."
-    : !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
+    : !text.includes(SPEND_CAP_REACHED) ? undefined
+    : text.includes(CAP_FINAL) && !namesCapInWords(text) ? "The run stopped before this request was sent."
+    : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
 
 type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null;
