@@ -353,6 +353,8 @@ for (const [where, options] of [["", {}], [", behind the dispatch and the live t
     assert.deepEqual(at.kept, ["shutdown"], "its computer kept for the next claim, as a shutdown keeps it");
     // The next claim goes on with the run, at rest: the client's next message is its next turn.
     at.next();
+    // Held by it first: its one poll passes over a run whose row a message's write holds just then, and TIMING has no second.
+    await until(async () => (await at.row())[1] !== null, "the next runner holds the run", 20_000);
     await at.message("Second question.");
     await until(async () => times(await at.said(), "Second answer.") === 1, "the client's next message answered", 20_000);
     assert.deepEqual(at.requests.map((body) => userTexts(body).at(-1)), ["First question.", "Second question."], "one request a turn, none sent again");
