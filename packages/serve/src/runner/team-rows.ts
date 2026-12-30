@@ -296,7 +296,7 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   }
   if (await stopping(store, run.runId, now)) return refuse("you are being stopped: nothing starts.");
   const woken = await ensureTeamWake(store, run);
-  const target = { kind: "start_run", agent_id: agentId, input: { content }, ...(limit != null ? { max_cost_usd: limit } : {}), team: { lead: run.runId, name, revision_id: theirs.id, ...(launch.raises === "never" ? { raises: "never" } : {}) } };
+  const target = { kind: "start_run", agent_id: agentId, input: { content }, ...(limit != null ? { max_cost_usd: limit } : {}), team: { lead: run.runId, name, revision_id: theirs.id, ...(launch.raises === "never" ? { raises: "never" } : {}), ...(launch.subagents?.enabled === false ? { subagents: "off" } : {}) } };
   try {
     if (freed) {
       const at = Math.ceil(now / 1000) * 1000;

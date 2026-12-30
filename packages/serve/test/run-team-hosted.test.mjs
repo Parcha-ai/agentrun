@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { teamCall } from "../dist/runner/team-rows.js";
+import { readLaunchBody } from "../dist/run-launch.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
@@ -123,15 +124,45 @@ test("a team's only worker whose key is spent wakes no lead, though its run is o
   assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
 });
 
+test("a worker of a lead whose own start turned sub-agents off is started with none, whatever its agent and its host say", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { starts: { subagents: { enabled: true } } });
+  assert.equal((await at.api("POST", "/agents", agent("w2", { tools: ["ask_person"], subagents: { enabled: true } }))).status, 201);
+  assert.equal((await at.api("POST", "/agents", agent("lead2", { tools: ["team", "wake", "ask_person"], tool_settings: { team: { agents: ["w1", "w2"] } } }))).status, 201);
+  const lead = (await at.api("POST", "/agents/lead2/runs", { input: { content: "Calls []" }, subagents: { enabled: false } })).body.run_id;
+  await follow(at.api, lead, ["completed"], { deadlineMs: 60_000 });
+  const off = async (run) => readLaunchBody((await at.store.runs.launch(run)).body).subagents;
+  for (const [name, agent_id] of [["silent", "w1"], ["asks", "w2"]]) {
+    assert.equal((await at.call({ action: "start", agent_id, name, content: "Hello." }, lead)).name, name);
+    const run = await until(async () => (await at.tick(), (await at.store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+    assert.deepEqual(await off(run), { enabled: false }, name);
+    await follow(at.api, run, ["completed"], { deadlineMs: 60_000 });
+    await at.call({ action: "message", name, content: "One more thing." }, lead);
+    await until(async () => (await at.tick(), (await at.told(run)).some((text) => text.startsWith("HOST SAYS"))), 60_000, `${name} went on`);
+    assert.deepEqual(await off(run), { enabled: false }, `${name}, once it went on`);
+  }
+  // A lead whose start turned them on leaves its worker's start to its host.
+  assert.deepEqual(await off(await at.worker("free")), { enabled: true });
+});
+
 test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);
+  /** The lead is told `words`, step by step: kept on its wake, handed to its host, and brought by the host to the lead,
+   *  which reads it and ends its turn. Until a wake is brought, the lead's later news waits behind it. */
+  const leadTold = async (words) => {
+    await until(async () => (await at.store.triggers.firings(teamWakeId(at.lead))).some((one) => String(one.payload).includes(words)), 60_000, `the news is kept: ${words}`);
+    const wake = await until(async () => (await at.tick(), at.hook.got.map((one) => one.sent).find((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(words))), 60_000, `the lead is told: ${words}`);
+    const brought = await at.take(wake);
+    assert.ok(brought.status < 300, JSON.stringify(brought.body));
+    await until(async () => (await at.told(at.lead)).some((text) => text.includes(words)), 60_000, `the lead read: ${words}`);
+    await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  };
   at.host.no = { start: answers(409, { code: "team_cap_over", message: "The team's cost cap\n does not fit $5 more." }) };
   await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
   await until(async () => (await at.tick(), (await at.listed("a")).state.startsWith("ended")), 60_000, "refused");
   assert.equal((await at.listed("a")).state, "ended: did not start: team_cap_over: The team's cost cap does not fit $5 more.");
   const offered = async () => (await at.call({ action: "list" })).you_may_start;
   assert.deepEqual((await offered()).map((one) => [one.agent_id, one.last_start_refused]), [["w1", "team_cap_over: The team's cost cap does not fit $5 more."]], "the agent is named with why");
-  await until(async () => (await at.tick(), at.news().includes("A worker you started did not start")), 60_000, "the lead is told");
+  await leadTold("A worker you started did not start");
   assert.doesNotMatch(at.news(), /cost cap/, "in fixed words");
   assert.equal(at.sent(undefined).length, 1);
 
@@ -142,12 +173,13 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   at.host.no = undefined;
   const b = await until(async () => (await at.tick(120_000), (await at.store.runs.list({ labels: { started_by: at.lead } }))[0]?.id), 60_000, "started later");
   await follow(at.api, b, ["completed"], { deadlineMs: 60_000 });
+  await leadTold(`Run ${b} ended: completed.`);
 
   at.host.no = { message: answers(409, { code: "team_words_refused", message: "Not sent." }) };
   await at.call({ action: "message", name: "b", content: "bad words" });
   await until(async () => (await at.tick(), (await at.listed("b")).messages_not_delivered), 60_000, "refused");
   assert.deepEqual((await at.listed("b")).messages_not_delivered, ["team_words_refused: Not sent."]);
-  await until(async () => (await at.tick(), at.news().includes("A message in your team was not delivered")), 60_000, "the lead is told");
+  await leadTold("A message in your team was not delivered");
   assert.equal(at.sent("message").length, 1);
 });
 

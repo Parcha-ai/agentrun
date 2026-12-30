@@ -863,6 +863,9 @@ export interface StartDeps {
   readonly deviceAnswers?: RunLaunch["deviceAnswers"];
   /** The server's sub-agents default (subagents-setting.ts serverSubagents), written on each run's launch. */
   readonly subagentsDefault?: SubagentsSetting;
+  /** Whether the server lets a run on this harness start sub-agents of its own (subagents-setting.ts harnessSubagents),
+   *  written on each run's launch. */
+  readonly subagentsOffered?: (harness: string) => boolean;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1995,6 +1998,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // Its sub-agents setting (RunCreate `subagents`, checked with the body's fields), over its revision's at each claim.
     ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
+    ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).

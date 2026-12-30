@@ -1146,7 +1146,7 @@ class ArchilWorkspace implements Workspace {
     } catch (error) {
       throw this.#failed(error, path, "read");
     }
-    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`, signal)[Symbol.asyncIterator]();
+    const chunks = this.#disk.getRangeStream(key, `bytes=0-${size - 1}`, signal, this.#tell.log)[Symbol.asyncIterator]();
     try {
       for (;;) {
         let step: IteratorResult<Uint8Array>;

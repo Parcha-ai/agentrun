@@ -424,7 +424,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A team's start runs the revision whose rights were compared with its lead's, whatever its agent is by now.
       const team = teamOf(target);
       if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
-      const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}) };
+      const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}), ...(team?.subagents === "off" ? { subagents: { enabled: false } } : {}) };
       const told = host?.told;
       // A lead names its worker's cap in the dollars its own is told in (host_cap, limits.rates), and a run is held in this
       // server's: started here, the worker is held to that sum in them and keeps the sum itself. A host counts its own.

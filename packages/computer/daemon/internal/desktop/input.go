@@ -21,6 +21,8 @@ type actionsParams struct {
 type ActionsResult struct {
 	Done   int      `json:"done"`
 	Failed *Failure `json:"failed,omitempty"`
+	// Note is what a caller should know of a batch that ran (reusedNote).
+	Note string `json:"note,omitempty"`
 }
 
 var buttonOf = map[string]byte{"left": 1, "middle": 2, "right": 3}
@@ -60,7 +62,7 @@ func stopf(kind rpc.Kind, format string, args ...any) error {
 // action that sent one the server may refuse: a button or key, or a keyboard map change. A refused action stops the
 // batch before the next one runs, and done and failed say what ran. Motions, which it checks itself, are confirmed with
 // the next such action, or once at the end.
-func (d *Display) actions(ctx context.Context, raw json.RawMessage) (any, error) {
+func (d *Display) actions(ctx context.Context, raw json.RawMessage) (answer any, err error) {
 	var params actionsParams
 	if err := strict(raw, &params); err != nil {
 		return nil, err
@@ -87,6 +89,13 @@ func (d *Display) actions(ctx context.Context, raw json.RawMessage) (any, error)
 		// A new connection: the keycodes the last one bound are no longer known to be ours.
 		d.remap, d.remapped = remap{}, c
 	}
+	d.remap.moved = false
+	defer func() {
+		if result, ok := answer.(ActionsResult); ok && d.remap.moved {
+			result.Note = reusedNote
+			answer = result
+		}
+	}()
 	b := &batch{ctx: ctx, d: d, c: c}
 	// Nothing is held yet, so a cancel here stops the batch at once.
 	if b.width, b.height, err = c.RootSize(ctx); err != nil {
