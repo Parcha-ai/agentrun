@@ -67,7 +67,8 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENTRUN_BOX_PIDS", "AGENTRUN_BROWSER_PERSON_WAIT_MIN", "AGENTRUN_CLAUDE_AGENT_EXECUTABLE",
   "AGENTRUN_CLAUDE_AGENT_STANDIN", "AGENTRUN_CLAUDE_CODE_LOGIN", "AGENTRUN_CODEX_STANDIN",
   "AGENTRUN_CURSOR_MAX_TOOL_CALLS", "AGENTRUN_CURSOR_MAX_TURNS", "AGENTRUN_CUT_CACHE_MB", "AGENTRUN_DIAL_HANDOVER",
-  "AGENTRUN_DOCKER_HOST_ADDRESSES", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_DOCKER_IMAGES", "AGENTRUN_E2B_TEMPLATE", "AGENTRUN_FREE_MODEL_REQUESTS",
+  "AGENTRUN_DOCKER_HOST_ADDRESSES", "AGENTRUN_DOCKER_IMAGE", "AGENTRUN_DOCKER_IMAGES", "AGENTRUN_E2B_TEMPLATE", "AGENTRUN_EXISTING_COMPUTER_TOKENS",
+  "AGENTRUN_FREE_MODEL_REQUESTS",
   "AGENTRUN_HARNESS_MODULES", "AGENTRUN_HARNESS_RECIPES", "AGENTRUN_HARNESS_TABLE", "AGENTRUN_INSTALLED_COMMAND",
   "AGENTRUN_IN_IMAGE", "AGENTRUN_LAUNCH_HOOK_URL", "AGENTRUN_LEARNING_ROUND_WAIT_MS", "AGENTRUN_LOG", "AGENTRUN_LOGIN_EGRESS",
   "AGENTRUN_MAX_RUNS", "AGENTRUN_MCP_ALLOW_LOOPBACK", "AGENTRUN_MCP_REPOSITORY_READ", "AGENTRUN_MIN_FREE_MB", "AGENTRUN_MODEL_GATEWAY_SAVED",
@@ -187,7 +188,7 @@ export function forRun(name: string, value: string | undefined, faux = false): b
  *  setting (SENTRY_*: SENTRY_DSN holds the operator's key, sentry.ts), so a Sentry SDK in a run never reports to the
  *  operator's project. And the second logs endpoint (otel/logs-on.ts SECOND_LOGS_ENDPOINT), the operator's own collector:
  *  a run neither learns its address nor sends it anything. */
-const RUNNER_ONLY = (name: string): boolean => name === OPERATOR_KEY || name === "AGENTRUN_EMBEDDED_GRANT" || name === "AGENTRUN_EMBEDDED_GRANTS" || name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
+const RUNNER_ONLY = (name: string): boolean => name === OPERATOR_KEY || name === "AGENTRUN_EMBEDDED_GRANT" || name === "AGENTRUN_EMBEDDED_GRANTS" || name === "AGENTRUN_OWNED_COMPUTERS" || name === "AGENTRUN_TOKEN" || name === "AGENTRUN_TOKENS" || name === "AGENTRUN_API_KEY" || name === SEAL_KEY_ENV || name === LAUNCH_HOOK_SECRET_ENV || name === EMAIL_HOOK_SECRET_ENV || name === WEBHOOK_SECRET_ENV || name === RELAY_SIGNING_KEY_ENV || name === COMPOSIO_KEY_ENV || name === SECOND_LOGS_ENDPOINT || name.startsWith("AGENTRUN_STORE_") || name.startsWith("OTEL_") || name.startsWith("SENTRY_");
 
 /** A run's environment as the runner hands its loops (AdapterSpecDeps.env): this process's, less the runner's own
  *  secrets, with every other secret the launcher's pipe handed it (a model key, a tool key, a box key) readable by name

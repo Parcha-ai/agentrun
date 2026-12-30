@@ -103,7 +103,7 @@
     "ical.js": "2.2.1",
     "imapflow": "2.11.0",
     "ipaddr.js": "2.5.0",
-    "mailparser": "3.14.3",
+    "mailparser": "3.15.16",
     "nodemailer": "10.5.0",
     "pg": "8.23.1",
     "proxy-addr": "2.0.8",

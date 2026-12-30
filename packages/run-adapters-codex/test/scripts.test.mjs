@@ -310,6 +310,14 @@ test('a call Codex stopped waiting for (failed, with no words) is told as the se
   assert.deepEqual(settle(fact), { kind: 'interrupted' });
 });
 
+test('a call with no result is told by what the host knows of its end, where it knows anything', () => {
+  const known = 'interrupted: the server ended it. Nothing of it runs any more.';
+  const cut = { callId: 'exec-1', tool: 'bash', told: 'interrupted', store: { status: 'failed', interrupted: true, text: known } };
+  const line = (fact) => cutOffText([{ cell: '1', facts: [fact] }]).split('\n').find((one) => one.startsWith('1. '));
+  assert.equal(line({ ...cut, known }), `1. bash: ${known} It was not run again.`);
+  assert.match(line(cut), /^1\. bash was started and did not report a result, so it may have taken effect/);
+});
+
 test('scripts left running are told in one message, each with its calls, and held to the window\'s bound', () => {
   const call = (n, text, status = 'completed') => ({ callId: `exec-${n}`, tool: 'lookup', store: { status, text } });
   const facts = [call(1, 'one'), { callId: 'exec-2', tool: 'send', parked: true }, call(3, 'no such page', 'failed'), call(4, undefined, 'started')];

@@ -592,14 +592,15 @@ for (const helper of ['works', 'is done, its answer not yet read']) for (const a
     await until(() => asked === 1);
     assert.deepEqual([a.turning, a.ending], [true, false]);
     if (act === 'a stop') {
-      const spent = w.bodies.length;
+      // Counted where a request is let out: one let out just before the stop may reach the provider after it.
+      const before = w.asked.length;
       const stopped = a.interrupt();
       release();
       await stopped;
       assert.notEqual((await a.turnEnd().catch((error) => ({ status: String(error) }))).status, 'completed');
       finish();
       await new Promise((r) => setTimeout(r, 1_000));
-      assert.equal(w.bodies.length, spent, 'nothing is asked after the stop');
+      assert.equal(w.asked.length, before, 'nothing is asked after the stop');
     } else {
       const sent = a.steer('hurry');
       release();

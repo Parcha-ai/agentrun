@@ -1627,3 +1627,35 @@ test('turnEnded clears the list before the result and names the remaining agents
       : 'These agents were stopped with the turn: "a", "b", "c", "d", "e" and 2 more. Ask for them to go on if you still want them.');
   }
 });
+
+test('get_workspace_diff answers only its client and never holds up a stop', async () => {
+  const hub = hubOn();
+  const [one, other] = [client(), client()];
+  const pending = Promise.withResolvers();
+  const open = { ...door(), diff: () => pending.promise };
+  const attached = hub.join(one, open);
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+  asks(attached, 's1', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 's1' }]);
+  const diff = { source: { kind: 'working-tree' }, hunks: [] };
+  pending.resolve(diff);
+  await tick();
+  assert.deepEqual(responses(one)[1], { subtype: 'success', request_id: 'd1', response: { diff } });
+  assert.deepEqual(responses(other), []);
+});
+
+test('get_workspace_diff tells a run with no checkout from a read that failed', async () => {
+  const failed = async () => { throw new Error('failed'); };
+  for (const [diff, noDiffReason] of [[undefined, 'no-repository'], [async () => undefined, 'no-repository'], [failed, 'diff-failed']]) {
+    const one = client();
+    const attached = hubOn().join(one, { ...door(), diff });
+    await tick();
+    asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+    await tick();
+    assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason } }]);
+  }
+});

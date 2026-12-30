@@ -429,7 +429,7 @@ function inputSizeOf(value: unknown): InputSize | undefined {
 function inputMarkOf(value: unknown): InputMark | undefined {
   const mark = value as Partial<InputMark> | null | undefined;
   if (!mark || typeof mark.items !== "number" || !Number.isSafeInteger(mark.items) || mark.items <= 0 || typeof mark.hash !== "string") return undefined;
-  return { items: mark.items, hash: mark.hash, ...(typeof mark.noted === "boolean" ? { noted: mark.noted } : {}) };
+  return { items: mark.items, hash: mark.hash, ...(typeof mark.withoutPrompt === "string" ? { withoutPrompt: mark.withoutPrompt } : {}), ...(typeof mark.noted === "boolean" ? { noted: mark.noted } : {}) };
 }
 
 type SizedRequest = { model: unknown; conversation: unknown; thread: unknown; host: unknown; side: boolean; unanswered: boolean; size: InputSize | undefined; mark?: InputMark | undefined; at: number };

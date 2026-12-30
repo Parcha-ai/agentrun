@@ -140,7 +140,7 @@ export function runListRoutes({
         if (!listing || !factory) continue;
         const observation = await observationOf(store, factory.observed, liveOf(row, now()), ticks.get(row.id), now);
         const summary = { ...listedItem(listing, origin, row.archivedAt ?? read.agentArchivedAt, secrets, passing, read.agentName), factory: { ...factory.activity, observation } };
-        runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx })) });
+        runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx, existing: factory.existingComputer })) });
       }
       return runs;
     });

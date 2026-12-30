@@ -71,12 +71,13 @@ export function releasedCalls(ctx: DriveContext, dangling: readonly DanglingCall
   });
 }
 
-/** The dangling calls whose end the drive's records hold: completed, or failed of their own accord (not cut off). */
+/** The dangling calls whose end the drive's records hold: completed, failed of their own accord (not cut off), or cut off
+ *  with an end the host knows (EffectError.known). */
 export function endedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly DanglingCall[]): DanglingCall[] {
   const effects = ctx.state().effects;
   return dangling.filter((call) => {
     const effect = effects.get(toolKey(call.callId));
-    return effect?.status === 'completed' || (effect?.status === 'failed' && effect.error?.interrupted !== true);
+    return effect?.status === 'completed' || (effect?.status === 'failed' && (effect.error?.interrupted !== true || effect.error.known === true));
   });
 }
 
@@ -84,7 +85,7 @@ export function endedCalls(ctx: Pick<DriveContext, 'state'>, dangling: readonly 
  * Each dangling call that never reached its intent, and each replay-safe one the drive released, through `bridge` (gate,
  * intent, call, result), and each one whose end the records hold read back through it (its memo: nothing runs, nothing
  * is asked), then `settle`d into the CLI's transcript, one call after another in the transcript's order. A call that is
- * never replayed and was cut off is left as it is.
+ * never replayed and was cut off, nothing known of its end, is left as it is.
  */
 export async function resumeUnstartedCalls(
   ctx: DriveContext,

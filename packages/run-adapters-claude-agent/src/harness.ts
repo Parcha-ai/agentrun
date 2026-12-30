@@ -1650,7 +1650,7 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
     if (listed.length) {
       if (kept || nested) lines.push('');
       lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
-      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : RECOVERY_STATUS[c.status]}`);
+      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : (c.known ?? RECOVERY_STATUS[c.status])}`);
       if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
     }
   }

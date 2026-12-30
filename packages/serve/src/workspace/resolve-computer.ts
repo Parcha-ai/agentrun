@@ -431,6 +431,8 @@ export type StartedComputer = {
   /** Ends the commands the run's calls have running in it as its runner closes (open-commands.ts), before `final` and
    *  before a park, neither of which then waits on what they still write. Absent: its calls run through no client. */
   readonly endCommands?: OpenCommands["end"];
+  /** ClaimComputer.lookAtLeft. */
+  readonly lookAtLeft?: OpenCommands["look"];
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -886,7 +888,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
       const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;
-      const endCommands = commands ? { endCommands: commands.end } : {};
+      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look } : {};
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early, commands?.client);
       if (typeof computer === "string") {
         await launched.release();
