@@ -5,6 +5,7 @@
 // against a scripted client: the confinement rule, the caps, and a sink that fails.
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -22,6 +23,9 @@ const DAEMON = fileURLToPath(new URL(`../dist/computerd-linux-${ARCH}`, import.m
 /** A user namespace whose root holds its capabilities there: making a network namespace in it is one use of them. */
 const userns = spawnSync("unshare", ["-Ur", "unshare", "-n", "true"]).status === 0;
 const skip = !existsSync(DAEMON) ? `needs ${DAEMON}: npm run build:daemon` : !userns ? "needs a user namespace with its capabilities (unshare -Ur), which this host refuses" : false;
+
+// A host that refuses user namespaces (a fork's runner) still skips them, in the words above.
+test("in CI on Linux the cases against a real computerd have its program: they are never passed over for want of it", { skip: !process.env.CI || process.platform !== "linux" }, () => assert.ok(existsSync(DAEMON), `no ${DAEMON}`));
 
 describe("the synced folder's delta against computerd in a user namespace", { skip }, () => {
 	const dir = mkdtempSync(join(tmpdir(), "computer-sync-folder-"));
@@ -1137,15 +1141,16 @@ test("past the most a sync lists, it fails and writes nothing, never held whole"
 });
 
 /** A computer that holds `files` (path to bytes) and gives their tars in pieces, each call after a turn of the loop.
- *  `most`: the pulls open at once at the most, `pulled`: the paths pulled, `cutAt`: from this read on every call fails. */
+ *  `most`: the pulls open at once at the most, `pulled`: the paths pulled, `alone`: those read by files.read, `exec`: its exec.run, `cutAt`: from this read on every call fails. */
 const pulling = (files) => {
-	const seen = { most: 0, pulled: [], reads: 0, cutAt: Number.POSITIVE_INFINITY };
+	const seen = { most: 0, pulled: [], alone: [], reads: 0, cutAt: Number.POSITIVE_INFINITY, exec: () => ({ ok: false, error: { code: "unsupported", message: "exec.run" } }) };
 	const open = new Map();
 	const dirs = new Set();
 	for (const path of files.keys()) for (let at = path.lastIndexOf("/"); at > 0; at = path.lastIndexOf("/", at - 1)) dirs.add(path.slice(0, at));
 	const entries = [...[...dirs].map((path) => dir(path)), ...[...files].map(([path, body]) => file(path, body.length))].sort((a, b) => (a.path < b.path ? -1 : 1));
+	seen.entries = entries;
 	const client = {
-		async call(method, params) {
+		async call(method, params, options) {
 			await new Promise((resolve) => setImmediate(resolve));
 			if (method === "files.list") return { ok: true, value: { entries, truncated: false } };
 			if (seen.reads >= seen.cutAt) return { ok: false, error: { code: "gone", message: "the line was cut" } };
@@ -1166,7 +1171,9 @@ const pulling = (files) => {
 				return { ok: true, value: { data: data.toString("base64"), eof: pull.at >= pull.body.length } };
 			}
 			if (method === "tar.pull.end") return open.delete(params.id), { ok: true, value: {} };
+			if (method === "exec.run") return seen.exec(params, options);
 			if (method === "files.read") {
+				seen.alone.push(params.path.slice("/workspace/".length));
 				const body = files.get(params.path.slice("/workspace/".length));
 				return { ok: true, value: { data: body.toString("base64"), size: body.length, eof: true } };
 			}
@@ -1247,4 +1254,96 @@ test("a large new folder whose line is cut again and again, or whose sync is sto
 		sameFiles(sink, files);
 		assert.deepEqual([...sink.puts].filter(([, n]) => n !== 1), []);
 	}
+});
+
+/** What sha256sum -z prints for `names` of `files`. */
+const sumsOf = (files, names) => names.map((name) => `${createHash("sha256").update(files.get(name.slice(2))).digest("hex")}  ${name}\0`).join("");
+const printed = (text, more = {}) => ({ ok: true, value: { exitCode: 0, stdout: Buffer.from(text).toString("base64"), stderr: "", timedOut: false, truncated: false, ...more } });
+
+test("the sums decide only what need not be read again: no program, a wrong or a broken-off answer, and a file it gave none for are read as before", async () => {
+	const files = project(6, 10, 60_000);
+	const all = [...files.keys()];
+	const wrong = (names) => names.map((name) => `${"0".repeat(64)}  ${name}\0`).join("");
+	for (const [why, exec, again] of [
+		["every sum is the one last put", (names) => printed(sumsOf(files, names)), []],
+		["no such program", () => ({ ok: false, error: { code: "not_found", message: "sha256sum" } }), all],
+		["the call throws", () => Promise.reject(new Error("the line was cut")), all],
+		["it ran past its time", (names) => printed(sumsOf(files, names), { timedOut: true }), all],
+		["its answer was cut", (names) => printed(sumsOf(files, names), { truncated: true }), all],
+		["another exit", (names) => printed(sumsOf(files, names), { exitCode: 126 }), all],
+		["words, no sums", () => printed("sha256sum: not a file\n"), all],
+		["other sums", (names) => printed(wrong(names)), all],
+		["the last record broken off", (names) => printed(sumsOf(files, names).slice(0, -1)), all.slice(-1)],
+		["one file it could not read", (names) => printed(sumsOf(files, names.slice(1)), { exitCode: 1 }), all.slice(0, 1)],
+		["names it was not asked", (names) => printed(sumsOf(files, names).replaceAll("./repo", "./other")), all],
+	]) {
+		const { client, seen } = pulling(files);
+		const sink = keeping();
+		let clock = 0;
+		const sync = new FolderSync(client, sink, { now: () => clock });
+		assert.equal((await sync.sync()).ok, true, why);
+		seen.pulled.length = seen.alone.length = 0;
+		const asked = [];
+		seen.exec = ({ argv, cwd, timeoutMs }) => {
+			assert.deepEqual([argv.slice(0, 3), cwd], [["sha256sum", "-z", "--"], "/workspace"]);
+			assert.ok(timeoutMs > 0 && timeoutMs <= 3000, `${timeoutMs}`);
+			asked.push(...argv.slice(3));
+			return exec(argv.slice(3));
+		};
+		clock = 1000;
+		assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } }, why);
+		assert.equal(new Set(asked).size, files.size, why);
+		const read = [...seen.pulled, ...seen.alone];
+		assert.equal(all.filter((path) => read.some((one) => path === one || path.startsWith(`${one}/`))).length, again.length, `${why}: ${read}`);
+		assert.deepEqual([...sink.puts.values()].filter((n) => n !== 1), [], why);
+		seen.pulled.length = seen.alone.length = 0;
+		clock = 9000;
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([...seen.pulled, ...seen.alone], [], `${why}: settled`);
+	}
+});
+
+test("a new file is saved while the sums of saved ones are still awaited, also where the sync is stopped then", async () => {
+	const files = project(6, 10, 60_000);
+	const { client, seen } = pulling(files);
+	const sink = keeping();
+	let clock = 0;
+	const sync = new FolderSync(client, sink, { now: () => clock });
+	assert.equal((await sync.sync()).ok, true);
+	const late = Buffer.from("written last");
+	files.set("notes.md", late);
+	seen.entries.push(file("notes.md", late.length));
+	const stop = new AbortController();
+	seen.exec = async () => {
+		for (let i = 0; i < 200 && !sink.kept.has("notes.md"); i++) await new Promise((resolve) => setImmediate(resolve));
+		assert.ok(sink.kept.has("notes.md"), "saved before the sums came");
+		stop.abort();
+		return { ok: false, error: { code: "aborted", message: "stopped" } };
+	};
+	clock = 1000;
+	await sync.sync({ signal: stop.signal });
+	sameFiles(sink, files);
+	assert.deepEqual([...sink.puts.values()].filter((n) => n !== 1), []);
+});
+
+test("sums that never answer hold a sync 3 seconds, then every file due is read: one rewritten at its size in the same second is saved", async (t) => {
+	const files = project(6, 10, 60_000);
+	const { client, seen } = pulling(files);
+	const sink = keeping();
+	let clock = 0;
+	const sync = new FolderSync(client, sink, { now: () => clock });
+	assert.equal((await sync.sync()).ok, true);
+	const path = "repo/deps/package-3/src/f4.js";
+	files.set(path, Buffer.alloc(files.get(path).length, "z"));
+	// The signal's own timer keeps no process alive: this one does, as a runner's line would.
+	const alive = setInterval(() => {}, 1000);
+	t.after(() => clearInterval(alive));
+	seen.exec = (_params, { signal }) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ok: false, error: { code: "timeout", message: "no answer" } })));
+	clock = 1000;
+	const began = performance.now();
+	assert.equal((await sync.sync({ last: true })).ok, true);
+	const took = performance.now() - began;
+	assert.ok(took > 2500 && took < 10_000, `${took} ms`);
+	assert.equal(sink.puts.get(path), 2);
+	sameFiles(sink, files);
 });

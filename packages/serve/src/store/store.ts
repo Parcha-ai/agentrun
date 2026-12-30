@@ -1497,8 +1497,8 @@ export interface Triggers {
    *  to its startBy). max_active_runs counts them. */
   roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
-   *  startBy not passed): its key, or undefined. */
-  held(triggerId: string, now: number): Promise<string | undefined>;
+   *  startBy not passed), other than `except`: its key, or undefined. */
+  held(triggerId: string, now: number, except?: string): Promise<string | undefined>;
   /** `hold` of the trigger kept until `until`, under its row lock, and the holds other holders had on the trigger's
    *  firings before it, live at `now`. So of two servers that each take one, exactly one sees the other's. */
   hold(triggerId: string, hold: FiringHold, times: { readonly now: number; readonly until: number }): Promise<FiringHold[]>;
