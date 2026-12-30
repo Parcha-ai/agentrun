@@ -270,6 +270,7 @@ describe("the page of a run that leads a team", () => {
     expect((await tile("cart-totals")).textContent).not.toContain("ran ");
   });
   it("counts its workers by three words, and a word shows all it stands for", async () => {
+    history.replaceState(null, "", "#/runs/lead");
     const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
     await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." })]);
     await tile("cart-totals");

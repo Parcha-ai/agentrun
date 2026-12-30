@@ -135,7 +135,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             <ScheduleChip run={run} />
           </div>
           {team?.said && <p className={cn("mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full", team.asks && "max-sm:hidden")} title={team.said}>{team.said}</p>}
-          {run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{run.status === "completed" && "Needs review: "}{run.review.reason}</p>}
+          {run.review && <p className="mt-2 text-body text-warning-text max-sm:mt-0 max-sm:basis-full">{run.review.reason}</p>}
           {wake && (
             <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2 text-body text-muted-foreground max-sm:mt-0 max-sm:basis-full">
               <p className="min-w-0 break-words">{sleepParts(wake).map((part, i) => (typeof part === "string" ? part
