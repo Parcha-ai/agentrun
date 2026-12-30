@@ -414,10 +414,10 @@ test("every wait of a run for its person has a mark of its own, one whose card c
   const waits = { awaitingAnswer: true, waitsOnPerson: true, working: false };
   const of = (more, moment = {}, login = false) => waitsForOf({ ...run, ...more }, { ...waits, ...moment }, login);
   assert.deepEqual([
-    of({}, { waitingApprovalId: "tool_1" }), of({ budget: { kind: "budget", cap_usd: 2 } }), of({ browserAsk: { id: "ask_1" } }), of({ computerAsk: { asked_at: "t" } }), of({}, { questionAskedAt: "q" }),
+    of({}, { waitingApprovalId: "tool_1" }), of({ budget: { kind: "budget", cap_usd: 2 } }), of({ browserAsk: { id: "ask_1" } }), of({ computerAsk: { asked_at: "t" } }), of({}, { asksSince: "q" }),
     of({ keySpent: { at: "k" } }, { awaitingAnswer: false, waitsOnPerson: false }), of({}, { awaitingAnswer: false, waitsOnPerson: false }, true),
   ].map(({ kind, mark }) => [kind, mark]), [["approval", "tool_1"], ["budget", "2"], ["browser", "ask_1"], ["computer", "t"], ["question", "q"], ["model_key_spent", "k"], ["model_login", "5"]]);
-  assert.deepEqual([of({}), of({}, { awaitingAnswer: false })], [{ mark: "5 msg_1" }, { mark: "5 msg_1" }], "a question withheld, a pause whose row was lost");
+  assert.deepEqual([of({}), of({}, { awaitingAnswer: false })], [{ mark: "5 msg_1" }, { mark: "5 msg_1" }], "a pause whose row was lost");
   assert.notEqual(of({ afterMessageId: "msg_2" }).mark, of({}).mark, "another message, another wait");
   assert.equal(of({}, { awaitingAnswer: false, waitsOnPerson: false }), undefined, "it waits for nobody");
   assert.equal(of({}, { awaitingAnswer: false, working: true, waitingApprovalId: "tool_1" }), undefined, "its approval is answered: it works");

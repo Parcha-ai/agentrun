@@ -785,6 +785,9 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  /** The same time where this server can't read the run's words too, so its question is withheld: that it asks, and since
+   *  when, is none of them. */
+  readonly asksSince?: string;
   readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
@@ -844,8 +847,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const asked = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const question = canReadQuestion ? asked : null;
   const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
@@ -863,6 +867,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
+    ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at

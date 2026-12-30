@@ -11,7 +11,7 @@ import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { knownWorkerLimits, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
-import { ensureTeamWake, teamWakeGoesOn, teamWakeId } from "../dist/team-workers.js";
+import { ensureTeamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "../dist/team-workers.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
@@ -28,8 +28,9 @@ const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
 /** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
- *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadHeaders = {}, workspace = true, openStore } = {}) {
+ *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway.
+ *  `more`: tools the lead and its worker have besides; `runKeys`: a start may hand its run their keys. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {}, leadHeaders = {}, workspace = true, runKeys, more = [], openStore } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
@@ -55,9 +56,9 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, openStore, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] }));
+  const server = await (up = serve(t, { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] }));
   const api = (method, path, body, extra) => server.api(method, path, body, { ...headers, ...extra });
-  for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
+  for (const [id, tools, agents] of [["w1", [...its, ...more]], ["lead", ["team", "wake", "ask_person", ...more], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
@@ -311,6 +312,23 @@ test("a team's only worker whose key is spent wakes its lead once, by its name a
   for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
   assert.equal(told().length, 2, "once");
   assert.ok(told()[1].input.content.includes(`Run ${worker} ended: completed.`) && !told()[1].input.content.includes("waits for its person"), told()[1].input.content);
+});
+
+test("each question of a team whose runs hold keys of their own wakes the lead once, as a question", { timeout: 240_000 }, async (t) => {
+  // A run started with a key keeps it sealed, and what the run says is withheld from a reader without the seal key.
+  const at = await hosted(t, { runKeys: true, more: ["web_search"], starts: { keys: { PARALLEL_API_KEY: "not-a-secret-own" } } });
+  const ask = `Calls ${JSON.stringify([["ask_person", { question: "Which colour?" }]])}`;
+  const runs = [];
+  for (const name of ["a", "b"]) {
+    const run = await at.worker(name, ask);
+    runs.push(run);
+    await until(async () => (await at.api("GET", `/runs/${run}`)).body.pending?.kind === "question", 60_000, `${name} asks`);
+    await until(async () => (await at.tick(), at.news().includes(`Run ${run} asks a question.`)), 60_000, `the lead hears of ${name}`);
+  }
+  for (const run of runs) assert.notEqual((await at.store.runs.launch(run)).sealed ?? null, null, "it holds a sealed key");
+  assert.equal((await at.store.triggers.firings(teamWakeId(at.lead))).length, 2, "the second question tells nothing of the first");
+  const waits = await waitingWorkers(at.store, at.lead, true);
+  assert.deepEqual(waits.map(({ name, kind }) => [name, kind]), [["a", "question"], ["b", "question"]]);
 });
 
 test("a worker of a lead whose own start turned sub-agents off is started with none, whatever its agent and its host say", { timeout: 200_000 }, async (t) => {
