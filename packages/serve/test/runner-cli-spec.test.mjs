@@ -592,6 +592,26 @@ test("a codex run on auto is handed agentrun's own web_search in its session's t
   assert.equal(search[0].description, WEB_SEARCH_DESCRIPTION, "agentrun's own web_search, its description the web package's, not the model provider's search");
 });
 
+test("a place that changes is read by the model's own call alone: on a Codex model run in Codex's own code mode there is no tool for it, and no question asks for it", async (t) => {
+  for (const [modelId, follows] of [["gpt-6-sol", false], ["gpt-5.5", true]]) {
+    const { spec: built } = await specOn(t, "codex", { model: { provider: "openai", modelId }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data) });
+    const [ask, place] = ["ask_person", "person_location"].map((name) => built.session.tools.find((tool) => tool.name === name));
+    const { wants, live } = ask.inputSchema.properties.questions.items.properties;
+    assert.deepEqual([place !== undefined, live !== undefined, wants.enum], [follows, follows, ["location"]], modelId);
+  }
+});
+
+test("a run started while its server offered it reads no place once the server does not", async (t) => {
+  const { held } = await import("../dist/runner/held.js");
+  const { liveRows } = await import("../dist/live-place.js");
+  for (const livePlaces of [true, false]) await t.test(`livePlaces ${livePlaces}`, async (t) => {
+    const { store } = await specOn(t, "codex", { ownProcess: true, model: { provider: "openai", modelId: "gpt-5.5" }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ livePlaces }) } });
+    const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date().toISOString(), live: true };
+    for (const [key, value] of Object.entries(await liveRows(store, RUN, "token:a", given, Date.now()))) if (value !== undefined) await store.settings.put(key, value);
+    assert.match(await held().personLocation(), livePlaces ? /latitude 52\.52/ : /^The person no longer shares where they are/);
+  });
+});
+
 test("a claude-agent run whose answer misses its output schema is asked once more in the same session, in the server's words, and ends on the corrected answer", { timeout: 180_000 }, async (t) => {
   const asked = [];
   const fake = await fakeAnthropic({

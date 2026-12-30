@@ -12,7 +12,7 @@ import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive, takesLive } from "../dist/live-place.js";
+import { endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -824,6 +824,27 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
   await over(put({ at: at(5_000) }), "done");
   assert.equal(await kept(), undefined);
+});
+
+test("a server that does not offer it goes on until no place is left: after a store that failed, and a point that came meanwhile", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const rows = new Map([[liveKey("run-left"), { by: "token:a", exact: false, since: 0, heard: 0, received: 0, point: gate() }]]);
+  let looks = 0, fails = 1;
+  const settings = {
+    all: async () => { looks += 1; if (fails-- > 0) throw new Error("the store is not there"); return [...rows].map(([key, value]) => ({ key, value })); },
+    // The first try finds another row than it read.
+    removeIf: async (key) => (looks > 2 ? rows.delete(key) : false),
+  };
+  const stop = startLiveSweep({ settings, runs: { get: async () => undefined } }, false);
+  const minute = async () => { t.mock.timers.tick(60_000); await new Promise(setImmediate); };
+  await new Promise(setImmediate);
+  assert.deepEqual([looks, rows.size], [1, 1]);
+  for (let more = 0; more < 3; more += 1) await minute();
+  assert.equal(rows.size, 0);
+  const gone = looks;
+  for (let more = 0; more < 3; more += 1) await minute();
+  assert.equal(looks, gone, "and then looks no more");
+  await stop();
 });
 
 test("another caller is told what one is told of a run there is none of", { timeout: 120_000 }, async (t) => {

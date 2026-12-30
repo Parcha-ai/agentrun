@@ -89,7 +89,7 @@ import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
-import { LIVE_TOOL } from "../device-kinds/index.js";
+import { LIVE, LIVE_TOOL } from "../device-kinds/index.js";
 import { liveRegistration, readsLive } from "../live-place-tool.js";
 import { ASK_TOOL, askPersonWith, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
@@ -1435,8 +1435,13 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // ask_person, when granted: pi's own tool (tools.ts askPerson), bound as a host tool the way the web tools are. Its call
   // answers what pi's does; the loop then cuts the CLI's turn at the question (adapter-loop.ts, turn-ending host tools),
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? []) as never, ctx) : undefined;
-  const liveTool = askTool && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
+  // A place that changes is for the main agent's own call alone. Where the harness runs the model's scripts itself, every
+  // call is a script's, whose output is a row of its own; where its requests reach no proxy of ours, nothing tells its
+  // sub-agents' calls apart. There the tool is not given and no question asks for it: one place is all a person can give.
+  const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
+  const follows = !ownScripts && facts.wire !== "plan";
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith((launch.deviceAnswers ?? []).filter((offer) => follows || offer !== LIVE)) as never, ctx) : undefined;
+  const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
    *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read

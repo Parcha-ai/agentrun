@@ -865,7 +865,7 @@ export type Serve = { url: string; baseUrl: string; port: number; token: string;
    *  runner beside it reads them at each claim (runner/beside.ts serverFacts), for the harnesses it offers
    *  (harness-allow.ts), and drops the arguments a model's Skill call hands claude-agent's skills where they say it serves
    *  others (claude-skill-args.ts). */
-  serverFacts: () => ServesOthersFacts;
+  serverFacts: () => ServesOthersFacts & { readonly livePlaces: boolean };
   /** The OLLAMA_HOST its runner beside it asks (ollama-provider.ts ollamaHostOf): this server's own, else the default
    *  address where this is one owner's own machine; none on a shared one that names none (runner/beside.ts ollamaHost). */
   ollamaHost: string | undefined;
@@ -6085,7 +6085,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     beside,
     dial: { ...(options.publicUrl ? { url: options.publicUrl.replace(/\/+$/, "") } : {}), tokens: attach.machineTokens, hub: attachHub },
     localInstall,
-    serverFacts,
+    serverFacts: () => ({ ...serverFacts(), livePlaces: liveOn }),
     ollamaHost,
     own: mcpServers.own,
     ...(fauxGitHub ? { fauxGitHub: { api: fauxGitHub.url, ...(fauxGitHub.web ? { web: fauxGitHub.web } : {}) } } : {}),

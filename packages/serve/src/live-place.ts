@@ -108,9 +108,10 @@ export async function otherWrote(store: Pick<Store, "runs" | "wroteBeside">, run
 }
 
 /** What the agent of run `runId` reads. A place is as old as its own time says, never younger than its arrival does. One
- *  that was old when the answer gave it is their last known place, until a new one has come. */
-export async function liveWords(store: Settings, runId: string, now: number): Promise<string> {
-  const live = await read(store, runId);
+ *  that was old when the answer gave it is their last known place, until a new one has come. `off`: the server does not
+ *  offer this any more, so what is still kept is read by nobody. */
+export async function liveWords(store: Settings, runId: string, now: number, off = false): Promise<string> {
+  const live = off ? undefined : await read(store, runId);
   if (!live || timeOver(live, now)) {
     return `${(await sharers(store, runId)).length ? "The person no longer shares where they are" : "The person does not share where they are"}, so their place now is not known. Go on without it, or ask for it again with ask_person if your answer needs it. Don't tell anybody else a place you read before.`;
   }
@@ -131,12 +132,16 @@ export async function sweepLive(store: Settings & Pick<Store, "runs">, now: numb
   }
 }
 
-/** sweepLive now and every minute, until the answer is called. */
+/** sweepLive now and every minute, until the answer is called. Where the server does not offer this (`on` false), only
+ *  until none is left: a store that failed, or a point that came meanwhile, is no reason to keep one. */
 export function startLiveSweep(store: Parameters<typeof sweepLive>[0], on: boolean): () => Promise<void> {
   let at: Promise<void> = Promise.resolve();
-  const sweep = () => void (at = at.then(() => sweepLive(store, Date.now(), !on)).catch(() => undefined));
+  const sweep = () => void (at = at.then(async () => {
+    await sweepLive(store, Date.now(), !on);
+    if (!on && !(await store.settings.all({ prefix: liveKey("") })).length) clearInterval(timer);
+  }).catch(() => undefined));
+  const timer = setInterval(sweep, SWEEP_MS).unref();
   sweep();
-  const timer = on ? setInterval(sweep, SWEEP_MS).unref() : undefined;
   return async () => {
     clearInterval(timer);
     await at;

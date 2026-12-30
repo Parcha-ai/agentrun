@@ -3717,7 +3717,8 @@ follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
-- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person or read a place they share, and works on
+  the run's model. The tool
   settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
   [on by default](#tools), named or not, until a setting turns one off.
 - **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the
@@ -7872,7 +7873,8 @@ the place there: that is not checked. Unset, the tool, the routes and the served
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
-start, also those shared through the others, so that none is left once it is turned off. The
+start, also those shared through the others, and tries again each minute until none is left; the agent of a run beside it
+reads none meanwhile. The
 question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
 one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
 `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
@@ -7894,7 +7896,9 @@ answers `"over"`. To tell, the server keeps who ran such a command until then, i
 command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
 answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
-worker of a team is never offered this. The place in the answer itself stays in the run, as one given once does, and the
+worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
+it runs in its code mode) or sends its model requests past the server (Cursor): there a question can ask for one place
+alone. A sub-agent's call of `person_location` is refused. The place in the answer itself stays in the run, as one given once does, and the
 model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
 files in the run's folder may hold what the tool answered.
 
