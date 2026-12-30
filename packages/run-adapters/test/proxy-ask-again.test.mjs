@@ -27,12 +27,13 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
 
 /** A proxy whose gateway answers each request as its name's next entry of `script` says ('held': once `free(name)` is
  *  called). `asked`: the names in the order they reached the gateway; `cut`: those whose request was aborted there. */
-async function gateway(t, script, { waits = true, spentUsd } = {}) {
+async function gateway(t, script, { waits = true, spentUsd, optional, onBody = () => {} } = {}) {
   const asked = [], cut = [], told = [], booked = [], final = [], logged = [], held = new Map();
   const shared = { beforeRequest: async () => ({}), afterRequest: async (usage, _ticket, ended) => void booked.push([usage.usd, ended.label ?? ended.end]), ...(waits ? { keySpent: (said) => void told.push(said) } : {}), ...(spentUsd === undefined ? {} : { spentUsd: () => spentUsd }) };
   const fetchOne = async (_url, { body, signal }) => {
     const { name } = JSON.parse(body);
     asked.push(name);
+    onBody(JSON.parse(body));
     const next = script[name].shift();
     if (next !== 'held') return next();
     return new Promise((resolve, reject) => {
@@ -42,10 +43,10 @@ async function gateway(t, script, { waits = true, spentUsd } = {}) {
       signal.addEventListener('abort', () => { if (!whole) cut.push(name); reject(signal.reason); });
     });
   };
-  const start = () => startModelProxy({ policy, model: 'm', origin: 'https://gateway.invalid', credential: () => 'provider-secret', hooks: shared, price: () => 1, log: (...line) => void logged.push(line), onFinal: (words) => void final.push(words), fetch: fetchOne }, KEY);
+  const start = () => startModelProxy({ policy, optional, model: 'm', origin: 'https://gateway.invalid', credential: () => 'provider-secret', hooks: shared, price: () => 1, log: (...line) => void logged.push(line), onFinal: (words) => void final.push(words), fetch: fetchOne }, KEY);
   const p = await start();
   t.after(() => p.close());
-  const send = (name, { signal, at = p } = {}) => fetch(`${at.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm', name }), signal })
+  const send = (name, { signal, at = p, more = {} } = {}) => fetch(`${at.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm', name, ...more }), signal })
     .then(async (answer) => ({ status: answer.status, text: await answer.text() }), () => ({ left: true }));
   return { p, start, send, asked, cut, told, booked, final, logged, free: (name) => held.get(name)() };
 }
@@ -85,6 +86,26 @@ test('refused again after the wait: the refusal is final, told once and booked a
   assert.deepEqual(g.asked, ['a', 'd', 'd']);
   assert.deepEqual([g.told.filter((said) => said !== undefined), g.final], [['Budget has been exceeded!'], ['Budget has been exceeded!']]);
   assert.deepEqual(g.booked.map(([usd]) => usd), [1, 0]);
+});
+
+test('a setting the request can do without is refused, then the key as spent on the second try: the usual refusal of a spent key, told once, booked once at nothing, and no third try', async (t) => {
+  const forgotten = [];
+  const optional = {
+    without: ({ extra, ...body }, headers) => extra === undefined ? undefined : { body, headers: { ...headers } },
+    refusedBy: (words) => words.includes('extra'),
+    wasRefused: async () => false,
+    refused: async (_conversation, of) => void forgotten.push(of),
+  };
+  const bodies = [];
+  const g = await gateway(t, { d: [refusal('extra: Extra inputs are not permitted'), refused, good] }, { optional, onBody: (body) => bodies.push(body) });
+  const answer = await g.send('d', { more: { extra: true } });
+  assert.match(answer.text, /model_key_spent/);
+  await until(() => g.booked.length === 1, 'its booking');
+  await settle();
+  assert.deepEqual(bodies.map((body) => body.extra), [true, undefined]);
+  assert.deepEqual(forgotten, [{ status: 400, model: 'm' }]);
+  assert.deepEqual([g.asked, g.told], [['d', 'd'], ['Budget has been exceeded!']]);
+  assert.deepEqual(g.booked.map(([usd]) => usd), [0]);
 });
 
 test('its client leaves during the wait: it ends at once, is never asked again and is booked at nothing; the next request goes', async (t) => {
