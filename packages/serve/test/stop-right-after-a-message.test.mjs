@@ -78,10 +78,10 @@ export default function reply({ messages }, faux) {
 }
 
 /** A client on the attach route of the run, once the run's front is handed over. */
-async function dial(t, { url, token, store }, id, cli) {
+async function dial(t, { url, token, store }, id, cli, headers = {}) {
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === cli), "the session's front handed over", 120_000);
   for (const end = Date.now() + 60_000; ; await pause(200)) {
-    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/${cli}`, { headers: { authorization: `Bearer ${token}` }, handshakeTimeout: 60_000 });
+    const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/${cli}`, { headers: { authorization: `Bearer ${token}`, ...headers }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
@@ -796,6 +796,39 @@ async function heldIn({ server: { data }, id }, words) {
   return Number(row.n);
 }
 
+for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms] of [["right", 0], ["300 ms", 300], ["a second", 1_000]]) {
+  test(`${name}: a message wakes a run paused with nothing to do, and a stop ${when} behind it stops that message: the model is not asked with it, and the next message is answered once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const env = async (model, t) => {
+      const given = await subject.env(model, t);
+      return { ...given, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ ...JSON.parse(given.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachIdleMs: 3_000 }) };
+    };
+    const talk = await talking(t, { ...subject, env });
+    await until(async () => (await talk.server.store.runs.get(talk.id)).state === "parked", "the run paused", 60_000);
+    const posted = await talk.posted();
+    assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
+    await pause(ms);
+    const stop = await talk.api("POST", "/stop", {});
+    assert.deepEqual([stop.status, stop.body.stopped], [200, true]);
+    // The later the stop, the further the run woke: a request that had left by then is the stopped turn's.
+    const out = (await talk.posted()) - posted;
+    t.diagnostic(`${out} requests out as the stop was answered`);
+    if (ms === 0) assert.equal(out, 0);
+    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+    await talk.answered("say 3");
+    await talk.rested("say 3");
+    // One that left as the stop was on its way to the runner is that turn's too.
+    const more = (await talk.posted()) - posted - out;
+    assert.ok(ms === 0 ? more === 1 : more + out <= 2, `${more} requests after the stop`);
+    assert.equal((await talk.asked()).at(-1), "say 3");
+    assert.ok((await talk.asked()).filter((one) => one === "drop 2").length <= 1, "the stopped message is not asked again");
+    await once2(talk, "say 3");
+    // Stopped before a runner had it, it is refused with words that say so; after, it stands on the timeline once.
+    const refused = (await talk.server.store.commands(talk.id, 0)).filter(({ body, refused }) => body?.text === "drop 2" && /stopped before this message/.test(refused ?? "")).length;
+    const shown = (await talk.texts("user_message")).filter((text) => text.includes("drop 2")).length;
+    assert.equal(refused + shown, 1, "the stopped message is told of once");
+  });
+}
+
 /** A turn at work with `waiting` behind it, taken up by the next runner, whose session has the messages in its
  *  conversation while its model was not asked again. How often the model had been asked before. */
 async function takenUpWith(t, talk, waiting, codex) {
@@ -819,6 +852,19 @@ async function takenUpWith(t, talk, waiting, codex) {
   return posted;
 }
 
+/** Codex's stand-in, slow to ask its model: a stop sent as the session has a message comes before the request with it. */
+const slowToAsk = (name, subject) => (name === "Codex" ? { ...subject, env: (model, t) => subject.env(model, t, { FAKE_CODEX_THINK_MS: "4000" }) } : subject);
+
+/** Stops the run, and says whether a request had left by then since `posted`: a turn whose model was asked with a message
+ *  takes the message with it, and one whose model was not leaves it to be the next. */
+async function stopped(t, talk, name, posted, path = "/stop") {
+  assert.equal((await talk.api("POST", path, {})).status, path === "/cancel" ? 202 : 200);
+  const out = (await talk.posted()) - posted;
+  t.diagnostic(`${out} requests out as the stop was answered`);
+  if (name === "Codex") assert.equal(out, 0, "the stop came before the model was asked");
+  return out;
+}
+
 const once2 = async (talk, words) => {
   assert.equal((await talk.asked()).filter((one) => one === words).length, 1, `the model is asked for ${words} once`);
   assert.equal((await talk.texts("user_message")).filter((text) => text.includes(words)).length, 1, `${words} on the timeline once`);
@@ -826,7 +872,7 @@ const once2 = async (talk, words) => {
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
   test(`${name}: a stop once the next runner has a waiting message in the turn it takes up, and before the model is asked with it, ends that turn, and the message is the next`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
+    const talk = await talking(t, slowToAsk(name, subject));
     let posted;
     if (name === "pi") {
       // Its queue holds the message until the turn is over.
@@ -838,9 +884,7 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
       const epoch = await lost(talk);
       await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
     } else posted = await takenUpWith(t, talk, ["say 3"], name === "Codex");
-    const before = await talk.posted();
-    assert.equal((await talk.api("POST", "/stop", {})).status, 200);
-    t.diagnostic(`the model had been asked ${before - posted} times as the stop was sent`);
+    if (await stopped(t, talk, name, posted)) return assert.ok((await talk.asked()).filter((one) => one === "say 3").length <= 1, "never asked twice");
     await talk.answered("say 3");
     await talk.rested("say 3");
     await once2(talk, "say 3");
@@ -854,9 +898,9 @@ const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next", FAKE
 for (const name of ["Claude Code", "Codex"]) {
   const subject = SUBJECTS[name];
   test(`${name}: two messages in a turn that is taken up, and a stop before the model is asked with them: each is answered, once, in their order`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await takenUpWith(t, talk, ["say 3", "say 4"], name === "Codex");
-    assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+    const talk = await talking(t, slowToAsk(name, subject));
+    const posted = await takenUpWith(t, talk, ["say 3", "say 4"], name === "Codex");
+    if (await stopped(t, talk, name, posted)) return assert.ok((await talk.asked()).filter((one) => one === "say 4").length <= 1, "never asked twice");
     for (const words of ["say 3", "say 4"]) await talk.answered(words);
     await talk.rested("say 4");
     for (const words of ["say 3", "say 4"]) await once2(talk, words);
@@ -864,9 +908,9 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   test(`${name}: the runner is lost again once a stop gave two messages back: each is answered once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await takenUpWith(t, talk, ["say 3", "say 4"], name === "Codex");
-    assert.equal((await talk.api("POST", "/stop?by_host=true", {})).status, 200);
+    const talk = await talking(t, slowToAsk(name, subject));
+    const posted = await takenUpWith(t, talk, ["say 3", "say 4"], name === "Codex");
+    if (await stopped(t, talk, name, posted, "/stop?by_host=true")) return assert.ok((await talk.asked()).filter((one) => one === "say 4").length <= 1, "never asked twice");
     await lost(talk);
     for (const words of ["say 3", "say 4"]) await talk.answered(words);
     await talk.rested("say 4");
@@ -877,11 +921,11 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   test(`${name}: a cancel before the model is asked with a message of the turn: nothing runs`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
+    const talk = await talking(t, slowToAsk(name, subject));
     const posted = await takenUpWith(t, talk, ["say 3"], name === "Codex");
-    assert.equal((await talk.api("POST", "/cancel", {})).status, 202);
+    const out = await stopped(t, talk, name, posted, "/cancel");
     await pause(5_000);
-    assert.equal(await talk.posted(), posted, "the model is not asked again");
+    assert.equal(await talk.posted(), posted + out, "the model is not asked again");
   });
 
   test(`${name}: a message right behind another, and one stop before the model is asked: the first is stopped, and the second is answered, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {

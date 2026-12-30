@@ -72,6 +72,8 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     await pause(700);
   });
   let [holds, drops, claims, shut, copies] = [0, 0, 0, capped, 0];
+  /** The requests that had left as the runner was lost. */
+  let out;
   const follow = once(async () => {
     if (then === "stop") {
       await sendCommand(server, RUN, { kind: "stop" });
@@ -194,6 +196,7 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
   if (then === "lost") {
     await followed.promise;
     opened.clock.skewMs += 2 * STEADY_LEASE.leaseMs;
+    out = llm.seen.length;
     startOne(again ? 2 : 1);
   }
   let rest;
@@ -223,6 +226,11 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
     return { asked: await asked(), read: read(), named: await rows() };
   }
   const said = await times("user_message", (one) => (one.text ?? one.summary)?.includes(WORDS));
+  // The message is on the record as the request that carries it leaves: that one is made again.
+  if (then === "lost" && when === "asked") {
+    assert.deepEqual([out, llm.seen.length, end.metrics?.requests, read()], [2, 3, 3, [0, 1, 1]]);
+    return { asked: await asked(), state: end.state, said, taken: (await steerRows()).map((one) => one.takenAt !== null) };
+  }
   return { ...(rest && { rest }), asked: await asked(), state: end.state, summary: end.summary, claims, requests: llm.seen.length, booked: end.metrics?.requests, read: read(), said, taken: (await steerRows()).map((one) => one.takenAt !== null && one.refused === null), open: holds - drops };
 }
 
@@ -255,7 +263,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a run's quest
     assert.deepEqual(end, typeof expected === "function" ? expected(end) : expected);
   });
   for (const when of harness === "claude-agent" || harness === "codex" ? ["asked", "wait"] : ["wait"]) {
-    row(`${NAMES[when]}, the runner lost right after: the next one gives it to the model, once`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "lost" }), answered(2)));
-    row(`${NAMES[when]}, a Stop right after: the model reads it once`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "stop" }), { asked: 1, read: when === "wait" ? [0, 1, 1] : [0, 1], named: [] }));
+    row(`${NAMES[when]}, the runner lost right after: the next one ${when === "asked" ? "makes its request again" : "gives it to the model, once"}`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "lost" }), when === "asked" ? { asked: 1, state: "ended", said: 1, taken: [true] } : answered(2)));
+    row(`${NAMES[when]}, a Stop right after: it stands in the conversation once`, async (t) => assert.deepEqual(await play(t, harness, { when, then: "stop" }), { asked: 1, read: [0, 1, 1], named: [] }));
   }
 });
