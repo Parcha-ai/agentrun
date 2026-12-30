@@ -161,7 +161,7 @@ for (const [scenario, expected] of cases) {
     }
     await closing;
     const attempts = await server.runAttempts.forRun("run-1");
-    const cut = scenario === "loss then teardown" ? "lease_lapse" : expected.includes("release:retry") ? "retry" : null;
+    const cut = scenario === "loss then teardown" ? "lease_lapse" : scenario === "silent close" ? "drain" : expected.includes("release:retry") ? "retry" : null;
     assert.deepEqual(attempts.map((a) => [a.epoch, a.cut]), [[1, cut]]);
     assert.deepEqual(trace, expected);
   });

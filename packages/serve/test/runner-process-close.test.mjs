@@ -178,7 +178,8 @@ test("a slow release keeps renewing until the original close bound and invalidat
     [3_000, "renew"], [4_000, "renew"], [5_000, "renew"], [6_000, "renew"], [7_000, "renew"],
     [8_000, "renew"], [8_000, "kill loop"], [8_000, "unwatch"], [8_000, "remove presence"], [8_000, "closed"],
   ]);
-  assert.deepEqual(await attempts(), [[1, null]]);
+  // The release never landed, so the drain written as the close began is what the claim says.
+  assert.deepEqual(await attempts(), [[1, "drain"]]);
 });
 
 // The close reads its runs' ends (closingEnds) after the stop's window is fixed (beginStop) and before it waits for the
