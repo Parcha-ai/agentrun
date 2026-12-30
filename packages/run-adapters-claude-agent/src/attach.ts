@@ -692,6 +692,8 @@ export class ClaudeAttachHub implements AttachTap {
       } catch (error) {
         reply(said(error));
         done(error);
+        // Its client was told that it failed: it is not tried again behind it, for its next one would be a second.
+        return subtype === 'interrupt';
       }
     }
     // A control_response (an answer to a run's ask) is for a later version: dropped, as any other frame is.

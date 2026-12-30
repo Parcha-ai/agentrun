@@ -3010,7 +3010,8 @@ export interface Store {
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
   /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
-   *  under the claim: the runner that places it, this one or a later, withdraws it. False when no such message waits. */
+   *  under the claim: the runner that places it, this one or a later, withdraws it. Of two under one id, the
+   *  older. False when none waits. */
   stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */

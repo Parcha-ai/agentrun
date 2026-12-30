@@ -7,7 +7,8 @@ export interface UnbegunMessages {
   /** Sends a client's message to the run (`submit`), waiting here from now until its turn begins. A refused one waits no
    *  longer; one that may have reached the run all the same (`mayHaveReached`) keeps a stop it already has. */
   took(id: string, submit: () => Promise<void>): Promise<void>;
-  /** A client's stop that finds no turn running: kept for the oldest message no stop is kept for. Undefined with none. */
+  /** A client's stop that finds no turn running: kept for the oldest message no stop is kept for, or none that its client
+   *  was told of. Undefined with none. */
   stopNext(): KeptStop | undefined;
   /** Whether a stop is kept for the message of this id. */
   stopped(id: string): boolean;
@@ -22,11 +23,11 @@ export interface KeptStop {
   readonly sent: Promise<boolean>;
   /** Whether the message's turn began meanwhile, and was stopped so. */
   used(): boolean;
-  /** The stop is kept no longer: the message waits as it did before it. */
-  drop(): void;
+  /** Its client was not told that it is done. It stays kept, and the client's next stop is this message's again. */
+  untold(): void;
 }
 
-interface Waiting { stopped: boolean; used: boolean; sent: Promise<boolean> }
+interface Waiting { stopped: boolean; untold: boolean; used: boolean; sent: Promise<boolean> }
 
 export function unbegunMessages(): UnbegunMessages {
   /** By id, in order. */
@@ -35,7 +36,7 @@ export function unbegunMessages(): UnbegunMessages {
     took: async (id, submit) => {
       const maybe = (error: unknown) => (error as { mayHaveReached?: unknown } | null)?.mayHaveReached === true;
       const sending = submit();
-      const one: Waiting = { stopped: false, used: false, sent: sending.then(() => true, maybe) };
+      const one: Waiting = { stopped: false, untold: false, used: false, sent: sending.then(() => true, maybe) };
       waiting.set(id, one);
       try {
         await sending;
@@ -45,11 +46,12 @@ export function unbegunMessages(): UnbegunMessages {
       }
     },
     stopNext: () => {
-      const next = [...waiting].find(([, { stopped }]) => !stopped);
+      const next = [...waiting].find(([, { stopped, untold }]) => !stopped || untold);
       if (!next) return undefined;
       const [id, one] = next;
       one.stopped = true;
-      return { id, sent: one.sent, used: () => one.used, drop: () => void (one.stopped = false) };
+      one.untold = false;
+      return { id, sent: one.sent, used: () => one.used, untold: () => void (one.untold = true) };
     },
     stopped: (id) => waiting.get(id)?.stopped === true,
     begun: (id) => {

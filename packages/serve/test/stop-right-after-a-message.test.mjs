@@ -20,7 +20,7 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
-import { startRunFront, STOP_FAILED } from "../dist/runner/codex-run-front.js";
+import { attachMessage, startRunFront, STOP_NOT_KEPT } from "../dist/runner/codex-run-front.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -459,11 +459,11 @@ test("a stop that names a turn is that turn's alone: pressed twice while a messa
 });
 
 /** A front whose turn is on its way out (no turn "running"), a Codex client on it, and a door the test answers for. */
-async function frontWith(t, door) {
+async function frontWith(t, door, options = {}) {
   const hub = new CodexAttachHub();
   hub.link({ init: {}, threadId: "th-1", request: async () => ({}) });
   const session = { turning: false, attach: (client, door) => hub.join(client, door) };
-  const front = await startRunFront({ session, door, listen: { bind: "127.0.0.1" }, redact: (text) => text });
+  const front = await startRunFront({ ...options, session, door, listen: { bind: "127.0.0.1" }, redact: (text) => text });
   t.after(() => front.close());
   const ws = new WebSocket(`ws://127.0.0.1:${front.port}`, { headers: { authorization: `Bearer ${front.token}` } });
   t.after(() => ws.terminate());
@@ -505,17 +505,49 @@ test("while a stopped turn is ending, a stop that names it is not kept for the m
 });
 
 for (const [when, stopWaiting] of [["does not take it, for the message no longer waits", async () => false], ["cannot be written", async () => { throw new Error("db.internal:5432 refused"); }]]) {
-  test(`a stop kept for a message whose row ${when} is not said to be done, and the next stop is that message's again`, { timeout: 60_000 }, async (t) => {
+  test(`a stop kept for a message whose row ${when} is not said to be done, stays kept in this runner, and the next stop is that message's again`, { timeout: 60_000 }, async (t) => {
     let answers = stopWaiting;
     const { front, message, stop } = await frontWith(t, { submit: async () => {}, interrupt: assert.fail, stopWaiting: (id) => answers(id) });
     const { result, error } = await stop(2, {});
-    assert.deepEqual([result, error?.message], [undefined, STOP_FAILED]);
-    assert.equal(front.stopped(message), false);
-    answers = async () => true;
+    assert.deepEqual([result, error?.message], [undefined, STOP_NOT_KEPT]);
+    assert.equal(front.stopped(message), true);
+    answers = async (id) => (assert.equal(id, message), true);
     assert.deepEqual((await stop(3, {})).result, {});
     assert.equal(front.stopped(message), true);
   });
 }
+
+test("a stop kept for a message whose check stays out is answered in time with no error, and written once the check is back; the next stop is not spent on that message", { timeout: 60_000 }, async (t) => {
+  let passed;
+  let stops = 0;
+  const wrote = [];
+  const { front, message, stop } = await frontWith(t, { submit: () => new Promise((resolve) => (passed ??= resolve)), interrupt: async () => void (stops += 1), stopWaiting: async (id) => (wrote.push(id), true) }, { stopWaitMs: 300 });
+  assert.deepEqual((await stop(2, {})).result, {});
+  assert.deepEqual((await stop(3, {})).result, {});
+  assert.deepEqual([front.stopped(message), wrote, stops], [true, [], 1]);
+  passed();
+  await until(() => wrote.length === 1, "the stop written all the same");
+  assert.deepEqual([front.stopped(message), wrote], [true, [message]]);
+});
+
+test("a message stopped while it waits and sent again under its id is one message, still stopped; a caller's own `stopped` reaches no message's row", { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
+  const talk = await talking(t, SUBJECTS["Claude Code"]);
+  const { store, sealKey, data } = talk.server;
+  assert.equal(await talk.say("drop 2"), undefined);
+  await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked for drop 2");
+  const said = await talk.api("POST", "/messages", { content: "say 3", stopped: true });
+  assert.equal(said.status, 400, JSON.stringify(said.body));
+  const id = randomUUID();
+  const send = (again) => attachMessage(store, sealKey, talk.id, "drop 3", id, async () => {}, undefined, data, undefined, again);
+  await send(false);
+  const run = await store.runs.get(talk.id);
+  assert.equal(await store.stopWaiting({ runId: talk.id, runner: run.runner, epoch: run.epoch }, id), true);
+  await send(true);
+  const rows = (await store.commands(talk.id, 0)).filter(({ body }) => body?.message_id === id);
+  assert.deepEqual(rows.map(({ body }) => [body.text, body.stopped]), [["drop 3", true]]);
+  assert.ok((await store.commands(talk.id, 0)).every(({ body }) => body?.message_id === id || body?.stopped === undefined));
+  await talk.stop();
+});
 
 test("a stop kept for a message whose turn begins as the stop is written stopped that turn: it is done", { timeout: 60_000 }, async (t) => {
   let began;
