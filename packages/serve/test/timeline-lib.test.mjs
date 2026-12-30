@@ -853,6 +853,39 @@ test("previews keep a URL's origin, path and query keys; values, fragment and us
   for (const secret of ["SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "SECRET6", "frag-secret", userinfo("pw")]) assert.ok(!all.includes(secret), `a row holds ${secret}`);
 });
 
+const interruption = "Tool bash was interrupted and may have partially run";
+const framed = (message) => `<harness>\n[error] ${message}\n</harness>`;
+
+for (const message of [interruption, "Tool bash was interrupted by a restart and may have partially run"]) {
+  for (const output of ["", "first line\nsecond line  "]) {
+    test(`Pi preview shows "${message}" ${output ? "after the output" : "alone"}`, () => {
+      const entry = result("a", "bash", framed(message), 1, { isError: true });
+      if (output) entry.model[0].content.unshift({ type: "text", text: output });
+      entry.data = { diagnostics: [{ severity: "error", code: "interrupted", message }] };
+      const rows = timelineOf([assistant([call("a", "bash", { command: "make" })]), entry]);
+      const row = rows.find((one) => one.kind === "tool_result");
+      assert.deepEqual([row.summary, row.tool_status, row.interrupted], ["Ran `make` interrupted", "failed", true]);
+      assert.equal(row.tool_result_preview, output ? `${output}\n${message}` : message);
+      assert.equal(entry.model[0].content.at(-1).text, framed(message));
+    });
+  }
+}
+
+test("a preview keeps command output, refusals and interruptions without a matching Pi diagnostic", () => {
+  const block = framed(interruption);
+  const data = { diagnostics: [{ severity: "error", code: "interrupted", message: interruption }] };
+  for (const [text, extra, metadata] of [
+    [block, {}, data],
+    [block, { isError: true, details: { "agentrun.refused": true } }, data],
+    ["make failed", { isError: true }],
+    [block, { isError: true, details: { "agentrun.interrupted": true } }],
+    [framed("printed by the command"), { isError: true }, data],
+  ]) {
+    const entry = { ...result("a", "bash", text, 1, extra), data: metadata };
+    assert.equal(timelineOf([entry]).find((row) => row.kind === "tool_result").tool_result_preview, text);
+  }
+});
+
 test("a failed call answered only by the harness's diagnostics block is summarized by its error, not by the block's tag", () => {
   const rows = timelineOf([
     assistant([

@@ -238,4 +238,10 @@ export interface Workspace {
   /** Where the runner keeps this Workspace's folder for a computer that holds it as a synced folder (Mode 2's disk:
    *  synced-folder.ts). Absent: its folder is never synced into a computer. */
   syncStore?(): FolderStore;
+  /** The absolute path the run's model reaches this folder by, where a relative path of its is another folder's (the
+   *  run's own files on a machine's own disk: machine-disk.ts). Absent: a relative path is this folder's. */
+  readonly at?: string;
 }
+
+/** `path` of `work`, as the run's model is told it so that its own file tools find it there. */
+export const toldPath = (work: Pick<Workspace, "at">, path: string): string => (work.at === undefined ? path : `${work.at}/${path}`);

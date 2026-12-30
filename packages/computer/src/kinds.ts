@@ -155,10 +155,11 @@ export function imageChoice<Configuration extends Pick<KindCapabilities, "image"
 export const imageChoicesOf = (entry: Pick<ProviderEntry, "namedImage" | "defaultImage">, serving: readonly Pick<KindCapabilities, "image">[], kind: ComputerSettingKind): string[] =>
 	[...new Set([...(entry.namedImage === undefined ? [] : [entry.namedImage]), ...imagesOf(serving, entry.defaultImage?.[kind])])];
 
-/** A descriptor as Settings shows it: its data, and the setting kinds its capabilities serve, derived by serves(). */
+/** A descriptor as Settings shows it: its data, and the setting kinds its capabilities serve, derived by serves(), without
+ *  those it says it gives no agent (unserved). */
 export function entryOf(descriptor: ProviderDescriptor): ProviderEntry {
 	const { load: _load, ...data } = descriptor;
-	return { ...data, mounts: derivedMounts(descriptor), kinds: SETTING_KIND_NAMES.filter((kind) => descriptor.capabilities.some((one) => serves(one, kind))) };
+	return { ...data, mounts: derivedMounts(descriptor), kinds: SETTING_KIND_NAMES.filter((kind) => descriptor.unserved?.[kind] === undefined && descriptor.capabilities.some((one) => serves(one, kind))) };
 }
 
 /** Every provider Settings offers: each built-in descriptor (descriptors/index.ts), as entryOf gives it. */

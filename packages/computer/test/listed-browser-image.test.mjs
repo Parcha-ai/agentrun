@@ -10,7 +10,8 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { browserRecipeHash, PROGRAMS, RECIPE } from "../browser/recipe.mjs";
 import { DOCKER_BASE } from "../dist/index.js";
-import { GATE_UID, PAGE_UID, RELAY_PORT } from "../dist/listed-browser/main.js";
+import { RELAY_PORT } from "../dist/listed-browser/devtools-relay.js";
+import { GATE_UID, PAGE_UID } from "../dist/listed-browser/main.js";
 import { snapshotApt } from "./snapshot-apt.mjs";
 
 const PACKAGE = fileURLToPath(new URL("..", import.meta.url));

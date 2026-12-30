@@ -122,7 +122,7 @@ const UNKNOWN = { usd: null, so_far_usd: 0, unpriced: 1 };
 
 /** Runs one whole run; `plan` null is a plain answer. Returns its end state, usage, booked requests and the journal's
  *  mentions of the CLI's words (one string per record, the words joined by `+`). */
-async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, goesOn, drive, slow, closing } = {}) {
+async function run(t, plan, { booked = false, stopAt, commandPollMs, command, read, attached, once = attached !== undefined, goesOn, drive, slow, closing, woke } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "claude-echo-run-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -159,9 +159,12 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
       return { text: "the node answered" };
     },
   };
+  // `woke`: the run sets a wake on itself first, then `plan` is said.
+  const wakes = { ...node, name: "wake", description: "Wake later.", call: async () => ({ text: "set" }) };
+  const setsWake = (text) => (text.includes("Read the whole repository.") ? 'call wake {"action":"set","reason":"Look again.","in_s":60}' : undefined);
   const callsNode = (text) => (text.includes("Read the whole repository.") ? "call node {}" : undefined);
   const sdk = plan
-    ? scripted(plan, booked ? { afterToolResult: true, script: callsNode } : { once })
+    ? scripted(plan, woke ? { afterToolResult: true, script: setsWake } : booked ? { afterToolResult: true, script: callsNode } : { once })
     : fakeSdk({ mirrorLagMs: 10, script: () => undefined, reply: () => "done" });
   const harness = await productionCliHarness("claude-agent", {
     model: MODEL,
@@ -189,7 +192,7 @@ async function run(t, plan, { booked = false, stopAt, commandPollMs, command, re
         ...(goesOn ? { goesOn } : {}),
         facts: claudeFacts,
         record: harness.record,
-        session: { key: "root", label: "root", system: ["Go."], tools: booked ? [node] : [], context: "fresh" },
+        session: { key: "root", label: "root", system: ["Go."], tools: woke ? [wakes] : booked ? [node] : [], context: "fresh" },
         input: "Read the whole repository.",
         runCap: { capUsd: () => undefined, modelOf: () => undefined },
         hooks: quiet,
@@ -615,4 +618,61 @@ test("a run whose end no reader may read asks the model nothing for it, and its 
     read: async (dir) => { left = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.going_on").map(({ data }) => [data.answer, data.model]); },
   });
   assert.deepEqual([out.state, out.requests, left], ["ended", 0, [["unread", undefined]]]);
+});
+
+for (const [what, press, marked] of [
+  ["nobody stopped", async () => {}, true],
+  ["a client stopped as it worked", async ({ escape }) => escape(), false],
+  ["a person stopped as it ended", undefined, false],
+]) {
+  test(`a turn ${what}, of a run that set a wake: its end ${marked ? "says that it broke off" : "says no such thing"}, the server keeping no run going`, { timeout: 120_000 }, async (t) => {
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    let ends;
+    const out = await run(t, [{ hang: () => hang() }], {
+      woke: true,
+      attached: { held: () => false },
+      ...(press ? {} : { closing: async ({ escape }) => escape() }),
+      drive: async (at) => { await hung; await press?.(at); await at.interrupt(); },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end" || kind === "agentrun.going_on").map(({ kind, data }) => [kind, data.state, data.brokeOff, data.byItself]); },
+    });
+    assert.deepEqual([out.state, ends], ["stopped", [["agentrun.end", "stopped", marked ? true : undefined, marked ? true : undefined]]]);
+  });
+}
+
+// The stop came before the message's turn, and was kept for it (unbegun-messages.ts): `begun` says so as the turn begins.
+for (const [what, holds] of [["opens the run again", false], ["comes while its terminal holds the run", true]]) {
+  test(`a message that ${what}, its person's stop kept for it: its turn's end does not say that it broke off`, { timeout: 120_000 }, async (t) => {
+    let hang;
+    const hung = new Promise((resolve) => (hang = resolve));
+    let held = holds;
+    let kept = 0;
+    let ends;
+    const out = await run(t, [{ hang: () => hang() }], {
+      woke: true,
+      attached: { held: () => held, stopped: () => false, begun: (id) => id === "early" && ((kept += 1), (held = false), true) },
+      drive: async ({ server, interrupt }) => {
+        const message = { kind: "steer", body: { text: "Read the whole repository. Once more.", message_id: "early" } };
+        await hung;
+        await interrupt();
+        if (holds) return void (await server.command("run-1", message));
+        for (const end = Date.now() + 30_000; (await server.runs.get("run-1")).endedAt === null; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "its first turn's end");
+        await server.runs.reopen("run-1", message);
+      },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.state, data.brokeOff, data.byItself]); },
+    });
+    assert.deepEqual([out.state, kept, ends], ["stopped", 1, [...(holds ? [] : [["stopped", true, true]]), ["stopped", undefined, undefined]]]);
+  });
+}
+
+test("a run's very first turn that broke off, no wake ever set, says that it ended by itself, and that no wake opens it", { timeout: 120_000 }, async (t) => {
+  let hang;
+  const hung = new Promise((resolve) => (hang = resolve));
+  let ends;
+  await run(t, [{ hang: () => hang() }], {
+    attached: { held: () => false },
+    drive: async ({ interrupt }) => { await hung; await interrupt(); },
+    read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.brokeOff, data.byItself, data.summary]); },
+  });
+  assert.deepEqual(ends, [[undefined, true, "the turn was interrupted"]]);
 });

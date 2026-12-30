@@ -457,6 +457,10 @@ export interface ModelPort {
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
   cutRequest?(text: string): string;
+  /** The host's cut of a value that a message says over several of a CLI's transcript records, one to a block under the
+   *  message's one id: `records`, handed over in the order they are written, with what each holds of it cut, from the
+   *  second on where the first went before. Each string is still `cutRequest`'s to cut. Absent: each record is cut alone. */
+  cutRecords?<T>(records: readonly T[]): readonly T[];
 }
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local
@@ -510,6 +514,10 @@ export interface SessionIO {
   onEvent(event: AdapterEvent): void;
   /** The model may lack the answer of call `callId` (given up on), or with none every answer of the turn (a rebuilt drive). */
   answerLost?(callId?: string): void;
+  /** What the host knows of call `callId`, which an earlier process of the run left with no outcome (its command was ended
+   *  as the run's runner stopped), in words the model reads in place of "it may or may not have taken effect". An adapter
+   *  hands it to each drive it opens (OpenDriveOptions.cutWords). Undefined, or absent: nothing is known. */
+  cutWords?(callId: string): string | undefined;
   /** The host's gate, asked about a call of a host tool before anything of it is written (before its intent, and before
    *  the flush a call that runs at most once takes): "allow" runs it; a deny answers the model with the host's words and
    *  runs nothing; a park holds the call, writing nothing, until the session's signal is aborted (the run parks on a
@@ -536,6 +544,10 @@ export interface SessionIO {
   /** Where no cut of a tool result may stand (CutSpan): inside the values the host keeps secret. A harness's tool bridge
    *  takes it (ToolBridgeOptions.crosses). Absent: a result is cut at its bound. */
   crosses?: CutSpan;
+  /** Asked when the harness's own process failed a turn with nobody stopping it: whether the host closes, or begins to at
+   *  once. A platform that stops a machine may signal every process in it, the harness's beside the host's. Yes: the host
+   *  hands the session on, so the turn is left open for its next opening to recover, never ended failed. Absent: no. */
+  hostCloses?(): Promise<boolean>;
 }
 
 /** The span of `text` no cut may stand inside that covers place `at` (its start < `at` < its end), undefined when none
@@ -708,6 +720,9 @@ export interface AdapterSession {
   /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
    *  the session cannot tell. */
   readonly turning?: boolean;
+  /** Whether the session's clients were sent its last turn's end and no turn has begun since, the session done with that turn
+   *  or not yet: for them no turn runs (`turning` is false), so what they send now is the next turn's, never that one's. */
+  readonly ending?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */
@@ -797,6 +812,9 @@ export interface AdapterFacts {
    *  holds the turn, and only its model calls again (a CLI). Absent: a restart reruns a replay-safe call, by the
    *  kernel's rule. */
   readonly rerunsStarted?: false;
+  /** An answer a stop cuts while it is written is not in its conversation afterwards: a host tells the model what it had
+   *  written. Absent: it keeps the cut answer, or nothing says it drops it. */
+  readonly dropsCutAnswer?: true;
   /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
   readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own

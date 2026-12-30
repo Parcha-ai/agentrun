@@ -15,6 +15,8 @@ import type { Duplex } from "node:stream";
 export const RELAY_HEADER = "x-agentrun-browser-secret";
 /** The one path it takes: the browser's DevTools socket. */
 export const RELAY_PATH = "/devtools/browser";
+/** The port of the sandbox it listens on, which the sandbox's vendor publishes. */
+export const RELAY_PORT = 8722;
 /** Clients at once: a driver, a live view and the calls beside them each hold one. */
 const MAX_CLIENTS = 32;
 /** Connections at once, those that have not shown the secret among them, and how long one has to ask. */

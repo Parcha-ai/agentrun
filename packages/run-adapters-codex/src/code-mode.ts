@@ -11,9 +11,9 @@
 //  - gives the model the harness's note about an interrupted turn as a developer message, once per interrupted turn;
 //  - tells the harness when the code-mode host did not run a script: Codex answered it with no script status, or the host
 //    left an exec or a wait unanswered well past the time Codex waits before it yields.
-import type { OwnCalls } from "@parcha/agentrun-kernel";
+import type { CutSpan, OwnCalls } from "@parcha/agentrun-kernel";
 import type { DriveContext, SessionState } from "./host/kernel.js";
-import type { ResultBudget, SessionMachine } from "./host/process.js";
+import type { CutBudget, ResultBound, SessionMachine } from "./host/process.js";
 import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySystemNote, recoveryUserTurn, toolKey, transcriptOf } from "./host/process.js";
 // cycle with harness.ts: read repairOutput only inside functions, never at module top level (pinned by "code mode and the harness
 // load in either order and the repair reads repairOutput"). A host loads harness.js first, so at that point none of its const bindings is set.
@@ -85,7 +85,7 @@ export interface CodeModeDeps {
   inOrder?(work: () => void): void;
   /** The bridge's budget (CodexHarnessOptions.resultBudget): a result handed Codex from the log is held to it as the
    *  bridge holds one it runs. */
-  budget?: ResultBudget;
+  budget?: CutBudget;
   /** Told, live, when the code-mode host did not run a script to its end, and the turn fails on it: Codex answered its `exec`
    *  (or the `wait` on its cell) with no script status (ScriptEvent.unrun, Codex's words; scripts.ts SCRIPT_STATUS), whether or
    *  not a nested call of it ran first (a script that lost its host part way is no completed turn); or the host left the
@@ -170,21 +170,31 @@ function sentOf(output: unknown): { sent: string } | Record<string, never> {
 }
 
 /** A failed call's error as the bridge handed it (`failureText`: its message, or words saying it had none). */
-const failedText = (error: Parameters<typeof failureText>[0] | undefined): string => (error ? failureText(error) : "");
+const failedText = (error: Parameters<typeof failureText>[0] | undefined, crosses: CutSpan | undefined): string => (error ? failureText(error, undefined, crosses) : "");
 
-function factOf(state: SessionState, rolled: ReturnType<typeof completedNested>, tie: { callId: string; tool?: string }, told: ReadonlyMap<string, NestedFact["told"]> = new Map()): NestedFact {
+/** The bridge's record of the cut it handed Codex of a call's result, if it cut it. */
+function boundOf(state: SessionState, callId: string): NonNullable<NestedFact["store"]>["bound"] {
+  const cut = state.effects.get(boundKey(callId));
+  const bound = cut?.status === "completed" ? (cut.output as Partial<ResultBound> | null) : undefined;
+  if (typeof bound?.kept !== "number" || typeof bound.whole !== "number") return undefined;
+  return {
+    kept: bound.kept, whole: bound.whole, ...(typeof bound.max === "number" ? { max: bound.max } : {}),
+    ...(typeof bound.firstLine === "number" ? { firstLine: bound.firstLine } : {}), ...(bound.end === true ? { end: true as const } : {}),
+  };
+}
+
+function factOf(state: SessionState, rolled: ReturnType<typeof completedNested>, tie: { callId: string; tool?: string }, crosses: CutSpan | undefined, told: ReadonlyMap<string, NestedFact["told"]> = new Map()): NestedFact {
   const e = state.effects.get(toolKey(tie.callId));
   const status = told.get(tie.callId);
-  // The bridge's record of the cut it handed Codex, if it cut the result: what settle compares the two records on.
-  const cut = state.effects.get(boundKey(tie.callId));
-  const bound = cut?.status === "completed" ? (cut.output as { kept?: unknown; whole?: unknown; end?: unknown } | null) : undefined;
-  const lengths = bound && typeof bound.kept === "number" && typeof bound.whole === "number" ? { bound: { kept: bound.kept, whole: bound.whole, ...(bound.end === true ? { end: true as const } : {}) } } : {};
+  // What settle compares the two records on.
+  const bound = boundOf(state, tie.callId);
   return {
     callId: tie.callId,
     tool: e ? e.name.replace(/^tool\./, "") : (rolled.get(tie.callId)?.tool ?? tie.tool ?? "a tool"),
-    ...(e ? { store: { status: e.status === "completed" ? "completed" : e.status === "failed" ? "failed" : "started", text: e.status === "failed" ? failedText(e.error) : outputTextOf(e.output), ...(e.status === "completed" ? sentOf(e.output) : {}), ...(e.error?.interrupted ? { interrupted: true } : {}), ...lengths } as NonNullable<NestedFact["store"]> } : {}),
+    ...(e ? { store: { status: e.status === "completed" ? "completed" : e.status === "failed" ? "failed" : "started", text: e.status === "failed" ? failedText(e.error, crosses) : outputTextOf(e.output), ...(e.status === "completed" ? sentOf(e.output) : {}), ...(e.error?.interrupted ? { interrupted: true } : {}), ...(bound ? { bound } : {}) } as NonNullable<NestedFact["store"]> } : {}),
     ...(rolled.has(tie.callId) ? { rollout: rolled.get(tie.callId)! } : {}),
     ...(status ? { told: status } : {}),
+    ...(e?.status === "failed" && e.error?.interrupted && e.error.known ? { known: e.error.message } : {}),
     ...(state.effects.get(parkedKey(tie.callId))?.status === "completed" ? { parked: true as const } : {}),
   };
 }
@@ -301,7 +311,7 @@ export function codeMode(deps: CodeModeDeps) {
     watch();
   }, { once: true });
   /** After a recovery: the `never` calls the log holds a completed outcome for, by tool and arguments, until the turn ends. Each answers one re-issue. */
-  const recovered = new Map<string, { tool: string; text: string; sent?: string }[]>();
+  const recovered = new Map<string, { tool: string; text: string; sent?: string; bound?: NonNullable<NestedFact["store"]>["bound"] }[]>();
   /** Each `exec` whose row this drive opened on the host's record (SessionIO.ownCalls): its end waits for that write. */
   const rows = new Map<string, Promise<void>>();
   const pendingEnds = new Set<Promise<void>>();
@@ -460,11 +470,11 @@ export function codeMode(deps: CodeModeDeps) {
       if (tie.since !== since) continue;
       const e = state.effects.get(toolKey(tie.callId));
       if (e?.replay !== "never") continue;
-      const fact = factOf(state, rolled, tie);
+      const fact = factOf(state, rolled, tie, deps.budget?.crosses);
       const settled = settle(fact);
       if (settled.kind !== "completed") continue;
       const key = callKey(fact.tool, e.input);
-      recovered.set(key, [...(recovered.get(key) ?? []), { tool: fact.tool, text: settled.text, ...(fact.store?.sent !== undefined ? { sent: fact.store.sent } : {}) }]);
+      recovered.set(key, [...(recovered.get(key) ?? []), { tool: fact.tool, text: settled.text, ...(fact.store?.bound ? { bound: fact.store.bound } : {}), ...(fact.store?.sent !== undefined ? { sent: fact.store.sent } : {}) }]);
     }
   };
 
@@ -477,7 +487,8 @@ export function codeMode(deps: CodeModeDeps) {
     // A script's call of a tool with a value gets that value's JSON again, as the first call did (scriptAnswer): the script
     // parses it, so no words go before it.
     if (callId !== undefined && NESTED_CALL.test(callId) && again.sent !== undefined) return again.sent;
-    return boundResult(`Recorded earlier in this turn, not run again: ${again.text}`, deps.budget).text;
+    const text = again.bound?.whole === again.text.length ? boundResult(again.text, deps.budget, again.bound).text : again.text;
+    return boundResult(`Recorded earlier in this turn, not run again: ${text}`, deps.budget).text;
   }
 
   /** The cell a dangling call waited on, when it is code mode's `wait` (a function call named `wait` with a `cell_id`, and no host tool of
@@ -644,7 +655,7 @@ export function codeMode(deps: CodeModeDeps) {
         const done = ctx.state().effects.get(toolKey(tie.callId));
         // Run on an earlier recovery of this turn that stopped before the wait was answered: told from its record.
         if (yielded && ranBefore.has(tie.callId) && (done?.status === "completed" || done?.status === "failed") && !rolled.has(tie.callId)) {
-          resumed.set(tie.callId, { text: done.status === "failed" ? failedText(done.error) : outputTextOf(done.output), isError: done.status === "failed", ran: true });
+          resumed.set(tie.callId, { text: done.status === "failed" ? failedText(done.error, deps.budget?.crosses) : outputTextOf(done.output), isError: done.status === "failed", ran: true });
           yieldedTies.push(tie);
           continue;
         }
@@ -663,7 +674,7 @@ export function codeMode(deps: CodeModeDeps) {
       // Each cut-off exec lists its own calls. A call whose script could not be told when it ran (an answer the proxy did not see to its end)
       // is listed once, apart, in the LAST cut-off exec's output, if it ran in this interrupted turn.
       const told = new Map((recoveryNote(state)?.calls ?? []).map((c) => [c.callId, c.status] as const));
-      const fact = (tie: Tie): NestedFact => ({ ...factOf(state, rolled, tie, told), ...(resumed.has(tie.callId) ? { resumed: resumed.get(tie.callId)! } : {}) });
+      const fact = (tie: Tie): NestedFact => ({ ...factOf(state, rolled, tie, deps.budget?.crosses, told), ...(resumed.has(tie.callId) ? { resumed: resumed.get(tie.callId)! } : {}) });
       const listed = recoveryFacts(execs, ties, since, fact);
       // The exec each dangling `wait`'s cell belongs to, as the rollout has it.
       const yielders = new Scripts();
@@ -681,7 +692,7 @@ export function codeMode(deps: CodeModeDeps) {
           // as JSON, so the model would read their base64 as text. Its text and a line on them instead; they are not sent.
           const done = state.effects.get(toolKey(c.callId));
           const pictured = cell === undefined && done?.status === "completed" ? imagesNoted(done.output) : undefined;
-          const answered = cell !== undefined && i === carrier && yieldedTies.length > 0 ? yieldedTies.map((tie) => ({ ...factOf(state, rolled, tie, told), resumed: resumed.get(tie.callId)! })) : undefined;
+          const answered = cell !== undefined && i === carrier && yieldedTies.length > 0 ? yieldedTies.map((tie) => ({ ...factOf(state, rolled, tie, deps.budget?.crosses, told), resumed: resumed.get(tie.callId)! })) : undefined;
           const recovered = answered && cell !== undefined ? waitResumed(cell, answered, deps.budget) : undefined;
           const waited = cell === undefined ? undefined : recovered ? recovered.output : waitStoppedText(cell);
           if (recovered) {
@@ -707,7 +718,7 @@ export function codeMode(deps: CodeModeDeps) {
         shown.push(...recovered.shown);
       });
       items.forEach((item, i) => {
-        if (!built.has(i) && typeof item.output === "string") item.output = boundResult(item.output, deps.budget).text;
+        if (!built.has(i) && typeof item.output === "string") item.output = boundResult(item.output, deps.budget, boundOf(state, dangling[i]!.callId)).text;
       });
       if (resume && shown.length > 0) journal.append(SHOWN_STREAM, { since, callIds: shown, threadId: deps.threadId() });
       // Every record above is in the log before the outputs are injected.
@@ -720,7 +731,7 @@ export function codeMode(deps: CodeModeDeps) {
     async repairUnnoted(lines: readonly string[]): Promise<void> {
       const dangling = summarizeRollout(lines).dangling;
       if (dangling.length === 0) return;
-      const items: Record<string, unknown>[] = dangling.map((c) => ({ type: "function_call_output", call_id: c.callId, output: repairOutput(ctx.state(), c) }));
+      const items: Record<string, unknown>[] = dangling.map((c) => ({ type: "function_call_output", call_id: c.callId, output: repairOutput(ctx.state(), c, deps.budget?.crosses) }));
       // A cut-off exec of the ended turn still lists the calls of that turn whose script could not be told: they ran.
       await this.recoverItems(items, dangling, lines, endedTurnSince(ctx.state()));
       await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items }));
@@ -738,7 +749,7 @@ export function codeMode(deps: CodeModeDeps) {
       if (owed.length === 0) return;
       const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
       const rolled = completedNested(lines);
-      const text = cutOffText(owed.map(({ exec, cell }) => ({ cell, facts: ties.filter((tie) => tie.exec === exec).map((tie) => factOf(ctx.state(), rolled, tie)) })), deps.budget);
+      const text = cutOffText(owed.map(({ exec, cell }) => ({ cell, facts: ties.filter((tie) => tie.exec === exec).map((tie) => factOf(ctx.state(), rolled, tie, deps.budget?.crosses)) })), deps.budget);
       await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] }));
       // In the log before it is recorded as told: a crash between the two tells it again and never leaves it out.
       await deps.guard(synced());

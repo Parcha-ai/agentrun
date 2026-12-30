@@ -7,11 +7,11 @@ import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps, NOT_SENT, redialMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
 import { messagePost, serversClose } from "../lib/codex.mjs";
-import { cli, scratch as scratchOf } from "./support.mjs";
+import { cli, onTerminal, scratch as scratchOf } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
 const BUDGET_MS = 1_500;
@@ -229,7 +229,7 @@ async function attach(t, name, options, codexEnv = {}) {
   const { seen, base } = await standIn(t, options);
   const log = join(dir, "log.json");
   const started = Date.now();
-  const out = await cli({ ...env, ...codexEnv, AGENTRUN_API_KEY: TOKEN, LOG: log }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, ...(options.input ? { input: options.input } : {}) });
+  const out = await cli(onTerminal({ ...env, ...codexEnv, AGENTRUN_API_KEY: TOKEN, LOG: log }), ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, ...(options.input ? { input: options.input } : {}) });
   const events = existsSync(log) ? JSON.parse(readFileSync(log, "utf8")) : [];
   const got = events.filter((event) => event.got).map((event) => event.got);
   const woken = existsSync(`${log}.woken`) ? JSON.parse(readFileSync(`${log}.woken`, "utf8")) : undefined;
@@ -254,12 +254,19 @@ for (const drop of ["close", "lost"]) {
 // silent for the limit, and the usual redial follows. The limit here is short.
 const SILENT = { AGENTRUN_LINE_SILENT_MS: "600" };
 const ENDED = { code: 1000, reason: "the run ended" };
+// The record of a run whose end is written. Without it the CLI reads a run its server closed as ended for 5 s more.
+const CANCELLED = { status: 200, body: { run_id: "run-7", status: "cancelled" } };
+// A session away for long enough that the CLI's first dial (250 to 500 ms after the drop) finds it away, with room for a
+// busy computer; for the rows that are not about how long it is away.
+const AWAY_BRIEFLY_MS = 2_000;
 
 for (const [name, typing] of [["", false], [", the person typing all the while", true]])
   test(`a line that pings and goes silent without closing${name}: one redial, the TUI told and back, its draft kept`, { timeout: 60_000 }, async (t) => {
-    const { out, seen, events, notices } = await attach(t, `silent-${typing}`, { drop: "silent", awayMs: 0, dropAfterMs: 400, pings: { count: 3, everyMs: 100 }, silent: ["thread/list"] }, { ...SILENT, ...(typing ? { TYPE: "1" } : {}) });
+    const [{ out, seen, events, notices }, lost] = await Promise.all([
+      attach(t, `silent-${typing}`, { drop: "silent", awayMs: 0, dropAfterMs: 400, pings: { count: 3, everyMs: 100 }, silent: ["thread/list"] }, { ...SILENT, ...(typing ? { TYPE: "1" } : {}) }),
+      attach(t, "silent-baseline", { drop: "lost", awayMs: 0, dropAfterMs: 400 }),
+    ]);
     assert.equal(out.code, 0, out.err);
-    const lost = await attach(t, "silent-baseline", { drop: "lost", awayMs: 0, dropAfterMs: 400 });
     assert.equal(seen.upgrades.length, lost.seen.upgrades.length, "one redial, no burst: as many dials as a plain drop makes");
     assert.deepEqual(notices, [SAY_AWAY, SAY_BACK]);
     assert.equal(events.filter((event) => event.got?.id === "resume").length, 2);
@@ -267,21 +274,21 @@ for (const [name, typing] of [["", false], [", the person typing all the while",
 
 for (const [name, pings, dropAfterMs] of [["pings and no other traffic for longer than the limit", { count: Infinity, everyMs: 100 }, 2_000], ["no ping ever", undefined, 2_000]])
   test(`${name}: the link is not cut`, { timeout: 60_000 }, async (t) => {
-    const { out, seen, notices } = await attach(t, `kept-${name.split(" ")[0]}`, { drop: ENDED, awayMs: 60_000, dropAfterMs, pings }, SILENT);
+    const { out, seen, notices } = await attach(t, `kept-${name.split(" ")[0]}`, { drop: ENDED, awayMs: 60_000, readAway: CANCELLED, dropAfterMs, pings }, SILENT);
     assert.equal(out.code, 0, out.err);
     assert.equal(seen.upgrades.length, 2, "the start's probe and the TUI's connection: no more");
     assert.deepEqual(notices, []);
   });
 
 test("a request the server had when the connection dropped is answered as unconfirmed, and sent once", { timeout: 60_000 }, async (t) => {
-  const { out, seen, answer } = await attach(t, "gap-inflight", { silent: ["turn/start"] }, { SEND: "1" });
+  const { out, seen, answer } = await attach(t, "gap-inflight", { awayMs: 0, silent: ["turn/start"] }, { SEND: "1" });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(answer("first")?.error, { code: -32603, message: UNCONFIRMED });
   assert.equal(seen.requests.filter((method) => method === "turn/start").length, 1);
 });
 
 test("a TUI that reads slowly holds the link's reading back: that is not silence, and the link is not cut", { timeout: 60_000 }, async (t) => {
-  const { out, seen, notices, events } = await attach(t, "slow-tui", { drop: ENDED, awayMs: 60_000, dropAfterMs: 2_500, pings: { count: Infinity, everyMs: 100 }, flood: 500 }, { ...SILENT, SLOW: "1" });
+  const { out, seen, notices, events } = await attach(t, "slow-tui", { drop: ENDED, awayMs: 60_000, readAway: CANCELLED, dropAfterMs: 2_500, pings: { count: Infinity, everyMs: 100 }, flood: 500 }, { ...SILENT, SLOW: "1" });
   assert.equal(out.code, 0, out.err);
   assert.equal(seen.upgrades.length, 2, "the start's probe and the TUI's connection: no more");
   assert.deepEqual(notices, []);
@@ -295,7 +302,7 @@ test("a request out when the line dies silently is answered as unconfirmed, and 
 });
 
 test("a question of the server's answered while the session is away goes nowhere, and nothing waits on it", { timeout: 60_000 }, async (t) => {
-  const { out, seen } = await attach(t, "gap-question", { ask: true }, { ANSWER: "1" });
+  const { out, seen } = await attach(t, "gap-question", { ask: true, awayMs: AWAY_BRIEFLY_MS }, { ANSWER: "1" });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.answers, []);
 });
@@ -313,19 +320,6 @@ test("Codex quit while the session is away: the command ends, and dials no more"
   const dials = seen.upgrades.length;
   await sleep(2_500);
   assert.equal(seen.upgrades.length, dials);
-});
-
-/** The last lines of a run stopped at its cap: the raise, and the attach. */
-test("a message the run did not take is said in Codex once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 90_000 }, async (t) => {
-  const one = (id) => ({ message_id: id, reason: `The run was stopped, so ${id} did not run.`, refused_at: "2026-12-24T05:00:00Z" });
-  const refused = (n, over) => [one("before"), ...(n > 1 ? [one("m-1")] : []), ...(over ? [one("m-2")] : [])];
-  const { out, seen, notices } = await attach(t, "gap-refused", { drop: ENDED, awayMs: 60_000, dropAfterMs: 31_500, refused }, { STAY_MS: "50000" });
-  assert.equal(out.code, 0, out.err);
-  assert.ok(seen.reads > 3, "read more than once after it was listed");
-  assert.deepEqual(notices, ["agentrun: message m-1 to this run: The run was stopped, so m-1 did not run."]);
-  assert.match(out.err, /^agentrun: message m-2 to this run: The run was stopped, so m-2 did not run\.$/m);
-  assert.doesNotMatch(out.err, /m-1|before/);
-  assert.ok(!seen.requests.includes("turn/start"));
 });
 
 test("a run whose session closes before its end is written is read until it is: its end and the message it did not take are said after Codex", { timeout: 60_000 }, async (t) => {
@@ -346,24 +340,9 @@ const TOOK = { status: 202 };
 const SAY_ASKS = "The run asks: Which colour? Your next message here is the answer.";
 const SAY_DONE = "The run is finished. Your next message here goes on with it.";
 
-for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "close", SAY_ASKS, ASKED_AT], ["is finished", DONE, ENDED, SAY_DONE, undefined]])
-  test(`a run that ${name}: the TUI stays and is told, and the next message typed is handed to the run once, said back as sent`, { timeout: 60_000 }, async (t) => {
-    const { out, seen, notices, got, events } = await attach(t, `waits-${name.split(" ")[0]}`, { drop, awayMs: 60_000, readAway, take: () => TOOK }, { AT: notice, INPUTS: JSON.stringify([words("red it is")]) });
-    assert.equal(out.code, 0, out.err);
-    const [{ key, ...post }, ...more] = seen.posts;
-    assert.deepEqual([post, more], [{ content: "red it is", ...(at ? { question_asked_at: at } : {}) }, []]);
-    assert.ok(key, "under a key of its own");
-    assert.deepEqual(notices, drop === ENDED ? [notice, SAY_BACK] : [SAY_AWAY, notice, SAY_BACK]);
-    const back = got.find((message) => message.method === "item/completed")?.params;
-    assert.deepEqual([back.item.type, back.item.clientId, back.threadId], ["userMessage", "mine-0", "t1"], "a message not said back is queued again by Codex");
-    assert.equal(got.find((message) => message.id === "words0").result.turn.id, back.turnId);
-    assert.equal(events.filter((event) => event.got?.id === "resume").length, 2, "the session again");
-    assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0, "and not sent to the session too");
-  });
-
 test("a message the run did not take goes back into its box with the run's words; one with a picture is not sent", { timeout: 60_000 }, async (t) => {
   const refusal = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } } };
-  const no = await attach(t, "waits-refused", { awayMs: 5_000, readAway: ASKS, take: () => refusal }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red"), [{ type: "localImage", path: "/a.png" }]]) });
+  const no = await attach(t, "waits-refused", { awayMs: AWAY_BRIEFLY_MS, readAway: ASKS, take: () => refusal }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red"), [{ type: "localImage", path: "/a.png" }]]) });
   assert.equal(no.seen.posts.length, 1, "a picture is not sent");
   assert.deepEqual(no.answer("words0").error, { code: -32600, message: "Not sent: The run asks something else now." });
   assert.equal(no.answer("words1").error.code, -32600);
@@ -372,7 +351,7 @@ test("a message the run did not take goes back into its box with the run's words
 const busy = (retry_after_ms) => ({ status: 503, body: { error: { code: "unavailable", message: "The server is busy.", retryable: true, retry_after_ms } } });
 
 test("a message the server can't take yet goes back into its box at once, with the server's words and when to send it again", { timeout: 60_000 }, async (t) => {
-  const { seen, answer } = await attach(t, "waits-busy", { awayMs: 5_000, readAway: ASKS, take: () => busy(200) }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]) });
+  const { seen, answer } = await attach(t, "waits-busy", { awayMs: AWAY_BRIEFLY_MS, readAway: ASKS, take: () => busy(200) }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red")]) });
   assert.equal(seen.posts.length, 1);
   assert.deepEqual(answer("words0").error, { code: -32600, message: "Not sent: The server is busy. Send it again in about 1 s." });
 });
@@ -535,13 +514,14 @@ test("Codex left with a message on its way: the send under way gets a moment for
 test("a run that waits for a yes: the TUI is told where, and a message typed is not sent; left while the run is finished, it is told as ended", { timeout: 60_000 }, async (t) => {
   const yes = { status: 200, body: { run_id: "run-7", status: "input_required", pending: { kind: "approval", id: "c1", tool: "write" } } };
   const say = "The run waits for your approval of write in the console.";
-  const waits = await attach(t, "waits-yes", { awayMs: 4_000, readAway: yes, take: () => TOOK }, { AT: say, INPUTS: JSON.stringify([words("do it")]) });
+  const waits = await attach(t, "waits-yes", { awayMs: AWAY_BRIEFLY_MS, readAway: yes, take: () => TOOK }, { AT: say, INPUTS: JSON.stringify([words("do it")]) });
   assert.deepEqual([waits.seen.posts, waits.answer("words0").error.message], [[], `Not sent: ${say}`]);
   const left = await attach(t, "waits-left", { drop: ENDED, awayMs: 60_000, readAway: DONE }, { QUIT: "1" });
   assert.equal(left.out.code, 0);
   assert.match(left.out.err, /run run-7 ended \(completed\).*\n {2}To go on with it: agentrun codex --run run-7/);
 });
 
+/** The last lines of a run stopped at its cap: the raise, and the attach. */
 const AT_CAP = /agentrun codex: run run-7 is paused at its cap\. To go on: agentrun runs raise-cap run-7 --max-cost-usd 5 --base-url \S+, then attach again\n {2}To attach again: agentrun codex --run run-7/;
 
 test("a run over, gone, at its cap or refused while its session is away: the TUI is closed and it is said, at once", { timeout: 120_000 }, async (t) => {
@@ -578,17 +558,48 @@ test("the server's close for the run's end, or a refusal, closes the TUI as it d
   }
 });
 
-for (const [name, drop] of [["by the server's close for it", { code: 1000, reason: "the run is paused" }], ["while its connection was lost", "lost"]])
-  test(`a run that paused idle, ${name}, is told as paused: nothing dials it awake, and Enter starts the TUI again`, { timeout: 60_000 }, async (t) => {
-    const { out, seen, notices, woken } = await attach(t, `gap-paused-${typeof drop === "string" ? drop : "close"}`, { drop, paused: true, awayMs: 0, input: "\n" });
+// These rows spend their time on the CLI's own clocks (a read of the run every 15 s, the redials), each with a stand-in,
+// a folder and a socket of its own: they run beside each other.
+describe("rows that only wait", { concurrency: true }, () => {
+  test("a message the run did not take is said in Codex once, by its id, and one read as the run ends is said after; nothing is sent again", { timeout: 90_000 }, async (t) => {
+    const one = (id) => ({ message_id: id, reason: `The run was stopped, so ${id} did not run.`, refused_at: "2026-12-24T05:00:00Z" });
+    const refused = (n, over) => [one("before"), ...(n > 1 ? [one("m-1")] : []), ...(over ? [one("m-2")] : [])];
+    const { out, seen, notices } = await attach(t, "gap-refused", { drop: ENDED, awayMs: 60_000, dropAfterMs: 31_500, refused }, { STAY_MS: "50000" });
     assert.equal(out.code, 0, out.err);
-    assert.match(out.err, /is paused after 10 minutes with nothing to do\. A message wakes it\.\n  Press Enter/);
-    assert.equal(seen.whilePaused.filter((how) => how === "wake").length, 1, "Enter's alone");
-    if (drop !== "lost") assert.deepEqual([seen.whilePaused, notices], [["wake"], []]);
-    else assert.deepEqual(notices, [SAY_AWAY]);
-    assert.ok(woken.some((event) => event.got?.id === "resume"), "the TUI again, on its conversation");
-    assert.deepEqual(woken.filter((event) => event.got?.method?.startsWith("modelProvider/")), [], "told nothing of the gap before it");
+    assert.ok(seen.reads > 3, "read more than once after it was listed");
+    assert.deepEqual(notices, ["agentrun: message m-1 to this run: The run was stopped, so m-1 did not run."]);
+    assert.match(out.err, /^agentrun: message m-2 to this run: The run was stopped, so m-2 did not run\.$/m);
+    assert.doesNotMatch(out.err, /m-1|before/);
+    assert.ok(!seen.requests.includes("turn/start"));
   });
+
+  for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "close", SAY_ASKS, ASKED_AT], ["is finished", DONE, ENDED, SAY_DONE, undefined]])
+    test(`a run that ${name}: the TUI stays and is told, and the next message typed is handed to the run once, said back as sent`, { timeout: 60_000 }, async (t) => {
+      const { out, seen, notices, got, events } = await attach(t, `waits-${name.split(" ")[0]}`, { drop, awayMs: 60_000, readAway, take: () => TOOK }, { AT: notice, INPUTS: JSON.stringify([words("red it is")]) });
+      assert.equal(out.code, 0, out.err);
+      const [{ key, ...post }, ...more] = seen.posts;
+      assert.deepEqual([post, more], [{ content: "red it is", ...(at ? { question_asked_at: at } : {}) }, []]);
+      assert.ok(key, "under a key of its own");
+      assert.deepEqual(notices, drop === ENDED ? [notice, SAY_BACK] : [SAY_AWAY, notice, SAY_BACK]);
+      const back = got.find((message) => message.method === "item/completed")?.params;
+      assert.deepEqual([back.item.type, back.item.clientId, back.threadId], ["userMessage", "mine-0", "t1"], "a message not said back is queued again by Codex");
+      assert.equal(got.find((message) => message.id === "words0").result.turn.id, back.turnId);
+      assert.equal(events.filter((event) => event.got?.id === "resume").length, 2, "the session again");
+      assert.equal(seen.requests.filter((method) => method === "turn/start").length, 0, "and not sent to the session too");
+    });
+
+  for (const [name, drop] of [["by the server's close for it", { code: 1000, reason: "the run is paused" }], ["while its connection was lost", "lost"]])
+    test(`a run that paused idle, ${name}, is told as paused: nothing dials it awake, and Enter starts the TUI again`, { timeout: 60_000 }, async (t) => {
+      const { out, seen, notices, woken } = await attach(t, `gap-paused-${typeof drop === "string" ? drop : "close"}`, { drop, paused: true, awayMs: 0, input: "\n" });
+      assert.equal(out.code, 0, out.err);
+      assert.match(out.err, /is paused after 10 minutes with nothing to do\. A message wakes it\.\n  Press Enter/);
+      assert.equal(seen.whilePaused.filter((how) => how === "wake").length, 1, "Enter's alone");
+      if (drop !== "lost") assert.deepEqual([seen.whilePaused, notices], [["wake"], []]);
+      else assert.deepEqual(notices, [SAY_AWAY]);
+      assert.ok(woken.some((event) => event.got?.id === "resume"), "the TUI again, on its conversation");
+      assert.deepEqual(woken.filter((event) => event.got?.method?.startsWith("modelProvider/")), [], "told nothing of the gap before it");
+    });
+});
 
 test("dials of a session that is away spread out to 8 s apart, each with its own share of chance", () => {
   const waits = (random) => Array.from({ length: 8 }, (_, n) => redialMs(n, () => random));

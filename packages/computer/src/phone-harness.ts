@@ -1243,6 +1243,18 @@ export class PhoneHarnessProvider implements ComputerProvider {
 		return ok({ cents: Math.floor(cents) });
 	}
 
+	/**
+	 * Whether the service has ended the phone: its own GET is a 404. It answers a delete while the phone still closes. The
+	 * ledger forgets a released phone only once the service said that 404 (#end), so one it no longer names isn't asked after.
+	 */
+	async gone(ref: ComputerRef, { signal }: CallContext = {}): Promise<Result<boolean>> {
+		if (signal?.aborted) return fail("aborted", "the phone harness was not asked");
+		if (!(await this.#ledger.get(ref.id))) return ok(true);
+		const read = await this.#session(ref.id, signal);
+		if (read.ok) return ok(false);
+		return read.error.code === "gone" ? ok(true) : read;
+	}
+
 	async #list(labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<ComputerInfo[]>> {
 		// The ledger is read before the account's sessions: a phone whose entry is read was made before the GET, so it is
 		// in its answer unless it is gone. An entry a create writes later is not seen by this list, and so not forgotten.

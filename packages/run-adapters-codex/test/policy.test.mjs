@@ -72,7 +72,7 @@ test("the recorded request reaches the provider as the policy shapes it: the ses
   assert.ok(asked.every((one) => one.signal instanceof AbortSignal), 'each ask carries its client signal');
   assert.deepEqual(asked.map(({ signal: _signal, inputSize: _size, cachedAcrossTurns: _cached, inputMark: _mark, ...one }) => one), [{ model: 'session-model', inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensAsked: 32_000, outputTokensLeast: 1_024, alone: { inputTokensMax: Buffer.byteLength(f.raw, 'utf8'), outputTokensLeast: 1_024 } }], "the runner is asked about the applied body's model, with its input bound (the sent body's bytes), its output and its least, and the same two by itself");
   // The mark a later request is told apart by: how many items the input holds and a hash, never its text.
-  assert.deepEqual(Object.keys(asked[0].inputMark).sort(), ['hash', 'items']);
+  assert.deepEqual(Object.keys(asked[0].inputMark).sort(), ['hash', 'items', 'withoutPrompt']);
   assert.equal(asked[0].inputMark.items, f.body.input.length);
   assert.match(asked[0].inputMark.hash, /^[A-Za-z0-9+/]{43}=$/);
   const sent = JSON.stringify(f);

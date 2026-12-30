@@ -16,10 +16,10 @@
 // packed); the sandbox id is the wire's sandbox_id.
 import { ArchilLasting, bounded, Late } from "./archil-lasting.js";
 import { onlyHosts, readsAs } from "./archil-rule.js";
-import { codeOf, type SdkClient, type SdkRule, type SdkSandbox, statusOf } from "./archil-sdk.js";
+import { codeOf, type SdkClient, type SdkNetwork, type SdkRule, type SdkSandbox, statusOf } from "./archil-sdk.js";
 import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef } from "./box-image.js";
 import { ARCHIL } from "./descriptors/archil.js";
-import { type HostCall, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
+import { type HostCall, type HostDescriptor, HostError, type HostFacts, type Machine, type MachineHost, type MachineProcess, type MachineRequest } from "./host.js";
 import { daemonAt, HostedProvider, type HostedOptions, hostedDaemonPath } from "./hosted/provider.js";
 import { runToExit } from "./hosted/process.js";
 import { dateOf, isWhole } from "./hosted/values.js";
@@ -32,7 +32,7 @@ import { waitUntil } from "./wait.js";
 
 /** The SDK's Archil class, the host's own `disk` package's. Held as the SDK's slice inside; the published type is `object`. */
 export type ArchilClass = object;
-type SdkArchil = new (options: { apiKey: string; region: string }) => SdkClient;
+export type SdkArchil = new (options: { apiKey: string; region: string }) => SdkClient;
 
 /** The Archil provider's options: the key, the region and the SDK, then the shared adapter's (HostedOptions). */
 export interface ArchilProviderOptions extends Omit<HostedOptions, "kind" | "desktop"> {
@@ -69,7 +69,7 @@ export const conformance = () => import("./conformance/archil-sandbox.js");
 
 /** The regions the SDK takes (S: a client of any other throws). */
 export const ARCHIL_REGIONS: readonly string[] = ["aws-us-east-1", "aws-us-west-2", "aws-eu-west-1", "gcp-us-central1"];
-/** Every computer's name starts with this (MachineRequest.name): the listing keeps those alone. */
+/** Every computer's name starts with this (MachineRequest.name). */
 const NAME_PREFIX = "computer-";
 /** A sandbox's longest maxTtlSeconds, and its shortest (T CreateSandboxRequest, the API's bounds). */
 const MAX_TTL_S = 86_400;
@@ -119,7 +119,7 @@ const STATES: Readonly<Record<string, Machine["state"] | "none">> = {
 const INACTIVE = new Set(["stopping", "stopped", "exited", "failed", "deleting", "deleted"]);
 
 /** The key and region, held to what the SDK takes, in words that name the setting and never the key. */
-function settingsProblem({ apiKey, region }: { apiKey?: unknown; region?: unknown }): void {
+export function settingsProblem({ apiKey, region }: { apiKey?: unknown; region?: unknown }): void {
 	if (typeof apiKey !== "string" || apiKey === "") throw new Error("options.apiKey, the Archil API key (ARCHIL_API_KEY), is required: the provider reads no environment, so the caller passes it");
 	if (typeof region !== "string" || !ARCHIL_REGIONS.includes(region)) {
 		throw new Error(`options.region, the Archil region (the archilRegion setting), must be one of ${ARCHIL_REGIONS.join(", ")}, the region of the key and its disks, not ${JSON.stringify(region)}`);
@@ -205,12 +205,21 @@ export interface ArchilRequest extends Omit<MachineRequest, "egress"> {
 	/** `only`: exact host names, held by Archil's own rule from the first boot. No other host of this package takes a list. */
 	egress: boolean | { only: readonly string[] };
 }
+/** A create Archil gave no answer to in time: it may have made the sandbox all the same. */
+export class LostCreate extends HostError {}
 /** The pauses between two reads of a sandbox that starts, ms: one runs about 2 s after its create. */
 const START_POLL_MS = { minMs: 100, maxMs: 500 };
 
+/** Whose sandboxes a host makes: the names it gives them, and the provider its errors name. */
+export interface ArchilHostOptions {
+	/** Every sandbox's name starts with this, and the listing keeps those alone. */
+	namePrefix?: string;
+	descriptor?: HostDescriptor;
+}
+
 /** Archil's persistent sandboxes as a MachineHost (./host.ts). */
 export class ArchilHost implements MachineHost {
-	readonly descriptor = ARCHIL;
+	readonly descriptor: HostDescriptor = ARCHIL;
 	readonly facts: HostFacts = {
 		daemon: "child",
 		isolation: "microvm",
@@ -225,12 +234,15 @@ export class ArchilHost implements MachineHost {
 		keeps: "pause",
 	};
 	readonly #client: SdkClient;
+	readonly #namePrefix: string;
 	/** Each sandbox create or get gave, by id, for its calls: let go of at its delete. */
 	readonly #sandboxes = new Map<string, SdkSandbox>();
 	readonly lasting: ArchilLasting;
 
-	constructor(client: SdkClient) {
+	constructor(client: SdkClient, { namePrefix = NAME_PREFIX, descriptor }: ArchilHostOptions = {}) {
 		this.#client = client;
+		this.#namePrefix = namePrefix;
+		if (descriptor !== undefined) this.descriptor = descriptor;
 		this.lasting = new ArchilLasting(client, { renewed: (id) => void this.#sandboxes.delete(id) });
 	}
 
@@ -297,13 +309,14 @@ export class ArchilHost implements MachineHost {
 		} catch (error) {
 			if (!(error instanceof Late)) throw error;
 			making.then((late) => this.delete(late.id, { timeoutMs: ctx.timeoutMs })).catch(() => {});
-			throw new HostError(ctx.signal?.aborted ? "aborted" : "timeout", `the create of a sandbox ${error.message}; it is deleted if Archil still answers with it, and ends at its time limit otherwise`);
+			throw new LostCreate(ctx.signal?.aborted ? "aborted" : "timeout", `the create of a sandbox ${error.message}; it is deleted if Archil still answers with it, and ends at its time limit otherwise`);
 		}
 	}
 
 	/**
-	 * Reads the rule of a sandbox just made, once it runs: Archil answers none before. One that reads otherwise, or that no
-	 * read settles in the ms left, is deleted, and the create fails.
+	 * Waits until a sandbox just made runs, and reads its rule then. Archil answers the rule of one that is still pending too
+	 * (live, 12-29), but the create answers a sandbox that runs. One that reads otherwise, or that no read settles in the ms
+	 * left, is deleted, and the create fails.
 	 */
 	async #heldTo(id: string, rule: Required<SdkRule>, { timeoutMs, signal }: HostCall, leftMs: number): Promise<void> {
 		const read = await waitUntil(
@@ -331,16 +344,21 @@ export class ArchilHost implements MachineHost {
 	}
 
 	/**
-	 * sandboxes.list, every page, the computers' name prefix and every asked label held here: the labels are stored packed
+	 * sandboxes.list, every page, this host's name prefix and every asked label held here: the labels are stored packed
 	 * (facts.labels.packed), so Archil's label filter can't match them, and its namePrefix filter is unproven live.
 	 */
 	async list(labels: Record<string, string>, _ctx: HostCall): Promise<Machine[]> {
 		const asked = Object.entries(labels);
 		const listed = await this.#client.sandboxes.list();
 		return listed
-			.filter((sandbox) => (sandbox.name ?? "").startsWith(NAME_PREFIX))
+			.filter((sandbox) => (sandbox.name ?? "").startsWith(this.#namePrefix))
 			.map((sandbox) => this.#machineOf(sandbox))
 			.filter((machine): machine is Machine => machine !== undefined && asked.every(([name, value]) => machine.labels[name] === value));
+	}
+
+	/** The outbound rule Archil reads for a sandbox now; undefined for one it no longer has. */
+	async network(id: string): Promise<SdkNetwork | undefined> {
+		return (await this.#read(id))?.getNetwork();
 	}
 
 	/** Stop, then delete: a running or paused sandbox is stopped first. One Archil no longer has is deleted already. */

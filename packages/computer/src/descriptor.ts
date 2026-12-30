@@ -163,9 +163,10 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 */
 	readonly capabilities: readonly KindCapabilities[];
 	/**
-	 * Setting kinds its capabilities don't serve though a caller would ask it for one, each with why, in words: serve
-	 * refuses a setting of that kind on it with these words in place of servingRefusals' (Daytona's desktop: the window
-	 * manager can't start in its sandboxes).
+	 * Setting kinds it gives no agent though a caller would ask it for one, each with why, in words: one its capabilities
+	 * don't serve (a desktop whose window manager can't start there), or one they do that no setting can ask for (a browser
+	 * that needs a list of hosts). No kind here is among its entry's kinds (kinds.ts entryOf), so nothing offers it, and a
+	 * setting that names it all the same is refused in these words.
 	 */
 	readonly unserved?: Readonly<Partial<Record<ComputerSettingKind, string>>>;
 	/**
@@ -221,6 +222,9 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	/** create() takes a ledger the server keeps for it, as `options[ledger.option]`. A phone provider can name
 	 * the server setting for a one-session plan so the router checks this ledger before a start. */
 	readonly ledger?: { readonly option: string; readonly sessionLimitEnv?: string };
+	/** create() takes what hears the provider's notes (ProviderNote), as `options[notes.option]`: the server writes each on
+	 *  its log. */
+	readonly notes?: { readonly option: string };
 	/**
 	 * Its vendor calls can be made by the server for it: create() then takes a `fetch` as `options[calls.option]` in place of
 	 * its own, and the server answers only the calls listed here, built from `base` (https, fixed) and these paths alone.
@@ -351,6 +355,7 @@ export function descriptorProblems(value: unknown): string[] {
 	if (d.connect !== undefined && d.connect !== "dial" && d.connect !== "either") problems.push("connect is dial or either");
 	else if ((d.connect === "either") !== (Array.isArray(d.settings) && d.settings.some((setting) => setting?.option === "connect"))) problems.push("connect is either exactly where a setting fills the connect option");
 	if (d.ledger !== undefined && (typeof d.ledger?.option !== "string" || d.ledger.option === "")) problems.push("ledger names the option it fills");
+	if (d.notes !== undefined && (typeof d.notes?.option !== "string" || d.notes.option === "")) problems.push("notes names the option it fills");
 	const calls = d.calls;
 	if (calls !== undefined && (typeof calls?.option !== "string" || !calls.base?.startsWith("https://") || !Number.isSafeInteger(calls.maxSessionSeconds) || CALL_OPERATIONS.some((name) => typeof calls.operations?.[name]?.path !== "string"))) problems.push("calls names its option, its https base, its longest session and each operation's method and path");
 	if (d.secrets !== undefined && (typeof d.secrets?.option !== "string" || d.secrets.option === "")) problems.push("secrets names the option it fills");
