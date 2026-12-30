@@ -1395,7 +1395,8 @@ test("a phone left while it is waited for and taken back by the runner's next cl
 });
 
 test("a phone its vendor has ended is not connected to again: lost at once, and no new one", async (t) => {
-  const { seen, answer, call, machine } = await phone(t);
+  const { seen, answer, call, machine, pass, lived } = await phone(t);
+  pass(10_000);
   assert.equal((await call(...SHOT)).ok, true);
   machine.connect = err("gone", { goneReason: "provider_deleted" });
   machine.cut();
@@ -1403,7 +1404,10 @@ test("a phone its vendor has ended is not connected to again: lost at once, and 
   const tries = seen.connects;
   assert.equal((await call(...SHOT)).error.code, "gone");
   assert.deepEqual([seen.connects, seen.created], [tries, ["c1"]]);
+  pass(60_000);
+  await answer.settle();
   await answer.release();
+  assert.deepEqual(await lived(), { c1: 10_000 });
 });
 
 for (const standing of ["failed", "stopped"]) {
