@@ -26,6 +26,9 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
 	}
 
+	/// How a status begins after which this Mac has to be added anew, or the program updated.
+	public static let over = "Stopped: "
+
 	private var stopped = false
 	private var current: URLSessionWebSocketTask?
 	/// While paused only an untold Stop is dialed for, and nothing the server sends is answered.
@@ -102,7 +105,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 			}
 			if let why = Attach.stop(code) {
 				log("attach: stopped (\(code)): \(why)")
-				onStatus("Stopped: \(why)")
+				onStatus(Self.over + why)
 				return
 			}
 			if Date().timeIntervalSince(started) * 1000 >= Double(Attach.steadyMs) { attempt = 0 }
@@ -212,7 +215,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		}
 		if silent { return webSocketTask.cancel(with: .goingAway, reason: nil) }
 		log("attach: up to \(settings.server) as computer \(settings.computer)")
-		onStatus("Attached to \(settings.server)")
+		onStatus("Connected")
 	}
 
 	public func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
