@@ -8,7 +8,7 @@ import { openRunLaunch, sealRunLaunch } from "../store/seal.js";
 import type { Store } from "../store/store.js";
 import { launchSecrets } from "./store-secrets.js";
 
-export type KeepDeps = { readonly store: { readonly runs?: Pick<Store["runs"], "keepSealed" | "get"> }; readonly sealKey?: Buffer | undefined };
+export type KeepDeps = { readonly store: { readonly runs?: Pick<Store["runs"], "keepSealed"> }; readonly sealKey?: Buffer | undefined };
 
 /** The writes under way, by run: a run's end waits for them before it counts its files (keptValuesSettled), since an end
  *  whose launch changed after its count writes none. */
