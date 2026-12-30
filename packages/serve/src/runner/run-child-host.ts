@@ -84,7 +84,7 @@ import { childLearningOf } from "./child-learning.js";
 import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { agentDirName, COMPUTER_ROOT, RECORDINGS, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -445,14 +445,14 @@ export class SlotHold {
 // ---------------------------------------------------------------------------------------------------------------------
 // The folders of a run, by the slot that runs it.
 
-/** The run's own top folders: its folder (work and recordings beneath it) and its scratch folder. */
-export const runTops = (data: string, agentId: string, runId: string): string[] => [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId)];
+/** The run's own top folders: its folder (work beneath it), its scratch folder and its recordings. */
+export const runTops = (data: string, agentId: string, runId: string): string[] => [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), recordingsFolder(data, agentId, runId)];
 
 /** The parents a run's process crosses to reach its own folders, each traverse-only (0711) for it. */
 const runParents = (data: string, agentId: string, runId: string): string[] => {
   const top = dirname(runFolder(data, agentId, runId));
   const scratch = scratchFolder(data, agentId, runId);
-  return [data, join(data, "disk"), join(data, "disk", "agents"), join(data, "disk", "agents", agentDirName(agentId)), dirname(top), join(data, "scratch"), dirname(scratch)];
+  return [data, join(data, "disk"), join(data, "disk", "agents"), join(data, "disk", "agents", agentDirName(agentId)), dirname(top), join(data, "scratch"), dirname(scratch), join(data, RECORDINGS), dirname(recordingsFolder(data, agentId, runId))];
 };
 
 /** Before the run's process starts on `slot`: its parents traverse-only, the folders its process opens first made (its
@@ -461,7 +461,7 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
  *  and what the server's user placed at this claim, is the slot's with the rest. */
 async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
   const tops = runTops(data, agentId, runId);
-  const folders = [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
+  const folders = [...tops, runFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
   await refuseLinkedFolders(data, ...folders);
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });

@@ -106,7 +106,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
       throw new WorkspaceError("UNAVAILABLE", `the server can't read this run's folder: ${error?.message ?? error}`, { cause: error });
     });
     if (!there?.isDirectory()) return null;
-    workspace = localWorkspace(folder);
+    workspace = localWorkspace(folder, { under: options.data });
   } else {
     const { disk, tell } = await serverDiskOf(store, runId, location!, settings, options);
     // A folder of the file API is there when its parent lists it (the root itself always stats as a folder).
@@ -123,7 +123,7 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   const run = await store.runs.get(runId);
   if (run === undefined || (await serverRunWorkspace(store, runId, options)) === null) return null;
   const settings = await loadArchilSettings(store, options.env);
-  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId));
+  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId), options.data);
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
