@@ -27,7 +27,8 @@ stand-in session with the CLI's own recorded output:
 - `!command` stays in the TUI's editor in this mode and is not sent. After `@` it asks the session for suggestions
   (`file_suggestions`, with what follows the `@` as `query`), lists them and completes the name with Tab: the run
   answers with names of its own files (see "The names after `@`" below). `@file` is then sent as plain text, and the agent
-  opens the file with its own tools: no file of the person's machine is attached. `/model` asks the session
+  opens the file with its own tools: no file of the person's machine is attached. `/diff` opens Claude Code's list of
+  changed files in the run's checkout. Press Enter on a file to see its changed lines. `/model` asks the session
   (`list_models`, `set_model`): the list holds the run's model alone, and another is refused, as the run's model is set at its start. `/context` asks it too
   (`get_context_usage`); after a turn stopped with Esc, or on a new runner, `/context` says to ask again after the next answer. `/compact`, `/mcp` and `/agents` arrive as plain text and the run's side refuses them in words; the shim refuses `/clear`: none
   reaches the agent. Esc is an `interrupt`: it stops the turn running, or, with none running yet, the oldest message sent
@@ -73,7 +74,8 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
   next answer. With a `detail` (`/memory`) it is refused. `file_suggestions` is answered by the door's `files`, not
-  waited for, and refused like the rest where the door has none. `list_models` names the run's model alone, and `set_model` is refused. Every
+  waited for, and refused like the rest where the door has none. `get_workspace_diff` asks the door's `diff` without
+  delaying a stop. `list_models` names the run's model alone, and `set_model` is refused. Every
   other control request but `interrupt` and `stop_task` is refused. Each answer goes to the client that asked alone; no frame of a client's is passed
   on to the CLI.
 - **No hold of its own.** The host already holds a run between turns while a client is attached. Between turns the CLI
@@ -125,7 +127,7 @@ as a first one is, and it does not open a run that has ended.
   client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
   attach. A failure on the server's side (its store, its network) is refused in plain words; the server's own refusals
-  keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage` and `list_models`, and refuses `set_model`
+  keep theirs. The hub answers `interrupt`, `stop_task`, `get_context_usage`, `list_models` and the two reads below, and refuses `set_model`
   and every other control request in words for the person at the terminal.
 - **The names after `@`.** The front's door answers `file_suggestions` (`runner/file-names.ts`) with
   `{"suggestions": [{"path": "src/"}, {"path": "src/alpha.ts"}], "cwd": "/workspace"}`: paths from the run's folder, a
@@ -140,6 +142,18 @@ as a first one is, and it does not open a run that has ended.
   writes nothing on the run's timeline, and does not count as use of the run. With no computer there (a run with none, or
   one its first tool call has not made yet), or a listing that fails or takes too long, the answer is an empty list. A
   name with a control character or a line break, or one the run's redactor changes, is left out.
+- **Changes with `/diff`.** The door reads Git in the run's folder or its `repo/` checkout (`runner/workspace-diff.ts`).
+  It compares staged and unstaged edits with HEAD and includes new files Git does not ignore. When the tree is clean,
+  it shows changes committed since the saved `repo/head` or `pr/head`, if present. This uses the same computer and
+  redactor as file suggestions. It starts, wakes and extends no computer, sends no message and adds no timeline entry.
+  Concurrent requests share one read. Without a checkout or a computer the terminal gets
+  `{"diff":null,"noDiffReason":"no-repository"}`; if the command fails, takes over ten seconds or prints too much, the
+  reason is `"diff-failed"`, and the terminal asks again.
+  At most 200 files and 2,000 lines per file are shown, with 512 KiB for lines in all. The response counts omitted
+  files and names files with capped lines or patches too large to show. The runner checks each side of a file's diff
+  as a whole before trimming it. A private key or a covered value over several lines, whole or
+  in part, leaves only the name and counts in the list, with the file marked as restricted; so does anything covered in
+  a file with more than 2,000 lines to show. A control character other than a tab is shown as a sign.
 - **The route.** `GET /v2/runs/{run_id}/attach/claude` takes a regular `claude-agent` run, with the checks of Codex's
   route and no experiment flag. A run of any other harness is answered there as a missing run, and a `claude-agent`
   run at Codex's route. A run's `pane` still takes `codex` alone: the CLIs a run's TUI attaches to

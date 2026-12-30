@@ -729,6 +729,12 @@ export interface InputActionsResult {
 	done: number;
 	/** The action that failed, and why; absent when every action ran. */
 	failed?: { index: number; kind: DaemonErrorKind; message: string };
+	/**
+	 * What to check after the batch, in words. A Linux desktop's keyboard has few free keys for characters it has no key
+	 * for: when typing gave a key pressed in the last 10 s to a new character, a program slow to read its keys can show
+	 * another character than was typed.
+	 */
+	note?: string;
 }
 
 export interface App {
