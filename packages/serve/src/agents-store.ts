@@ -269,9 +269,9 @@ function packageOf(revision: RevisionRow | null, revisions: readonly RevisionRow
   return null;
 }
 
-/** Every agent here, newest first (its creation, then its id). Archived agents are left out by default; `workspace`
+/** Every agent here, newest first (its creation, then its id). Archived agents are left out by default (`any`: both); `workspace`
  *  keeps that workspace's alone. */
-export async function listAgents(store: AgentsStore, options: { archived?: boolean; workspace?: string } = {}): Promise<AgentEntry[]> {
+export async function listAgents(store: AgentsStore, options: { archived?: boolean | "any"; workspace?: string } = {}): Promise<AgentEntry[]> {
   const agents = await store.agents.list(options);
   const entries = await Promise.all(agents.map((agent) => getAgent(store, agent.id)));
   return (entries.filter((entry): entry is AgentEntry => entry !== null))

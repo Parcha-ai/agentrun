@@ -3612,6 +3612,16 @@ export interface operations {
       image?: string;
     };
   };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
+    };
+  };
   deleteWorkspaceDiskFile: {
     body: never;
     answer: never;

@@ -249,3 +249,32 @@ test("a list cut at 2,000 files keeps desk/: desk/ first, then agents/, each by 
   assert.equal(underDesk.status, 200, JSON.stringify(underDesk.body));
   assert.deepEqual(underDesk.body.files.map((file) => file.path), ["desk/AGENTS.md", "desk/notes.md"]);
 });
+
+test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; unconfirmed, the files and a launch naming the disk are refused; then it is gone", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  const create = async (name) => (await env.api("POST", "/agents", { definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
+  const agentId = await create("Billing");
+  const diskId = (await env.api("POST", "/workspace/disk")).body.workspace_disk.disk_id;
+  for (const state of ["live", "archived"]) {
+    if (state === "archived") assert.equal((await env.api("POST", `/agents/${agentId}/archive`)).status, 200);
+    const refused = await env.api("DELETE", "/workspace/disk");
+    assert.deepEqual([refused.status, refused.body.error?.code], [412, "precondition_failed"], `${state}: ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal((await env.api("DELETE", `/agents/${agentId}`)).status, 204);
+  // A disk Archil keeps reading: the delete is not confirmed.
+  env.control.disks.get(diskId).status = "deleting";
+  const real = env.control.disks.delete.bind(env.control.disks);
+  env.control.disks.delete = () => true;
+  const unconfirmed = await env.api("DELETE", "/workspace/disk");
+  assert.deepEqual([unconfirmed.status, unconfirmed.body.error?.code], [424, "upstream_failed"], JSON.stringify(unconfirmed.body));
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/AGENTS.md")).status, 503);
+  assert.equal((await env.api("POST", "/workspace/disk")).status, 412);
+  const other = await create("Other");
+  const launched = await env.api("POST", `/agents/${other}/runs`, { input: { content: "Hi" }, archil_disk: { disk_id: diskId } });
+  assert.deepEqual([launched.status, launched.body.error?.code], [409, "agent_not_runnable"], JSON.stringify(launched.body));
+  assert.equal((await env.api("POST", `/agents/${other}/archive`)).status, 200);
+  assert.equal((await env.api("DELETE", `/agents/${other}`)).status, 204);
+  env.control.disks.delete = real;
+  const removed = await env.api("DELETE", "/workspace/disk");
+  assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
+});

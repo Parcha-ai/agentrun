@@ -1317,8 +1317,9 @@ export interface Agents {
   hasExternalVersion(agentId: string, version: string): Promise<boolean>;
   /** The revision that maps `version` of its owning system, or undefined before that version's first run. */
   externalRevision(agentId: string, version: string): Promise<RevisionRow | undefined>;
-  /** The agents, by `archived` (default false). A purged agent (Agents.purge) only with `purged`: what a total counts. */
-  list(options?: { archived?: boolean; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
+  /** The agents, by `archived` (default false; `any`: both, in one read, so one archived or unarchived meanwhile is never
+   *  missed). A purged agent (Agents.purge) only with `purged`: what a total counts. */
+  list(options?: { archived?: boolean | "any"; purged?: boolean; workspace?: string }): Promise<AgentRow[]>;
   /** The agent's workspace (null: none, made unscoped), or undefined when there is no such agent. `workspace` given to
    *  `list`: only the agents in it. */
   workspace(id: string): Promise<string | null | undefined>;

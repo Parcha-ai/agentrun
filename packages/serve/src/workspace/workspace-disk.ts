@@ -14,6 +14,8 @@
 // a folder that is there is left as it is, and an instruction file that is there is never replaced (a create that only
 // lands where nothing is), so an ensure run again on a workspace whose people edited desk/AGENTS.md keeps their words.
 // The plan's disk limit refuses in words. Neither the key nor a token is in any error.
+// While DELETE /v2/workspace/disk has the stored row marked `removing`, no ensure, launch, claim, pane or file route uses
+// the disk (workspaceDiskDeletingWords), and no write here takes the mark off.
 import { createHash } from "node:crypto";
 import { type ArchilDiskRecord, serverIdOf, storedDiskRow, storePendingDisk, workspaceDiskKey } from "../archil-settings.js";
 import type { Runs, Settings } from "../store/index.js";
@@ -55,8 +57,13 @@ export const agentSeed = (agentId: string): string => [
   "",
 ].join("\n");
 
-/** The disk stored on a workspace. `pending`: made, and not yet read available at Archil. */
-export type WorkspaceDisk = ArchilDiskRecord<"workspace">;
+/** The disk stored on a workspace. `pending`: made, and not yet read available at Archil. `removing`: DELETE
+ *  /v2/workspace/disk has begun deleting it. */
+export type WorkspaceDisk = ArchilDiskRecord<"workspace"> & { readonly removing?: true };
+
+/** What a use of a workspace disk marked `removing` is told. */
+export const workspaceDiskDeletingWords = (diskId: string): string =>
+  `The workspace's Archil disk ${diskId} is being deleted (DELETE /v2/workspace/disk), so nothing uses it. Call the delete again if it did not finish; once it has, POST /v2/workspace/disk makes a new one.`;
 
 export { workspaceDiskKey };
 
@@ -69,8 +76,18 @@ export async function workspaceDiskOf(store: { settings: Pick<Settings, "get"> }
   return (await workspaceDiskRow(store, workspace, defaultRegion, placement))?.disk;
 }
 
-async function storeWorkspaceDisk(store: { settings: Pick<Settings, "put"> }, workspace: string | null, disk: Omit<WorkspaceDisk, "scope" | "region">, region?: string): Promise<void> {
-  await store.settings.put(workspaceDiskKey(workspace), { ...disk, ...(region ? { region, scope: { kind: "workspace", id: workspace } } : {}) });
+/** The stored row as `value`, unless it is marked `removing`. With `diskId`, only over a row that still names that disk,
+ *  so a disk deleted meanwhile is never stored again. With a placement rule the write is a compare-and-swap; without one
+ *  it is a plain put after the read, and a delete stays out by taking turns with the ensure (archil-routes.ts). */
+async function writeWorkspaceDisk(store: { settings: Pick<Settings, "get" | "put" | "putIfAbsent" | "replaceIf"> }, workspace: string | null, value: Record<string, unknown>, placement: boolean | undefined, diskId?: string): Promise<void> {
+  const key = workspaceDiskKey(workspace);
+  for (;;) {
+    const row = (diskId === undefined && placement ? await store.settings.putIfAbsent(key, value) : await store.settings.get(key)) as { diskId?: unknown; removing?: unknown } | null | undefined;
+    if (row?.removing === true) throw new WorkspaceDiskRefused(workspaceDiskDeletingWords(String(row.diskId)), { deleting: true });
+    if (diskId !== undefined && row?.diskId !== diskId) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} was deleted or replaced while this ensure ran: ask again.`);
+    if (!placement) return store.settings.put(key, value);
+    if (await store.settings.replaceIf(key, row, value)) return;
+  }
 }
 
 /** The name of `workspace`'s disk on server `serverId`: agentrun-<server id>-<part>. The requests with no workspace share
@@ -89,9 +106,12 @@ export class WorkspaceDiskRefused extends Error {
   override name = "WorkspaceDiskRefused";
   /** The plan's disk limit, which no retry gets past. */
   readonly limit: boolean;
-  constructor(message: string, options: { cause?: unknown; limit?: boolean } = {}) {
+  /** The disk is being deleted. */
+  readonly deleting: boolean;
+  constructor(message: string, options: { cause?: unknown; limit?: boolean; deleting?: boolean } = {}) {
     super(message, options.cause === undefined ? undefined : { cause: options.cause });
     this.limit = options.limit === true;
+    this.deleting = options.deleting === true;
   }
 }
 
@@ -145,7 +165,12 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
   const context = signal ? { signal } : {};
   let diskId: string;
   let made = false;
+  const refuseWhileDeleting = async (): Promise<void> => {
+    const disk = await workspaceDiskOf(store, workspace, options.defaultRegion, options.placement);
+    if (disk?.removing) throw new WorkspaceDiskRefused(workspaceDiskDeletingWords(disk.diskId), { deleting: true });
+  };
   try {
+    await refuseWhileDeleting();
     const row = await workspaceDiskRow(store, workspace, options.defaultRegion, options.placement);
     const stored = row?.disk;
     if (stored !== undefined) {
@@ -158,14 +183,20 @@ export async function ensureWorkspaceDisk(options: EnsureWorkspaceDiskOptions): 
       // Stored before the wait, as pending, so a disk that never becomes available is still the workspace's.
       if (options.placement) {
         await storePendingDisk(store, { diskId, region: control.region, scope: { kind: "workspace", id: workspace } },
-          options.defaultRegion, ensured.discard);
+          options.defaultRegion, ensured.discard).catch(async (error: unknown) => {
+          await refuseWhileDeleting();
+          throw error;
+        });
       } else {
-        await storeWorkspaceDisk(store, workspace, { diskId, pending: true });
+        await writeWorkspaceDisk(store, workspace, { diskId, pending: true }, options.placement);
       }
     }
     const disk = await availableDisk(control, diskId, { ...(options.availableMs !== undefined ? { timeoutMs: options.availableMs } : {}), ...context });
     if (disk.region !== "" && disk.region !== control.region) throw new WorkspaceDiskRefused(`The workspace's Archil disk ${diskId} is in region ${disk.region}, and this server's Archil key is for region ${control.region}.`);
-    if (stored === undefined || stored.pending) await storeWorkspaceDisk(store, workspace, { diskId }, options.placement || row?.regional ? control.region : undefined);
+    if (stored === undefined || stored.pending) {
+      await writeWorkspaceDisk(store, workspace, { diskId, ...(options.placement || row?.regional ? { region: control.region, scope: { kind: "workspace", id: workspace } } : {}) }, options.placement, diskId);
+    }
+    await refuseWhileDeleting();
   } catch (error) {
     if (error instanceof WorkspaceDiskRefused) throw error;
     if (error instanceof ArchilDiskLimit) throw new WorkspaceDiskRefused(`The workspace's Archil disk can't be made: ${error.limit === undefined ? "your Archil plan's disk limit is reached" : `your Archil plan allows ${error.limit} disks`}; upgrade or delete a disk.`, { cause: error, limit: true });
