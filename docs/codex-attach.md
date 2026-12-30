@@ -119,6 +119,7 @@ app-server.
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
   On a run with a model key of its own, a turn sent once the run has ended, or a stop of it is asked, is refused and
   nothing is written: the next message, sent to the run with its key, goes on with it.
+  `agentrun codex` keeps such a turn's words and sends them as that next message (see "`agentrun codex`" below).
 - **The hold.** A regular run ends after its turn. While a client is attached, the run holds between turns instead, and
   takes the next message as its next turn, with no cap on how long, as on a laptop. The front pings each client and
   drops one it has not heard from for 60 s (a laptop shut mid-session), as the computer's attach does, and one that
@@ -130,6 +131,14 @@ app-server.
   `--run RUN_ID` attaches to a run already started, and `--continue` to the one last open in the folder; one that ended
   takes its next message first, typed in the shell or given as `--task`, since its session is gone until a message
   opens it again. There is no pane and no joining.
+  A turn the run refuses because it has ended (`details.reason` is `mode_not_expected`) is not told to Codex as refused:
+  its request stays open, and once the connection has closed its words go to the run as its next message
+  (`POST /runs/{run_id}/messages`), once, under Codex's own id for them (`clientUserMessageId`, the `Idempotency-Key`).
+  The terminal stays open for it at a stopped run too. Where the connection is still up 8 seconds after the refusal (a long
+  last save, or a computer its owner holds), the words go then, once, and the terminal says that they are in and go on
+  after the end. Several go each once, in the order typed. One the run does not take goes back into Codex's box with the
+  server's sentence, those behind it too, and is not tried again by itself. Codex sends what it queued itself once it is
+  back on the run.
 
 ## Carry-over from the pane path (later steps, same shape)
 

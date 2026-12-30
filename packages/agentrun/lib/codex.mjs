@@ -385,9 +385,11 @@ const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDE
 const finalRefusal = (status) => status >= 400 && status < 500 && status !== 404 && status !== 408 && status !== 429;
 
 /** What run `answer` (GET /runs/{id}) waits for, for the TUI of a session it has none of (codex-gap.mjs): a person's
- *  answer to its question, the message that goes on with a finished run, or an answer given elsewhere. */
-export function waitsFor(answer) {
-  if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: true } };
+ *  answer to its question, the message that goes on with a finished run (with `stays`, a stopped one too), or an answer
+ *  given elsewhere. */
+export function waitsFor(answer, stays) {
+  if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: "completed" } };
+  if (stays && endOf(answer) === "stopped") return { words: "The run was stopped. Your next message here goes on with it.", takes: { ended: "stopped" } };
   if (answer?.status !== "input_required") return undefined;
   const { kind, question, id, asked_at: at } = answer.pending ?? {};
   // The run read gives the words (including choices) and asked_at, currently no Codex item id.
@@ -436,8 +438,9 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
 }
 
 /** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", what the run waits for (waitsFor), or
- *  "over", the TUI then closed through `onRefused(words)`, or `onEnd(run)` with the read of a run that waits at its cap or ended for good. */
-function sessionDial({ cli, target, io, runId, path, onRefused, onEnd }) {
+ *  "over", the TUI then closed through `onRefused(words)`, or `onEnd(run)` with the read of a run that waits at its cap or ended for good.
+ *  `stays()`: whether the TUI stays at a stopped run (codexGaps). */
+function sessionDial({ cli, target, io, runId, path, onRefused, onEnd, stays }) {
   const base = new URL(target.base);
   return async (signal) => {
     const { status, message } = await probe(base, path, target.token, signal, { refusal: finalRefusal });
@@ -447,7 +450,7 @@ function sessionDial({ cli, target, io, runId, path, onRefused, onEnd }) {
     if (read?.refused && [401, 403, 404, 410].includes(read.refused.status)) return onRefused(read.refused.status === 404 ? `Run ${runId} was not found.` : read.refused.message, false), "over";
     // Paused at its cap, it has no session until the cap is raised: said, never waited out.
     if (atCap(read?.answer, runId, "")) return onEnd(read.answer), "over";
-    const waits = waitsFor(read?.answer);
+    const waits = waitsFor(read?.answer, stays());
     if (waits) return waits;
     return endOf(read?.answer) ? (onEnd(read.answer), "over") : "away";
   };
@@ -627,10 +630,13 @@ export const CODEX = {
     };
     const finished = async () => {
       const read = await endRead(async (signal) => (await readRun(signal))?.answer, true).catch(() => undefined);
-      return endOf(read) === "completed" || (end(undefined, read), false);
+      const over = endOf(read);
+      // With a message of the TUI's to go on with it, a stopped run too, and one whose end is not read yet.
+      if (over === "completed" || (gaps.stays() && (over === "stopped" || (over === undefined && !atCap(read, runId, ""))))) return true;
+      return end(undefined, read), false;
     };
     const gaps = codexGaps({
-      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onEnd: (run) => end(undefined, run) }),
+      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onEnd: (run) => end(undefined, run), stays: () => gaps.stays() }),
       post: messagePost({ cli, target, io, runId }),
       over: serversClose,
       // At the run's end a TUI with its conversation stays where the run is finished, for its next message; any other end, or
@@ -694,7 +700,7 @@ export const CODEX = {
         const over = endOf(read?.answer);
         // At its end the TUI goes with the run: said after.
         if (!over) unsaid = unsaid.filter((line) => !gaps.say(line));
-        if (over && !(over === "completed" && gaps.holds())) end(over, read.answer);
+        if (over && !(over === "completed" ? gaps.holds() : over === "stopped" && gaps.stays())) end(over, read.answer);
         // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
         else if (first !== true && read?.answer?.idle_paused === true) pause();
       };
@@ -711,9 +717,9 @@ export const CODEX = {
       if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
       // Left with a message on its way: settled before anything is said of the run, and said if the run may not have it.
       const typed = signals.by ? undefined : await gaps.left();
-      if (typed) unsaid.push(`agentrun codex: your last message: ${typed}`);
-      // Left while the run was finished: told as ended.
-      if (gaps.waits()?.ended) ended ??= { status: "completed" };
+      if (typed) unsaid.push(`agentrun codex: your last message: ${printable(typed)}`);
+      // Left while the run was finished, or stopped: told as ended.
+      if (gaps.waits()?.ended) ended ??= { status: gaps.waits().ended };
       if (!paused || signals.by || ended || refusedWith !== undefined) {
         signals.off();
         break;
