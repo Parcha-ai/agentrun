@@ -591,6 +591,7 @@ test("a sink that fails a put: the sync fails in words, deletes and meta wait, a
 		async call(method, params) {
 			if (method === "files.list") return { ok: true, value: { entries, truncated: false } };
 			if (method === "files.read") return { ok: true, value: { data: Buffer.from("A").toString("base64"), size: 1, eof: true } };
+			if (method === "files.stat") return { ok: false, error: { code: "not_found", message: params.path } };
 			return { ok: false, error: { code: "unsupported", message: method } };
 		},
 		close() {},
@@ -2001,6 +2002,7 @@ const writing = (client, files, growing) => {
 		async call(method, params, options) {
 			if (method !== "files.stat") return client.call(method, params, options);
 			const path = params.path.slice("/workspace/".length);
+			if (!files.has(path)) return { ok: false, error: { code: "not_found", message: path } };
 			looked.push(path);
 			return { ok: true, value: { type: "file", size: files.get(path).length + (growing.has(path) ? looked.length : 0), mode: 0o644, mtimeMs: 1 } };
 		},
