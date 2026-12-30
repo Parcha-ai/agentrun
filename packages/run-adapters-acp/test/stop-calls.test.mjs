@@ -37,3 +37,25 @@ for (const after of ['the next message', 'a start of its own']) {
     assert.match(told, /- write\(\{\}\), call \S+: stopped with the turn\. Its answer:/);
   });
 }
+
+test("a stopped call's arguments and answer are told cut where the host names, never inside a span of its finder", async (t) => {
+  const VALUE = 'planted-value-0123456789-abcdefghijklmnopqrstuvwxyz-planted';
+  const crosses = (text, at) => { const i = text.indexOf(VALUE); return i >= 0 && i < at && at < i + VALUE.length ? [i, i + VALUE.length] : undefined; };
+  // The note quotes 300 characters of the arguments: that place is inside the value.
+  const args = { text: `${'r'.repeat(262)}${VALUE}${'s'.repeat(400)}` };
+  const recipe = fakeRecipe(scratch(), { script: [{ call: 'write', args }, { say: 'done' }], keepMcpOnCancel: true, askMcp: false, http: true, load: true });
+  const [store, sessionsDir] = [memorySessionStore(), scratch()];
+  const write = { name: 'write', description: 'Write.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } }, replay: 'never', call: async () => ({ text: 'written' }) };
+  let asked = 0;
+  const { session } = await openSession(t, recipe, { store, sessionsDir, tools: [write], gate: async () => ((asked += 1) === 1 ? { park: true } : 'allow'), io: { crosses } });
+  await session.send('go');
+  await until(async () => asked === 1 && (await streamRecords(store, 'acp.call')).length === 1, 'the call to wait for its approval');
+  await session.interrupt();
+  await session.turnEnd();
+  await session.stopCalls();
+  await session.send('go on');
+  await session.turnEnd();
+  const told = fakeEvents(recipe).filter((one) => one.type === 'prompt').at(-1).text.join('\n');
+  assert.match(told, /- write\(\{"text":"r{200,}/);
+  for (let i = 0; i + 12 <= VALUE.length; i += 1) assert.equal(told.includes(VALUE.slice(i, i + 12)), false, `${VALUE.slice(i, i + 12)}: ${told.slice(0, 900)}`);
+});

@@ -922,7 +922,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       // A turn a crash cut off: the kernel's note, as a user message, then, as codex's recovery does (its owed
       // submissions), the whole words of each placed message OpenCode never recorded: the restored session holds no
       // other copy, so they are never cut (the note's own quotes are).
-      const note = recoveryNote(ctx.state());
+      const note = recoveryNote(ctx.state(), options.crosses ? { crosses: options.crosses } : {});
       if (note) {
         // Each placed prompt by the message it went in: its own, or the last recovery's that carried it (`covers`), so a
         // recovery of a recovery maps back to the first placement.

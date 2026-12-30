@@ -91,8 +91,8 @@ export function tool(name, run, replay = 'never') {
  *  already made (Cursor's own, on its real binary), in place of an ACP adapter of `recipe`. `cwd`: the
  *  session's work directory (the drive's), in place of one in its own folder. `models`: the session's booking (a
  *  kernel model port, its run's cap), in place of one that admits every request; `writer`: the session's writer on
- *  `store`, which that booking books on, in place of a new one. `spec`: more of the session's spec (its `withdrawable`). */
-export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], spec = {}, options = {}, signal, adapter: made, cwd, models, writer } = {}) {
+ *  `store`, which that booking books on, in place of a new one. `io`: more of what its host gives it. `spec`: more of the session's spec (its `withdrawable`). */
+export async function openSession(t, recipe, { store = memorySessionStore(), tools = [], gate, sessionsDir, system = [], spec = {}, options = {}, signal, adapter: made, cwd, models, writer, io: more = {} } = {}) {
   const { countFile: _, ...plain } = recipe ?? {};
   const adapter = made ?? acpAdapter({ recipe: plain, sessionsDir: sessionsDir ?? join(scratch(), 'sessions'), ...options });
   const events = [];
@@ -104,6 +104,7 @@ export async function openSession(t, recipe, { store = memorySessionStore(), too
     onEvent: (event) => events.push(event),
     ...(gate ? { gate } : {}),
     ...(cwd ? { cwd } : {}),
+    ...more,
   };
   const session = await adapter.open({ key: 's1', label: 'root', system, tools, context: 'fresh', ...spec }, io);
   t.after(() => session.close());

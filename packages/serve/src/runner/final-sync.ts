@@ -11,7 +11,7 @@ import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
+import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
@@ -31,10 +31,15 @@ const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
     ? "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder."
     : `The run's final sync did not finish within ${Math.round(timedOutAfterMs / 1000)} s, so files written in its computer since the last sync may be missing from the run's folder.`;
 
+/** What the run's root says of a last copy of a folder over a cap: how many entries stayed out, never which. The answer of
+ *  the command that left them names their folders. */
+const leftOutWords = (entries: number): string =>
+  `The run's folder holds more than can be saved, so ${entries} ${entries === 1 ? "file or folder of it was" : "files and folders of it were"} not saved. The rest is saved.`;
+
 /** What `lost` says on the run's root (FOLDER_SYNC_FAILED). */
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
-  return { words: finalSyncFailedWords(timedOut ? deadlineMs : undefined), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
+  return { words: lost.left === undefined ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : leftOutWords(lost.left), code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(computer === undefined ? {} : { computer }) };
 }
 
 /** The entry that takes back what the run's root says of a copy that did not land, where the claim took the same computer
@@ -67,7 +72,7 @@ async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "com
 async function lostStill(copy: () => Promise<Result<void>>, deadlineMs: number, spare: Spare, moves?: () => number | Promise<number>, room?: ReleaseRoom): Promise<(LostCopy & { readonly waitedMs: number }) | "left" | undefined> {
   const began = performance.now();
   const elapsed = (): number => performance.now() - began;
-  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : { code: String(synced.error.code) }), () => ({ code: "failed" }));
+  const answered = Promise.resolve().then(copy).then((synced) => (synced.ok ? undefined : lostOf(synced.error)), () => ({ code: "failed" }));
   /** `answered`, or "tick" once `ms` passed or `sooner` settled. */
   const orTick = async (ms: number, sooner?: Promise<void>): Promise<LostCopy | "tick" | undefined> => {
     let timer: NodeJS.Timeout | undefined;
@@ -184,16 +189,21 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
 }
 
 /** A claim's computer's part of the run's release: the wait for the syncs behind commands answered early (beforeEnd,
- *  before any of the copies below, whose bounds then start), its synced folder's final sync on the spec's beforeRelease, a copy of
- *  that folder before a job's end is kept for the run's look-back (beforeJobEnd: every reader serves the run as ended
- *  from then, and its final sync comes only after the look-back, so a run read as ended says a copy that failed), the note
- *  of a final sync the release's cut left (releaseCut), and its
+ *  before any of the copies below, whose bounds then start), the end of the commands still running in it where this runner
+ *  closes (endCommands, first: the copy then waits on nothing they still write), its synced folder's final sync on the
+ *  spec's beforeRelease, a copy of that folder before a job's end is kept for the run's look-back (beforeJobEnd: every
+ *  reader serves the run as ended from then, and its final sync comes only after the look-back, so a run read as ended
+ *  says a copy that failed), the note of a final sync the release's cut left (releaseCut), and its
  *  time booked up to now on its settle (`settle`, compute-cost.ts), registered after the final sync and run after it,
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
-  const { finalSync, settle, ending } = computer;
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending">, told: Told): void {
+  const { endCommands, finalSync, settle, ending } = computer;
+  if (endCommands) register.beforeRelease(async () => {
+    const cut = await endCommands();
+    if (cut.length > 0) told.log(`run ${told.runId}: its runner stops: ${cut.filter(({ ended }) => ended).length} of the ${cut.length} commands it had running in its computer ended before the computer is let go of`);
+  });
   if (finalSync) {
     if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());
     const spare: Spare = { ms: SPARE_MS };

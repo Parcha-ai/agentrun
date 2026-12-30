@@ -1,9 +1,9 @@
-// A pane's folder handed to a new pane once its box is dead (workspace/folder-takeover.ts): only when Archil lists every
-// delegation on the folder (and under it) as orphaned AND the provider confirms the box is gone; then each is revoked.
+// A pane's folder handed to a new pane once its box is dead (workspace/folder-takeover.ts): only when the provider confirms
+// the box is gone AND Archil lists every delegation on the folder (and under it) as orphaned, twice; then each is revoked.
 // Over a fetch with no port that answers Archil's delegations API and records each call.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ArchilDelegationError, FolderHeld, listDelegations, takeOverFolder } from "../dist/workspace/folder-takeover.js";
+import { ArchilDelegationError, folderHeld, FolderHeld, listDelegations, takeOverFolder } from "../dist/workspace/folder-takeover.js";
 
 const KEY = "fake-archil-account-key-0003";
 const DISK = "dsk-00000000000a7a01";
@@ -31,13 +31,24 @@ function delegationsFake(delegations, { refuse, listBody } = {}) {
 
 const revokes = (fake) => fake.calls.filter((one) => one.path.endsWith("/revoke-delegation"));
 
-test("a folder no one holds is free: nothing is revoked and the provider is not asked", async () => {
+test("a folder no one holds is free once the provider says its box is gone: nothing is revoked", async () => {
   const fake = delegationsFake([{ clientId: "c-other", inodeId: 7, path: "/wt/b", isOrphaned: true }]);
   let asked = 0;
   assert.deepEqual(await takeOverFolder({ control: fake.control, diskId: DISK, folder: "wt/a", boxGone: async () => (asked++, true) }), { outcome: "free" });
-  assert.equal(asked, 0);
+  assert.equal(asked, 1);
   assert.equal(revokes(fake).length, 0, "another pane's folder is never touched");
   assert.equal(fake.calls[0].auth, `Bearer ${KEY}`);
+});
+
+test("folderHeld reads whether any client holds the folder or one in it, and revokes nothing; a refused read is an error, never a free folder", async () => {
+  const at = (path, isOrphaned = false) => ({ clientId: "c1", inodeId: 7, path, isPending: false, isOrphaned });
+  for (const [holds, held] of [[[], false], [[at("runs/r1/work")], true], [[at("runs/r1/work/deep", true)], true], [[at("runs/r1/work2")], false], [[at("runs/r2/work")], false]]) {
+    const asked = [];
+    const control = { key: async () => "k", region: "aws-us-east-1", baseUrl: "http://127.0.0.1:9", fetch: async (url, init) => (asked.push(init.method), Response.json({ data: { delegations: holds } })) };
+    assert.equal(await folderHeld(control, "dsk-1", "/runs/r1/work/"), held);
+    assert.deepEqual(asked, ["GET"]);
+  }
+  await assert.rejects(folderHeld({ key: async () => "k", region: "aws-us-east-1", baseUrl: "http://127.0.0.1:9", fetch: async () => new Response("no", { status: 500 }) }, "dsk-1", "runs/r1/work"), ArchilDelegationError);
 });
 
 test("a live holder keeps its folder, and so does an orphaned one whose box the provider still has; nothing is revoked", async () => {
@@ -84,10 +95,32 @@ test("only a whole list Archil answered counts: a body that breaks off, no list,
     const fake = delegationsFake([], { listBody });
     let asked = 0;
     await assert.rejects(takeOverFolder({ control: fake.control, diskId: DISK, folder: "wt/a", boxGone: async () => (asked++, true) }), (error) => error instanceof ArchilDelegationError && !error.message.includes(KEY), name);
-    assert.equal(asked, 0, `${name}: the provider is not asked`);
+    assert.equal(asked, 1, `${name}: the provider was asked first`);
     assert.equal(revokes(fake).length, 0, `${name}: nothing is revoked`);
   }
   // An explicit empty list is a free folder.
   const empty = delegationsFake([], { listBody: () => Response.json({ success: true, data: { delegations: [] } }) });
   assert.deepEqual(await takeOverFolder({ control: empty.control, diskId: DISK, folder: "wt/a", boxGone: async () => true }), { outcome: "free" });
+});
+
+test("an empty list is no free folder while the box is not confirmed gone, and Archil's list is not even read", async () => {
+  const fake = delegationsFake([]);
+  await assert.rejects(takeOverFolder({ control: fake.control, diskId: DISK, folder: "wt/a", boxGone: async () => false }), (error) => error instanceof FolderHeld && !error.live && /not confirmed gone/.test(error.message));
+  assert.equal(fake.calls.length, 0);
+});
+
+test("only what two readings both list as orphaned is revoked: a hold that came, went, changed hands or came alive between them stops the takeover", async () => {
+  const dead = { clientId: "c-a", inodeId: 11, path: "wt/a", isPending: false, isOrphaned: true };
+  const second = {
+    "one more hold": [dead, { ...dead, clientId: "c-new", inodeId: 12, path: "wt/a/src" }],
+    "another client's hold in its place": [{ ...dead, clientId: "c-new" }],
+    "the hold is gone": [],
+    "the hold is live again": [{ ...dead, isOrphaned: false }],
+  };
+  for (const [name, then] of Object.entries(second)) {
+    let reads = 0;
+    const fake = delegationsFake([dead], { listBody: () => Response.json({ success: true, data: { delegations: reads++ === 0 ? [dead] : then } }) });
+    await assert.rejects(takeOverFolder({ control: fake.control, diskId: DISK, folder: "wt/a", boxGone: async () => true }), (error) => error instanceof FolderHeld && error.live, name);
+    assert.deepEqual([reads, revokes(fake).length], [2, 0], name);
+  }
 });
