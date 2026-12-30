@@ -1158,11 +1158,14 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return;
   const receipts = new Map<number, { turn: number; key: string }>();
+  // Without the reports, a charge that only the job's failure lowers is shown as it was booked.
+  const failedOnly = new Set<number>();
   for (const [index, entry] of entries.entries()) {
     if (entry.kind !== RUNNER_RECORDS.turn || entry.conversationId !== paid) continue;
     const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
     if (typeof data?.turn === "number" && typeof data.usd === "number" && data.awaitingCharge?.ceilingUsd === data.usd) {
       receipts.set(index, { turn: data.turn, key: data.awaitingCharge.key });
+      if (data.awaitingCharge.failedOnly) failedOnly.add(index);
     }
   }
   if (!receipts.size) return;
@@ -1190,6 +1193,7 @@ export function receiptProjection(entries: readonly EntryLike[]) {
     for (const [index, receipt] of receipts) {
       const entry = entries[index]!;
       if (!reports) {
+        if (failedOnly.has(index)) continue;
         // Only the receipts awaiting a price check are unknown. Preserve
         // the other bookings in the known subtotal.
         projected[index] = { ...entry, data: { turn: receipt.turn, usd: null } };
@@ -1229,7 +1233,7 @@ export function mayHaveRedelivered(entries: readonly EntryLike[]): boolean {
   for (const entry of entries) {
     if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
     const data = entry.data as { usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
-    if (!data?.awaitingCharge) continue;
+    if (!data?.awaitingCharge || data.awaitingCharge.failedOnly) continue;
     keyed++;
     if (data.awaitingCharge.unitLimit !== undefined && (data.usd === null || typeof data.usd === "number")) bounded = true;
   }

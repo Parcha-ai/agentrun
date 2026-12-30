@@ -137,7 +137,7 @@ for (const route of ["gateway", "direct"]) {
     const turn = (await store.read(TOOL_SESSION)).find((r) => r.kind === "runner.turn");
     if (route === "gateway") near(paid.spentUsd(), CHARGE, "the gateway's stated charge");
     else assert.equal(turn.data.usd, null, "unknown, as before: no rate to read the units at");
-    assert.equal(turn.data.awaitingCharge?.ceilingUsd, undefined, "no priced receipt");
+    assert.equal(turn.data.awaitingCharge?.failedOnly, route === "gateway" ? true : undefined, "no receipt its result lowers it by");
   });
 }
 
