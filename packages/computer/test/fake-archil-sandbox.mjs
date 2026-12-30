@@ -11,7 +11,7 @@
 // its own, as the SDK's are, with the fields it was read with.
 //
 // What it holds to, as the SDK's docs and the live run say (disk 1.15.1; aws-us-east-1, 12-03): a process runs only in a
-// running sandbox; pause keeps every process and closes the attached connections; stop ends every process and keeps the
+// running sandbox; pause keeps every process and closes the attached connections, and a handle that ran a command before it runs none after it; stop ends every process and keeps the
 // files; a missing sandbox is ArchilApiError 404; create refuses (400) a label value outside 1 to 63 of letters, digits and ._-, and more than 32 labels.
 //
 // The exec command: run() takes the provider's one command alone (argvOf), its argv and the exit mark's nonce in env.
@@ -133,7 +133,9 @@ function deferred() {
  * account this provider never made ({ name, labels, status }), which the listing shows; graceMs, how long a shell stays
  * after its exit marks (the command's 3 s, shorter here; only a host that never detaches waits on it); marks, how the
  * marks come: "split" (default: each mark in two chunks, stdout's and stderr's interleaved), "glued" (stdout's mark in
- * one chunk with the output's last stdout bytes) or "whole".
+ * one chunk with the output's last stdout bytes) or "whole"; programs, what an image holds by its path: a function of
+ * { argv, stdin (whole, once closed), sandbox (its record) } that answers { exitCode, stdout, stderr }; keys, the API
+ * keys the account takes, every call of a client made with another refused 401 (default: any key).
  * The answer: Archil (the client class), calls (every client made and every call, in order: ["new", options],
  * ["create", request, options], ["get", id], ["list", options], ["run", id, command, options], ["kill", id, process],
  * ["disconnect", id, process], ["exit", id, process, { attached }], ["stop", id], ["pause", id],
@@ -150,9 +152,11 @@ function deferred() {
  * servicesSaid: { exitCode, stdout, stderr }, what Archil's tool answers of them instead), settle(id, status) moves one, and moves (set true) leaves each start, stop, pause and
  * resume in its passing state until settle. A failed sandbox starts from its disk, as Archil's docs say. lag (a number)
  * has that many reads after each start answer the sandbox as it was before it. onStart (a function) is called with a
- * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start.
+ * sandbox's record once its start has been answered for, before anything reads it: what becomes of that start; and
+ * onCreate with a new sandbox's, before its create answers. A pending sandbox's rule is answered in full, as Archil does
+ * (live, 12-29).
  */
-export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split" } = {}) {
+export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [], graceMs = 1_000, marks = "split", programs = {}, keys } = {}) {
 	const calls = [];
 	const records = new Map();
 	const spawned = new Set();
@@ -195,8 +199,16 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		for (const bridge of m?.bridges ?? []) bridge.exit(255);
 		if (m) m.bridges = [];
 	};
+	/** A pause's or a stop's: every connection open to the sandbox ends, and no handle that had one opens it again. What ran
+	 *  over one runs on, and no exit of it is read. */
+	const endSession = (rec) => {
+		rec.sessions = (rec.sessions ?? 0) + 1;
+		for (const lose of rec.connections ?? []) lose();
+		rec.connections = new Set();
+	};
 	const endProcesses = (rec) => {
 		const m = fake.machines.get(rec.machine);
+		endSession(rec);
 		closeConnections(m);
 		if (m) {
 			m.init = undefined;
@@ -240,6 +252,24 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const exit = deferred();
 		let killed = false;
 		let attached = true;
+		/** Its connection, which a pause or a stop of the sandbox ends (endSession) while it runs on. */
+		let connected = true;
+		const lost = deferred();
+		const lose = () => {
+			connected = false;
+			lost.resolve();
+		};
+		(rec.connections ??= new Set()).add(lose);
+		let exited = false;
+		void exit.promise.then(() => {
+			exited = true;
+			connected = false;
+			rec.connections.delete(lose);
+		});
+		const gone = lost.promise.then(() => {
+			throw new Error("Process connection closed before exit");
+		});
+		gone.catch(() => {});
 		const markOf = (code, stream) => ({ stream, offset: 0, data: new Uint8Array(Buffer.from(`\0${mark} ${code}\n`, "latin1")) });
 		const settled = inner.code.then((code) => {
 			if (killed || code === undefined) {
@@ -263,7 +293,10 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		const output = {
 			async *[Symbol.asyncIterator]() {
 				let held;
-				for await (const chunk of inner.output) {
+				const inside = inner.output[Symbol.asyncIterator]();
+				for (;;) {
+					const { done, value: chunk } = await Promise.race([inside.next(), gone]);
+					if (done) break;
 					if (killed) return;
 					if (marks === "glued" && chunk.stream === "stdout") {
 						if (held) yield held;
@@ -272,7 +305,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					}
 					yield chunk;
 				}
-				const code = await settled;
+				const code = await Promise.race([settled, gone]);
 				if (killed || code === undefined) {
 					if (held) yield held;
 					return;
@@ -294,7 +327,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 					yield piece;
 				}
 				// The shell's grace: the stream stays open until it exits, or the host detaches.
-				await Promise.race([exit.promise, detach.promise]);
+				await Promise.race([exit.promise, detach.promise, gone]);
 			},
 		};
 		return {
@@ -302,7 +335,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			output,
 			sendInput: (data) => inner.sendInput(typeof data === "string" ? Buffer.from(data) : data),
 			closeStdin: () => inner.closeStdin(),
+			get connected() {
+				return connected;
+			},
 			kill: async () => {
+				if (!exited && attached && !connected) {
+					// The SDK opens a connection of its own for the kill then, and Archil wakes a paused sandbox for one (live, 12-29).
+					calls.push(["connect", rec.id]);
+					if (rec.status === "paused") rec.status = "running";
+				}
 				killed = true;
 				calls.push(["kill", rec.id, id]);
 				await inner.kill();
@@ -311,10 +352,11 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			disconnect: async () => {
 				calls.push(["disconnect", rec.id, id]);
 				attached = false;
+				connected = false;
 				detach.resolve();
 			},
 			wait: async () => {
-				const code = await exit.promise;
+				const code = await Promise.race([exit.promise, gone]);
 				return killed || code === undefined ? { status: "cancelled", stdout: "", stderr: "" } : { status: code === 0 ? "completed" : "failed", exitCode: code, stdout: "", stderr: "" };
 			},
 		};
@@ -334,6 +376,27 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			out.end(stdout);
 			err.end(stderr);
 			return shell(rec, { output: merged(out, err), code: Promise.resolve(exitCode), sendInput: async () => {}, closeStdin: async () => {}, kill: async () => {} }, mark, undefined);
+		}
+		if (Object.hasOwn(programs, argv[0])) {
+			const [out, err] = [new PassThrough(), new PassThrough()];
+			const written = [];
+			const closed = deferred();
+			const killed = deferred();
+			const code = Promise.race([
+				closed.promise.then(async () => {
+					const { exitCode = 0, stdout = "", stderr = "" } = await programs[argv[0]]({ argv, stdin: Buffer.concat(written).toString("utf8"), sandbox: rec });
+					out.end(stdout);
+					err.end(stderr);
+					return exitCode;
+				}),
+				killed.promise,
+			]);
+			const kill = async () => {
+				out.end();
+				err.end();
+				killed.resolve(undefined);
+			};
+			return shell(rec, { output: merged(out, err), code, sendInput: async (data) => void written.push(Buffer.from(data)), closeStdin: async () => closed.resolve(), kill }, mark, undefined);
 		}
 		if (argv[0] === "cat" && argv.length === 2 && argv[1].startsWith("/")) {
 			// One file of the sandbox's own, read from its machine, never this host's.
@@ -371,6 +434,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 
 	/** A Sandbox as the SDK gives one: its fields as last read, its calls reading the record live. */
 	function sandboxOf(rec) {
+		/** The session its one connection for commands was opened in, by its first command: a pause or a stop ends it for good. */
+		let session;
 		const sandbox = {
 			id: rec.id,
 			name: rec.name,
@@ -390,6 +455,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				calls.push(["run", rec.id, command, structuredClone({ ...options })]);
 				const now = record(rec.id);
 				if (now.status !== "running") throw new ArchilApiError(409, "sandbox_not_running", `Sandbox ${rec.id} is ${now.status}, not running`);
+				session ??= now.sessions ?? 0;
+				if (session !== (now.sessions ?? 0)) throw new Error("the connection of this sandbox handle was closed");
 				if (options.terminal) throw new Error("the fake runs no PTY: the provider asks for none");
 				const { argv, mark } = argvOf(command, options.env);
 				return processOf(now, argv, mark);
@@ -419,13 +486,13 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				if (options.wait === false) {
 					if (!["running", "pausing", "paused", "stopped"].includes(now.status)) throw new ArchilApiError(409, "conflict", `Sandbox ${rec.id} is ${now.status}`);
 					if (now.status !== "running") return sandboxOf(now);
-					closeConnections(fake.machines.get(now.machine));
+					endSession(now);
 					now.status = held.moves ? "pausing" : "paused";
 					return sandboxOf(now);
 				}
 				if (now.status === "pending") throw new ArchilApiError(409, "sandbox_pending", "a pending sandbox cannot pause");
 				// Attached connections close; the processes stay for a reattach.
-				closeConnections(fake.machines.get(now.machine));
+				endSession(now);
 				if (now.status === "pausing") await now.paused.promise;
 				else if (held.pauses) {
 					now.status = "pausing";
@@ -489,7 +556,7 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				const id = randomUUID();
 				now.tokens.set(id, { id, port });
-				return { id, port, hostname: `${port}-${rec.id}.sandboxes.example.com`, token: `port-secret-${id}` };
+				return { id, port, hostname: `${port}-${rec.id}.${region}.archil.app`, token: `port-secret-${id}` };
 			},
 			async listPortTokens() {
 				calls.push(["listPortTokens", rec.id]);
@@ -504,6 +571,8 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 				const now = record(rec.id);
 				if (now.status === "pausing") throw otherIntent();
 				endProcesses(now);
+				// holdDeletes: the delete is taken, and the sandbox reads as it did for as long as the test looks.
+				if (held.deletes) return;
 				now.status = "deleted";
 				const m = fake.machines.get(now.machine);
 				if (m) m.deleted = true;
@@ -517,19 +586,21 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 	}
 
 	const sandboxes = {
-		async create(request = {}, options = {}) {
-			calls.push(["create", structuredClone(request), structuredClone(options)]);
-			const labels = Object.entries(request.labels ?? {});
-			if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
-			for (const [key, value] of labels) {
-				if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
-			}
-			const id = randomUUID();
-			const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
-			const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage };
-			records.set(id, rec);
-			return sandboxOf(rec);
-		},
+		create: (request = {}, options = {}) =>
+			faulty("create", async () => {
+				calls.push(["create", structuredClone(request), structuredClone(options)]);
+				const labels = Object.entries(request.labels ?? {});
+				if (labels.length > ARCHIL_LABEL_COUNT) throw new ArchilApiError(400, "invalid_request", `at most ${ARCHIL_LABEL_COUNT} labels`);
+				for (const [key, value] of labels) {
+					if (typeof value !== "string" || !ARCHIL_LABEL_VALUE.test(value)) throw new ArchilApiError(400, "invalid_request", `label ${key}: value must be 1-63 characters of letters, digits, '.', '_' or '-'`);
+				}
+				const id = randomUUID();
+				const m = fake.add({ labels: request.labels ?? {}, image: request.baseImage, network: request.network?.egress?.default === "deny" ? "none" : "open" });
+				const rec = { id, name: request.name, labels: { ...(request.labels ?? {}) }, status: "running", vcpuCount: request.vcpuCount ?? 1, memSizeMiB: request.memSizeMiB ?? 2048, createdAt: now(), children: new Set(), machine: m.id, network: request.network, maxTtlSeconds: request.maxTtlSeconds, idleTtlSeconds: request.idleTtlSeconds, onTimeout: request.onTimeout, baseImage: request.baseImage, tokens: new Map() };
+				records.set(id, rec);
+				held.created?.(rec);
+				return sandboxOf(rec);
+			}),
 		get: (id) =>
 			faulty("get", async () => {
 				calls.push(["get", id]);
@@ -543,11 +614,15 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 			}),
 	};
 
+	const denied = async () => {
+		throw new ArchilApiError(401, "unauthorized", "Invalid API key");
+	};
+
 	class Archil {
 		constructor(options = {}) {
 			calls.push(["new", { ...options, apiKey: options.apiKey === undefined ? undefined : "<given>" }]);
 			if (options.region !== region) throw new Error(`the fake account's key is for ${region}, not ${options.region}`);
-			this.sandboxes = sandboxes;
+			this.sandboxes = keys === undefined || keys.includes(options.apiKey) ? sandboxes : { create: denied, get: denied, list: denied };
 		}
 	}
 
@@ -574,6 +649,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		set onStart(hook) {
 			held.started = hook;
 		},
+		set onCreate(hook) {
+			held.created = hook;
+		},
 		/** Called as a resume takes, before it answers. */
 		set onResume(hook) {
 			held.resumed = hook;
@@ -581,6 +659,9 @@ export function fakeArchil({ region = REGION, host: hostOptions = {}, others = [
 		/** A promise each resume waits for before it takes, as one Archil is slow over does. */
 		set slowResume(until) {
 			held.resuming = until;
+		},
+		set holdDeletes(hold) {
+			held.deletes = hold;
 		},
 		set holdPauses(hold) {
 			held.pauses = hold;

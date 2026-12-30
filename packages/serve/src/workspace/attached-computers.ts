@@ -12,7 +12,7 @@
 // process with a relay (dial-relay.ts) has the server move the box's socket onto its own hub for the run (PairedRelay,
 // workspace/paired-route.ts); one with no relay cannot reach it and refuses it in ONE_PROCESS_WORDS.
 import { type AttachHub, attachedProvider, type ComputerProvider, fail, type HelloResult, type PairedComputer, RUN_LABEL, runLifetimeMs, SETTING_KIND_NAMES, SETTING_KINDS } from "@parcha/agentrun-computer";
-import type { Claim, PairedComputerRow } from "../store/index.js";
+import type { Claim, OwnedComputers, PairedComputerRow } from "../store/index.js";
 import type { ComputerSettingKind, KindCapabilities, KindRegistry, ProviderEntry } from "./resolve-computer.js";
 
 /** A paired computer's id starts with this; the rest is lowercase letters and digits, so the whole is an id an agent's
@@ -74,6 +74,9 @@ export interface PairedRelay {
  *  runner of its own process with no relay). */
 export interface AttachedComputers {
   rows(): Promise<readonly PairedComputerRow[]>;
+  /** The computers that belong to a person (owned-computers.ts), where they are served: a claim reads the one its setting
+   *  names. Absent: every one is refused. */
+  readonly owned?: Pick<OwnedComputers, "get">;
   readonly hub?: AttachHub;
   readonly relay?: PairedRelay;
 }

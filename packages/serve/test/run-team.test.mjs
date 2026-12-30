@@ -7,19 +7,24 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { givePlace } from "../dist/given-place.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
-import { WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { teamGoals } from "./goes-on-support.mjs";
+import { runEntries, teamGoals } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { openStore } from "../dist/store/index.js";
+import { Triggers } from "../dist/triggers.js";
+import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -161,6 +166,104 @@ test("a worker the server keeps going has not ended: open in the list, its end t
   assert.equal((await told()).length, 1);
 });
 
+test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w1: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  const told = async (of) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${of}`)).length;
+  // One that ends after it is told, so this one's end would be by now.
+  const other = await one.worker("b");
+  await until(async () => (await one.tick(), (await told(other)) > 0), 60_000, "the lead hears of the other");
+  assert.equal(await told(run), 0);
+  assert.match(await one.state("a"), /^sleeps until /);
+  const [wake] = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
+  assert.equal((await one.api("DELETE", `/triggers/${wake.id}`)).status, 204);
+  await until(async () => (await one.tick(), (await told(run)) > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.equal(await told(run), 1);
+  assert.ok((await one.messages(one.lead)).some((text) => text.includes(`Run ${run} waits: stopped.`)), "in the words of any stopped worker");
+  assert.doesNotMatch(await one.state("a"), /^sleeps/);
+  // A server that starts reads every stopped run again: that is the same news.
+  await one.restart();
+  const last = await one.worker("c");
+  await until(async () => (await one.tick(), (await told(last)) > 0), 60_000, "the lead hears of one more");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.equal(await told(run), 1, "once, over a restart");
+});
+
+test("a worker whose turn broke off is cancelled as it sleeps: its lead hears that once, and not that it waits", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  await one.stop(run);
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).map((text) => text.split("\n").filter((line) => line.includes(`Run ${run}`)));
+  await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.deepEqual(await told(), [[`Run ${run} ended: cancelled.`]]);
+});
+
+test("a worker its own wakes opened three times with no answer waits for its person: its lead hears of it once, at that end", { timeout: 280_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
+  for (let over = false; !over; await one.tick()) {
+    const heard = await told();
+    over = (await ends()).length > 3;
+    if (!over) assert.equal(heard, 0);
+  }
+  await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears of it");
+  // The wake its last turn set comes due, opens nothing, and is no second news.
+  await until(async () => (await one.tick(), (await one.store().triggers.list("w2")).every(({ target, enabled }) => target.run_id !== run || !enabled)), 60_000, "its last wake is over");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
+  assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
+test("a worker with a model key of its own whose turn broke off is not opened by its wake, which brings none: its lead hears of the stop, once", { timeout: 240_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  await stoppedOf(one, run);
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => data.brokeOff === true);
+  assert.deepEqual(await ends(), [true]);
+  // A person's message as the server keeps one that brought a key: a scripted model has no gateway to take the key itself.
+  await one.store().runs.reopen(run, { kind: "steer", body: { text: "And now?", message_id: "with-a-key", goal: { host_key: false } } });
+  await until(async () => (await ends()).length === 2, 60_000, "that turn breaks off too");
+  await stoppedOf(one, run);
+  assert.deepEqual(await ends(), [true, true]);
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`));
+  assert.deepEqual(await told(), []);
+  const { epoch } = await one.store().runs.get(run);
+  const before = (await one.store().commands(run, 0)).length;
+  await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.equal((await told()).length, 1);
+  assert.match((await told())[0], new RegExp(`Run ${run} waits: stopped\\.`));
+  const wakes = (await one.store().triggers.list("w2")).filter(({ target }) => target.run_id === run && target.wake);
+  const firings = (await Promise.all(wakes.map(({ id }) => one.store().triggers.firings(id)))).flat();
+  assert.ok(firings.length > 0 && firings.every(({ status, reason }) => status === "skipped" && /has a model key of its own/.test(reason)), JSON.stringify(firings));
+  assert.deepEqual([(await one.store().runs.get(run)).epoch, (await one.store().commands(run, 0)).length, (await ends()).length], [epoch, before, 2], "no turn began, so no model was asked");
+});
+
+test("a stop that is told once the worker stands at another one is no news: its lead hears of the stop it stands at, once", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await one.worker("a", calls([team({ action: "list" })], `Hold until ${join(one.dir, "never")}.`));
+  await follow(one.api, run, ["working"], { deadlineMs: 60_000 });
+  assert.equal((await one.api("POST", `/runs/${run}/stop`)).status, 200);
+  await stoppedOf(one, run);
+  const heard = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).length;
+  await until(async () => (await heard()) === 1, 60_000, "the lead hears of it");
+  const { endedAt, agentId } = await one.store().runs.get(run);
+  const late = new Triggers({ store: one.store(), clock: fakeClock(new Date(one.clock.now()).toISOString()), wakes: true, settings: () => undefined, targetIssues: async () => [], say: () => {} });
+  t.after(() => late.close());
+  for (const at of [endedAt - 60_000, endedAt]) await late.ranNews({ run_id: run, agent_id: agentId, agent_name: "", status: "input_required", title: "" }, stopMarkerOf(at), "stopped");
+  assert.equal(await heard(), 1);
+});
+
 test("what a lead writes to a worker, its task and a later message, is nobody's goal: no end of it is read and the server sets no wake; a person's word to it is one", { timeout: 240_000 }, async (t) => {
   const goals = await teamGoals(t);
   const one = await teamed(t, { env: goals.env, options: { faux: goals.faux } });
@@ -200,6 +303,31 @@ test("a worker whose wake came and is not told yet is asleep, not ended", { time
   await triggers.record(wake.id, [{ key: "fir_due", by: "schedule", nominalAt: Math.floor(Date.now() / 1000) * 1000, status: "due" }]);
   await triggers.update(wake.id, { enabled: false });
   assert.match(await one.state("a"), /^sleeps/);
+});
+
+test("a worker's last wake comes due while its turn goes on for longer than a wake is kept: its lead hears once that it ended", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  // Its last day is over before a second time of it: one for a single time is kept for as long as it takes.
+  const lastDay = new Date(one.clock.now() + 1_100_000).toISOString();
+  const run = await one.worker("a", calls([["wake", { action: "set", reason: "Look again.", every_s: 600, until: lastDay }]], `Hold until ${go}.`));
+  const heard = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).length;
+  const wake = await until(async () => (await one.store().triggers.list("w1")).find(({ target }) => target.wake && target.run_id === run), 60_000, "its wake");
+  const firing = async () => (await one.store().triggers.firings(wake.id))[0];
+  await until(async () => {
+    const at = Math.max(one.clock.now() + 31_000, wake.nextAt + 1_000);
+    await armed(one.clock, at, 30_000);
+    one.clock.to(new Date(at).toISOString());
+    await sleep(300);
+    return (await firing())?.status === "due";
+  }, 60_000, "its time has come");
+  one.clock.to(new Date(Date.parse(lastDay) + WAKE_KEPT_PAST_MS + 120_000).toISOString());
+  writeFileSync(go, "");
+  await one.is(run);
+  await until(async () => (await one.tick(), (await firing()).status === "skipped"), 60_000, "it was kept too long");
+  await until(async () => (await heard()) > 0, 30_000, "the lead hears of it");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([(await firing()).reason, await heard()], [WAKE_KEPT_TOO_LONG, 1]);
 });
 
 test("a run with a budget for each turn, which no wake opens, starts no worker", { timeout: 240_000 }, async (t) => {
@@ -390,6 +518,20 @@ test("a worker its team stopped says so, from the stop's answer on; one its pers
   await writeFile(hold, "");
 });
 
+test("a worker its lead stopped before its first turn says so once a runner took the stop, and its lead is not woken by it", { timeout: 200_000 }, async (t) => {
+  const one = await teamed(t);
+  await one.restart({ runner: false });
+  const early = await one.worker("early");
+  await one.call({ action: "stop", name: "early" });
+  await one.restart({ runner: true });
+  await stoppedOf(one, early);
+  const { status, state, pending } = (await one.api("GET", `/runs/${early}`)).body;
+  assert.deepEqual([status, state, pending], ["input_required", "idle", { kind: "stopped", by_team: true }]);
+  assert.equal(await one.state("early"), "ended: stopped");
+  for (let n = 0; n < 3; n++) await one.tick();
+  assert.equal((await one.store().triggers.firings(teamWakeId(one.lead))).length, 0);
+});
+
 const TEAMS = ["stop", { by_team: true }];
 const LATE = [...TEAMS, "the run ended before it was taken"];
 for (const [what, says, ...commands] of [
@@ -458,7 +600,7 @@ test("a person's message that waits as a stop ends the turn is a turn of its own
   // Each of the two turns waits for its file. The one its team had stopped now ends by itself; the one its person had stopped is stopped by its team.
   await writeFile(file("w3"), "");
   await one.call({ action: "stop", name: "w4" });
-  for (const [id, says] of [["w3", { kind: "stopped" }], ["w4", { kind: "stopped", by_team: true }]]) {
+  for (const [id, says] of [["w3", { kind: "stopped", broke_off: true }], ["w4", { kind: "stopped", by_team: true }]]) {
     await stoppedOf(one, run[id]);
     assert.deepEqual(await pendingOf(one, run[id]), says, id);
   }
@@ -573,6 +715,9 @@ test("a label alone gives no right, and with the setting off the label is the ca
   // It is no worker: not of the lead's list, and nothing of the lead's team is its to reach.
   assert.deepEqual((await one.call({ action: "list" })).workers, []);
   assert.match(await one.call({ action: "message", to: "lead", content: "c" }, { run: forged }), /not one of your workers/);
+  const teamsOfList = async () => (await one.api("GET", `/runs?label=started_by:${one.lead}`)).body.runs.map((run) => [run.run_id, run.team]);
+  assert.deepEqual(await teamsOfList(), [[forged, undefined]]);
+  for (const run of [forged, one.lead]) assert.ok(!("team" in (await one.api("GET", `/runs/${run}`)).body));
   // Nor beside a real worker of the same name.
   assert.equal((await one.call({ action: "start", agent_id: "w1", name: "a", content: "Hello." })).name, "a");
   const real = await until(async () => {
@@ -582,6 +727,18 @@ test("a label alone gives no right, and with the setting off the label is the ca
   await one.is(real);
   assert.equal((await one.call({ action: "list" })).workers[0].run_id, real);
   assert.deepEqual((await one.call({ action: "list" }, { run: forged })).workers, []);
+  assert.deepEqual(new Map(await teamsOfList()), new Map([[real, { lead: one.lead, name: "a" }], [forged, undefined]]));
+  assert.deepEqual((await one.api("GET", `/runs/${one.lead}`)).body.team, { workers: 1 });
+  // Nor does a caller write a start row of its own: a trigger's target takes no team, as it is made or changed.
+  const at = new Date(Date.now() + 3_600_000).toISOString();
+  const target = { kind: "start_run", agent_id: "w1", input: { content: "Hello." } };
+  const claims = { ...target, team: { lead: one.lead, name: "forged" } };
+  const plain = await one.api("POST", "/triggers", { name: "mine", source: { kind: "schedule", at }, target });
+  assert.equal(plain.status, 201, JSON.stringify(plain.body));
+  for (const refused of [await one.api("POST", "/triggers", { name: "claims", source: { kind: "schedule", at }, target: claims }), await one.api("PATCH", `/triggers/${plain.body.id}`, { target: claims })]) {
+    assert.equal(refused.status, 422, JSON.stringify(refused.body));
+    assert.ok(JSON.stringify(refused.body).includes("target.team"), JSON.stringify(refused.body));
+  }
   await one.say(`Tag f.\n${calls([team({ action: "message", to: "lead", content: "c" })])}`, forged);
   await until(async () => (await one.messages(forged)).length >= 2, 30_000, "said");
   await one.is(forged);
@@ -933,6 +1090,68 @@ test("two workers with the same call id both reach a third", { timeout: 240_000 
   await writeFile(hold, "");
 });
 
+test("a run says how many workers it started, and a worker whose it is, on its own read and in a list read once for the page: proven workers alone, in its workspace; none, a shared run and a server without teams say nothing", { timeout: 240_000 }, async (t) => {
+  // Each read of a team, as the server's own store is asked for it.
+  const asked = [];
+  const counting = async (...args) => {
+    const store = await openStore(...args);
+    for (const name of ["workersOf", "leadsOf"]) {
+      const read = store.triggers[name];
+      store.triggers[name] = (...of) => (asked.push(name), read.apply(store.triggers, of));
+    }
+    return store;
+  };
+  const one = await teamed(t, { options: { openStore: counting } });
+  const alone = await one.start("other");
+  await one.is(alone);
+  const read = async (run) => (await one.api("GET", `/runs/${run}`)).body;
+  const listed = async () => new Map((await one.api("GET", "/runs?limit=100")).body.runs.map((run) => [run.run_id, run.team]));
+  // The ended lead is read before its first worker: what is kept of that read says nothing of a later one.
+  assert.ok(!("team" in (await read(one.lead))));
+  const [a, b] = [await one.worker("a"), await one.worker("b", "Hello.", { agentId: "w2" })];
+  await Promise.all([one.is(a), one.is(b)]);
+  await one.call({ action: "message", name: "a", content: "One more thing." });
+  assert.deepEqual((await read(one.lead)).team, { workers: 2 });
+  // Another team's start row whose text one of the databases can't read as JSON (a NUL, half a character) fails no list.
+  await one.store().triggers.create({ id: startRowId("another-run", "odd"), agentId: "w1", name: "odd", enabled: false, source: { kind: "schedule", at: "2030-01-01T00:00:00.000Z" }, target: { kind: "start_run", agent_id: "w1", input: { content: "a\u0000b\ud800c" }, team: { lead: "another-run", name: "odd" } }, nextAt: null, catchupWindowS: 3600 });
+  asked.length = 0;
+  const page = await listed();
+  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
+  assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
+  assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
+  assert.ok(!("team" in (await read(alone))));
+  // The number goes by the workers' own start rows: the wake that brings the lead their news may be gone.
+  await one.store().triggers.remove(teamWakeId(one.lead));
+  assert.deepEqual([(await read(one.lead)).team, (await listed()).get(one.lead)], [{ workers: 2 }, { workers: 2 }]);
+  // Each exports once it has ended: news or a message may have opened it again.
+  const exported = async (run) => {
+    let sent;
+    await until(async () => (sent = await one.api("GET", `/runs/${run}/export`)).status !== 409, 60_000, "it has ended");
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    return sent;
+  };
+  const [shared, sharedWorker] = [await exported(one.lead), await exported(a)];
+  for (const { body } of [shared, sharedWorker]) assert.deepEqual([typeof body.run, "team" in body.run, "team" in body], ["object", false, false]);
+  const db = await raw(process.env.AGENTRUN_STORE_SCHEMA ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"), { timeout: 30_000 });
+  try {
+    // A run of another workspace is no worker of it.
+    await db.run("UPDATE runs SET workspace = ? WHERE id = ?", "elsewhere", b);
+    assert.deepEqual([(await read(one.lead)).team, (await listed()).get(one.lead)], [{ workers: 1 }, { workers: 1 }]);
+    assert.deepEqual([(await read(b)).team, (await listed()).get(b)], [undefined, undefined], "nor is its lead named");
+    await db.run("UPDATE runs SET workspace = NULL WHERE id = ?", b);
+    // One that was purged is not there.
+    await db.run("UPDATE runs SET purged_at = ? WHERE id = ?", Date.now(), b);
+    assert.deepEqual((await read(one.lead)).team, { workers: 1 });
+  } finally {
+    await db.close();
+  }
+  process.env.AGENTRUN_RUN_TEAMS = "";
+  await one.restart();
+  assert.ok(!("team" in (await read(one.lead))));
+  assert.ok(!("team" in (await read(a))));
+  assert.deepEqual([...(await listed()).values()].filter(Boolean), []);
+});
+
 test("no saved file takes a name a harness reads as instructions", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const worker = await one.worker("a");
@@ -959,4 +1178,83 @@ test("a saved file goes through no link and no further than the count", async (t
   assert.equal(readFileSync(join(dir, "team/taken.txt"), "utf8"), "old");
   for (let n = 0; n < 200; n++) writeFileSync(join(dir, `team/f${n}`), "old");
   assert.match(await said("team/a/x"), /holds 200 files/);
+});
+
+test("where a person is, given to one run of a team, keeps every run of it from being exported, and no other", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), [undefined, undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["location", "location", "location"]);
+  assert.equal((await one.api("GET", `/runs/${beside}/export`)).body.error?.code, "not_exportable");
+  // The message that gave it goes with its run. What the others read of it does not.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["location", "location"]);
+  for (const run of [beside, one.lead]) assert.equal((await one.api("GET", `/runs/${run}/export`)).body.error?.code, "not_exportable");
+  const other = await one.start("other");
+  await one.is(other);
+  assert.equal(await holds(other), undefined);
+  assert.equal((await one.api("GET", `/runs/${other}/export`)).status, 200);
+});
+
+test("a contact a person chose, given to one run of a team, keeps every run of it from being exported, by its own name", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact" } });
+  const [asks, beside] = [await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Whom do I write to?", wants: "contact", fields: ["email"] }] }]])}`, { agentId: "w2" }), await one.worker("beside", "Hello.", { agentId: "w3" })];
+  await Promise.all([one.is(asks, "input_required"), one.is(beside)]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { name: "Ada Example", mails: ["ada@example.com"] } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  assert.deepEqual(await Promise.all([asks, beside, one.lead].map(holds)), ["contact", "contact", "contact"]);
+  // The message that gave it goes with its run; what the others hold keeps its name.
+  assert.equal((await one.api("DELETE", `/runs/${asks}`)).status, 204);
+  assert.deepEqual(await Promise.all([beside, one.lead].map(holds)), ["contact", "contact"]);
+  for (const run of [beside, one.lead]) {
+    const { error } = (await one.api("GET", `/runs/${run}/export`)).body;
+    assert.deepEqual([error?.code, error?.details?.reason], ["not_exportable", "contact"]);
+    assert.match(error.message, /was given a contact a person chose/);
+  }
+});
+
+test("a place given to a worker stays with its team, a worker started later too, whoever is deleted", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location" } });
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  // An answer refused as it is written gave nothing: the team is as it was.
+  const holds = async (run) => (await one.api("GET", `/runs/${run}`)).body.not_exportable;
+  const refused = (run) => assert.rejects(givePlace(one.store(), run, "location", () => Promise.reject(new Error("refused"))), /refused/);
+  await refused(asks);
+  assert.deepEqual(await Promise.all([asks, one.lead].map(holds)), [undefined, undefined]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const sent = await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.4, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await one.is(asks);
+  const later = await one.worker("later", "Hello.", { agentId: "w3" });
+  await one.is(later);
+  const closed = async (...runs) => {
+    // The lead is woken by its workers' ends, and settles again.
+    for (const run of runs) assert.equal(await until(async () => {
+      const { code } = (await one.api("GET", `/runs/${run}/export`)).body.error ?? { code: "none" };
+      return code !== "run_not_final" && code;
+    }, 60_000, run), "not_exportable", run);
+  };
+  await closed(asks, one.lead, later);
+  // The whole agent of the run that was given it, then the lead, which joined the two.
+  assert.equal((await one.api("POST", "/agents/w2/archive")).status, 200);
+  assert.equal((await one.api("DELETE", "/agents/w2")).status, 204);
+  await closed(one.lead, later);
+  assert.equal((await one.api("DELETE", `/runs/${one.lead}`)).status, 204);
+  await closed(later);
+  // Marked before, it stays marked.
+  await refused(later);
+  await closed(later);
+  // A mark that can't be read closes the run as well.
+  t.mock.method(one.store().settings, "get", async (key) => { if (key.startsWith("run_holds_place:")) throw new Error("unreadable"); });
+  assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });

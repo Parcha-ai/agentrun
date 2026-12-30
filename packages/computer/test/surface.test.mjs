@@ -359,6 +359,26 @@ test("a directory listing past its pages throws a limit error instead of returni
 	await assert.rejects(createSurface(fake.client, fake.hello).call("files.list", { path: "/d" }), /more than 10 entries/);
 });
 
+test("the computer's note on typed text is in the answer of act and input.act, value and text; without one there is none", async () => {
+	const fake = fakeComputer({ groups: ["screen", "input.pointer", "input.keys"] });
+	const call = fake.client.call.bind(fake.client);
+	let note = "Check the text typed";
+	fake.client.call = async (method, params, options) => (method === "input.actions" ? { ok: true, value: { done: params.actions.length, ...(note && { note }) } } : call(method, params, options));
+	const surface = createSurface(fake.client, fake.hello);
+	const typed = [["act", { steps: [{ type: "為主" }] }], ["input.act", { actions: [{ type: "type", text: "為主" }] }]];
+	for (const [op, args] of typed) {
+		const answer = await surface.call(op, args);
+		assert.equal(answer.value.note, note);
+		assert.match(answer.text, /^1\. type.*: input\nnote: Check the text typed$/);
+	}
+	note = "";
+	for (const [op, args] of typed) {
+		const answer = await surface.call(op, args);
+		assert.ok(!("note" in answer.value));
+		assert.doesNotMatch(answer.text, /note/);
+	}
+});
+
 test("input.act: a failed action is the last step, with its kind", async () => {
 	const { surface } = surfaceOf({ groups: ["screen", "input.touch"] });
 	const answer = await surface.call("input.act", { actions: [{ type: "tap", at: [1, 1] }, { type: "pinch", at: [1, 1], scale: 2 }, { type: "tap", at: [2, 2] }] });

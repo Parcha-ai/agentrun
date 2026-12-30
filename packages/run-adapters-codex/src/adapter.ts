@@ -170,7 +170,13 @@ export interface CodexAdapterOptions {
   /** Clients on a session's live app-server (attach.ts, docs/codex-attach.md): each session gets `attach(client, door)`,
    *  and holds app-server between turns while a client is attached, `graceMs` (default ATTACH_GRACE_MS) past the last.
    *  Default off: no session takes a client, and a drive ends with its inbox. */
-  attach?: { graceMs?: number; linkWaitMs?: number };
+  attach?: {
+    graceMs?: number;
+    linkWaitMs?: number;
+    /** The words of an ask_person call's question, from its arguments: a client reads the call back as that message.
+     *  Undefined, or absent: it reads the call. */
+    asked?: (args: unknown) => string | undefined;
+  };
 }
 
 /** A session of an adapter made with `attach`: a client joins its live app-server, its turns going through `door`. */
@@ -400,6 +406,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         })),
         // The host's gate, asked about each host-tool call before its intent is written.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!({ ...call, tool: hostName(call.tool) }) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         // The host's record of a code-mode `exec`: its row, and its script's calls under it.
         ...(io.ownCalls ? { ownCalls: io.ownCalls } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
@@ -478,7 +485,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
       // `attempt`: which rebuild of a drive whose app-server died mid-turn this is (harness.ts APP_SERVER_RESTARTS).
-      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -495,6 +502,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // Halted before it runs (a stop as it was being recovered): still stopped.
         stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          hub?.turnStarts();
           planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
@@ -702,7 +710,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
-        get turning() { return session.phase === 'turning'; },
+        get turning() { return session.phase === 'turning' && hub?.ended !== true; },
+        get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.ended === true; },
         send(text, sent) {
           // The next message is on its way: a client's request waits for its turn's drive.
           stopped = false;
@@ -711,11 +720,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const admitted = admitting.then(async () => {
             await ready();
             // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
-            // is no person's (attach.ts). One placed before is new, the runner's still told as its.
-            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
-            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            // is no person's (attach.ts). One placed before is new, its first id still in it: the runner's is told as its, a
+            // client's as the message that client sent (unless that would read as the runner's: "agentrun", say).
+            const kept = hub && sent?.id && (RUNNER_ID.test(sent.id) || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
             const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
-            const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
+            const misread = kept !== undefined && !RUNNER_ID.test(kept) && RUNNER_ID.test(`${kept}:`);
+            const id = kept === undefined || (placed && misread) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });
@@ -759,6 +769,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           void turn.then(own, own);
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (!between() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.placed.has(id)) return false;
+          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.

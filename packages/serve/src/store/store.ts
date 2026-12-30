@@ -1148,6 +1148,9 @@ export interface MessageFiring {
   /** The message opens only a run that completed (state 'ended'), never one a person stopped: that is RunFinal, nothing
    *  written (Runs.reopen). */
   readonly completedOnly?: true;
+  /** The message, a wake's, goes to a run paused idle alone, one that its wakes may open (opensEnd): any other is skipped
+   *  in WAKE_BEHIND_TURN, with nothing written (Triggers.message). */
+  readonly atPause?: true;
   /** The host's delivery brings the run a model key with it. */
   readonly keyed?: true;
   /** The message tells of these firings too (a run's other wakes, run-wakes.ts), of this trigger or another: each still
@@ -1392,6 +1395,13 @@ export interface Triggers {
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */
   all(about?: string): Promise<TriggerRow[]>;
+  /** How many workers each of the runs `leads` started that have a run still there, by its id; none for a run that has
+   *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
+   *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
+  workersOf(leads: readonly string[]): Promise<Map<string, number>>;
+  /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
+   *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
+  leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;
   /** The enabled triggers whose next time is at or before `until`, soonest first, at most `most`, after `after`. */
   due(until: number, most: number, after?: Pick<TriggerRow, "id" | "nextAt">): Promise<TriggerRow[]>;
   /** The trigger and, while it is enabled, its scope rows (`scopes`), in one transaction: a scope another enabled trigger
@@ -1451,6 +1461,8 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Whether the wake `id` may open run `runId` at its failed or broken-off end, or as it is paused idle (goal-row.ts opensAt): the opening write asks again. */
+  opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
   wakesBack(now: number): Promise<void>;
@@ -1488,8 +1500,8 @@ export interface Triggers {
    *  to its startBy). max_active_runs counts them. */
   roomTaken(triggerId: string, now: number): Promise<RoomTaker[]>;
   /** The newest of the trigger's firings that hold its room at `now` (taken by its launch hook's host with no run yet, its
-   *  startBy not passed): its key, or undefined. */
-  held(triggerId: string, now: number): Promise<string | undefined>;
+   *  startBy not passed), other than `except`: its key, or undefined. */
+  held(triggerId: string, now: number, except?: string): Promise<string | undefined>;
   /** `hold` of the trigger kept until `until`, under its row lock, and the holds other holders had on the trigger's
    *  firings before it, live at `now`. So of two servers that each take one, exactly one sees the other's. */
   hold(triggerId: string, hold: FiringHold, times: { readonly now: number; readonly until: number }): Promise<FiringHold[]>;
@@ -1601,6 +1613,11 @@ export interface Runs {
    *  written only while the run's epoch is still `epoch` and its lease has not run out, else nothing (false: the claim
    *  was lost or lapsed). StoreLaunchMissing when the run has no launch. */
   reseedLearning(runId: string, learning: unknown, epoch: number): Promise<boolean>;
+  /** Writes `next`'s answer over run `runId`'s sealed launch secrets, given the bytes they hold now (null for none), read
+   *  and written in one transaction with the launch's row held: a value the run is handed while it works, kept with what
+   *  its launch handed it (runner/kept-values.ts). Fenced by the claim as reseedLearning is. False, and nothing written,
+   *  when the claim no longer holds the run or `next` answers undefined. */
+  keepSealed(runId: string, next: (held: Uint8Array | null) => Uint8Array | null | undefined, epoch: number): Promise<boolean>;
   /** Writes `census` as run `runId`'s launch census in the place of a marker an end wrote (run-census.ts CensusMarker),
    *  in one statement: only while the launch's census is still exactly `over.json` and it holds no sealed secrets.
    *  "written"; "waiting" when nothing was written and the launch still holds `over.sealed` (the end that writes the
@@ -1789,12 +1806,12 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
-  /** A person's stop of a run that waits on its spent key. Its row is final, as a stopped run's is, so no stop command
-   *  reaches it: one is written here already refused by the stop, which the read takes as stopped (store-view.ts), so no
-   *  host hands it a key on its own. `body`: the command's. Whether the run waits on its key is judged here, on the run as it stands.
-   *  True when such a stop is on it, this call's or an earlier one's (nothing written again); false where the run is over
-   *  and waits on no key; undefined where it is under way again or has a message newer than `after` (its newest steer as
-   *  the caller read it), nothing written. */
+  /** A person's stop of a run that waits on its spent key, or whose last turn broke off by itself. Its row is final, as a
+   *  stopped run's is, so no stop command reaches it: one is written here already refused by the stop, which the read takes
+   *  as stopped (store-view.ts), so no host hands it a key on its own and no wake of its own opens it. `body`: the
+   *  command's. Whether the run is one of the two is judged here, on the run as it stands. True when such a stop is on it,
+   *  this call's or an earlier one's (nothing written again); false where the run is over and is neither; undefined where
+   *  it is under way again or has a message newer than `after` (its newest steer as the caller read it), nothing written. */
   stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
   /** Wakes a parked run: its wake_at set to now on the deadlines' clock, so a runner claims it at its next poll (the
    *  claimable rule's wake branch) and its loop reads what it waits on again. True when the run was parked; a run in any
@@ -2351,6 +2368,55 @@ export interface PairedComputers {
   revoke(id: string): Promise<boolean>;
 }
 
+/** Whose a computer is: one person in one workspace, both as the backend in front of the server names them
+ *  (AgentRun-Workspace, AgentRun-Caller). */
+export interface DeviceOwner {
+  readonly workspace: string;
+  readonly person: string;
+}
+
+/** A paired computer that belongs to one person in one workspace (store schema `owned_computers`). */
+export interface OwnedComputerRow extends PairedComputerRow {
+  readonly owner: DeviceOwner;
+}
+
+/** A code that pairs a computer for `owner`. `account` and `place`: what the backend calls that person and that workspace,
+ *  which the computer shows before it pairs. */
+export interface OwnedPairingCode {
+  readonly id: string;
+  readonly codeSha256: string;
+  readonly expiresAt: number;
+  readonly owner: DeviceOwner;
+  readonly account: string;
+  readonly place: string;
+}
+
+/** The computers that belong to a person, and the codes that pair them (store schema `owned_computers`,
+ *  `owned_pairing_codes`), apart from `pairedComputers`, the operator's: a reader of those never meets one of these. */
+export interface OwnedComputers {
+  /** Keeps a new code's SHA-256 until it expires, in place of its person's one before in that workspace. */
+  addCode(code: OwnedPairingCode): Promise<void>;
+  /** Whom a live code pairs a computer for; the code stays. Undefined for a wrong, used or expired one. */
+  codeFor(codeSha256: string): Promise<Pick<OwnedPairingCode, "owner" | "account" | "place"> | undefined>;
+  /** Burns the code and records `computer` as `owner`'s in one transaction. False, with nothing written and the code
+   *  left, for a wrong, used or expired code, and for one made for another person or workspace. */
+  pair(codeSha256: string, owner: DeviceOwner, computer: NewPairedComputer): Promise<boolean>;
+  /** The computer's row, removed or not, whoever's it is; undefined when no person's computer has that id. */
+  get(id: string): Promise<OwnedComputerRow | undefined>;
+  /** The computer (not removed) whose token has this SHA-256. */
+  byToken(tokenSha256: string): Promise<OwnedComputerRow | undefined>;
+  /** `owner`'s computers not removed, oldest first. */
+  list(owner: DeviceOwner): Promise<OwnedComputerRow[]>;
+  /** The names of those of `ids` that are a person's computers and not removed. */
+  names(ids: readonly string[]): Promise<Map<string, string>>;
+  /** A socket of the computer said `hello` now, as PairedComputers.seen. */
+  seen(id: string, hello: Readonly<Record<string, unknown>>): Promise<void>;
+  /** Removes `owner`'s computer: its token dials no more. False when it is not theirs, unknown or removed already. */
+  revoke(id: string, owner: DeviceOwner): Promise<boolean>;
+  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. */
+  withdraw(owner: DeviceOwner): Promise<{ readonly id: string; readonly name: string }[]>;
+}
+
 /** A hosted machine's minted token (store schema `minted_tokens`): what the machine must say it is at hello, and the
  *  token's life. The token is not here: the store keeps its SHA-256 alone. */
 export interface MintedTokenRow {
@@ -2776,6 +2842,8 @@ export interface Store {
   readonly runAttempts: RunAttempts;
   /** The people's own machines paired with this server, and the codes that pair them (spec/computer/attach.md). */
   readonly pairedComputers: PairedComputers;
+  /** The computers that belong to one person in one workspace. */
+  readonly ownedComputers: OwnedComputers;
   /** The tokens minted for hosted machines that dial this server, each kept as its SHA-256. */
   readonly mintedTokens: MintedTokens;
   /** Every runner's word that it is there, whether it refused to claim, and where its relay takes the dials relayed to it. */

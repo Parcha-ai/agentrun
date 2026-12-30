@@ -6,20 +6,23 @@
 // trigger may touch and what each refusal answers with.
 import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { RUN_EGRESS_OPEN } from "./run-egress.js";
+import { namesPaired } from "./workspace/attached-computers.js";
+import { OWNED_TRIGGER_WORDS } from "./workspace/owned-computers.js";
 import type { GoalRow } from "./goal-says.js";
-import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { AgentEntry } from "./agents-store.js";
+import { type Definition, settingOfDefinition } from "./computer-setting.js";
 import { NATIVE_CAP_UNSUPPORTED, NATIVE_RUN_OVERRIDES_UNSUPPORTED, nativeOf, nativeRunOverrides } from "./native/binding.js";
 import { toldCap } from "./trigger-launch-hook.js";
 import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
+import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import { startRowId, TEAM_STOPPED, teamOf, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -206,8 +209,8 @@ function handedCap(bound: number | undefined, host: unknown): unknown {
  *  text. */
 export type MessageHanded = { readonly admittedAt: number; readonly sealed?: LaunchSealed; readonly values: readonly string[]; readonly newKey?: NewKey; readonly says?: { readonly goal?: GoalRow } };
 
-/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. `opens`: a goal's wake that opens a turn which failed or broke off (run-wakes.ts opensEnd); the store reads that again in the write. */
-export type WakeSend = { readonly opens?: true; readonly told: NonNullable<MessageFiring["told"]> };
+/** A wake's message (TriggerDeps.message `wake`): the other firings it tells of, settled in its write. */
+export type WakeSend = { readonly told: NonNullable<MessageFiring["told"]> };
 
 /** The trigger-facing run policy: the subset of the trigger engine's deps this module owns. The engine's other deps (an
  *  adapter's sealed settings, the failed-firing webhook) stay server-wired. */
@@ -220,21 +223,39 @@ export type TriggerTargets = {
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
 
-/** Why a trigger's firing messages no run whose computer has open egress (RunCreate `egress`). */
-const OPEN_RUN_TRIGGER = "This run's computer has open egress, which takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host, or target a run held to this server's list.";
+/** Why a trigger's firing messages no run that is its host's to drive. */
+const HOST_DRIVEN_TRIGGER: Readonly<Record<HostDriven, string>> = {
+  open_egress: "This run's computer has open egress, which takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host, or target a run held to this server's list.",
+  existing_computer: "This run works on a computer its host named, so it takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host.",
+};
 
 /** The trigger target policy over `store`, with its reads and the run-start leaves injected. */
 export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps): TriggerTargets {
-  /** Whether run `runId`'s launch recorded open egress (heldEgressOf: a launch that cannot be read is a retryable 503). */
-  const openRunOf = async (runId: string): Promise<boolean> => (await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`)) === RUN_EGRESS_OPEN;
+  /** Why a firing messages run `runId` not, or undefined (hostDrivenOf: a launch that cannot be read is a retryable 503). */
+  const barredOf = async (runId: string): Promise<string | undefined> => {
+    const driven = await hostDrivenOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`);
+    return driven && HOST_DRIVEN_TRIGGER[driven];
+  };
+  /** The revision a firing would open a turn of: the run's own for a message_run, the agent's current for a start_run. */
+  async function revisionOf(target: Target) {
+    if (target.kind !== "message_run") return (await deps.getAgent(target.agent_id))?.revision;
+    const row = await store.runs.get(target.run_id);
+    return row ? store.agents.revision(row.revisionId) : undefined;
+  }
+  /** The 409 for a target whose computer belongs to a person (owned-computers.ts): it runs only what they start, and a
+   *  run they started would run a trigger's words as theirs. Whoever delivers it, a wake of the run's own too. */
+  async function ownedRefusal(revision: Awaited<ReturnType<typeof revisionOf>>): Promise<ApiError | undefined> {
+    const computer = revision && settingOfDefinition(revision.body as Definition)?.computer;
+    return computer && namesPaired(computer) && (await store.ownedComputers.get(computer.provider)) !== undefined
+      ? new ApiError("agent_not_runnable", OWNED_TRIGGER_WORDS) : undefined;
+  }
   /** Under the run-keys setting, the 409 for a trigger whose firings could never bring the keys its runs owe (firingsOwe):
    *  at its create or move, and again at each message_run firing, since one made before the setting was on, or while this
    *  server held the key, would open a turn with none. */
   async function targetRefusal(target: Target): Promise<ApiError | undefined> {
-    if (!deps.keysOwed) return undefined;
-    // The revision a firing would open a turn of: the run's own for a message_run, the agent's current for a start_run.
-    const row = target.kind === "message_run" ? await store.runs.get(target.run_id) : undefined;
-    const revision = target.kind === "message_run" ? (row ? await store.agents.revision(row.revisionId) : undefined) : (await deps.getAgent(target.agent_id))?.revision;
+    const revision = await revisionOf(target);
+    const owned = await ownedRefusal(revision);
+    if (owned || !deps.keysOwed) return owned;
     const owed = revision ? deps.keysOwed(revision) : [];
     return firingsOwe(owed, target.kind, deps.hooked === true) ? keysOwedRefusal(owed) : undefined;
   }
@@ -272,8 +293,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
       // A wake never lands in a turn under way: it opens the run again, or waits.
-      if (wake || (await stopped())) throw new RunFinal(run.id);
-      const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
+      // One paused idle takes it as its next turn, where its wakes may open it: the write asks again.
+      const at = opens ? await store.runs.get(run.id) : undefined;
+      const atPause = at !== undefined && idlePaused(at);
+      if (wake ? !atPause : await stopped()) throw new RunFinal(run.id);
+      const done = await store.triggers.message(atPause ? { ...firing, atPause } : firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     // A run a person stopped waits for that person: only their message goes on with it.
@@ -284,7 +308,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    if (!wake?.opens && (await stopped())) return { skipped: RUN_STOPPED };
+    // But a wake may open a turn that failed or broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
+    const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
+    if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -298,7 +324,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // The run as this write turn reads it: whether it opens again with the message (`firing`) is read off it too.
         const now = await stillAs(run, expected);
         seen = now;
-        if (wake && !wake.opens && !now.terminal) throw new RunFinal(run.id);
+        if (wake && !opens && !now.terminal) throw new RunFinal(run.id);
         if (move && !now.terminal) throw modeNotExpected(modeOf(now));
         return message(store, now, await deps.cutHeld(run.id, String((input as { content?: unknown }).content), handed?.values), {
         env: deps.env,
@@ -313,11 +339,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
         // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...((now.terminal || wake?.opens) && !steerOnly ? { firing } : {}),
+        queue, ...((now.terminal || opens) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
-      if (sent.skipped !== undefined) return { skipped: sent.skipped };
+      if (sent.skipped !== undefined) return { skipped: sent.skipped, ...(wake && sent.skipped === WAKE_BEHIND_TURN ? { working: true as const } : {}) };
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
@@ -350,9 +376,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         if (!run) return [{ field: "target.run_id", reason: "not_found", message: `no run ${target.run_id}` }];
         if (run.kind === "workflow") return [{ field: "target.run_id", reason: "not_allowed", message: "A workflow run takes no messages here." }];
         if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return [{ field: "target.run_id", reason: "not_allowed", message: RECIPE_MESSAGE_PERSON_ONLY }];
-        // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
+        // A run that is its host's to drive takes its messages from a server token alone: with no launch hook a firing
         // is delivered as the trigger's own, which is none.
-        if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
+        const barred = deps.hooked ? undefined : await barredOf(target.run_id);
+        if (barred) return [{ field: "target.run_id", reason: "not_allowed", message: barred }];
         return run.maxCostUsd === undefined && !wakeOf(target) && !teamOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
@@ -378,6 +405,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     },
     async start(target, given, trigger, from, title, previous, host) {
       const entry = await deps.needAgent(target.agent_id);
+      const owned = await ownedRefusal(entry.revision);
+      if (owned) throw owned;
       // An agentic run is handed its trigger's previous result after its message (previousResultOf), so a repeat run
       // (a weekly digest) leaves out what the last one reported. A workflow's input is its own schema's: nothing is added.
       // `previous` is its adapter's previousResult (carriesPrevious).
@@ -394,7 +423,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A team's start runs the revision whose rights were compared with its lead's, whatever its agent is by now.
       const team = teamOf(target);
       if (team && team.revision_id === undefined) throw new ApiError("not_continuable", "Not started: this start names no compared revision, so its rights are not known to be within its lead's.");
-      const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}) };
+      const body = { ...overlay, ...(input !== undefined ? { input } : {}), ...(team ? { revision: team.revision_id! } : {}), ...(team?.raises ? { raises: team.raises } : {}), ...(team?.subagents === "off" ? { subagents: { enabled: false } } : {}) };
       const told = host?.told;
       const capped = told === undefined ? target.max_cost_usd : (toldCap(told.max_cost_usd, target.max_cost_usd) ?? undefined);
       const ofAgent = capped === undefined ? typeof hostCap === "number" : told !== undefined && (told.max_cost_usd === null || told.under_default === true);
@@ -431,7 +460,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };
       // Checked again at each firing the host did not deliver (`handed`, a server token's): a trigger made before the run
       // was known open, or moved onto it, never messages it.
-      if (!options?.handed && (await openRunOf(target.run_id))) return { skipped: OPEN_RUN_TRIGGER };
+      const barred = options?.handed ? undefined : await barredOf(target.run_id);
+      if (barred) return { skipped: barred };
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
@@ -443,7 +473,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
       // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
       // is refused for the keys the run owes.
-      const owes = options?.handed ? undefined : await targetRefusal(target);
+      const owes = options?.handed ? await ownedRefusal(await revisionOf(target)) : await targetRefusal(target);
       if (owes) throw owes;
       // Behind a launch hook only a run's own wake (`wake`) and a team's message open a completed run: another trigger's
       // message goes as it does with wakes off, since the host in front of this server decides on each turn.

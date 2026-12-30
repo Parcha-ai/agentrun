@@ -729,6 +729,12 @@ export interface InputActionsResult {
 	done: number;
 	/** The action that failed, and why; absent when every action ran. */
 	failed?: { index: number; kind: DaemonErrorKind; message: string };
+	/**
+	 * What to check after the batch, in words. A Linux desktop's keyboard has few free keys for characters it has no key
+	 * for: when typing gave a key pressed in the last 10 s to a new character, a program slow to read its keys can show
+	 * another character than was typed.
+	 */
+	note?: string;
 }
 
 export interface App {
@@ -1111,6 +1117,9 @@ export interface ComputerClient {
 	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
 	 *  A caller that leaves a connection still up reads it here: no error says it. */
 	brought?(): UnaskedSent | undefined;
+	/** Takes the computer for its caller's number (DaemonClient.takeHolder), where the client's connection is its caller's
+	 *  alone: never on one that several share. */
+	takeHolder?(holder: number, options?: { signal?: AbortSignal }): Promise<Result<HolderTakeResult>>;
 	/** Ends the connection: pending and later calls fail with `gone`. */
 	close(): void;
 }

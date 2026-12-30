@@ -10,7 +10,7 @@ import { LateReads, ReadLater } from "./late-reads.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { HELD_WAITS, KINDS } from "./runner/journal-kinds.js";
 import type { RunRow, Store } from "./store/index.js";
-import { type RunNotice, waitMarkerOf } from "./webhooks.js";
+import { type RunNotice, stopMarkerOf, waitMarkerOf } from "./webhooks.js";
 
 /** How often a held wait is read again when AGENTRUN_HELD_WAIT_REREAD_MS does not say, in ms. Only a candidate wait
  *  renders the view and, while it waits, its timeline. */
@@ -181,10 +181,13 @@ export class Waits {
     // runner's end commit ends the row (a change the feed brings), under the one marker that end gives it.
     // A wait on a spent key is written by that same end: one seen here on a row read just before it is told the same way.
     const byEnd = card === "stopped" || card === "model_key_spent";
-    if (byEnd && row.endedAt === null) return true;
+    // So is a turn that broke off by itself, read between its end and the run's, which gives it its name. A parked run's
+    // unnamed wait (a terminal nobody is at) stands.
+    const ending = card === undefined && view.state === "idle" && row.state === "running";
+    if ((byEnd || ending) && row.endedAt === null) return true;
     // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
     // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
-    const marker = byEnd && row.endedAt !== null ? `stopped:${new Date(row.endedAt).toISOString()}` : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    const marker = byEnd && row.endedAt !== null ? stopMarkerOf(row.endedAt) : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
     if (!marker) return (this.read.set(row.id, seen), true);
     // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
     // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.

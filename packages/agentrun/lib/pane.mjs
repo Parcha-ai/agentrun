@@ -119,7 +119,7 @@ export async function endRead(read, over) {
 export const PAUSED_POLL_MS = 10_000;
 
 /** Waits, with no TUI on the terminal, on a paused run: `{ wake: true }` at Enter or once a read (`read()`, its answer)
- *  finds it woken, `{ over }` with its end's status, `{ left }` at a signal. */
+ *  finds it woken, `{ over, run }` with its end's status and read, `{ left }` at a signal. */
 export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_MS }) {
   return new Promise((resolve) => {
     let done = false;
@@ -141,13 +141,21 @@ export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_M
     const look = async () => {
       const answer = await read();
       const over = endOf(answer);
-      if (over) return finish({ over });
+      if (over) return finish({ over, run: answer });
       if (wokenOf(answer)) return finish({ wake: true });
       if (!done) timer = setTimeout(look, pollMs);
     };
     timer = setTimeout(look, pollMs);
   });
 }
+/** Why the run ended, inline when there is no session to join, on its own line when a terminal closes. */
+export function endReason(run, { inline = false } = {}) {
+  const message = run?.error?.message;
+  const why = typeof message === "string" && message ? spoken(message) : undefined;
+  if (inline) return why !== undefined ? `: ${why}` : ".";
+  return run?.status === "failed" && why ? `\n  Why: ${why}` : "";
+}
+
 /** The ends a message goes on from, with the conversation as it was. */
 export const GOES_ON = new Set(["completed", "stopped"]);
 /** How to go on with a run ended as `over` (endOf): a line, empty for an end no message goes on from. `back` opens its
@@ -538,6 +546,19 @@ export async function boundAgent({ cli, target, io, repo }) {
  *  GitHub account) and keeps each workspace to agents of its own, under ids it scopes to the workspace, so neither the
  *  repo's agent nor the bare default id is the caller's there: a pane CLI with no --agent runs its own (ownAgent). */
 export async function hostedCapabilities({ cli, target, io }) {
+  const capabilities = await readCapabilities({ cli, target, io });
+  return capabilities?.hosted === true ? capabilities : undefined;
+}
+
+/** The least cap the server states a run takes (capabilities `limits.max_cost_usd.min`, in dollars), else undefined: it
+ *  states none, or its capabilities can't be read. */
+export async function leastCapOf({ cli, target, io }) {
+  const least = (await readCapabilities({ cli, target, io }))?.limits?.max_cost_usd?.min;
+  return Number.isFinite(least) && least > 0 ? least : undefined;
+}
+
+/** The server's capabilities, or undefined: refused, unanswered in CAPABILITIES_READ_MS, or the connection dropped. */
+async function readCapabilities({ cli, target, io }) {
   let read;
   try {
     read = await call(cli, target, io, "GET", "/capabilities", undefined, { signal: AbortSignal.timeout(CAPABILITIES_READ_MS) });
@@ -547,10 +568,10 @@ export async function hostedCapabilities({ cli, target, io }) {
     if (error?.code === 3) return undefined;
     throw error;
   }
-  return read.answer?.hosted === true ? read.answer : undefined;
+  return read.answer;
 }
 
-/** How long hostedCapabilities waits for the capabilities read: one not answered by then is a server of one's own's. */
+/** How long the capabilities read is waited for: a server that has not answered by then is taken as one that says nothing. */
 export const CAPABILITIES_READ_MS = 5_000;
 
 /** The box a pane CLI's own agent is placed in where the server gives a new agent no sandbox of its own
@@ -908,7 +929,7 @@ const cancelMsOf = (env) => (/^[1-9]\d*$/.test(env?.AGENTRUN_CANCEL_MS ?? "") ? 
  *  with `missing`. A start on a `body.revision` that is no longer the agent's current one (412) is sent once more, with
  *  the body `again` makes. A new run also gives its returned `cap`, `ownRun` (cancels it, once) and `starting` (startingSignals: a stop from
  *  the request on cancels the run, or says one may have been started when no clear answer came). */
-export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "" }) {
+export async function startPane({ cli, target, io, say, agent, body, missing, again, ownMessages = 0, cancelMs = CANCEL_MS, flags = "", refusedWords }) {
   const unread = await namedPaneCheck({ cli, target, io, say, agent, name: body.pane_name });
   if (unread) throw paneReadFailed({ cli, say, name: body.pane_name, refused: unread, missing });
   let inFlight;
@@ -969,7 +990,7 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
     const funds = fundsLine(made.refused, consoleOf(target.base));
     const extra = missing && made.refused.code === "not_found" ? missing : funds;
     const next = extra ? `${/[.!?]$/.test(words) ? "" : "."} ${extra}` : "";
-    throw cli.fail(1, `${say}: the run was not started: ${words}${next}`);
+    throw cli.fail(1, `${say}: the run was not started: ${refusedWords?.(made.refused) ?? `${words}${next}`}`);
   }
   runId = made.answer?.run_id;
   if (typeof runId !== "string" || !ID.test(runId)) {
@@ -996,8 +1017,10 @@ export async function startPane({ cli, target, io, say, agent, body, missing, ag
  *  that saved, so another terminal's save in between never changes its model; no other agent is changed. A regular
  *  run, a new one at each start: its input --task, else none (its first turn the TUI's first message, which the run waits
  *  for), and `extra` in its body. The repo's agent's run names the checkout's repository (launch.repo): a GitHub URL in the
- *  task never picks another. */
-export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, madeOn, extra = {} }) {
+ *  task never picks another. `beforeStart`, when given, is awaited once the agent is read and checked and before the run
+ *  is made: a command that cannot go on throws there. `refusedWords(refusal)` words a refused start in place of the
+ *  server's code and message, when it returns a string. */
+export async function startPaneRun({ cli, target, io, values, env, name, harness, label, variable, model, madeOn, extra = {}, beforeStart, refusedWords }) {
   const say = `agentrun ${name}`;
   io.stderr.write(`${say}: creating a run\n`);
   const repo = values.agent === undefined ? githubRepo(originOf(env)) : undefined;
@@ -1017,7 +1040,9 @@ export async function startPaneRun({ cli, target, io, values, env, name, harness
     return { input: { content: values.task ?? "" }, ...(bound ? { repo } : {}), ...extra, ...(cap !== undefined ? { max_cost_usd: cap } : {}), ...(own?.revision !== undefined ? { revision: own.revision } : {}) };
   };
   const ownMessages = values.task?.replace(/\uFEFF/g, "").trim() ? 1 : 0;
-  const started = await startPane({ cli, target, io, say, agent, body: await bodyOf(), missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values) });
+  const body = await bodyOf();
+  await beforeStart?.();
+  const started = await startPane({ cli, target, io, say, agent, body, missing, again: bodyOf, ownMessages, cancelMs: cancelMsOf(env), flags: targetFlags(values), refusedWords });
   const limit = Number.isFinite(started.cap) ? `, spend cap $${started.cap.toFixed(2)} (use --max-cost-usd to set a different cap)` : "";
   io.stderr.write(`${say}: run ${started.runId}${limit}\n`);
   return { runId: started.runId, made: !started.existing, agent, ...(typeof on === "string" && !started.existing ? { model: on } : {}), ...(started.ownRun ? { ownRun: started.ownRun, starting: started.starting } : {}) };
@@ -1067,6 +1092,12 @@ export function sayFlagsKept({ io, say, kept = [] }) {
   }
   return lines;
 }
+
+/** Whether a TUI's end, `how` (its exit code or signal), is a Ctrl-C: SIGINT, or 130 from one that took the key itself. */
+export const ctrlC = (how) => how === "SIGINT" || how === 130;
+
+/** Said of a TUI, `label`, that ended by itself (`how`: its exit code or signal) before it opened the run. */
+export const unopened = (label, how, io) => `${label} ended before it opened the run (${typeof how === "number" ? `exit code ${how}` : how})${io.stdout.isTTY ? "" : ": it draws on a terminal, so run this command in one"}`;
 
 /** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
  *  cancel is unconfirmed and the refusal is said. */
@@ -1371,7 +1402,7 @@ export function waitProgress(draw, clear = () => {}) {
  *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
  *  (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
- *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
+ *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended(status, run)`: the end and its read handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. The record is read beside the probe, never in its
  *  way: at once, then every SAME_READ_MS while its answer stays the same, READ_MS after one that changed or a server not
  *  reached. A read cut at WATCH_MS is no answer, and a 429 only puts the next one off, as long as it asks. `pace`: the
@@ -1479,11 +1510,17 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           continue;
         }
         progress?.stop();
-        if (ended) return GOES_ON.has(over) && kept(), ended(over);
+        if (ended) return GOES_ON.has(over) && kept(), ended(over, run);
         const back = `agentrun ${name} --run ${runId}${flags}`;
-        if (joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY) {
-          const answer = typeof run.result?.final_answer === "string" ? terminalSafe(run.result.final_answer).trim() : "";
-          io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
+        const prompt = joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY;
+        if (prompt && typeof run.result?.final_answer === "string") {
+          const answer = terminalSafe(run.result.final_answer).trim();
+          if (answer) io.stderr.write(`${answer}\n\n`);
+        }
+        const reason = typeof run.review?.reason === "string" && spoken(run.review.reason);
+        if (reason) io.stderr.write(`agentrun ${name}: ${reason}\n`);
+        if (prompt) {
+          io.stderr.write(`agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
             sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content, known: true });
@@ -1494,9 +1531,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
             continue;
           }
         }
-        // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
-        const why = typeof run.error?.message === "string" && run.error.message ? `: ${spoken(run.error.message)}` : ".";
-        throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, `${back} --task TEXT`)}`);
+        throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${endReason(run, { inline: true })}${goOn(over, `${back} --task TEXT`)}`);
       }
       const waits = atCap(run, runId, flags);
       if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);

@@ -166,6 +166,16 @@ test("a session name gives the child that one tool alone; its catalog name gives
   assert.deepEqual(chosenTools(["mcp:fake/add"], options), { catalog: ["mcp:fake/add"], names: ["mcp__fake__add"] });
 });
 
+test("a child is given no tool that speaks for the whole run: a call that names one is refused, and says why", () => {
+  const granted = ["read", "wake", "team", "ask_person", "subagent"];
+  for (const [name, why] of [["wake", "can set a wake"], ["team", "can lead a team"], ["ask_person", "asks its person"], ["subagent", "one level deep"]]) {
+    const { refused, names } = chosenTools(["read", name], { granted, sessionNames: (catalog) => [catalog] });
+    assert.equal(names, undefined);
+    assert.ok(refused?.startsWith(`subagent: a subagent is never given ${name} (`) && refused.includes(why), refused);
+  }
+  assert.match(chosenTools(["bash"], { granted, sessionNames: (catalog) => [catalog] }).refused, /may be given read\. Nothing ran\.$/);
+});
+
 test("depth 1: a child is never offered subagent, and a call that names it is refused", { timeout: 240_000 }, async (t) => {
   const { run, lines } = await setup(t);
   const deep = await run("deep", { tools: ["read", "subagent"] }, delegate([{ prompt: "Tools?", tools: ["read"], model: "fast" }, { prompt: "Say no", tools: ["subagent"], model: "fast" }]));
@@ -303,7 +313,14 @@ test("a child's command that its runner's stop cut: the runner closes, the next 
   t.after(() => (firstClosed ? undefined : closeFirst()));
   const runId = await start("child-cut", { tools: ["bash", "subagent"] }, delegate([{ prompt: 'Call bash with {"command":"echo ran >> times.txt; exec sleep 120"}', tools: ["bash"] }]));
   const times = join(runFolder(data, "child-cut", runId), "times.txt");
-  await until(() => existsSync(times), "the child's command at work");
+  await until(() => {
+    try {
+      return readFileSync(times, "utf8") === "ran\n";
+    } catch (error) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
+    }
+  }, "the child's command at work");
   const from = Date.now();
   await closeFirst();
   firstClosed = true;

@@ -2,9 +2,10 @@
 // two counts, the gaps, when the person is told, and the failures it goes on after.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { loginStopOf } from "../dist/end-evidence.js";
 import { goesOnOf } from "../dist/runner/adapter-run-spec.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
-import { answerHad, escaped, everWoke, goalOf, goalShown, goalText, goesOnAfter, keptOf, nextOf as follows } from "../dist/going-on.js";
+import { answerHad, escaped, everWoke, goalOf, goalShown, goalText, goesOnAfter, keptOf, mayOpenAgain, nextOf as follows, wokenInVain } from "../dist/going-on.js";
 import { stopEnd } from "../dist/runner/loop-contract.js";
 import { inputOf } from "../dist/runner/goal-reader.js";
 import { serverWakeOf, wakeInput } from "../dist/run-wakes.js";
@@ -258,4 +259,33 @@ test("the reader has its own last three answers since the person's newest word, 
   const journal = [person("Go.", T - 1), says("x"), given(1), given(2), answer("unread", T), given(3), answer("not_yet", T + 4 * MIN, { nearer: false, model: "m", reason: "Say \"done\"\nhunter2" })];
   assert.match(read(journal), /\nYour own earlier answers in this run, the last three:\n- 2026-12-29T10:02:00Z not_yet, not nearer: "Part 2 is left\."\n- 2026-12-29T10:03:00Z not_yet, nearer: "Part 3 is left\."\n- 2026-12-29T10:04:00Z not_yet, not nearer: "Say \\"done\\"\\n\[key\]"$/);
   assert.doesNotMatch(read([...journal, person("And the lint.")]), /earlier answers/);
+});
+
+test("three openings in a row with no answer are the most: a turn that ended well or the person's word starts the count again", () => {
+  const broke = () => end({ state: "stopped", outcome: "stopped", summary: "the turn was interrupted", brokeOff: true });
+  const three = [person("Do it."), broke(), woken(), broke(), woken(), broke(), woken()];
+  assert.equal(mayOpenAgain(three.slice(0, 5)), true);
+  assert.equal(mayOpenAgain(three), false);
+  assert.equal(mayOpenAgain([...three, person("Go on.")]), true);
+  assert.equal(mayOpenAgain([...three, over(), woken()]), true);
+  assert.equal(mayOpenAgain([...three, row("agentrun.turn.end", { status: "completed", stop: null })]), true);
+  assert.equal(mayOpenAgain([...three, row("agentrun.turn.end", { status: "interrupted", stop: null })]), false);
+  assert.equal(mayOpenAgain([woken(), broke(), woken(), broke(), woken(), broke(), woken()]), false, "a run no person began");
+});
+
+test("three turns a webhook opened that broke off before the run ever set a wake are no openings in vain: its first wake may open it", () => {
+  const broke = (marks) => end({ state: "stopped", outcome: "stopped", summary: "the turn was interrupted", byItself: true, ...marks });
+  const before = [woken(), broke(), woken(), broke(), woken(), broke(), woken()];
+  assert.equal(mayOpenAgain(before), true);
+  assert.equal(mayOpenAgain([...before, broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken()]), true, "two of its own wakes' since");
+  assert.equal(mayOpenAgain([...before, broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken(), broke({ brokeOff: true }), woken()]), false);
+});
+
+test("the sentence on a run its wakes opened in vain follows one full stop, and leaves a login's code to be read", () => {
+  const SAID = "It woke three times and gave no answer, so it waits for you.";
+  assert.equal(wokenInVain("the turn was interrupted"), `the turn was interrupted. ${SAID}`);
+  assert.equal(wokenInVain("model_login_plan_limit: a limit of its plan is reached."), `model_login_plan_limit: a limit of its plan is reached. ${SAID}`);
+  const summary = wokenInVain("model_login_plan_limit: a limit of its plan is reached (five_hour)");
+  const planLimit = { limit: "five_hour", status: "rejected" };
+  assert.deepEqual(loginStopOf({ launch: { modelAccess: { kind: "host_login" } }, planLimit }, summary, summary), { reason: "model_login_plan_limit", message: summary, plan_limit: planLimit });
 });

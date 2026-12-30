@@ -18,7 +18,7 @@ import { chmodSync, closeSync, constants as fsConstants, fchmodSync, fstatSync, 
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
-import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, withdrawnSince } from "@parcha/agentrun-kernel";
+import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type CutSpan, withdrawnSince } from "@parcha/agentrun-kernel";
 import type { Drive, DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, clip, contextNote, HOST_NOTE, hostNoteEntry, hostNoteText, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 export { contextNote, NOTE_BYTES, NOTE_CUT, NOTE_INPUT_CHARS, NOTE_RESULT_CHARS, NOTE_UNFINISHED } from "@parcha/agentrun-kernel/process";
@@ -198,6 +198,8 @@ const OWN_FIND_TRIES = 10;
 export interface AcpHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
+  /** Whether the host closes (SessionIO.hostCloses): a turn whose agent failed then is left open, no end written. */
+  hostCloses?: () => Promise<boolean>;
   recipe: AcpRecipe;
   /** The kernel's tools: exactly the host's. */
   tools: HostTool[];
@@ -218,6 +220,8 @@ export interface AcpHarnessOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** The host's gate (SessionIO.gate). Absent: every call runs. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
   /** What the session's model can take of one tool result (its context window): the tool bridge holds every result to
    *  it (boundResult's budget). Absent: the host's bound alone (HOST_RESULT_MAX_CHARS). */
   resultBudget?: ResultBudget;
@@ -359,12 +363,12 @@ const answerCall = (journal: NativeJournal, call: DanglingCall, outcome: CallOut
   void journal.append(CALL_STREAM, { type: "answered", callId: call.callId, text: outcome.text, isError: outcome.isError, ...(stopped ? { stopped, tool: call.tool, args: call.args } : {}) } satisfies CallRecord, { id: `answered:${call.callId}` });
 
 /** An answer the host gave a call with no effect, for the agent's next prompt: the recovery note names only calls that began. */
-const answerLines = (call: DanglingCall, how: string, text: string): string[] => [`- ${call.tool}(${clip(JSON.stringify(call.args) ?? "{}", 300)}), call ${call.callId}: ${how}. Its answer:`, indent(clip(text, 1500))];
+const answerLines = (call: DanglingCall, how: string, text: string, crosses?: CutSpan): string[] => [`- ${call.tool}(${clip(JSON.stringify(call.args) ?? "{}", 300, crosses)}), call ${call.callId}: ${how}. Its answer:`, indent(clip(text, 1500, crosses))];
 
 /** The calls of the open turn a stop answered, none of them with an effect: the agent hears of them here. */
-function stoppedLines(state: SessionState): string[] {
+function stoppedLines(state: SessionState, crosses?: CutSpan): string[] {
   const since = openTurn(state)?.since ?? Number.POSITIVE_INFINITY;
-  return journalRecords<CallRecord>(state, CALL_STREAM).filter((r) => r.at > since && r.data?.stopped && !state.effects.has(toolKey(r.data.callId))).flatMap(({ data }) => answerLines({ callId: data.callId, tool: data.tool!, args: data.args }, "stopped with the turn", data.text ?? ""));
+  return journalRecords<CallRecord>(state, CALL_STREAM).filter((r) => r.at > since && r.data?.stopped && !state.effects.has(toolKey(r.data.callId))).flatMap(({ data }) => answerLines({ callId: data.callId, tool: data.tool!, args: data.args }, "stopped with the turn", data.text ?? "", crosses));
 }
 
 /** Each call the open turn left with no answer, answered as stopped: no later drive runs it (AdapterSession.stopCalls). */
@@ -695,11 +699,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
   const answerLine = (asked: PermissionRecord | undefined, answer: PermissionRecord): string => {
     const kind = asked?.kind ?? "other";
     const input = asked?.input === undefined || asked.input === null ? "" : JSON.stringify(asked.input);
-    const shown = input ? ` Its input: ${clip(input, 1500)}${input.length > 1500 ? " (cut here: ask with the whole input you first sent)" : ""}.` : "";
-    const named = `${kind} ${JSON.stringify(clip(asked?.title ?? kind, 300))}.${shown}`;
-    if (answer.ungranted) return `- ${named} Refused, with no person asked: ${clip(answer.words ?? "", 500)}.`;
+    const shown = input ? ` Its input: ${clip(input, 1500, options.crosses)}${input.length > 1500 ? " (cut here: ask with the whole input you first sent)" : ""}.` : "";
+    const named = `${kind} ${JSON.stringify(clip(asked?.title ?? kind, 300, options.crosses))}.${shown}`;
+    if (answer.ungranted) return `- ${named} Refused, with no person asked: ${clip(answer.words ?? "", 500, options.crosses)}.`;
     return answer.answer === "deny"
-      ? `- ${named} The person refused it.${answer.words ? ` Their words: ${clip(answer.words, 500).replace(/\n/g, " ")}` : ""}`
+      ? `- ${named} The person refused it.${answer.words ? ` Their words: ${clip(answer.words, 500, options.crosses).replace(/\n/g, " ")}` : ""}`
       : `- ${named} The person allowed it once. Ask for it again exactly as before (the same kind, title and input) and it runs; any other request waits for the person again.`;
   };
 
@@ -764,7 +768,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const parks = records.filter((r) => r?.type === "reasked" && r.turn === turnId && settledIds.has(r.callId));
     if (parks.length < REASK_LIMIT) return { lines: said };
     const approved = askedOf(parks.at(-1)?.instead ?? "");
-    return { lines: said, limit: `${ACP_CODES.reaskLimit}: the agent asked ${parks.length} times for another command instead of the one the person allowed (${approved?.kind ?? "other"} ${JSON.stringify(clip(approved?.title ?? "", 300))}), each waiting for the person, so the turn ends here; the agent is not started again and nothing more of the plan is spent on it` };
+    return { lines: said, limit: `${ACP_CODES.reaskLimit}: the agent asked ${parks.length} times for another command instead of the one the person allowed (${approved?.kind ?? "other"} ${JSON.stringify(clip(approved?.title ?? "", 300, options.crosses))}), each waiting for the person, so the turn ends here; the agent is not started again and nothing more of the plan is spent on it` };
   };
 
   const onPermission = async (rt: Runtime, request: RequestPermissionRequest, connection: AbortSignal): Promise<RequestPermissionResponse> => {
@@ -1185,6 +1189,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         keys: Object.values(keyEnv),
         ...(hushed ? { stderr: "none" as const } : {}),
+        ...(recipe.holdStops ? { holdStops: true } : {}),
         signal,
         beforeKill: () => rt.ownEnd?.(),
         onUpdate: (notification) => onUpdate(rt, notification),
@@ -1440,7 +1445,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        const context = contextNote(ctx.state());
+        const context = contextNote(ctx.state(), options.crosses);
         journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(context ? { note: "owed" } : {}), ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
@@ -1493,6 +1498,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
       ...(gate ? { gate: async (call: GateCall) => (await journal.flush(), gate(call)) } : {}),
       beforeNever: () => journal.flush(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      ...(options.crosses ? { crosses: options.crosses } : {}),
     });
     const cur: Current = { ctx, journal, bridge, signal: ctx.signal, inflight: new Set() };
 
@@ -1500,11 +1506,11 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     // the agent starts again. One that never reached its intent (a park held it) runs now, gate first; one whose end the
     // records hold is read back; one cut off is left to the recovery note. A refused one has no effect, so the note says
     // it here, as it does of one a stop answered.
-    const refusedLines = stoppedLines(ctx.state());
+    const refusedLines = stoppedLines(ctx.state(), options.crosses);
     await resumeUnstartedCalls(ctx, bridge, danglingCalls(ctx.state()), async (call, outcome) => {
       answerCall(journal, call, outcome);
       await journal.flush();
-      if (!ctx.state().effects.has(toolKey(call.callId))) refusedLines.push(...answerLines(call, "refused by the host", outcome.text));
+      if (!ctx.state().effects.has(toolKey(call.callId))) refusedLines.push(...answerLines(call, "refused by the host", outcome.text, options.crosses));
     });
     // So is each request for a tool of the agent's own the turn left waiting: its answer is taken now, or the drive parks
     // here, with no agent started and no prompt sent. Past REASK_LIMIT, the open turn ends here, saying so, with nothing
@@ -1526,6 +1532,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         rt = await start(ctx, journal);
       } catch (error) {
         if (ctx.signal.aborted) throw ctx.signal.reason ?? error;
+        // The machine's stop may have ended the agent as it started: nothing is placed or ended, the next opening's to do.
+        if (await options.hostCloses?.()) return;
         // The session cannot start: the turn ends here, in the records, saying why.
         await placeSubmissions(ctx, ctx.pending());
         journal.message({ type: "turn", status: "failed", error: message(error).slice(0, 1000) } satisfies TranscriptEntry);
@@ -1536,6 +1544,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     }
     const agent = rt;
     let interrupting = false;
+    /** The host closes and the agent failed with it: the turn is left open, and no other begins here. */
+    let leftOpen = false;
     /** The last copy of a turn whose stop halts the drive, on its way to the log: the drive's end waits for it. */
     let copying: Promise<void> | undefined;
     agent.current = cur;
@@ -1660,6 +1670,14 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // An agent that says why on its way out: its stderr is read once it has ended.
         await stderrRead(agent.agent);
         const named = refusalIn(`${agent.agent.stderrTail()}\n${message(failure)}`);
+        // A machine's stop signals every process in it: an agent ends on it, or says its session stopped, while its host
+        // closes. No end is written, as at the session's interrupt.
+        if (named === undefined && (await options.hostCloses?.())) {
+          log("acp: the agent failed as its host closes; its turn is left open", { ended: agent.agent.ended() ?? "it still runs", said: agentSaid(failure) });
+          leftOpen = true;
+          await journal.flush();
+          return { status: "interrupted" };
+        }
         // Why its model gave no whole answer, in our words: the agent's own may be the provider's, and are only logged.
         const unanswered = named === undefined && agent.agent.alive() ? agent.unanswered?.() : undefined;
         if (unanswered !== undefined) log("acp: the turn ended on a request its model did not answer whole", { said: agentSaid(failure) });
@@ -1688,7 +1706,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     try {
       // A turn a crash cut off: the kernel's note (quoting the turn's prompts, which a new agent session never saw), as a
       // user message, with the pending messages it carries.
-      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true });
+      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, ownTools: recipe.ownTools !== "refused", ...(options.crosses ? { crosses: options.crosses } : {}) });
       if (note) {
         const text = [
           note.text,
@@ -1700,7 +1718,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         begin(note.pending.length === 0);
         await runTurn([text], `recovery:${transcriptOf(ctx.state()).length}`, [...note.turn.placed, ...note.pending.map((s) => s.id)]);
         // Interrupted, or the agent's process ended (past the plan's limit): the next turn is the next drive's.
-        if (interrupting || !agent.agent.alive()) return;
+        if (interrupting || leftOpen || !agent.agent.alive()) return;
       }
       // The inbox: one submission per turn.
       for (;;) {
@@ -1710,7 +1728,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         await placeSubmissions(ctx, [submission]);
         begin(false);
         await runTurn([submission.text ?? ""], submission.id);
-        if (interrupting || !agent.agent.alive()) return;
+        if (interrupting || leftOpen || !agent.agent.alive()) return;
       }
     } finally {
       await copying;

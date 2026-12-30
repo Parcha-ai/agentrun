@@ -136,6 +136,8 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       if (!dir) throw new Error("acp: a session needs a private directory: the host lends one (io.dir), or pass sessionsDir");
       const instructions = spec.system.join("\n\n");
       let control: DriveControl | undefined;
+      /** The host closes and the agent failed with it: the turn in flight is left open for the session's next opening. */
+      let leftOpen = false;
       // Each tool result held to the model's share of its window (the session's, else this adapter's; none: the host's
       // bound), and, with `turnShare`, a turn's results to what it has left, which a proxy reads from each answer.
       const window = spec.contextWindow ?? options.contextWindow;
@@ -166,7 +168,9 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         helpers,
         // The host's gate: asked by the kernel's tool bridge for our tools, and by the harness for the agent's own.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
+        ...(io.hostCloses ? { hostCloses: async () => (leftOpen = await io.hostCloses!()) } : {}),
       }, (c) => void (control = c));
 
       const live = (event: unknown) => {
@@ -176,7 +180,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
-      const open = () => openDrive({ writer, signal: io.signal, live });
+      const open = () => openDrive({ writer, signal: io.signal, live, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -197,6 +201,7 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
         const before = turnsIn(drive).length;
         const current = drive;
         interrupted = false;
+        leftOpen = false;
         return session.start(async (finish) => {
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string };
@@ -209,7 +214,8 @@ export function acpAdapter(options: AcpAdapterOptions): AgentAdapter {
               const capCut = capCuts.capCut();
               cut = { stopReason: "length", ...(capCut ? { capCut } : {}) };
             }
-            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            outcome = ended?.status ? { status: ended.status, ...(ended.error ? { error: ended.error } : {}) } : interrupted || leftOpen ? { status: "interrupted" } : { status: "failed", error: "the turn ended with no outcome in the session's records" };
+            if (leftOpen && holdsTurn(current.state())) next = "open_turn";
           } catch (error) {
             // Stopped by the session or its host: interrupted. Halted by anything else: failed, naming why, the recipe's keys
             // cut before the words are shortened (key-cut.ts).

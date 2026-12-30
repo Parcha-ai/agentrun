@@ -141,6 +141,10 @@ export const KINDS = {
    *  the root by the runner's look that found it ended so, never with the command's words. The model is told with the next
    *  message (loop/computer-notes.ts). Neither a call nor a message, and never on the Timeline. */
   backgroundStopped: "agentrun.background.stopped",
+  /** A command of a call's that the run's runner ended in the run's computer as it stopped, with what became of it
+   *  (loop/cut-commands.ts CutCommandData), on the root: what a later claim tells the model of that call. Neither a call nor
+   *  a message, and never on the Timeline. */
+  commandCut: "agentrun.command.cut",
   /** A grade's feedback round (runner/feedback-round.ts): the run opened again on a grade's words, asked no turn of the
    *  job's; its next end's end-of-run turn reads them (`text`, the `round`, whether the grade said right, the workflow a
    *  revision is asked of). Written on the root by the commit that takes the round's steer row. Neither a call nor a
@@ -393,6 +397,9 @@ export interface TurnRecordData {
   readonly error?: string;
   /** Present on every current writer: its structured stop, or null when no host refusal ended the turn. Absent on old rows. */
   readonly stop?: TurnStop | null;
+  /** On an `interrupted` turn: a person's stop ended it (a client's Esc, or a stop or cancel of the run), never the
+   *  harness on its own. What it had written is told the model with its next message (loop/computer-notes.ts). */
+  readonly byPerson?: true;
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
@@ -598,6 +605,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
+  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
+   *  (runner.ts lostEnded), and on no other end:
+   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  readonly runnerLost?: true;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
@@ -610,6 +621,12 @@ export interface EndData {
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
   /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
   readonly byHost?: true;
+  /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
+   *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
+  readonly brokeOff?: true;
+  /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
+   *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */
+  readonly byItself?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;

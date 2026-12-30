@@ -416,6 +416,18 @@ test('the documents image recipe (packages/computer/documents: its Dockerfile an
   }
 });
 
+test('the listed browser image recipe (packages/computer/browser: its Dockerfile, install.sh, recipe.mjs and its types) is archived and scanned as text', async t => {
+  const f = await fixture(t);
+  const recipe = ['Dockerfile', 'install.sh', 'recipe.mjs', 'recipe.d.mts'].map(name => `packages/computer/browser/${name}`);
+  for (const path of recipe) await f.write(path, '// fixture\n');
+  await f.run();
+  const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));
+  for (const path of recipe) {
+    assert.ok((await f.listing()).includes(`agentrun-dsl-source/${path}\n`), path);
+    assert.equal(receipt.files.find(file => file.path === path)?.kind, 'text', path);
+  }
+});
+
 test('inventory generation works without build output and does not produce an archive', async t => {
   const f = await fixture(t);
   await f.run('--inventory-only');

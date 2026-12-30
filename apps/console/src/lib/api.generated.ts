@@ -92,6 +92,7 @@ export interface components {
             resets_at?: string;
           };
           by_team?: true;
+          broke_off?: true;
         } | {
           kind: "model_key_spent";
           said: string;
@@ -501,7 +502,7 @@ export interface components {
     plan?: {
       requests: number;
       tokens: number;
-      on: "chatgpt" | "claude_code";
+      on: "chatgpt" | "claude_code" | "opencode_go";
     };
   };
   Definition: unknown & components["DefinitionInput"];
@@ -870,10 +871,11 @@ export interface components {
     model_login?: boolean;
     model_login_move?: boolean;
     model_login_generation?: boolean;
-    model_login_providers?: ("claude" | "chatgpt")[];
+    model_login_providers?: ("claude" | "chatgpt" | "opencode")[];
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    existing_computer?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1116,7 +1118,7 @@ export interface components {
       kind: "model_key";
     } | {
       kind: "host_login";
-      provider: "claude" | "chatgpt";
+      provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
     };
@@ -1380,6 +1382,7 @@ export interface components {
     on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
+    takes_wakes?: true;
     wake?: {
       trigger_id: string;
       why: string;
@@ -1393,6 +1396,11 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+    };
+    team?: {
+      workers?: number;
+      lead?: string;
+      name?: string;
     };
     waiting?: {
       for: "runner";
@@ -1442,6 +1450,9 @@ export interface components {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      existing?: true;
+      in_use?: boolean;
+      answered_at?: string;
       image?: string | {
         from: string;
         build?: string[];
@@ -1550,6 +1561,7 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      broke_off?: true;
     } | {
       kind: "model_key_spent";
       said: string;
@@ -1722,9 +1734,15 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    computer?: {
+      kind: "sandbox";
+      provider: "archil";
+      existing: string;
+      folder: string;
+    };
     model_access?: {
       kind: "host_login";
-      provider: "claude" | "chatgpt";
+      provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
     };
@@ -1831,9 +1849,15 @@ export interface components {
     };
     github?: "operator";
     egress?: "open";
+    computer?: {
+      kind: "sandbox";
+      provider: "archil";
+      existing: string;
+      folder: string;
+    };
     model_access?: {
       kind: "host_login";
-      provider: "claude" | "chatgpt";
+      provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
     };
@@ -1914,6 +1938,7 @@ export interface components {
     details?: {
       reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
       model?: string;
+      runner_lost?: true;
       spec?: true;
       provider?: string;
       status?: number;
@@ -2032,10 +2057,18 @@ export interface components {
       at: string;
       reason: string;
     };
+    team?: {
+      workers?: number;
+      lead?: string;
+      name?: string;
+    };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
       provider: string;
       state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+      existing?: true;
+      in_use?: boolean;
+      answered_at?: string;
       image?: string | {
         from: string;
         build?: string[];
@@ -2258,6 +2291,7 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      broke_off?: true;
     } | {
       kind: "model_key_spent";
       said: string;
@@ -2949,6 +2983,16 @@ export interface operations {
     body: components["RunCreateMedia"];
     answer: components["Run"];
   };
+  createOwnedPairing: {
+    body: {
+      account: string;
+      place: string;
+    };
+    answer: {
+      code: string;
+      expires_at: string;
+    };
+  };
   createPairing: {
     body: never;
     answer: {
@@ -3509,6 +3553,10 @@ export interface operations {
       };
       problem: string | null;
     };
+  };
+  deleteOwnedComputer: {
+    body: never;
+    answer: never;
   };
   deleteRun: {
     body: never;
@@ -4764,6 +4812,32 @@ export interface operations {
   getOpenapi: {
     body: never;
     answer: Record<string, unknown>;
+  };
+  getOwnedComputer: {
+    body: never;
+    answer: {
+      id: string;
+      name: string;
+      kind: string;
+      os: string;
+      os_version: string | null;
+      device: {
+        maker: string;
+        model: string;
+      } | null;
+      arch: string;
+      screen: {
+        width: number;
+        height: number;
+        scale: number;
+      } | null;
+      groups: string[];
+      driver: string;
+      online: boolean;
+      held_by_run: string | null;
+      created_at: string;
+      seen_at: string | null;
+    };
   };
   getPrices: {
     body: never;
@@ -7529,6 +7603,34 @@ export interface operations {
       }[];
     };
   };
+  listOwnedComputers: {
+    body: never;
+    answer: {
+      computers: {
+        id: string;
+        name: string;
+        kind: string;
+        os: string;
+        os_version: string | null;
+        device: {
+          maker: string;
+          model: string;
+        } | null;
+        arch: string;
+        screen: {
+          width: number;
+          height: number;
+          scale: number;
+        } | null;
+        groups: string[];
+        driver: string;
+        online: boolean;
+        held_by_run: string | null;
+        created_at: string;
+        seen_at: string | null;
+      }[];
+    };
+  };
   listRemoteConnectors: {
     body: never;
     answer: {
@@ -8329,6 +8431,27 @@ export interface operations {
       token: string;
     };
   };
+  pairOwnedComputer: {
+    body: {
+      code: string;
+      name: string;
+      hello: {
+        protocol: string;
+        version: string;
+        os: "linux" | "windows" | "macos" | "android" | "ios";
+        kind: "linux" | "desktop" | "android" | "ios" | "browser";
+        arch: string;
+        groups: string[];
+      };
+      owner: string;
+    };
+    answer: {
+      computer: string;
+      token: string;
+      account: string;
+      place: string;
+    };
+  };
   pauseRun: {
     body: never;
     answer: {
@@ -8708,6 +8831,16 @@ export interface operations {
   readLearningFile: {
     body: never;
     answer: unknown;
+  };
+  readOwnedPairing: {
+    body: {
+      code: string;
+    };
+    answer: {
+      owner: string;
+      account: string;
+      place: string;
+    };
   };
   readRunFile: {
     body: never;
@@ -10900,6 +11033,12 @@ export interface operations {
           target_id: string;
         };
       };
+    };
+  };
+  withdrawOwnedComputers: {
+    body: never;
+    answer: {
+      removed: string[];
     };
   };
   writeHomeFile: {

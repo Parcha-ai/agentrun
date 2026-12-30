@@ -67,6 +67,13 @@
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
         "GET /embedded-device/reservations",
+        "GET /owned-computers",
+        "DELETE /owned-computers",
+        "POST /owned-computers/pairings",
+        "POST /owned-computers/pairings/owner",
+        "POST /owned-computers/pair",
+        "GET /owned-computers/{provider}",
+        "DELETE /owned-computers/{provider}",
         "POST /embedded-device/pairings",
         "POST /embedded-device/pair",
         "POST /embedded-device/events",
@@ -371,6 +378,7 @@
         "RunCreate.subagents",
         "RunCreate.github",
         "RunCreate.egress",
+        "RunCreate.computer",
         "RunCreate.model_access",
         "RunCreate.goal",
         "RunCreate.cap_pricing",
@@ -431,9 +439,11 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.takes_wakes",
         "Run.wake",
         "Run.goes_on",
         "Run.wake_missed",
+        "Run.team",
         "Run.waiting",
         "Run.paid_calls_refused",
         "Run.after_message_id",
@@ -467,6 +477,7 @@
         "RunSummary.wake",
         "RunSummary.goes_on",
         "RunSummary.wake_missed",
+        "RunSummary.team",
         "RunSummary.computer",
         "RunSummary.sdk",
         "RunSummary.cli_learning",
@@ -612,6 +623,7 @@
         "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
+        "Features.existing_computer",
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
@@ -2136,7 +2148,7 @@
           "runs"
         ],
         "summary": "Send the run a message",
-        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n",
+        "description": "One route for every message a person or a program sends a run. The run's state decides what it does, and\nthe answer says which (`mode`):\n\n| Run | `mode` | What happens |\n| --- | --- | --- |\n| `queued`, or `working` with state `working` | `steer` | Lands after the current tool round. |\n| `input_required` with state `waiting` | `answer` | Answers what the agent asked; the run goes back to work. |\n| `input_required` with state `idle` (stopped), `working` with state `idle` (parked), `completed` | `follow_up` | Starts a new turn of the same run, under the same cap. |\n| `failed`, `cancelled` | none | `409 not_continuable`. |\n\nEach mode is gated by `features.messages`: an off mode answers `501 unsupported_here` naming\n`messages.<mode>`. A steer to a workflow run where `features.messages.steer_workflow_runs` is false answers\n`501 unsupported_here` naming `messages.steer_workflow_runs`. A local run whose sign-ins already went back to\nits agent is finished: `409 not_continuable`.\nHere a hosted server (`features.messages.durable_after_message`) keeps a message's `Idempotency-Key` for seven days, not `limits.idempotency_ttl_s`: the same key and body answers the first message, and another body is `409 idempotency_mismatch`.\n\nHere a run that failed with `computer_unavailable` because it could not have the sandbox its start named (RunCreate `computer`) takes a message, and goes on. Any other failed run takes none.\n",
         "x-agentrun-backends": [
           "hosted",
           "local"
@@ -10913,6 +10925,813 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/owned-computers": {
+      "get": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "listOwnedComputers",
+        "tags": [
+          "local"
+        ],
+        "summary": "List a person's own computers in the workspace",
+        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. Oldest first; removed ones are left out.",
+        "responses": {
+          "200": {
+            "description": "This person's computers in this workspace. Cache-Control is no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "computers"
+                  ],
+                  "properties": {
+                    "computers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "id",
+                          "name",
+                          "kind",
+                          "os",
+                          "os_version",
+                          "device",
+                          "arch",
+                          "screen",
+                          "groups",
+                          "driver",
+                          "online",
+                          "held_by_run",
+                          "created_at",
+                          "seen_at"
+                        ],
+                        "properties": {
+                          "id": {
+                            "type": "string",
+                            "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it."
+                          },
+                          "name": {
+                            "type": "string",
+                            "description": "What the person called it when they paired it."
+                          },
+                          "kind": {
+                            "type": "string",
+                            "description": "The machine kind it paired as (its hello's `kind`, such as `desktop` or `android`)."
+                          },
+                          "os": {
+                            "type": "string",
+                            "description": "Its OS, as its hello said it."
+                          },
+                          "os_version": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Its OS's version as its driver says it, with a build where the driver knows one; null where it says none."
+                          },
+                          "device": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "maker",
+                                  "model"
+                                ],
+                                "properties": {
+                                  "maker": {
+                                    "type": "string"
+                                  },
+                                  "model": {
+                                    "type": "string"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "The machine, as its driver says it (`maker`, `model`); null where it says none."
+                          },
+                          "arch": {
+                            "type": "string",
+                            "description": "Its architecture, as its hello said it."
+                          },
+                          "screen": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "width",
+                                  "height",
+                                  "scale"
+                                ],
+                                "properties": {
+                                  "width": {
+                                    "type": "number"
+                                  },
+                                  "height": {
+                                    "type": "number"
+                                  },
+                                  "scale": {
+                                    "type": "number"
+                                  }
+                                }
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "description": "Its main screen in points, and pixels per point; null for a computer with no screen."
+                          },
+                          "groups": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "The capability groups its driver offers: its live hello's while it is attached, else its last hello's. A run uses only these."
+                          },
+                          "driver": {
+                            "type": "string",
+                            "description": "Its driver's build: its live hello's while it is attached, else the one it last said."
+                          },
+                          "online": {
+                            "type": "boolean",
+                            "description": "Whether its driver is attached now: to this server, or to a runner the server relays its socket to."
+                          },
+                          "held_by_run": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The run that holds it now, on this server or on a runner the server relays it to; null when none does."
+                          },
+                          "created_at": {
+                            "type": "string",
+                            "format": "date-time",
+                            "description": "When it was paired."
+                          },
+                          "seen_at": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "format": "date-time",
+                            "description": "When it last attached; null before its first."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      },
+      "delete": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "withdrawOwnedComputers",
+        "tags": [
+          "local"
+        ],
+        "summary": "Remove every computer of a person in the workspace",
+        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+        "responses": {
+          "200": {
+            "description": "The computers removed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "removed"
+                  ],
+                  "properties": {
+                    "removed": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/owned-computers/pairings": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "createOwnedPairing",
+        "tags": [
+          "local"
+        ],
+        "summary": "Issue a code that pairs a computer for one person",
+        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. Replaces this person's code before it. 409 with 16 computers paired.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "account",
+                  "place"
+                ],
+                "properties": {
+                  "account": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "What the person is called at the computer, such as the address they sign in with."
+                  },
+                  "place": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "What the workspace is called there."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "A single-use code and its expiry.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "code",
+                    "expires_at"
+                  ],
+                  "properties": {
+                    "code": {
+                      "type": "string",
+                      "pattern": "^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$"
+                    },
+                    "expires_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/owned-computers/pairings/owner": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "readOwnedPairing",
+        "tags": [
+          "local"
+        ],
+        "summary": "Ask whose computer a code would make this one",
+        "description": "Asked by the computer, which shows account and place and pairs only once its person agrees there. The code is the sole credential and stays good. Without a live one the answer is the 401 of any route without its sign-in: for an unknown, used or expired code, past ten tries a minute from one address (the pairing's counted too), and where AGENTRUN_OWNED_COMPUTERS is off.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Whom the code is for.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "owner",
+                    "account",
+                    "place"
+                  ],
+                  "properties": {
+                    "owner": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$",
+                      "description": "Marks whom the code is for, as POST /owned-computers/pairings/owner answered it."
+                    },
+                    "account": {
+                      "type": "string"
+                    },
+                    "place": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/owned-computers/pair": {
+      "post": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "pairOwnedComputer",
+        "tags": [
+          "local"
+        ],
+        "summary": "Trade a person's code for a computer token",
+        "description": "Asked by the computer after its person agreed to the owner shown there. Whose it becomes is the code's alone; another `owner` is refused and leaves the code good. Without a live code, 401, as asking whose it is.",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "code",
+                  "name",
+                  "hello",
+                  "owner"
+                ],
+                "properties": {
+                  "code": {
+                    "type": "string",
+                    "description": "The code the console showed; spaces and case are taken as typed."
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 100,
+                    "description": "What the person calls the computer: \"Ada's MacBook Pro\"."
+                  },
+                  "hello": {
+                    "type": "object",
+                    "required": [
+                      "protocol",
+                      "version",
+                      "os",
+                      "kind",
+                      "arch",
+                      "groups"
+                    ],
+                    "properties": {
+                      "protocol": {
+                        "type": "string",
+                        "description": "The protocol version the driver speaks: this server's is 0.2."
+                      },
+                      "version": {
+                        "type": "string",
+                        "description": "The driver's own build."
+                      },
+                      "os": {
+                        "enum": [
+                          "linux",
+                          "windows",
+                          "macos",
+                          "android",
+                          "ios"
+                        ]
+                      },
+                      "kind": {
+                        "enum": [
+                          "linux",
+                          "desktop",
+                          "android",
+                          "ios",
+                          "browser"
+                        ]
+                      },
+                      "arch": {
+                        "type": "string"
+                      },
+                      "groups": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    },
+                    "description": "The driver's own answer to hello, as it would give it: what the server pairs (its kind, OS, groups and features)."
+                  },
+                  "owner": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "description": "Marks whom the code is for, as POST /owned-computers/pairings/owner answered it."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The computer's id, its token, shown only here, and whose it is.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "computer",
+                    "token",
+                    "account",
+                    "place"
+                  ],
+                  "properties": {
+                    "computer": {
+                      "type": "string",
+                      "pattern": "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$"
+                    },
+                    "token": {
+                      "type": "string"
+                    },
+                    "account": {
+                      "type": "string"
+                    },
+                    "place": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/owned-computers/{provider}": {
+      "get": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "getOwnedComputer",
+        "tags": [
+          "local"
+        ],
+        "summary": "Read one of a person's own computers",
+        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. Another person's, a removed and an unknown one return the same 404.",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The computer.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "name",
+                    "kind",
+                    "os",
+                    "os_version",
+                    "device",
+                    "arch",
+                    "screen",
+                    "groups",
+                    "driver",
+                    "online",
+                    "held_by_run",
+                    "created_at",
+                    "seen_at"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "description": "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it."
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "What the person called it when they paired it."
+                    },
+                    "kind": {
+                      "type": "string",
+                      "description": "The machine kind it paired as (its hello's `kind`, such as `desktop` or `android`)."
+                    },
+                    "os": {
+                      "type": "string",
+                      "description": "Its OS, as its hello said it."
+                    },
+                    "os_version": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Its OS's version as its driver says it, with a build where the driver knows one; null where it says none."
+                    },
+                    "device": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "maker",
+                            "model"
+                          ],
+                          "properties": {
+                            "maker": {
+                              "type": "string"
+                            },
+                            "model": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The machine, as its driver says it (`maker`, `model`); null where it says none."
+                    },
+                    "arch": {
+                      "type": "string",
+                      "description": "Its architecture, as its hello said it."
+                    },
+                    "screen": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "width",
+                            "height",
+                            "scale"
+                          ],
+                          "properties": {
+                            "width": {
+                              "type": "number"
+                            },
+                            "height": {
+                              "type": "number"
+                            },
+                            "scale": {
+                              "type": "number"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Its main screen in points, and pixels per point; null for a computer with no screen."
+                    },
+                    "groups": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "The capability groups its driver offers: its live hello's while it is attached, else its last hello's. A run uses only these."
+                    },
+                    "driver": {
+                      "type": "string",
+                      "description": "Its driver's build: its live hello's while it is attached, else the one it last said."
+                    },
+                    "online": {
+                      "type": "boolean",
+                      "description": "Whether its driver is attached now: to this server, or to a runner the server relays its socket to."
+                    },
+                    "held_by_run": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The run that holds it now, on this server or on a runner the server relays it to; null when none does."
+                    },
+                    "created_at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "When it was paired."
+                    },
+                    "seen_at": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "format": "date-time",
+                      "description": "When it last attached; null before its first."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      },
+      "delete": {
+        "x-agentrun-serve": "attach/1",
+        "operationId": "deleteOwnedComputer",
+        "tags": [
+          "local"
+        ],
+        "summary": "Remove one of a person's own computers",
+        "description": "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace. Ends its token for good, its connection and a run's hold on it.",
+        "parameters": [
+          {
+            "name": "provider",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
           }
         },
         "x-agentrun-audience": "operator"
@@ -40619,7 +41438,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page, and `goes_on: true` when the server will wake the run again by itself, its goal still open; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page, and `goes_on: true` when the server will wake the run again by itself, its goal still open; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -43102,7 +43921,7 @@
                           "failures_in_a_row": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                           },
                           "disabled": {
                             "oneOf": [
@@ -43254,7 +44073,7 @@
                                 "type": "null"
                               }
                             ],
-                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                           },
                           "next_at": {
                             "type": [
@@ -44032,7 +44851,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -45624,7 +46443,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -45776,7 +46595,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -47121,7 +47940,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -47273,7 +48092,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -48052,7 +48871,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -49625,7 +50444,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -49777,7 +50596,7 @@
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -51403,7 +52222,7 @@
           "local"
         ],
         "summary": "The launch hook's host releases a firing it took and will start no run for",
-        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off, as any failed firing does. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them; any other failed firing counts in the same streak. When the host's job was cancelled rather than failed, the release says so with `reason` `cancelled`: the firing is `skipped` instead, `error.code` is `cancelled` and `error.message` the host's words, its room is free the same way, no trigger.failed goes out, and the failures in a row stay as they are, neither added to nor reset. `reason` left out is `failed`. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words or its `reason`: the first release stands. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long; field `reason` with reason `invalid` or `wrong_type` for one that is neither `failed` nor `cancelled`; a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
+        "description": "On a server with the launch hook (AGENTRUN_LAUNCH_HOOK_URL): the host answered the firing 2xx, then its own job failed before any run started, so it says it will start none. A `sent` firing with no run, before or after its `start_by`, is `failed` at once: `error.code` is `host_released` and `error.message` the host's words, cut of every secret the server holds, as any stored text is. Its trigger's room is free from then on (`max_active_runs` no longer counts it), so a firing waiting on it starts on the engine's next tick rather than at `start_by`. A trigger.failed webhook message says so, and it counts toward the failures in a row that turn the trigger off. Every 2xx the hook gets resets that count, and a firing is released only after its own 2xx, so releases alone turn a trigger off only when 5 land with no 2xx between them. A firing its host was too busy to take is not counted. When the host's job was cancelled rather than failed, the release says so with `reason` `cancelled`: the firing is `skipped` instead, `error.code` is `cancelled` and `error.message` the host's words, its room is free the same way, no trigger.failed goes out, and the failures in a row stay as they are, neither added to nor reset. `reason` left out is `failed`. A release that lands during the engine's turn on the firing (its hook call still open, or the hook's answer not yet recorded) waits for that turn to end before it answers: up to the hook's timeout (10 s), and longer while earlier firings of the same trigger are queued ahead of it. Two releases during one wait both get the same 200. Give the release call a client timeout above 10 s. On a transport error, send it again: the same call on a firing already released answers 200 with it, unchanged, whatever its words or its `reason`: the first release stands. Or read the firing in the trigger's firings. Send it after answering the hook, never from inside the hook's handler, where it waits out the hook's timeout and is `not_due`. Every 422 is `input_invalid`, with `retryable` false and `fields[0]` saying which case: field `firing_id` with reason `not_allowed` on a server with no launch hook; field `error` with reason `invalid` or `wrong_type` for words missing or too long; field `reason` with reason `invalid` or `wrong_type` for one that is neither `failed` nor `cancelled`; a field the body does not take with reason `not_allowed`; field `firing_id` with reason `not_due`, in words, for a firing that is not released: one whose run started (`details.reason` is `run_started` and `details.run_id` is the run), one still `due` once any hand of it in progress ends (the hook answered non-2xx, did not answer in time, or the server stopped), or one in any other status. A client matches `details.reason`; the release adds no error code. A release and the host's `trigger_firing` start of the same firing each write only while the firing is `sent` with no run: exactly one is taken, and the other is refused. 404 for an unknown trigger or firing, or a firing of another trigger. The API-only profile serves it: the host's token sends it.",
         "parameters": [
           {
             "name": "trigger_id",
@@ -67211,7 +68030,7 @@
           },
           "model_login_generation": {
             "type": "boolean",
-            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on, and a `chatgpt` login's run on a model key back to its login (MessageCreate `model_access`). True where `model_login` is; for a `chatgpt` run, `model_login_providers` must list it too; absent on an earlier server, which refuses it (422).",
+            "description": "Whether POST /runs/{run_id}/messages takes the run's own `model_access` with a higher `generation` from a server token, which moves a run to a newer sign-in of the connection it is on, and a `chatgpt` login's run on a model key back to its login (MessageCreate `model_access`). True where `model_login` is; for a `chatgpt` or `opencode` run, `model_login_providers` must list it too; absent on an earlier server, which refuses it (422).",
             "x-agentrun-serve": "modellogingeneration/1"
           },
           "model_login_providers": {
@@ -67220,10 +68039,11 @@
               "type": "string",
               "enum": [
                 "claude",
-                "chatgpt"
+                "chatgpt",
+                "opencode"
               ]
             },
-            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent, and `chatgpt`, a ChatGPT plan on codex. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks. Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
+            "description": "The `provider` values `model_access` takes here (RunCreate `model_access`): `claude`, a Claude plan on claude-agent; `chatgpt`, a ChatGPT plan on codex; and `opencode`, an OpenCode Go plan on opencode. Empty while `model_login` is false. The runner that claims a run reads the login, not the server: `chatgpt` is listed only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1537 or later or a canary of this server's own build, or while none is, and only while none of them leaves Codex's network less held than `AGENTRUN_LOGIN_EGRESS` asks; `opencode` by the same rule for OpenCode, from release 0.1.0-beta.1700, and only where this server runs OpenCode (`harnesses`). Where it is not listed, a start with it is 503 `unavailable`, nothing written. Absent on an earlier server, which takes `claude` alone where `model_login` is true.",
             "x-agentrun-serve": "modellogin/1"
           },
           "model_login_store": {
@@ -67240,6 +68060,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "runegress/1"
+          },
+          "existing_computer": {
+            "type": "boolean",
+            "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "existingcomputer/1"
           },
           "run_mcp_grants": {
             "type": "boolean",
@@ -67792,7 +68617,7 @@
                 "description": "Whether this server has a public address (AGENTRUN_PUBLIC_URL) a sender such as Composio can reach: without one, a Composio trigger is refused 409 composio_no_public_url. The address itself is never answered here. On GET /capabilities."
               }
             },
-            "description": "/triggers: schedules and signed webhooks that start an agent's runs or message a run: the source and target kinds this server takes, the shortest interval, how many firings each trigger keeps, the default catch-up window, and how many failed firings in a row turn a trigger off.",
+            "description": "/triggers: schedules and signed webhooks that start an agent's runs or message a run: the source and target kinds this server takes, the shortest interval, how many firings each trigger keeps, the default catch-up window, and how many failed firings in a row turn a trigger off. A firing its host was too busy to take is not counted.",
             "x-agentrun-serve": "trigger/1"
           },
           "launch_hook": {
@@ -70102,9 +70927,13 @@
                               "by_team": {
                                 "const": true,
                                 "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                              },
+                              "broke_off": {
+                                "const": true,
+                                "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                               }
                             },
-                            "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                            "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                             "x-agentrun-serve": "stoppedpending/1"
                           },
                           {
@@ -71225,6 +72054,43 @@
             "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
           },
+          "computer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "existing",
+              "folder"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "sandbox"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "archil"
+                ],
+                "description": "Where the sandbox is: an account this server has a key for."
+              },
+              "existing": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                "description": "The sandbox's id at its provider. No read of the run says it."
+              },
+              "folder": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1024,
+                "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
+              }
+            },
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "x-agentrun-serve": "existingcomputer/1"
+          },
           "model_access": {
             "type": "object",
             "additionalProperties": false,
@@ -71245,9 +72111,10 @@
                 "type": "string",
                 "enum": [
                   "claude",
-                  "chatgpt"
+                  "chatgpt",
+                  "opencode"
                 ],
-                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
+                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). `opencode`: a person's OpenCode Go plan, for an opencode run on one of the plan's models (`opencode-go/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
               },
               "connection_id": {
                 "type": "string",
@@ -71261,7 +72128,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "goal": {
@@ -71928,6 +72795,10 @@
                 "type": "string",
                 "description": "With `model_error`, `harness_error` or `model_not_answering`: the run's model as its start pinned it, `provider/model`. Absent on a run that pinned none."
               },
+              "runner_lost": {
+                "const": true,
+                "description": "With `platform`: the run's turn lost its runner too many times in a row (each stopped, or could not renew its hold), so the server ended it. Read from what the run's end kept, never from the error's words. Absent on any other failure, on a run a person's stop was waiting on, on one whose end could not be kept whole, and on one that ended before this field was added."
+              },
               "spec": {
                 "const": true,
                 "description": "With `start_refused`: the computer's provider refused its spec itself, before any call to its vendor (an image, a network form, labels that don't fit what the vendor keeps), so no machine was made. Starting the run again gets the same answer until the agent's computer settings change. Absent on any other refusal."
@@ -72393,12 +73264,13 @@
               "on": {
                 "enum": [
                   "chatgpt",
-                  "claude_code"
+                  "claude_code",
+                  "opencode_go"
                 ],
-                "description": "Which plan: `chatgpt`, the server's ChatGPT sign-in; `claude_code`, Claude Code's login on this machine (claude-agent, GET /settings/claude-login)."
+                "description": "Which plan: `chatgpt`, the server's ChatGPT sign-in; `claude_code`, Claude Code's login on this machine (claude-agent, GET /settings/claude-login); `opencode_go`, an OpenCode Go plan its host supplied the login of (RunCreate `model_access`)."
               }
             },
-            "description": "Set when the run made a model request on a person's plan: the server's ChatGPT plan (a `chatgpt/<id>` model), or their Claude plan through Claude Code's login on this machine. Those requests cost no dollars here: they are in neither `usd` nor `unpriced`, so a run whose only unpriced requests were on the plan has a known `usd`. The plan's own limits apply to them.",
+            "description": "Set when the run made a model request on a person's plan: the server's ChatGPT plan (a `chatgpt/<id>` model), or their Claude plan through Claude Code's login on this machine, or one a host supplied the login of (RunCreate `model_access`). Those requests cost no dollars here: they are in neither `usd` nor `unpriced`, so a run whose only unpriced requests were on the plan has a known `usd`. The plan's own limits apply to them.",
             "x-agentrun-serve": "chatgpt/1"
           }
         }
@@ -73539,6 +74411,14 @@
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
           },
+          "takes_wakes": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits. After a person's stop it is 422 `not_due`: the stop put the wake to rest.",
+            "x-agentrun-serve": "runwake/1"
+          },
           "wake": {
             "type": "object",
             "additionalProperties": false,
@@ -73618,6 +74498,28 @@
             },
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
+          },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "lead": {
+                "type": "string",
+                "description": "On a worker, with `name`: the run that started it."
+              },
+              "name": {
+                "type": "string",
+                "description": "On a worker, with `lead`: its name in its lead's team."
+              }
+            },
+            "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
+            "x-agentrun-serve": "runteam/1"
           },
           "waiting": {
             "type": "object",
@@ -73723,7 +74625,7 @@
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
               }
             },
-            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
+            "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
             "x-agentrun-serve": "foldersync/1"
           },
           "refused_messages": {
@@ -73951,7 +74853,20 @@
                   "ended",
                   "failed"
                 ],
-                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)."
+                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`). Of one that exists already (`existing`): `starting` until it answered this turn, `ready` while the turn goes on, and `released` while the run waits on its person, whose sandbox is still kept for it."
+              },
+              "existing": {
+                "const": true,
+                "description": "The run works on a sandbox its caller made (RunCreate `computer`), whose id is not said. Absent on a computer this server makes."
+              },
+              "in_use": {
+                "type": "boolean",
+                "description": "With `existing`: whether a turn of the run works on the sandbox now, or waits for it to come back. False once the turn ended or waits on a person: its owner may pause it then. True for as long as the runner holds the run: read `answered_at` beside it."
+              },
+              "answered_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With `existing`: when the sandbox last answered this turn's runner, or the last turn's once that ended, written every 30 s or so while `in_use`. With `in_use` true and this more than 5 minutes ago, nobody is on it. Absent until it answered."
               },
               "image": {
                 "oneOf": [
@@ -74632,9 +75547,13 @@
                   "by_team": {
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                  },
+                  "broke_off": {
+                    "const": true,
+                    "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                   }
                 },
-                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {
@@ -75968,6 +76887,28 @@
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
             "x-agentrun-serve": "runwake/1"
           },
+          "team": {
+            "type": "object",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "workers": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "lead": {
+                "type": "string",
+                "description": "On a worker, with `name`: the run that started it."
+              },
+              "name": {
+                "type": "string",
+                "description": "On a worker, with `lead`: its name in its lead's team."
+              }
+            },
+            "description": "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
+            "x-agentrun-serve": "runteam/1"
+          },
           "computer": {
             "type": "object",
             "additionalProperties": false,
@@ -75998,7 +76939,20 @@
                   "ended",
                   "failed"
                 ],
-                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`)."
+                "description": "`taken_over` while the owner holds the run's desktop or phone (POST /runs/{run_id}/computer/take-over), or its browser (Take over in the browser's live view); `released` while the run waits on its person with its computer let go: stopped, or parked on a question or an approval with no desktop, phone or sandbox kept for its resume; the run's next turn starts a new one; `failed` when the run could not have its computer (error code `computer_unavailable`). Of one that exists already (`existing`): `starting` until it answered this turn, `ready` while the turn goes on, and `released` while the run waits on its person, whose sandbox is still kept for it."
+              },
+              "existing": {
+                "const": true,
+                "description": "The run works on a sandbox its caller made (RunCreate `computer`), whose id is not said. Absent on a computer this server makes."
+              },
+              "in_use": {
+                "type": "boolean",
+                "description": "With `existing`: whether a turn of the run works on the sandbox now, or waits for it to come back. False once the turn ended or waits on a person: its owner may pause it then. True for as long as the runner holds the run: read `answered_at` beside it."
+              },
+              "answered_at": {
+                "type": "string",
+                "format": "date-time",
+                "description": "With `existing`: when the sandbox last answered this turn's runner, or the last turn's once that ended, written every 30 s or so while `in_use`. With `in_use` true and this more than 5 minutes ago, nobody is on it. Absent until it answered."
               },
               "image": {
                 "oneOf": [
@@ -77413,9 +78367,13 @@
                   "by_team": {
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                  },
+                  "broke_off": {
+                    "const": true,
+                    "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                   }
                 },
-                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {
@@ -78901,7 +79859,8 @@
                     "type": "string",
                     "enum": [
                       "claude",
-                      "chatgpt"
+                      "chatgpt",
+                      "opencode"
                     ]
                   },
                   "connection_id": {
@@ -78918,7 +79877,7 @@
                 "x-agentrun-serve": "modellogingeneration/1"
               }
             ],
-            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
+            "description": "One of two moves of a run on its host's model login. `host_login`: to a newer sign-in of the same connection (that form's own description). `model_key`: moves the run from the model login its host supplies (RunCreate `model_access`) to the `model_key` sent in the same message: the run goes on in the same conversation, with its files, and that key pays from this message's turn on. One direction, once (a `chatgpt` login's run may go back with `host_login`, and move again), and only when asked: a login that fails or a plan that is used up never moves a run. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. The run must wait for a message or be done: one whose turn has not ended is 412 `precondition_failed` with `details.reason` `mode_not_expected`, and one that failed or was cancelled is 409 `not_continuable`. It goes on on the same model (`chatgpt/<model-id>` as `openai/<model-id>`). From the move on it is a run on a key like any other: no login is asked for, its web tools rank as its agent and the server say, and its cap and cost count what the key spends; what its earlier turns used on the login stays at zero. Later messages take a `model_key` with no `model_access`. Refused before anything is written: 422 with a field `code` of `model_access_invalid` (another `kind`, or not in its shape), `model_access_key_missing` (no `model_key`), `model_access_turn` (with `question_asked_at`, `trigger_firing`, or an `expect_mode` other than `follow_up`), `model_access_no_login` (the run is on no such login) or, at `model_key`, `model_access_key_model` (the server has no route that takes a key for the model, as for every `opencode` login's run, the model gateway refused the key, or it lists its models to the key and not this one; a list that can't be read refuses nothing); 409 `not_continuable` with `details.reason` `model_access_moved` for a second move of a `claude` login's run; 503 `unavailable` (retryable) while a runner of an earlier build is there. Send an `Idempotency-Key`: a retry under it answers as the first did. The run's `model_payer` says which turns ran on which. Taken where `capabilities.features.model_login_move` is true.",
             "x-agentrun-serve": "modelloginmove/1"
           },
           "revision": {
@@ -80275,6 +81234,43 @@
             "description": "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.",
             "x-agentrun-serve": "runegress/1"
           },
+          "computer": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind",
+              "provider",
+              "existing",
+              "folder"
+            ],
+            "properties": {
+              "kind": {
+                "enum": [
+                  "sandbox"
+                ]
+              },
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "archil"
+                ],
+                "description": "Where the sandbox is: an account this server has a key for."
+              },
+              "existing": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                "description": "The sandbox's id at its provider. No read of the run says it."
+              },
+              "folder": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 1024,
+                "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
+              }
+            },
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "x-agentrun-serve": "existingcomputer/1"
+          },
           "model_access": {
             "type": "object",
             "additionalProperties": false,
@@ -80295,9 +81291,10 @@
                 "type": "string",
                 "enum": [
                   "claude",
-                  "chatgpt"
+                  "chatgpt",
+                  "opencode"
                 ],
-                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
+                "description": "Whose login it is. `claude`: a person's Claude plan, for a claude-agent run on Anthropic's own Claude model. `chatgpt`: a person's ChatGPT plan, for a codex run on one of the plan's models (`chatgpt/<model-id>`). `opencode`: a person's OpenCode Go plan, for an opencode run on one of the plan's models (`opencode-go/<model-id>`). A server takes those in `capabilities.features.model_login_providers`."
               },
               "connection_id": {
                 "type": "string",
@@ -80311,7 +81308,7 @@
                 "description": "The generation the host holds the connection at."
               }
             },
-            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, or Codex on `chatgpt`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`), `model_access_model` (a model other than the login's: Anthropic's own Claude, or `chatgpt/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
+            "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
           "goal": {

@@ -69,7 +69,7 @@ test('a stream cut after some text, then answered whole: the whole answer is a m
   b.observe(event({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Let me' } }));
   b.observe(assistant('msg_whole', { type: 'text', text: 'done' }));
   b.endTurn(b.observe(result));
-  assert.deepEqual(live, [{ type: 'text', delta: 'Let me' }, { type: 'text_end' }, { type: 'text', delta: 'done' }]);
+  assert.deepEqual(live, [{ type: 'text', delta: 'Let me' }, { type: 'text_end' }, { type: 'notice', text: 'The answer above broke off before its end. The model was asked again.' }, { type: 'text', delta: 'done' }]);
 });
 
 test('a stream that stalls partway, then answered whole from the start: the whole answer goes on from what streamed, one message, nothing said twice', () => {

@@ -11,7 +11,7 @@ import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { ATTACH_FIRST_MS, type AttachableSession, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
@@ -46,6 +46,9 @@ export interface RunFrontOpen {
   readonly pressed: () => Promise<void>;
   /** A client's stop of one background command (the door's `stopTask`); absent: it is told to ask the agent. */
   readonly stopTask?: (id: string) => Promise<void>;
+  /** The names a client is offered after `@` (the door's `files`); absent: it is told the run does not offer them. */
+  readonly files?: AttachDoor["files"];
+  readonly diff?: AttachDoor["diff"];
 }
 
 /** The front opened on `session`, a client's stop its `interrupt`: the front (none when its runner handed this process
@@ -76,6 +79,8 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
       interrupt,
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
+      ...(open.files ? { files: open.files } : {}),
+      ...(open.diff ? { diff: open.diff } : {}),
     },
     ...open.options,
     pressed: open.pressed,

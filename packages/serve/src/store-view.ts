@@ -1,9 +1,14 @@
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import {cliPolicyOf} from "./sdk/runs.js";
 // A run's served view, built from the one store (design 2.1): the same object GET /runs/{id} answered from the per-run
 // files, now composed from the store's row (store-reads/runs.ts), its journal (store-reads/journal.ts) and its learning end
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
+import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { showsPlace } from "./given-place.js";
+import { ASK_TOOL } from "./tools.js";
+import { pauseTakesWakes } from "./going-on.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -22,6 +27,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { webRankingOf } from "./tool-plane.js";
 import { modelPayerOf } from "./model-access-move.js";
+import { GO_HOST_LOGIN } from "./opencode-go.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
@@ -106,7 +112,7 @@ import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
-import { stoppedByTeam } from "./team.js";
+import { stoppedByTeam, stopsStanding } from "./team.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -124,6 +130,8 @@ export interface ViewDeps {
    *  "kept": all of it but who observes the run now, for a listing (KeptFactory): that is read when it is listed. */
   readonly factory?: boolean | "kept";
   readonly origin: string;
+  /** TimelineOptions.deviceAnswers. */
+  readonly deviceAnswers?: readonly DeviceKind[];
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
@@ -404,6 +412,7 @@ interface StoreRun {
   readonly stop?: StopEvidence;
   /** A failed run's class, as the end it is served by kept it (EndData.cause): undefined when it kept none. */
   readonly failureCause?: FailureCause;
+  readonly runnerLost?: boolean;
   /** The journal entry of the end a message opened the run again after (end-evidence.ts wentOnFrom). */
   readonly wentOnFrom?: number;
   readonly mediaFailure?: EndData["mediaFailure"];
@@ -678,7 +687,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // looking back is still going: its look-back's rows come yet.
   // A call's arguments, or a web call's output, split across two strings are withheld whole (TimelineOptions.holds).
   // Each text cut once per held value set (rowCutsOnce): a polled view cuts only what an earlier read had not.
-  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since) };
+  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
   const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
@@ -783,6 +792,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(capUsd !== undefined ? { max_cost_usd: capUsd } : {}),
     ...(limits ? { limits } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
+    ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
     ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}) } : {}),
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
@@ -815,10 +825,15 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
   // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
+  // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
+  // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
+  // the root's, say nothing here.
+  const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
+  const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
   const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || (body?.answers !== false && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
+    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
   const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
@@ -831,6 +846,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     agentId: row.agent,
     harness,
     ...(launch?.modelAccess || launch?.modelAccessMoves ? { modelLogin: (launch.modelAccess ?? launch.modelAccessMoves!.login).provider } : {}),
+    ...(launch?.existingComputer ? { existingComputer: true as const } : {}),
     ...(row.importedFrom ? { imported: { source: row.importedFrom.source, session: row.importedFrom.session } } : {}),
     kind: row.kind,
     ...(outcome ? { outcome } : {}),
@@ -851,7 +867,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(budget?.kind === "budget" && runRow.state !== "stopped" ? { pausedWords: budget.said } : {}),
     // The park's own id: a raise's answer names the follow-up the runner sends for this pause (raiseFollowUpId).
     ...(budget?.kind === "budget" && budgetPause !== undefined && runRow.state !== "stopped" ? { pause: budgetPause } : {}),
-    ...(idlePaused(stored) ? { idlePaused: true } : {}),
+    // The pause and the turns after it are the root's: a subagent's own messages, listed after them, are none.
+    ...(idlePaused(stored) ? { idlePaused: true, ...(pauseTakesWakes(records.entries.filter(({ conversationId }) => conversationId === ROOT_CONVERSATION_ID)) ? { takesWakes: true } : {}) } : {}),
     ...(launch?.pane ? { pane: stored.state === "parked" ? ("parked" as const) : live ? ("live" as const) : ("waiting" as const) } : {}),
     // A live pane's turn, as its loop told it last (PANE_TURN): busy, it works; idle or untold, it is between turns.
     ...(launch?.pane && live && (records.entries.findLast((entry) => entry.kind === PANE_TURN)?.data as { busy?: unknown } | undefined)?.busy === true ? { paneBusy: true } : {}),
@@ -861,12 +878,15 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // Its newest turn broke off by itself, and nobody has asked the run to stop since.
+  if (servedEnd?.byItself === true && stopsStanding(commands).length === 0) meta.broke_off = true;
   // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
   const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
+  const runnerLost = servedEnd?.runnerLost === true;
   const wentOn = wentOnFrom(records.entries);
   const cutTokens = stop ? servedEnd?.outputTokens : undefined;
   const planLimit = launch?.modelAccess ? planLimitNowOf(records.entries) : undefined;
@@ -909,7 +929,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
   const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(runnerLost ? { runnerLost } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -977,11 +997,12 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // the unpriced with none, and said, so neither reads as a figure with no reason.
   const endCut = run.endCuts ? { cut_at_end: run.endCuts } : undefined;
   // A request billed to a person's plan costs no dollars, however it ended (the kernel's turnCostOf): every reader counts it
-  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on the
-  // login's harness was on Claude Code's login (claude-login.ts), any other on the ChatGPT sign-in. Read with its model
+  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on an
+  // OpenCode Go login its host supplies, on that plan; else one on the login's harness, on Claude Code's login
+  // (claude-login.ts), and any other, on the ChatGPT sign-in. Read with its model
   // requests (bookedSpend "model"): a request booked twice is one, as it is one request.
   const plan = run.model.plan.requests ? run.model.plan : undefined;
-  const on = run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
+  const on = run.view.modelLogin === GO_HOST_LOGIN ? "opencode_go" : run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
   // Beside its figure: while it is unknown, what is known so far; at $0 with every model request on a free model (and no
   // decision of its own), that it is free.
   const soFar = counted ?? (imported || decisions?.requests ? undefined : freeOf(run.rows, usd));
@@ -1331,15 +1352,14 @@ export async function viewOverStore(store: Store, runId: string, deps: ViewDeps,
   return run && viewOfRun(store, runId, deps, run);
 }
 
-/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended
- *  (or stopped by a person, which a message continues), with nothing in its journal and no command row, reads queued
- *  without its view being built. Every other run is its view's:
+/** A run's status alone, for GET /v2/stats: what viewOverStore's `status` reads for the same run. An agentic run not ended,
+ *  with nothing in its journal and no command row, reads queued without its view being built. Every other run is its view's:
  *  one with a cancel asked before its first claim reads cancelled from the cancel's 202 on, with its journal still empty. */
 export async function statusOverStore(store: Store, runId: string, deps: ViewDeps): Promise<Status | undefined> {
   const stored = await store.runs.get(runId);
   if (!stored) return undefined;
   const kind = (await store.agents.revision(stored.revisionId))?.kind === "workflow" ? "workflow" : "agentic";
-  if (kind === "agentic" && (!FINAL_STATES.includes(stored.state) || stoppedByPerson(stored, kind))) {
+  if (kind === "agentic" && !FINAL_STATES.includes(stored.state)) {
     const [launch, empty, commands] = await Promise.all([
       launchOf(store, runId),
       journalEmpty(store.readJournal(runId, SERVED_JOURNAL), BACKGROUND_CONTEXT),
@@ -1412,7 +1432,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     : undefined;
   let capAnswer = capRow?.text ?? null;
   if (capRow?.kind === "text_block" && capAnswer !== null && (capAnswer.length >= CAPS.text || capAnswer.endsWith("...") || capAnswer === "[redacted]")) {
-    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } })).find((r) => r.id === capRow.id)?.text;
+    const whole = (await runTimeline(store, runId, BACKGROUND_CONTEXT, { settled: true, caps: { text: Number.POSITIVE_INFINITY } }, undefined, values)).find((r) => r.id === capRow.id)?.text;
     if (typeof whole === "string") capAnswer = wholeAnswerFor(values).serve(whole);
   }
   // Why a completed agentic run with an output schema has no output (its answer still missed the schema after the runner's
@@ -1456,10 +1476,11 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // (loginStopOf), its code alone on a withheld run.
   const redactor = redactorOf(values);
   const loginStop = stoppedTurn(view, { status, state }) ? loginStopOf(run, runRow.summary, unshown || !runRow.summary ? undefined : shownWords(runRow.summary)) : {};
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(run.view.meta.stopped_by_team && !loginStop.reason ? { by_team: true as const } : {}) }) : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
+  const holds = await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1489,12 +1510,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
     // reclaim shows a new runner and a higher epoch. Additive on the Run (openapi claim/1).
     claim: run.live ? { runner: runRow.runner!, epoch: runRow.epoch, until: iso(runRow.claimedUntil!) } : null,
-    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true } : {}),
+    ...(run.view.idlePaused && status === "working" && state === "idle" ? { idle_paused: true, ...(run.view.takesWakes ? { takes_wakes: true } : {}) } : {}),
     ...(launch?.effort ? { effort: launch.effort } : {}),
     // The CLI a pane run is a session of (its launch's `pane`), so a client offers what a pane takes: its messages go in
     // that CLI, never POST /runs/{id}/messages (409 not_continuable, paneMessageRefusal). Absent on any other run.
@@ -1641,7 +1663,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
  *  the clock alone (the ask it waits on expires, or LISTING_RETRY_MS after a build that could not read a sign-in
  *  or a tool report);
  *  and what outside the run it read (LISTING_HELD, LISTING_KEYED). Undefined for an unknown run. */
-export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<RunListing | undefined> {
+export async function listingOverStore(store: Store, runId: string, deps: ViewDeps): Promise<(RunListing & { readonly questionInFlight?: true }) | undefined> {
   // Read before the passing ones: a token made between the two is then in the second list alone, which changes no digest.
   const lasting = deps.serverSecrets();
   const cut = listingDigest(lasting, deps.passingSecrets?.() ?? []);
@@ -1660,30 +1682,37 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
   // A report can recover the known subtotal while the total stays unknown, leaving the row's mark unchanged.
   const expiries = read.withheld || run.checked?.reports === null ? [...asks, (deps.now ?? Date.now)() + LISTING_RETRY_MS] : asks;
   const flags = (run.shownEnd && holdsForOk(run.shownEnd as Learning) ? LISTING_HELD : 0) | (status === "failed" && run.row.kind !== "workflow" ? LISTING_KEYED : 0);
+  // The result can precede settlement of the input, even while other calls in its round are still running.
+  // Settlement alone can then expose the question without a new entry. Only the in-memory lister needs this hint.
+  const questionInFlight = status === "working" && run.rows.findLast((row) =>
+    isMessageRow(row) || (row.kind === "tool_result" && row.tool_name === ASK_TOOL && row.tool_status === "success"),
+  )?.tool_name === ASK_TOOL;
   return {
+    ...(questionInFlight ? { questionInFlight: true } : {}),
     item: { ...summary, console_url: null, archived_at: null },
     cut,
     status,
     live: run.live,
     until: expiries.length ? Math.min(...expiries) : null,
     flags,
-    factory: { activity, observed: factoryObserved(run.launch) } satisfies Record<keyof KeptFactory, unknown>,
+    factory: { activity, observed: factoryObserved(run.launch), existingComputer: run.launch?.existingComputer !== undefined } satisfies Record<keyof KeptFactory, unknown>,
   };
 }
 
 /** What a listing keeps for the Agent Factory (RunListing.factory): the run's factory projection as the build's view gave
  *  it (`activity`: its watermark of that build's snapshot, its source, controls, last activity, GitHub work and children,
  *  all of which move only with a write that moves the run's mark), and who the run is observed through (`observed`), which
- *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run. */
-export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved };
+ *  a scoped list reads at each request (factory-activity.ts observationOf): a lease renewed writes nothing to the run.
+ *  `existingComputer`: whether its start named its computer (RunCreate `computer`), so that list reads no other run's launch. */
+export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observation">; readonly observed: FactoryObserved; readonly existingComputer: boolean };
 
 /** What `listing` keeps for the Agent Factory, cut again of the server's secrets as `listedItem` cuts its item when they
  *  moved since its build; undefined for a listing built before one was kept, which a scoped list builds again, once. */
 export function keptFactory(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): KeptFactory | undefined {
   const kept = listing.factory;
   if (!isObject(kept) || !isObject(kept.activity) || !isObject(kept.observed)) return undefined;
-  const { activity, observed } = kept as unknown as KeptFactory;
-  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed };
+  const { activity, observed, existingComputer } = kept as unknown as KeptFactory;
+  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed, existingComputer: existingComputer === true };
 }
 
 /** What a listing was cut of: the server's secrets but for the `passing` ones among them (ViewDeps.passingSecrets). A
@@ -1787,7 +1816,7 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
   const moment = momentOf(run.view, factsOf(run), run.live, !run.unshown);
   const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
-  return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  return { ...moment, ...(loginStopped ? { loginStopped } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

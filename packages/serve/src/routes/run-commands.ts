@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
@@ -6,8 +7,8 @@ import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
 import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
+import type { Answer as QuestionAnswer } from "../questions.js";
 import { DEFAULT_HARNESS } from "../harness.js";
-import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
 import type { MessageGuards } from "../message-guards.js";
 import { type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessOf } from "../model-access.js";
@@ -16,7 +17,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
@@ -27,13 +28,17 @@ import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runGoesOn, runWakes } from "../env-switch.js";
+import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
-/** Why an approval's answer with a note is refused on a run whose computer has open egress (answerApproval). */
-const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
+/** Why an approval's answer with a note is refused on a run that is its host's to drive (answerApproval). */
+const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
+  open_egress: "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.",
+  existing_computer: "Notes aren't passed to the agent of a run on a computer its host named, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.",
+};
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
@@ -77,12 +82,31 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   filesUnchecked(req: IncomingMessage): boolean;
   /** A message's `file_ids` checked as a start's are, 422 at the field, for run `runId`. */
   messageFiles(runId: string, ids: readonly unknown[]): Promise<MessageUploads>;
+  /** Whether an answer may give something from the person's device here (device-answers.ts). */
+  deviceAnswersOn: boolean;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   purgeInTurn(agentId: string, id: string): Promise<void>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
+}
+
+/** A body's answers, and where they give something from the person's device while that is off, the refusal of any unknown
+ *  field (`off`), to be thrown once a repeat of an answer taken while it was on has been answered. */
+function readGiven(body: Record<string, unknown>, on: boolean): { answers: QuestionAnswer[] | undefined; off?: unknown } {
+  try {
+    return { answers: readAnswers(body, MAX_MESSAGE, on) };
+  } catch (off) {
+    if (on) throw off;
+    let answers: QuestionAnswer[] | undefined;
+    try {
+      answers = readAnswers(body, MAX_MESSAGE, true);
+    } catch {
+      throw off;
+    }
+    return { answers, off };
+  }
 }
 
 function messageBody(runId: string, messageId: string, mode: MessageMode, status: Status, state: State) {
@@ -92,7 +116,7 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
-  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles,
+  triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
@@ -255,7 +279,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const signIn = modelAccessOf(body[MODEL_ACCESS_FIELD]);
     const moveIssues = moveBodyIssues(body, sent.model_key !== undefined);
     if (moveIssues.length) throw invalid(moveIssues);
-    const answers = readAnswers(body, MAX_MESSAGE);
+    // Off, a `given` is refused as any unknown field. Only a repeat of an answer taken while it was on is answered first.
+    const { answers, off } = readGiven(body, deviceAnswersOn);
     const structured = answers !== undefined;
     const given = structured ? answerWords(answers) : body.content;
     if (typeof given !== "string" || (!structured && !/\S/.test(given))) throw invalid([{ field: "content", reason: given === undefined ? "missing" : "wrong_type", message: "content is a non-empty string" }]);
@@ -311,6 +336,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (after !== undefined && hostFiring) throw invalid([{ field: "after_message_id", reason: "not_allowed", message: "after_message_id does not go with a firing." }]);
     const answer = await keyedMessage(store, req, id, body, Boolean(apiOnly()), async (key) => {
       // Before anything is read, sent or written for it. A repeat of a message taken while the setting was on is answered above.
+      if (off) throw off;
       if (fileIds?.length && !messageFilesOn) throw unsupported("messages.files", `Files on a message are off on this server: its operator turns them on by starting it with ${MESSAGE_FILES_ENV}=1.`);
       if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
       if (structured) validateAnswers(run, asked, answers);
@@ -394,7 +420,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
-          if (!own || [...own].length > SAID_MAX) forget = true;
+          if (!own || [...own].length > SAID_MAX || givesWhatStays(kept)) forget = true;
           if (!forget) said = own;
           content = cutHanded(answerText(questions, kept), values);
         } else {
@@ -409,7 +435,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const row = (await store.runs.get(run.id))!;
           lower = await lowerCapOf(store, row, await readView(req, run.id) as Record<string, any>, lowerTo as number);
         }
-        return message(store, now, content, {
+        const sent = () => message(store, now, content, {
           env,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
@@ -422,6 +448,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
           ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
+        const stays = givesWhatStays(kept);
+        return stays ? givePlace(store, run.id, stays, sent) : sent();
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);
@@ -450,13 +478,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
     const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
-    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run whose computer
-    // does not have open egress, which a server token's start alone opens and drives (refuseOpenRun). On such a run an
-    // answer with a note is refused, nothing written, so its owner knows and answers again without one; a launch that
-    // cannot be read just now to say is a retryable 503 (heldEgressOf), nothing written. An answer with no note reads none.
-    if (note !== undefined && (await heldEgressOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`)) === RUN_EGRESS_OPEN) {
-      throw new ApiError("not_continuable", OPEN_RUN_NOTE, { details: { reason: "open_egress" } });
-    }
+    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run that is
+    // not its host's to drive (hostDrivenOf), or by the host of one on a computer it named. Any other answer with a note
+    // is refused, nothing written, so its owner knows and answers again without one; a launch that
+    // cannot be read just now to say is a retryable 503 (hostDrivenOf), nothing written. An answer with no note reads none.
+    const driven = note === undefined ? undefined : await hostDrivenOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`);
+    if (driven && !(driven === "existing_computer" && byServerToken(req))) throw new ApiError("not_continuable", NOTE_REFUSED[driven], { details: { reason: driven } });
     await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true));
     return empty(res);
   }

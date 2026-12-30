@@ -1,4 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
+import { deviceKindsOf } from "./device-answers.js";
+import type { DeviceKind } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -28,6 +30,7 @@ import { hostScopeOf, type HostScope } from "./host-scope.js";
 import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
+import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import type { Place } from "./workspace/place.js";
 import { relativeSegments } from "./workspace/paths.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
@@ -61,6 +64,8 @@ function storedFeatures(value: unknown): value is RunFeatures {
 }
 
 export interface RunLaunch {
+  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
+  readonly deviceAnswers?: readonly DeviceKind[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -128,6 +133,9 @@ export interface RunLaunch {
   /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
    *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
   readonly subagentsDefault?: SubagentsSetting;
+  /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
+   *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
+  readonly subagentsOffered?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -158,6 +166,9 @@ export interface RunLaunch {
    *  so a run made from this one (an audit's shadow, a replay) keeps it, and its claim refuses it as this one's does,
    *  never widening a value narrower than the list to the list. */
   readonly unreadEgress?: Json | null;
+  /** The machine somebody else made that the run works on, in place of any computer of its agent's
+   *  (workspace/existing-for-claim.ts): every claim of the run opens it. A launch whose field can't be read is none. */
+  readonly existingComputer?: ExistingMachine;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -368,6 +379,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
+    ...(launch.deviceAnswers?.length ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
     ...(launch.turnRates && { turn_rates: launch.turnRates }),
@@ -398,6 +410,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.revisionMoves ? { revision_moves: revisionMovesBody(launch.revisionMoves) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
+    ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
@@ -408,6 +421,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.heldNetwork ? { held_network: launch.heldNetwork } : {}),
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
+    ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -472,6 +486,9 @@ function panePin(value: unknown): value is McpPin {
       isObject(tool) && typeof tool.name === "string" && MCP_TOOL_NAME.test(tool.name) && isObject(tool.inputSchema)));
 }
 
+const existingComputerOf = (value: unknown): ExistingMachine | undefined =>
+  isObject(value) && typeof value.provider === "string" && value.provider && typeof value.id === "string" && value.id && typeof value.region === "string" && value.region && typeof value.folder === "string" && value.folder ? { provider: value.provider, id: value.id, region: value.region, folder: value.folder } : undefined;
+
 /** A launch body read back into a `RunLaunch`, with the input-origin fail-safe applied through the body's own trigger, or
  *  undefined when the body is not one (not an object, or it names no place: a damaged or hand-edited body). */
 export function readLaunchBody(stored: unknown): RunLaunch | undefined {
@@ -481,6 +498,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
+  const deviceAnswers = deviceKindsOf(stored.device_answers);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -491,6 +509,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   const trigger = readTrigger(stored.trigger);
   const inputOrigin = keepInputOrigin(stored.input_origin, trigger);
   const model = readModel(stored.model);
+  // Unread, the run would go on in its agent's own computer, or in none.
+  const existingComputer = existingComputerOf(stored.existing_computer);
+  if (stored.existing_computer !== undefined && !existingComputer) return undefined;
   const boxAllow = readBoxAllow(stored.box_allow);
   const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
@@ -521,6 +542,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
+    ...(deviceAnswers.length ? { deviceAnswers } : {}),
     ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     ...(isObject(stored.sdk) && sdkBindingOf(stored.sdk) && typeof stored.sdk.instructions === "string" ? {sdk: stored.sdk as unknown as NonNullable<RunLaunch["sdk"]>} : {}),
@@ -546,6 +568,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(revisionMoves ? { revisionMoves } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
+    ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
     ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),
@@ -557,6 +580,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(network === "allow" || network === "open" || network === "none" || network === "vendor" ? { heldNetwork: network } : {}),
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
+    ...(existingComputer ? { existingComputer } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

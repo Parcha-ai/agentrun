@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endReason, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -25,6 +25,29 @@ export const PI_MODEL = "agent-model/particle-1";
 const AWAY_MS = 2_000;
 /** How long a message to a run with no session waits for the server's answer. */
 const POST_MS = 15_000;
+/** The most rows of a run's timeline its conversation is drawn from, the newest ones: one page of the route's. */
+const TALK_ROWS = 500;
+
+/** The newest rows of a run's timeline, `{ rows, cut }` (`cut`: older ones are left out), or undefined when it can't be
+ *  read before `signal`. The route pages forward alone, so it is followed to its end; `read(after)` answers one page. A
+ *  read of the timeline wakes nothing. */
+async function talkOf(read, signal) {
+  const rows = new Map();
+  let cut = false;
+  for (let after = 0; !signal.aborted; ) {
+    const page = await read(after);
+    if (!Array.isArray(page?.rows)) return undefined;
+    if (page.reset === true) rows.clear(), (cut = false);
+    for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
+    for (const row of page.rows) if (row && typeof row === "object") rows.set(row.id, row);
+    const kept = [...rows.values()].sort((a, b) => a.seq - b.seq);
+    for (const row of kept.splice(0, Math.max(0, kept.length - TALK_ROWS))) rows.delete(row.id), (cut = true);
+    if (page.has_more !== true) return { rows: kept, cut };
+    if (!(page.next_after > after)) return undefined;
+    after = page.next_after;
+  }
+  return undefined;
+}
 
 export const PI = {
   command: ["pi"],
@@ -129,7 +152,7 @@ export const PI = {
       const status = endOf(answer);
       const endedOut = status && status !== "completed";
       for (const line of refused(answer)) endedOut ? unsaid.push(line) : pausing?.told(line);
-      if (endedOut) end(status);
+      if (endedOut) end({ status, run: answer });
       // A run just woken may still read as paused in the first; a completed run on an open socket closes on its own frame.
       else if (first !== true || (answer?.idle_paused !== true && answer?.status !== "completed")) saw?.(answer);
       if (pausing?.asleep()) holdUnheard();
@@ -252,7 +275,7 @@ export const PI = {
         const waits = atCap(read?.answer, runId, targetFlags(values));
         if (waits) throw new Error(`run ${runId} ${waits}.`);
         const status = endOf(read?.answer);
-        if (status) unsaid.push(...refused(read.answer)), end(status);
+        if (status) unsaid.push(...refused(read.answer)), end({ status, run: read.answer });
         else {
           waiting = waitingOn(read?.answer?.pending, shown);
           if (waiting) {
@@ -271,7 +294,8 @@ export const PI = {
         await sleep(awayMs, undefined, { signal: on }).catch(() => {});
       }
     };
-    const running = runPiTui({ runId, attach, post, ended, pausing: (tui) => (pausing = tui) });
+    const talk = (signal) => talkOf(async (after) => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${after}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer, signal);
+    const running = runPiTui({ runId, attach, post, ended, talk, talkMs: watchMs, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;
@@ -293,17 +317,17 @@ export const PI = {
     if (capLine) io.stderr.write(`${capLine}\n`);
     // A socket the server closed with 1000: the run's end when its read says so (read for its words alone, END_READ_MS),
     // or the server's close said it.
-    let finished = how.ended !== undefined ? { status: how.ended } : how.parked === "completed" ? { status: "completed" } : undefined;
+    let finished = how.ended ?? (how.parked === "completed" ? { status: "completed" } : undefined);
     if (how.closed?.code === 1000) {
       const runEnded = how.closed.reason === "the run ended";
       const answer = await endRead(async (signal) => (await readRun(signal))?.answer, runEnded);
       unsaid.push(...refused(answer));
       const status = endOf(answer);
-      if (status || runEnded) finished = { status };
+      if (status || runEnded) finished = { status, run: answer };
     }
     for (const line of unsaid) io.stderr.write(`${line}\n`);
     if (finished) {
-      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${goOn(finished.status, againCommand(say, values, runId, agent))}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${endReason(finished.run)}${goOn(finished.status, againCommand(say, values, runId, agent))}\n`);
       return done(0);
     }
     const back = againCommand(say, values, runId, agent);

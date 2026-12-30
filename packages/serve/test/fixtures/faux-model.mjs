@@ -12,7 +12,7 @@ export const personText = (message) => textOf(message).replace(/\s*<system-remin
 export const personOf = (context) => context.messages.filter((m) => m.role === "user" && !isReminder(m));
 
 /** Resolves after `ms`, or as an aborted reply as soon as the turn is stopped. */
-const slow = (faux, ms, text) =>
+export const slow = (faux, ms, text) =>
   new Promise((resolve) => {
     const timer = setTimeout(() => resolve(faux.message(text)), ms);
     faux.signal?.addEventListener("abort", () => (clearTimeout(timer), resolve(faux.message("", { stopReason: "aborted" }))), { once: true });
@@ -394,6 +394,10 @@ function replyTo(context, faux) {
   }
   // A tool name past what the agent store keeps (256 characters): pi answers that no such tool exists.
   if (first.includes("Call a tool with a long name")) return results === 0 ? faux.message(faux.toolCall("t".repeat(300), {}), { stopReason: "toolUse" }) : faux.message("Called it.");
+  // "Take your time, and mark <file> as you start, until <gate>.": marks <file> as the request goes out, then holds until
+  // <gate> exists (a claim-loss test releases the next claim's turn as soon as it is claimed, without sleeping a minute).
+  const markedUntil = /Take your time, and mark (.+?) as you start, until (.+)\.$/.exec(last);
+  if (markedUntil) return import("node:fs").then(({ writeFileSync }) => (writeFileSync(markedUntil[1], ""), untilExists(markedUntil[2]).then(() => faux.message("Done slowly."))));
   // "Take your time, and mark <file> as you start.": the file says the request is out (a run reads working before it is).
   // The path as given, spaces and all (a temporary directory may have them).
   const marked = /Take your time, and mark (.+?) as you start\./.exec(last);

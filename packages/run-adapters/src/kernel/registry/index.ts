@@ -5,7 +5,7 @@
 export { armBackground, BACKGROUND_EXECUTORS, backgroundAlive, backgroundLost, backgroundWatched, type BackgroundEnd, endBackground, LOG_CAPPED, lookBackground, onBackgroundChange, NEEDS_A_COMPUTER, NO_SHELL, NO_SUCH_COMMAND, stopBackground } from "./background.js";
 export { boundedBash } from "./bash.js";
 export { bashTimeoutWords, CAPABILITY_KINDS, hostToolDefs } from "./defs.js";
-export type { ShellPlace, ToolDef } from "./defs.js";
+export type { RunFolders, ShellPlace, ToolDef } from "./defs.js";
 export { COMPUTER_OP_TOOL, COMPUTER_OPS, COMPUTER_TOOLS, type WasmOffer, WASM_RUN_TOOL, computerExecutors, computerOpsFor, computerToolDefs, computerToolsFor, GUI_REACH, savePathOf, STEP_TOOL_OPS, unsavedScreenshot, withoutOps } from "./computer.js";
 export { COMPUTER_TOOL_SCHEMAS, computerDeclarations } from "./computer-surface.generated.js";
 export { defaultPermissionOf, SHELL_FAMILY, SHELL_WATCHERS, shellPermission, shellToolOf } from "./gate.js";

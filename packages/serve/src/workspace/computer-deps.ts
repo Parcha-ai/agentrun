@@ -30,6 +30,7 @@ import type { FauxComputers } from "../faux-computers.js";
 import { envValue, type KeyEnv, keyReader } from "../key-meta.js";
 import { boxAllowOf, boxAllowSetIn } from "../box-settings.js";
 import { BOX_CPUS_ENV, BOX_MAX_TUNNELS_ENV, BOX_MEMORY_ENV, BOX_PIDS_ENV, DOCKER_IMAGE_ENV, DOCKER_IMAGES_ENV } from "../start-switches.js";
+import { computerAskOf } from "../learning-judge.js";
 import { readLaunchBody } from "../run-launch.js";
 import type { Store } from "../store/index.js";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
@@ -40,6 +41,10 @@ import { type ClaimComputer, type ClaimLaunch, computerForClaim, type ComputerFo
 import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS, keptExpiredWords } from "./computer-kept.js";
 import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
+import { existingForClaim } from "./existing-for-claim.js";
+import { ownWords } from "./provider-error-words.js";
+import { existingComputerIssues } from "../existing-computer-rules.js";
+import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -177,7 +182,9 @@ export interface ComputerDepsOptions {
   readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
-  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
+  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list">; readonly ownedComputers?: Pick<Store["ownedComputers"], "get"> };
+  /** Whether a person's own computers are served (env-switch.ts OWNED_COMPUTERS_ENV). */
+  readonly ownedComputers?: boolean;
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
    *  socket is there. Absent: a runner of its own process, which reaches a paired computer through its relay
    *  (`pairedRelay`), or refuses one in words where it keeps none. */
@@ -214,6 +221,9 @@ export interface ComputerDepsOptions {
   readonly hostWhy?: Readonly<Record<string, string>>;
   /** The live view's registration for a desktop or a phone (proxy-only): absent, no view is opened. */
   readonly openComputerView?: OpenComputerView;
+  /** The server's data directory, for a claim's asks of the server's host (learning-judge.ts computerAskOf): in this
+   *  process where the server runs here, else through the store. */
+  readonly data?: string;
   /** --faux's computers (faux-computers.ts), beside the computer package's: their providers in the kind registry, their
    *  keys and factories with the package's, and their launch for their own providers. */
   readonly faux?: FauxComputers;
@@ -349,6 +359,9 @@ export const computerStartingWords = ({ provider, kind }: Pick<ComputerSaid, "pr
  *  say the folder was kept. A desktop's or a phone's say it as they always have. */
 const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" && folder === "sync";
 
+/** The run's folder where the computer before was still being paused as the new one took it (Replaced.unsaved). */
+const KEPT_AS_SAVED = "The run folder is kept as it was last saved; the newest changes made on the one before may be missing.";
+
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
  *  replaced an earlier claim's (`replaced`) says it is a new one and the one before is gone with what was on it, never
@@ -377,7 +390,7 @@ export const computerReadyWords = ({ provider, kind, hello, replaced, kept }: Co
           : "";
   // Another runner still holds the one before and ends it: still there for now, so never said gone.
   const before = replaced.elsewhere ? "; nothing on the one before comes with it." : ": the one before is gone, with what was on it.";
-  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : " The run folder is kept.";
+  const folder = !replaced.folder ? "" : savedCopy(replaced) ? " It starts with the run folder as it was last saved." : replaced.unsaved ? ` ${KEPT_AS_SAVED}` : " The run folder is kept.";
   return `${ready}${why} It's a new ${kind}${before}${folder}`;
 };
 
@@ -393,16 +406,19 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
- *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it. */
+ *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it, and
+ *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files. */
 export const computerReplacedNote = (replaced: Replaced): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? " The run folder is kept." : ""}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : "The run folder is kept."}` : ""}`;
   const left = !folder
     ? "Check its files again before relying on them."
     : savedCopy(replaced)
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
-      : "The run folder is kept; anything outside it is gone.";
+      : replaced.unsaved
+        ? `${KEPT_AS_SAVED} Anything outside it is gone. Check its files again before relying on them.`
+        : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 
@@ -436,8 +452,22 @@ export const claimComputer = async (
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   const kept = (await store.runs.launch(launch.runId)).body;
+  // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
+  // gets no computer: never another in its place.
+  const named = readLaunchBody(kept);
+  if (named?.existingComputer) {
+    const revision = await store.agents.revision(row.revisionId);
+    if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);
+    // Its start refuses these first: a launch outlives the server that wrote it. Loaded here, since default-tools reads the
+    // tool table, which loads this module.
+    const { runRevision } = await import("../default-tools.js");
+    const [issue] = existingComputerIssues(runRevision(revision, named), named);
+    if (issue) throw Object.assign(ownWords(machineEnd(`${NOT_FOR_RUN}${issue.message}`)), { code: "computer_unavailable" });
+    return existingForClaim(identified, named.existingComputer, row, store, deps);
+  }
+  if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
+  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
   if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
@@ -536,6 +566,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
+    ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.
     ...(faux ? {
@@ -554,7 +585,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),
     ...(options.openComputerView ? { openComputerView: options.openComputerView } : {}),
-    ...(store.pairedComputers ? { attached: { rows: () => store.pairedComputers!.list(), ...(options.hub ? { hub: options.hub } : {}), ...(options.pairedRelay ? { relay: options.pairedRelay } : {}) } } : {}),
+    ...(store.pairedComputers ? { attached: { rows: () => store.pairedComputers!.list(), ...(options.ownedComputers && store.ownedComputers ? { owned: store.ownedComputers } : {}), ...(options.hub ? { hub: options.hub } : {}), ...(options.pairedRelay ? { relay: options.pairedRelay } : {}) } } : {}),
   };
   const factories = { ...computerProviderFactories(providers, (id) => storeLedger(store.computerLedger, id)), ...faux?.factories };
   return { computerForClaim: claimComputer, computerDeps, factories };

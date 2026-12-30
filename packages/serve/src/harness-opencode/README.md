@@ -75,7 +75,8 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
 
 - **OpenCode's network, held, where the host asks for it.** With `provider.egress: { jail }`, a path to the host's
   `agentrun-jail`, each drive's OpenCode and everything it starts run in that jail
-  (`agentrun-jail pane --network-only --serve`). No setting, provider or login turns it on: only this option does.
+  (`agentrun-jail pane --network-only --serve`). Only this option turns it on. AgentRun Server gives it to
+  a run on its host's OpenCode Go login under `AGENTRUN_LOGIN_EGRESS=required`, and to no other.
   - It connects to two TCP ports on the loopback interface, the session's model proxy and its MCP server, and to no
     other: no other host or port, no UDP, so no DNS. The kernel holds that (Landlock and seccomp).
   - It has one listener, on loopback, and opens no other. The kernel answers a connection to it only where it is signed
@@ -113,6 +114,7 @@ install line. `OPENCODE_BIN` names a binary in place of the platform package's.
     a reopen, is a turn of its own: the ended one is not recovered, and its words stay in the conversation.
   - Go's docs do not say which status or body a request past a limit gets. The rules above are what the adapter assumes.
 
-  AgentRun Server has the route (`src/opencode-go.ts`) and nothing that selects it: no run is on a Go plan yet.
+  In AgentRun Server only a run on its host's OpenCode Go login is on a Go plan (`model_access` provider `opencode`; the
+  server's README, "A run's model login from its host").
 
 OpenCode is MIT-licensed (https://github.com/anomalyco/opencode). The server ships none of it.

@@ -11,6 +11,7 @@ import { cutAt, maybeIn, merged } from "../redact/match.js";
 import { heldSpans } from "../secret-rules.js";
 import { handedSecret, hostSecrets, keptSecrets, offeredHostSecrets, SECRET_NAMES } from "../secrets.js";
 import { planOf } from "../chatgpt-plan.js";
+import type { CutSpan } from "@parcha/agentrun-kernel";
 import { BLOB_RECORD } from "@parcha/agentrun-kernel/kernel";
 import { ClaimRefused } from "./loop-contract.js";
 import { ROLLOUT } from "./pane-rollout.js";
@@ -173,6 +174,41 @@ function cutOf(text: string, values: readonly string[], left: (text: string) => 
   if (left(cut)) return undefined;
   const reads = decodedReads(cut, budget, binaryMin);
   return reads === undefined || reads.some(left) ? undefined : cut;
+}
+
+/** The finder a tool result's cut asks (SessionIO.crosses): the span of `text` covering place `at` that a value `redact`
+ *  holds stands in, so the cut can move off it. It reads a window of widestForm of those values each side of `at`, never
+ *  the whole text. A form cut in place (heldSpans) is named by its own span. A form only requestCut's whole-text readers
+ *  see (valueMatcher, decodedReads) has no span, so the window itself is named when one stands in it; "unread" when the
+ *  window's decodings come to more than READ_BUDGET. A redactor that does not know its values names nothing. */
+export function heldCrossing(redact: Redact): CutSpan {
+  let values: readonly string[] = [];
+  let wide = 0;
+  let binaryMin = BINARY_PIECE_MIN;
+  let left: (text: string) => boolean = () => false;
+  const ready = (now: readonly string[]): void => {
+    if (now.length === values.length && now.every((value, at) => value === values[at])) return;
+    const held = [...now];
+    wide = widestForm(held);
+    binaryMin = binaryMinOf(shortestForm(heldNeedles(held)));
+    left = valueMatcher(held);
+    // Last, as requestCut's: values that could not be made ready are made again for the next place asked.
+    values = held;
+  };
+  return (text, at) => {
+    // Asked each time: a value can join while the run goes on.
+    ready(redact.heldValues?.() ?? []);
+    if (values.length === 0) return undefined;
+    const from = Math.max(0, at - wide);
+    const window = text.slice(from, at + wide);
+    const spans = merged(heldSpans(window, values));
+    const span = spans.find(([start, end]) => from + start < at && at < from + end);
+    if (span) return [from + span[0], from + span[1]];
+    const rest = spans.length ? cutAt(window, spans) : window;
+    const reads = left(rest) ? [rest] : decodedReads(rest, READ_BUDGET, binaryMin);
+    if (reads === undefined) return "unread";
+    return reads.some(left) ? [from, from + window.length] : undefined;
+  };
 }
 
 /** The most percent escapes requestCut reads in one text: the whole-text matcher reads each one decoded (~2.5 s for a
@@ -528,7 +564,7 @@ export const FRAGMENT_MIN = MIN_SECRET;
  *  characters or more, and its head where it is such a tail. A whole value is the in-place cut's; this reads a text's two
  *  ends alone, so text inside it is never touched. A text it cuts ends and starts with "[redacted]", which no value's
  *  piece is, so a second pass changes nothing. */
-function endsCut(values: readonly string[]): (text: string) => string {
+export function endsCut(values: readonly string[]): (text: string) => string {
   const forms = [...new Set(values.flatMap((value) => [value, encodeURIComponent(value)]))].filter((form) => form.length > FRAGMENT_MIN);
   if (!forms.length) return (text) => text;
   return (text) => {
@@ -762,10 +798,252 @@ export function runProcessRedactor(runId: string, env: NodeJS.ProcessEnv = proce
   return { redact, unhanded: carryNamed(redact, runId, env) };
 }
 
+/** The kinds of block a message says its words in: Claude Code's and pi's, then Codex's. */
+const TEXT_BLOCKS: ReadonlySet<unknown> = new Set(["text", "input_text", "output_text"]);
+
+type TextBlock = { readonly type: string; readonly text: string };
+const isTextBlock = (one: unknown): one is TextBlock => isRecord(one) && TEXT_BLOCKS.has(one.type) && typeof one.text === "string";
+
+/** The longest value startsOf looks for with indexOf, whose worst case grows with the value's length. */
+const PLAIN_SEARCH_MAX = 64;
+
+/** For each length of `value`'s head, the longest shorter head it ends in: where Knuth, Morris and Pratt's search goes on
+ *  when the next character does not fit. */
+export function headsOf(value: string): Int32Array {
+  const heads = new Int32Array(value.length);
+  for (let at = 1, stands = 0; at < value.length; at++) {
+    while (stands > 0 && value.charCodeAt(at) !== value.charCodeAt(stands)) stands = heads[stands - 1]!;
+    if (value.charCodeAt(at) === value.charCodeAt(stands)) stands++;
+    heads[at] = stands;
+  }
+  return heads;
+}
+
+/** How many letters of `value`'s head, all of it never, `text` ends in: the most there are. */
+function endsBegun(text: string, value: string): number {
+  const heads = headsOf(value);
+  let stands = 0;
+  for (let at = Math.max(0, text.length - value.length + 1); at < text.length; at++) {
+    const code = text.charCodeAt(at);
+    while (stands > 0 && code !== value.charCodeAt(stands)) stands = heads[stands - 1]!;
+    if (code === value.charCodeAt(stands)) stands++;
+  }
+  return stands;
+}
+
+/** Calls `each` with every start of `value` in `text`, in order, ones that overlap included. A longer value is found by
+ *  Knuth, Morris and Pratt's search, which reads each character of `text` once: a value that nearly fits everywhere in a
+ *  long text would hold indexOf, and with it the runner's event loop, for seconds. */
+function startsOf(text: string, value: string, each: (at: number) => void): void {
+  if (value.length <= PLAIN_SEARCH_MAX) {
+    for (let at = text.indexOf(value); at >= 0; at = text.indexOf(value, at + 1)) each(at);
+    return;
+  }
+  const heads = headsOf(value);
+  for (let at = 0, stands = 0; at < text.length; at++) {
+    const code = text.charCodeAt(at);
+    while (stands > 0 && code !== value.charCodeAt(stands)) stands = heads[stands - 1]!;
+    if (code === value.charCodeAt(stands)) stands++;
+    if (stands === value.length) {
+      each(at - value.length + 1);
+      stands = heads[stands - 1]!;
+    }
+  }
+}
+
+/** `texts`, one message's text blocks in their order, with each of `values` that runs over an edge between them covered,
+ *  its letters in each block put as "[redacted]"; undefined when none does. A value is looked for as written alone. Finds
+ *  that overlap are one span, so the cover never leaves a piece of a value that the block's cut no longer finds, and a
+ *  span inside one block is left to that block's own cut. `more`: other text may follow, so a value's beginning of
+ *  MIN_SECRET letters or more that the texts end in counts as a find too. One pass of the joined text for each value
+ *  (startsOf). */
+export function coveredEdges(texts: readonly string[], values: readonly string[], more = false): string[] | undefined {
+  const joined = texts.join("");
+  const starts: number[] = [];
+  let length = 0;
+  for (const text of texts) (starts.push(length), (length += text.length));
+  const found: [number, number][] = [];
+  for (const value of values) {
+    let last: [number, number] | undefined;
+    startsOf(joined, value, (at) => {
+      if (last && at < last[1]) last[1] = at + value.length;
+      else found.push((last = [at, at + value.length]));
+    });
+    const begun = more ? endsBegun(joined, value) : 0;
+    if (begun >= MIN_SECRET) found.push([joined.length - begun, joined.length]);
+  }
+  if (!found.length) return undefined;
+  found.sort((one, other) => one[0] - other[0]);
+  const merged: [number, number][] = [];
+  for (const [from, to] of found) {
+    const last = merged.at(-1);
+    if (last && from < last[1]) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  // Both in order: the first edge past a span's start tells whether the span runs over one.
+  let edge = 0;
+  const spans = merged.filter(([from, to]) => {
+    while (edge < starts.length && starts[edge]! <= from) edge++;
+    return edge < starts.length && starts[edge]! < to;
+  });
+  if (!spans.length) return undefined;
+  let next = 0;
+  return texts.map((text, at) => {
+    const start = starts[at]!;
+    let out = "";
+    let shown = 0;
+    while (next < spans.length && spans[next]![1] <= start) next++;
+    for (let n = next; n < spans.length && spans[n]![0] < start + text.length; n++) {
+      const [low, high] = [Math.max(spans[n]![0] - start, 0), Math.min(spans[n]![1] - start, text.length)];
+      if (low >= high) continue;
+      out += `${text.slice(shown, low)}[redacted]`;
+      shown = high;
+    }
+    return out + text.slice(shown);
+  });
+}
+
+/** Whether one of `values` can run over the edge between two texts, neither empty: only where the last letter of the one
+ *  and the first of the other stand side by side in it. */
+export function edgesIn(values: readonly string[]): (before: string, after: string) => boolean {
+  const pairs = new Set<string>();
+  for (const value of values) for (let at = 1; at < value.length; at++) pairs.add(value.slice(at - 1, at + 1));
+  return (before, after) => pairs.has(before.charAt(before.length - 1) + after.charAt(0));
+}
+
+/** Whose words a record's message is, for messageRecords: a sub-agent's (its transcript names it, the SDK's message the
+ *  call it was started by), the run's own transcript (`said:`, JournalSessionStore), or the main conversation's. */
+const speakerOf = (record: Record<string, unknown>, id: unknown): string => {
+  const child = [record.agentId, record.parent_tool_use_id].find((one) => typeof one === "string" && one !== "");
+  return `${typeof id === "string" && id.startsWith("said:") ? "said" : "main"}:${child ?? ""}`;
+};
+
+/** How many conversations messageRecords keeps the end of: the run's own and its sub-agents'. */
+const ENDS_KEPT = 32;
+
+/** What a block of a message says, by its kind: spoken words, or thinking. */
+type SaidField = "text" | "thinking";
+const saysIn = (field: SaidField) => (one: unknown): one is Record<string, unknown> => (field === "text" ? isTextBlock(one) : isRecord(one) && one.type === "thinking" && typeof one.thinking === "string");
+
+/** For records as an agent writes them (Claude Code's one to a block, pi's one to a message): the texts of one
+ *  conversation are read as one (coveredEdges), those handed over together and those that come later, for which it keeps
+ *  the end of what each conversation said, shorter than the longest value, in memory alone. Each conversation is read by
+ *  itself, and so are spoken words and thinking (`fields`: which are read; what goes back to a provider keeps its thinking
+ *  as it is). A turn's result reads as its last text does. A record nothing is covered in is the very one given. */
+export function messageRecords(values: () => readonly string[] | undefined, fields: readonly SaidField[] = ["text"]): (<T>(records: readonly T[]) => readonly T[]) & { end(): string } {
+  const ends = new Map<string, string>();
+  /** The last text of the main conversation that was covered, as it came, and as it went out. */
+  let said: { came: string; went: string } | undefined;
+  const cutField = <T>(records: readonly T[], field: SaidField, held: readonly string[], longest: number): readonly T[] => {
+    const runsOver = edgesIn(held);
+    const says = saysIn(field);
+    const conversations = new Map<string, { at: number; content: readonly unknown[] }[]>();
+    records.forEach((record, at) => {
+      if (!isRecord(record)) return;
+      // Pi's history holds the messages themselves, every other record its message.
+      const message = isRecord(record.message) ? record.message : record;
+      if (message.role !== "assistant" || !Array.isArray(message.content) || !message.content.some(says)) return;
+      const of = `${field}:${speakerOf(record, message.id)}`;
+      const own = conversations.get(of);
+      if (own) own.push({ at, content: message.content });
+      else conversations.set(of, [{ at, content: message.content }]);
+    });
+    let out: T[] | undefined;
+    for (const [of, own] of conversations) {
+      const texts = [ends.get(of) ?? "", ...own.flatMap(({ content }) => content.filter(says).map((block) => block[field] as string))];
+      const spoken = texts.filter((text) => text !== "");
+      const covered = spoken.length > 1 && spoken.some((text, n) => n > 0 && runsOver(spoken[n - 1]!, text)) ? coveredEdges(texts, held, true) : undefined;
+      ends.delete(of);
+      ends.set(of, texts.join("").slice(1 - longest));
+      if (of === MAIN_SAID) said = covered ? { came: texts.at(-1)!, went: covered.at(-1)! } : undefined;
+      if (!covered) continue;
+      let next = 1;
+      for (const { at, content } of own) {
+        let changed = false;
+        const blocks = content.map((one) => {
+          if (!says(one)) return one;
+          const text = covered[next++]!;
+          if (text === one[field]) return one;
+          changed = true;
+          return { ...one, [field]: text };
+        });
+        if (!changed) continue;
+        const record = records[at] as Record<string, unknown>;
+        (out ??= [...records])[at] = (isRecord(record.message) ? { ...record, message: { ...record.message, content: blocks } } : { ...record, content: blocks }) as T;
+      }
+    }
+    return out ?? records;
+  };
+  const cut = <T>(records: readonly T[]): readonly T[] => {
+    const held = (values() ?? []).filter((one) => one.length >= MIN_SECRET);
+    if (!held.length) return records;
+    const longest = held.reduce((most, one) => Math.max(most, one.length), 0);
+    let out = records;
+    for (const field of fields) out = cutField(out, field, held, longest);
+    for (const of of ends.keys()) {
+      if (ends.size <= ENDS_KEPT) break;
+      ends.delete(of);
+    }
+    if (!said) return out;
+    const { came, went } = said;
+    return out.some((one) => isResultOf(one, came)) ? out.map((one) => (isResultOf(one, came) ? { ...one, result: went } : one)) : out;
+  };
+  return Object.assign(cut, { end: () => ends.get(MAIN_SAID) ?? "" });
+}
+const MAIN_SAID = "text:main:";
+const isResultOf = <T>(record: T, text: string): record is T & { result: string } => isRecord(record) && record.type === "result" && record.result === text;
+
+/** `value` with each held value that a message in it says over several of its text blocks covered in each of them
+ *  (coveredEdges): no block's own cut finds it there. A message is a record with a `role` and a list of blocks as its
+ *  `content`; its text blocks are read in their order, whatever stands between them, and never with another message's. What
+ *  its other blocks hold (a tool call's arguments, thinking) is not read. The blocks keep their number, order and kind,
+ *  and a part nothing is covered in is the very one given. `values` is read once, at the first message of two text blocks
+ *  or more. */
+export function coveredAcross<T>(value: T, values: () => readonly string[] | undefined): T {
+  let held: readonly string[] | undefined;
+  const message = (content: readonly unknown[]): readonly unknown[] => {
+    const blocks = content.filter(isTextBlock);
+    if (blocks.length < 2) return content;
+    held ??= (values() ?? []).filter((one) => one.length >= MIN_SECRET);
+    const covered = held.length ? coveredEdges(blocks.map((block) => block.text), held) : undefined;
+    if (!covered) return content;
+    let at = 0;
+    return content.map((one) => {
+      if (!isTextBlock(one)) return one;
+      const text = covered[at++]!;
+      return text === one.text ? one : { ...one, text };
+    });
+  };
+  const walk = (one: unknown): unknown => {
+    if (Array.isArray(one)) {
+      let out: unknown[] | undefined;
+      for (let at = 0; at < one.length; at++) {
+        const next = walk(one[at]);
+        if (next !== one[at]) (out ??= [...one])[at] = next;
+      }
+      return out ?? one;
+    }
+    if (one === null || typeof one !== "object" || Object.getPrototypeOf(one) !== Object.prototype) return one;
+    const record = one as Record<string, unknown>;
+    if (typeof record.role === "string" && Array.isArray(record.content)) {
+      const content = message(record.content);
+      return content === record.content ? one : { ...record, content };
+    }
+    let out: Record<string, unknown> | undefined;
+    for (const key of Object.keys(record)) {
+      const next = walk(record[key]);
+      if (next !== record[key]) Object.defineProperty((out ??= { ...record }), key, { value: next, enumerable: true, writable: true, configurable: true });
+    }
+    return out ?? one;
+  };
+  return walk(value) as T;
+}
+
 /** Every string inside `value` cut by `cut`: what the run's process writes, as the runner's redactor would cut it in a
  *  loop of its own (rule three: no secret the runner holds is written). `names`: each object's and map's names too (a
  *  model may write a value as a JSON name); two names cut to one are both kept, the later ones numbered. A number that
- *  shows a value `cut` holds (a key of digits alone, quoted as a JSON number: key-refusal.ts heldNumber) is "[redacted]". */
+ *  shows a value `cut` holds (a key of digits alone, quoted as a JSON number: key-refusal.ts heldNumber) is "[redacted]".
+ *  A value a message says over several text blocks is covered first (coveredAcross). */
 export function cutDeep<T>(value: T, cut: Redact, names = false): T {
   // The values `cut` holds, read once for the whole of `value` at its first number.
   let held: readonly string[] | null | undefined;
@@ -798,7 +1076,7 @@ export function cutDeep<T>(value: T, cut: Redact, names = false): T {
     for (const key of Object.keys(one)) Object.defineProperty(out, named((name) => Object.hasOwn(out, name), key), { value: walk((one as Record<string, unknown>)[key]), enumerable: true, writable: true, configurable: true });
     return out;
   };
-  return walk(value) as T;
+  return walk(coveredAcross(value, () => cut.heldValues?.())) as T;
 }
 
 /** The secrets a claim opened from the store (`env`, claimSecrets' environment for the run) held by `redact`, the run's

@@ -136,7 +136,7 @@ final class SchemaTests: XCTestCase {
 			]),
 			// Every action of the schema's, touch too: the driver refuses those by group, after the schema takes them.
 			Case(method: "input.actions", params: [InputActionsParams(actions: .array(Self.everyAction))], results: [
-				InputActionsResult(done: 2), InputActionsResult(done: 0, failed: InputFailure(1, .invalid, "action 1: no")),
+				InputActionsResult(done: 2), InputActionsResult(done: 1, note: "Check the text typed"), InputActionsResult(done: 0, failed: InputFailure(1, .invalid, "action 1: no")),
 			]),
 			Case(method: "apps.list", params: [Empty()], results: [
 				AppsListResult(apps: [App(id: "a", name: "A", version: "1")], foreground: "a"), AppsListResult(apps: [App(id: "a")], foreground: nil),

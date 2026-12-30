@@ -7,8 +7,10 @@ import { decisionIn, type InFlightItem } from "@/components/InFlight";
 import { RunError } from "@/components/RunError";
 import { type GraphActions, GraphUnavailable, isPermanent, RunGraphView, useRunGraph } from "@/workflow-ui/components/RunGraphView";
 import { RunSkeleton } from "@/components/Skeleton";
+import { TeamWall } from "@/components/TeamWall";
 import { type Client, ClientError, follow } from "@/lib/client";
 import { APPROVAL_ROW, approvalRefusal } from "@/lib/approval";
+import { openHere } from "@/lib/back";
 import { keeper, sendOnce } from "@/lib/idempotency";
 import { problem, refusalTitle } from "@/lib/problem";
 import { isServerRestart } from "@/lib/restart-policy";
@@ -17,6 +19,9 @@ import { type HarnessRead, type MessageCaps, messageOffer, readHarness } from "@
 import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runGraph";
 import { latest } from "@/lib/viewing";
 import { pollSettled } from "@/lib/needs";
+import { runTitle } from "@/lib/format";
+import { isOpen, lastWords, mayLead, teamState, workerOf } from "@/lib/team";
+import { useTeam } from "@/lib/useTeam";
 import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
@@ -177,7 +182,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   const act = async (what: "stop" | "cancel") => {
     setBusy(what);
     try { await v2[what](runId); setError(null); } catch (e) { setError(refusal(e)); }
-    setBusy(null); await completeReadback("restart-after-read");
+    setBusy(null); await completeReadback("restart-after-read"); team.reload();
   };
   // Only the archive's own effect is taken from its answer, at once: the run may have moved on since it was read (a final
   // timeline page's read can land first). The run and its files are read again after it, and that read is the newest.
@@ -239,6 +244,20 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // read it, so they say the same.
   const [said, setSaid] = useState<Said | null>(null);
   const graphData = withSaid(graph.data, graph.readAt, said);
+  // Its team, where it leads one, and the run that leads it, where it is a worker. Beside another page (`embedded`) the
+  // run is shown alone.
+  const team = useTeam(v2, runId, !embedded && !!run && mayLead(run, rows), !!run && !isTerminalStatus(run.status));
+  const [worker, setWorker] = useOpenWorker();
+  const by = run && !embedded ? workerOf(run) : null;
+  const [lead, setLead] = useState<Run | null>(null);
+  useEffect(() => {
+    setLead(null);
+    if (!by) return;
+    let mine = true;
+    // The way back is there only where the lead's run may be read.
+    v2.getRun(by.lead).then((r) => { if (mine) setLead(r); }, () => {});
+    return () => { mine = false; };
+  }, [by?.lead]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!run) {
     if (!readError) return <RunSkeleton />;
     // A run this server has no record of: said so, with the runs list to find it in.
@@ -258,12 +277,38 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
       {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}
       <RunDetail key={run.run_id} run={shown} agentName={agentName(run.agent_id)} embedded={embedded} inFlight={final ? [] : inFlight} decisionAt={decisionIn(graph.data)} messages={offer.messages} harnessSteers={offer.steers}
         graphView={run.kind === "workflow" && !noGraph ? <LiveGraph v2={v2} runId={runId} graph={graph} data={graphData} onSaid={setSaid} refusal={refusal} readWell={readWell} onMoved={() => { void completeReadback("read-and-notify"); }} /> : undefined}
+        ledBy={by && lead ? { run_id: lead.run_id, title: runTitle(lead), name: by.name } : undefined}
+        team={team.workers.length + team.starts.length ? {
+          workers: team.workers.length + team.starts.length, open: !!wakeOf(run) || team.workers.some(isOpen), said: lastWords(rows, run), asks: team.workers.some((w) => teamState(w) === "needs_you"), opened: worker !== null,
+          view: <TeamWall v2={v2} lead={costed} team={team} caps={caps} agentName={agentName} open={worker} onOpen={setWorker} onChanged={() => { void completeReadback("restart-after-read"); }} />,
+        } : undefined}
         costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />
     </div>
   );
+}
+
+/** The worker open beside the wall. It has a history entry of its own at the same address, so the browser's Back closes it
+ *  before it leaves the run; another one opened meanwhile takes that entry over. The page is made anew for each run (its
+ *  `key`), so the address it opened at stays its own. */
+function useOpenWorker(): [string | null, (id: string | null) => void] {
+  const held = () => { const id = (history.state as { worker?: unknown } | null)?.worker; return typeof id === "string" ? id : null; };
+  const [worker, setWorker] = useState(held);
+  // Set from a close until the browser has gone back: a second press meanwhile would leave the run.
+  const closing = useRef(false);
+  useEffect(() => {
+    const here = location.hash;
+    const moved = () => { closing.current = false; if (location.hash === here) setWorker(held()); };
+    window.addEventListener("popstate", moved);
+    return () => window.removeEventListener("popstate", moved);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return [worker, (id) => {
+    const open = held();
+    if (id === null) { if (open !== null && !closing.current) { closing.current = true; history.back(); } } else if (open === null) openHere({ worker: id }); else history.replaceState({ ...(history.state ?? {}), worker: id }, "");
+    setWorker(id);
+  }];
 }
 
 /** A pause's or a resume's answer, and when it came. */

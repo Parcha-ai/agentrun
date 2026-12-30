@@ -91,6 +91,7 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        broke_off?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -547,10 +548,18 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    existing?: true;
+    in_use?: boolean;
+    answered_at?: string;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -773,6 +782,7 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -860,7 +870,7 @@ export type Cost = {
   plan?: {
     requests: number;
     tokens: number;
-    on: "chatgpt" | "claude_code";
+    on: "chatgpt" | "claude_code" | "opencode_go";
   };
 };
 
@@ -874,6 +884,7 @@ export type RunError = {
   details?: {
     reason: "server_lost_at_launch" | "server_lost_at_setup" | "capacity" | "unreached" | "rate_limited" | "start_refused" | "output_limit" | "cap_cut" | "workflow_failed" | "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "internal";
     model?: string;
+    runner_lost?: true;
     spec?: true;
     provider?: string;
     status?: number;
@@ -1109,6 +1120,7 @@ export type Run = {
   on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  takes_wakes?: true;
   wake?: {
     trigger_id: string;
     why: string;
@@ -1122,6 +1134,11 @@ export type Run = {
   wake_missed?: {
     at: string;
     reason: string;
+  };
+  team?: {
+    workers?: number;
+    lead?: string;
+    name?: string;
   };
   waiting?: {
     for: "runner";
@@ -1171,6 +1188,9 @@ export type Run = {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
     state: "starting" | "ready" | "taken_over" | "released" | "ended" | "failed";
+    existing?: true;
+    in_use?: boolean;
+    answered_at?: string;
     image?: string | {
       from: string;
       build?: Array<string>;
@@ -1279,6 +1299,7 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1489,9 +1510,15 @@ export type RunCreateInline = {
   };
   github?: "operator";
   egress?: "open";
+  computer?: {
+    kind: "sandbox";
+    provider: "archil";
+    existing: string;
+    folder: string;
+  };
   model_access?: {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1582,7 +1609,7 @@ export type MessageCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1624,7 +1651,7 @@ export type QuestionAnswerCreate = {
     kind: "model_key";
   } | {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -1690,9 +1717,15 @@ export type RunCreate = {
   };
   github?: "operator";
   egress?: "open";
+  computer?: {
+    kind: "sandbox";
+    provider: "archil";
+    existing: string;
+    folder: string;
+  };
   model_access?: {
     kind: "host_login";
-    provider: "claude" | "chatgpt";
+    provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
   };
@@ -2254,10 +2287,11 @@ export type Features = {
   model_login?: boolean;
   model_login_move?: boolean;
   model_login_generation?: boolean;
-  model_login_providers?: Array<"claude" | "chatgpt">;
+  model_login_providers?: Array<"claude" | "chatgpt" | "opencode">;
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  existing_computer?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;

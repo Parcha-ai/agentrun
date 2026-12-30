@@ -24,7 +24,7 @@ import { planOf } from "./chatgpt-plan.js";
 import { DATA_ENV, defaultData } from "./files.js";
 import { type HarnessEntry, harnessOf, onAdapter } from "./harness-table.js";
 import { GATEWAY_OUTPUT, gatewayBilledCost, MODEL_PROVIDER, type ModelRef } from "./model.js";
-import { goLimits } from "./opencode-go.js";
+import { goLimits, goPlanOf } from "./opencode-go.js";
 import { OLLAMA_PROVIDER } from "./ollama-provider.js";
 import { HarnessUnavailable, heldRefusedProvider, type InstallFix, type Provider, providerFor } from "./provider.js";
 import { keyShaped } from "./secret-cut.js";
@@ -32,6 +32,7 @@ import { servedSkills } from "./learn/workflow-draft.js";
 import { runKeyOf } from "./key-refusal.js";
 import type { SkillCheck, SkillFiles } from "./skills.js";
 import { planeOf } from "./tool-plane.js";
+import { askedWords } from "./questions.js";
 import { NATIVE_SEARCH_ALLOWANCE_TOKENS } from "./cap.js";
 import { serveFile } from "./serve-file.js";
 
@@ -789,7 +790,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   return codex.codexAdapter({ codeModeHostJail: needs.codeModeHostJail, model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.planRefused ? { planRefused: provider.planRefused } : {}), ...(provider.egress ? { egress: provider.egress } : {}), ...(needs.payer !== undefined ? { payer: needs.payer } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.subagents ? { subagents: { maxThreads: needs.subagents.maxThreads } } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn: { command: standIn.command, ...(standIn.args ? { args: standIn.args } : {}), ...(standIn.env ? { env: standIn.env } : {}) }, ...(standIn.idleMs ? { idleMs: standIn.idleMs } : {}) } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
     // Clients on the run's own session (docs/codex-attach.md): every Codex session takes the Codex TUI through its front
     // (runner/codex-run-front.ts). A test's stand-in may shorten the hold.
-    attach: standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {} });
+    attach: { asked: askedWords, ...(standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {}) } });
 }
 
 /** What an API-only server says of OpenCode where its operator did not name it (AGENTRUN_SERVE_HARNESSES). Named, it still
@@ -825,11 +826,13 @@ export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, lo
   if (apiOnly && !namesHarness(env, openCodeFacts.id)) throw new Error(OPENCODE_OFF);
   const image = env[OPENCODE_STANDIN_ENV] && !apiOnly ? undefined : await imageOpenCode(env, apiOnly, needs);
   const opencode = await load();
+  // On a login whose OpenCode starts in its jail alone (runner/login-egress.ts), this check doesn't start it either.
+  const egress = goPlanOf(env)?.hostLogin?.egress;
   const standIn = env[OPENCODE_STANDIN_ENV] ? (JSON.parse(env[OPENCODE_STANDIN_ENV]) as { command: string; args?: string[]; env?: Record<string, string> }) : undefined;
   if (!standIn) {
     try {
       // Off the event loop, as codexOf checks its binary; the adapter's own check then answers from what this kept.
-      await opencode.verifyOpenCodeAsync(image?.binary);
+      await opencode.verifyOpenCodeAsync(image?.binary, undefined, { start: !egress });
     } catch (error) {
       // The image's own, sealed and yet not the pinned build here: in the words of an install that can't be used, which
       // name no path and no line that installs another.
@@ -849,7 +852,7 @@ export async function opencodeOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, lo
   // A model the route translates onto the wire (an Ollama model): its proxies forward with the route's own fetch, and its
   // window and output ceiling are the route's (routedLimits). On OpenCode Go, billed to the person's plan and never priced
   // here, they are the plan's own (goLimits).
-  return opencode.openCodeAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}), ...(provider.go ? { go: provider.go } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.planRefused ? { planRefused: provider.planRefused } : {}) }, price: provider.go ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(openCodeFacts.id, env, writeHarnessLine, needs.redact), ...(provider.go ? goLimits(provider.modelId) : routedLimits(provider, needs)), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(skills?.length ? { skills } : {}), ...(standIn ? { standIn } : image ? { binary: image.binary } : {}) });
+  return opencode.openCodeAdapter({ model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}), ...(provider.go ? { go: provider.go } : {}), ...(egress ? { egress } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.planRefused ? { planRefused: provider.planRefused } : {}) }, price: provider.go ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(openCodeFacts.id, env, writeHarnessLine, needs.redact), ...(provider.go ? goLimits(provider.modelId) : routedLimits(provider, needs)), ...(provider.fetch ? { fetch: provider.fetch } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(skills?.length ? { skills } : {}), ...(standIn ? { standIn } : image ? { binary: image.binary } : {}) });
 }
 
 /** Why `harness` cannot run here, or undefined when it can (its entry's refusal): its package and pins, its provider, and

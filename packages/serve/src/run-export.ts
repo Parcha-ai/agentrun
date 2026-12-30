@@ -17,6 +17,7 @@
 // to `restored`. An id of a cut that is not restorable, or of no cut, refuses the export (400): nothing is restored then.
 import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
+import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { ApiError } from "./errors.js";
 import { GOAL_OPEN, GOAL_WAITS } from "./going-on.js";
 import { GOAL_OPENS } from "./run-wakes.js";
@@ -557,6 +558,8 @@ export interface ExportReads {
   files(): Promise<{ files: readonly ExportFile[]; truncated: boolean }>;
   /** Agent `agentId`'s name. */
   agentName(agentId: string): Promise<string | undefined>;
+  /** The kind a person gave the run, or a run of its team, that stays with it (device-kinds), as where they are. */
+  stays(): Promise<DeviceKind | undefined>;
   /** The run's cut set (run-cut.ts runCutValues). */
   cut(): Promise<{ values: string[]; censusDigest?: string } | "unreadable">;
 }
@@ -570,11 +573,19 @@ export async function runExport(runId: string, reads: ExportReads, options: Pick
   // Settled: terminal, its end in the store, and nothing more of it in flight (its view's poll_after_ms is 0).
   if (view.poll_after_ms !== 0) throw new ApiError("run_not_final", `The run ${runId} has not ended: a run exports once it has.`);
   if (await reads.withheld()) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // The agent says a place again in its searches and its answer, so no part of such a run is one to share.
+  // Asked again at the end: one given while the rest was read may be in it.
+  const kept = async () => {
+    const kind = await reads.stays();
+    if (kind) throw new ApiError("not_exportable", `The run ${runId}, or a run of its team, was given ${kindSpec(kind).stays}: it can't be exported or shared.`, { details: { reason: kind } });
+  };
+  await kept();
   const rows = await reads.rows();
   const contexts = callContexts(await reads.calls());
   const graph = view.kind === "workflow" ? await reads.graph() : null;
   const { files, truncated } = await reads.files();
   const name = (typeof view.agent_id === "string" ? await reads.agentName(view.agent_id) : undefined) ?? "";
+  await kept();
   const cut = await reads.cut();
   if (cut === "unreadable") throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // `make`: the server's export worker (export-pool.ts exportOffLoop); exportBundle on this thread where none is given.

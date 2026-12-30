@@ -1346,10 +1346,12 @@ __all__ = [
     "RunComputerImage",
     "RunCreate",
     "RunCreateArchilDisk",
+    "RunCreateComputer",
     "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
+    "RunCreateInlineComputer",
     "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
@@ -1491,12 +1493,14 @@ __all__ = [
     "RunSummarySdk2",
     "RunSummarySdk2Usage",
     "RunSummarySdkUsage",
+    "RunSummaryTeam",
     "RunSummaryTrigger",
     "RunSummaryWake",
     "RunSummaryWakeMissed",
     "RunSummaryWakePullRequestsItem",
     "RunSummaryWorkflow",
     "RunSummaryWorkflowCallsItem",
+    "RunTeam",
     "RunToolQuotasItem",
     "RunToolSettingsValue",
     "RunTrigger",
@@ -2467,6 +2471,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3293,6 +3298,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -4364,6 +4370,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     wake: RunSummaryWake
     goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
+    team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
@@ -4466,7 +4473,7 @@ class CostLearningSpendLinesItem(TypedDict):
 class CostPlan(TypedDict):
     requests: int
     tokens: int
-    on: Literal["chatgpt", "claude_code"]
+    on: Literal["chatgpt", "claude_code", "opencode_go"]
 
 
 class _RunSummaryWakeRequired(TypedDict):
@@ -4489,6 +4496,12 @@ class RunSummaryWakeMissed(TypedDict):
     reason: str
 
 
+class RunSummaryTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
+
+
 class _RunSummaryComputerRequired(TypedDict):
     kind: Literal["sandbox", "desktop", "phone", "browser", "embedded"]
     provider: str
@@ -4496,6 +4509,9 @@ class _RunSummaryComputerRequired(TypedDict):
 
 
 class RunSummaryComputer(_RunSummaryComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunSummaryComputerImage
     gpu: RunSummaryComputerGpu
     cpus: float
@@ -4708,6 +4724,7 @@ class _RunErrorDetailsRequired(TypedDict):
 
 class RunErrorDetails(_RunErrorDetailsRequired, total=False):
     model: str
+    runner_lost: Literal[True]
     spec: Literal[True]
     provider: str
     status: int
@@ -4840,6 +4857,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -8398,9 +8416,11 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    takes_wakes: Literal[True]
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
+    team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
@@ -8682,6 +8702,12 @@ class RunWakeMissed(TypedDict):
     reason: str
 
 
+class RunTeam(TypedDict, total=False):
+    workers: int
+    lead: str
+    name: str
+
+
 RunWaiting = TypedDict("RunWaiting", {"for": "Literal[\"runner\"]", "ahead": "int", "message": "str"})
 
 
@@ -8733,6 +8759,9 @@ class _RunComputerRequired(TypedDict):
 
 
 class RunComputer(_RunComputerRequired, total=False):
+    existing: Literal[True]
+    in_use: bool
+    answered_at: str
     image: str | RunComputerImage
     gpu: RunComputerGpu
     cpus: float
@@ -8892,6 +8921,7 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -10867,6 +10897,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateInlineComputer
     model_access: RunCreateInlineModelAccess
     goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
@@ -10932,9 +10963,16 @@ class RunCreateInlineSubagents(TypedDict, total=False):
     max_threads: int
 
 
+class RunCreateInlineComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
+
+
 class RunCreateInlineModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11472,7 +11510,7 @@ class MessageCreateModelAccess1(TypedDict):
 
 class MessageCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11531,7 +11569,7 @@ class QuestionAnswerCreateModelAccess1(TypedDict):
 
 class QuestionAnswerCreateModelAccess2(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -11674,6 +11712,7 @@ class RunCreate(_RunCreateRequired, total=False):
     subagents: RunCreateSubagents
     github: Literal["operator"]
     egress: Literal["open"]
+    computer: RunCreateComputer
     model_access: RunCreateModelAccess
     goal: RunCreateGoal
     cap_pricing: Literal["expected"]
@@ -11734,9 +11773,16 @@ class RunCreateSubagents(TypedDict, total=False):
     max_threads: int
 
 
+class RunCreateComputer(TypedDict):
+    kind: Literal["sandbox"]
+    provider: Literal["archil"]
+    existing: str
+    folder: str
+
+
 class RunCreateModelAccess(TypedDict):
     kind: Literal["host_login"]
-    provider: Literal["claude", "chatgpt"]
+    provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
 
@@ -12530,10 +12576,11 @@ class Features(_FeaturesRequired, total=False):
     model_login: bool
     model_login_move: bool
     model_login_generation: bool
-    model_login_providers: list[Literal["claude", "chatgpt"]]
+    model_login_providers: list[Literal["claude", "chatgpt", "opencode"]]
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    existing_computer: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool

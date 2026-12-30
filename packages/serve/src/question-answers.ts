@@ -1,4 +1,5 @@
 import { ApiError, invalid } from "./errors.js";
+import { ANY_GIVEN_MAX, givenMax, kindSpec } from "./device-kinds/index.js";
 import type { Answer, Question } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
@@ -12,8 +13,9 @@ const words = (a: Answer) => [a.text, a.note].filter((s): s is string => !!s?.tr
 export const answerWords = (answers: Answer[]) =>
   [...answers].sort((a, b) => a.question - b.question).flatMap(words).join("\n");
 
-/** Structural checks only. An accepted key still answers after the wait is over. */
-export function readAnswers(body: Record<string, unknown>, max: number): Answer[] | undefined {
+/** Structural checks only. An accepted key still answers after the wait is over. `device`: an answer may give something
+ *  from the person's device; false, `given` is a field like any other unknown one. */
+export function readAnswers(body: Record<string, unknown>, max: number, device = false): Answer[] | undefined {
   if (body.answers === undefined) return;
   if (body.content !== undefined) refuse("answers", "not_allowed");
   if (body.question_asked_at === undefined) refuse("question_asked_at", "missing");
@@ -25,7 +27,7 @@ export function readAnswers(body: Record<string, unknown>, max: number): Answer[
     const path = `answers[${i}]`;
     if (!item || typeof item !== "object" || Array.isArray(item)) refuse(path, "wrong_type");
     for (const key of Object.keys(item)) {
-      if (!["question", "picked", "text", "note"].includes(key))
+      if (!["question", "picked", "text", "note", ...(device ? ["given"] : [])].includes(key))
         refuse(/^[a-zA-Z0-9_]{1,64}$/.test(key) ? `${path}.${key}` : path, "not_allowed");
     }
     if (item.question === undefined) refuse(path + ".question", "missing");
@@ -37,6 +39,13 @@ export function readAnswers(body: Record<string, unknown>, max: number): Answer[
     }
     if (item.picked !== undefined && (!Array.isArray(item.picked) || item.picked.some((s: unknown) => typeof s !== "string")))
       refuse(path + ".picked", "wrong_type");
+    if (item.given !== undefined) {
+      const { given } = item;
+      if (!given || typeof given !== "object" || Array.isArray(given)) refuse(path + ".given", "wrong_type");
+      // What it must hold is its question's to say (validateAnswers): here only what every kind keeps to.
+      if (JSON.stringify(given).length > ANY_GIVEN_MAX) refuse(path + ".given", "too_long");
+      if (item.picked !== undefined) refuse(path + ".given", "not_allowed");
+    }
   }
   const answers: Answer[] = body.answers;
   for (const [i, a] of answers.entries()) {
@@ -50,7 +59,7 @@ export function readAnswers(body: Record<string, unknown>, max: number): Answer[
     if (seen.has(a.question)) refuse(`answers[${i}].question`, "not_allowed");
     seen.add(a.question);
   }
-  if (!answers.some(a => picks(a).length || words(a).length)) refuse("answers", "missing");
+  if (!answers.some(a => picks(a).length || words(a).length || a.given)) refuse("answers", "missing");
   if (fields.join("\n").length > max) refuse("answers", "too_long");
   return answers;
 }
@@ -69,6 +78,11 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
     if (labels.some(label => !q.options?.some(o => o.label === label))) refuse(path + "picked", "not_an_option");
     if (!q.multiSelect && labels.length > 1) refuse(path + "picked", "not_allowed");
     if (labels.length && !q.multiSelect && a.text?.trim()) refuse(path + "text", "not_allowed");
+    if (!a.given) continue;
+    if (!q.wants) refuse(path + "given", "not_allowed");
+    if (JSON.stringify(a.given).length > givenMax(q.wants)) refuse(path + "given", "too_long");
+    const wrong = kindSpec(q.wants).check(a.given, q);
+    if (wrong) refuse(path + "given" + (wrong.field && `.${wrong.field}`), wrong.reason);
   }
   return run.questions;
 }
@@ -77,9 +91,13 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
 const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf}\p{Cc}]/gu,
   c => c.split("").map(unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0")).join(""));
 
+/** The start of the one line that says what an answer gave: every other line that holds a person's words has them quoted
+ *  after another start. */
+const GIVEN = "Given: ";
+
 export function answerText(questions: Question[], answers: Answer[]): string {
   const visible = new Set(visibleQuestionPlaces(questions));
-  const byPlace = new Map(answers.filter(a => picks(a).length || words(a).length).map(a => [a.question, a]));
+  const byPlace = new Map(answers.filter(a => picks(a).length || words(a).length || a.given).map(a => [a.question, a]));
   // A client can answer the earlier plain copy. The next drawn copy it stands for is then not reported as unanswered.
   const answeredPlain = new Set<string>();
   let number = 0;
@@ -97,6 +115,7 @@ export function answerText(questions: Question[], answers: Answer[]): string {
     }
     const labels = picks(a).map(label => q.options!.find(o => o.label === label)!.label);
     if (labels.length) lines.push("Picked: " + labels.map(quote).join(", "));
+    if (a.given) lines.push(GIVEN + kindSpec(q.wants!).line(a.given, q));
     if (a.text?.trim()) lines.push("Text: " + quote(a.text));
     if (a.note?.trim()) lines.push("Note: " + quote(a.note));
   }

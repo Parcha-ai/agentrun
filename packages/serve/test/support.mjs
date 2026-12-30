@@ -317,7 +317,7 @@ export async function harnessData(t) {
 }
 
 /** The servers started on each data directory serve() made (a restart's, `serve(t, { data: first.data })`), by that
- *  directory: its owner's after-hook closes them before it removes the directory. */
+ *  directory: its owner's after-hook closes them. */
 const sharing = new Map();
 
 /** Each data directory's trigger store (createServer's `store`), shared by every server serve() starts on it (a restart
@@ -401,8 +401,8 @@ const CRASHED_RUNS_END_MS = 60_000;
  *  `serverFacts`: what it knows of whom its server serves (AdapterSpecDeps.serverFacts; serve() passes its server's own,
  *  Serve.serverFacts); none given, a runner beside a test's server on loopback, which serves its owner alone. `envWith`:
  *  variables laid over the runner's own environment, which is this process's otherwise (a runner's AGENTRUN_SERVE_HARNESSES
- *  apart from its server's). */
-export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, runTracing, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
+ *  apart from its server's). `runLog`: hears every line its runs' loops log, their step marks among them. */
+export async function startInProcessRunner(data, { faux, githubApi, githubWeb, githubMcpOrigin, composioMcpOrigin, gradeTimeoutMs, computerForClaim, computers: own, mcpOwn, harnessLocks, runnerTiming, modelRetry = FAST_MODEL_RETRY, log, runLog, failRunsUpdate, failAgentsGet, failJournalCommit, fauxVendorApi, evalFakes, childRuns, census, archil, ownData, onEvent, runTracing, serverFacts = () => ({ runner: { placement: "beside" } }), envWith = {}, ...switches } = {}) {
   const opened = await openStore({ dataDir: data, role: "runner" });
   switches.watchRunnerStore?.(opened);
   // A runner commits to this store from this thread as a server does: the store is a live one from here until the runner
@@ -496,11 +496,11 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // env then the store's sealed rows; a Docker computer's mounts by where the Docker has the data directory, as the CLI's
   // runner reads it (box-paths.ts dockerPathsForRuns). `computers`: a test's kind registry and provider loader.
   const sealKey = seal.key;
-  const computers = runnerComputers(store, env, sealKey, { dockerPaths: () => dockerPathsForRuns(env, data), hostAddresses: () => hostAddressesOnce(env), ...own });
+  const computers = runnerComputers(store, env, sealKey, { data, dockerPaths: () => dockerPathsForRuns(env, data), hostAddresses: () => hostAddressesOnce(env), ...own });
   let runner;
   let beats = 0;
   try {
-    const deps = { env, data: ownData ?? data, journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
+    const deps = { env, data: ownData ?? data, ...(runLog ? { log: runLog } : {}), journal: (claim) => store.journal(claim), store, sealKey, routeOf, computerForClaim: computerForClaim ?? computers.computerForClaim, computerDeps: computers.computerDeps, mcpLoopback: true, serverFacts, ...(mcpOwn ? { mcpOwn } : {}), ...(githubApi ? { githubApi } : {}), ...(githubWeb ? { githubWeb } : {}), ...(githubMcpOrigin ? { githubMcpOrigin } : {}), ...(composioMcpOrigin ? { composioMcpOrigin } : {}), ...(harnessLocks ? { harnessLocks } : {}), ...(evalFakes ? { evalFakes } : {}), ...(archil ? { makeArchilDisk: archil.makeDisk, mountControl: archil.control } : {}), modelRetry, ...(gradeTimeoutMs ? { gradeBound: () => AbortSignal.timeout(gradeTimeoutMs) } : {}),
       ...(switches.paneCodex ? { paneCodex: switches.paneCodex } : {}),
       // As the runner beside a server (beside.ts): what a run's provider says of the server's own model key, kept for Settings.
       keyHeardFor: (runId) => keyRefusalsWriter(store, env, runId, () => {}),
@@ -604,7 +604,8 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
 
 export async function serve(t, { harnesses: asked, runner: wantRunner = true, computerForClaim, evalFakes, childRuns, census, ...options } = {}) {
   const harnesses = asked ?? (Object.hasOwn(options, "faux") && options.faux === undefined);
-  const dir = options.data ? undefined : await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agentrun-serve-"));
+  // It goes at the file's end: a runner or a second server a test starts on it is stopped after this one, and still writes.
+  const dir = options.data ? undefined : await scratch(t);
   const data = options.data ?? join(dir, "agents");
   if (harnesses) await linkHarnesses(data, harnesses === true ? {} : harnesses);
   // mcpLoopback: a test's server is a local install, as its operator would say (its fake MCP servers are on loopback);
@@ -657,20 +658,17 @@ export async function serve(t, { harnesses: asked, runner: wantRunner = true, co
     await server.close();
     if (failed.length > 0) throw new Error(failed.join("; "));
   })());
-  // A fixture on another's data shares its lifetime with the owner, which stops it before removing the directory.
+  // A fixture on another's data shares its lifetime with the owner, which stops it.
   if (dir) sharing.set(data, new Set());
   else sharing.get(data)?.add(stop);
   t.after(async () => {
-    // The runner releases its claims and closes its store handle before the server's directory goes.
     await stop();
-    // The owner's after-hook runs before the sharing fixtures' hooks. Stop their runners and stores here, while the
-    // directory is still available, so they cannot write into it during removal.
+    // The owner's after-hook runs before the sharing fixtures' hooks. Their runners and stores stop here, with it.
     if (dir) {
       for (const stopShared of sharing.get(data) ?? []) await stopShared();
       sharing.delete(data);
     }
     const sudo = dockerState ? (await import("./fixtures/sudo-stand-in.mjs")).sudoStandIn(dockerState).calls() : [];
-    if (dir) await writableTree(dir).then(() => rm(dir, { recursive: true, force: true }));
     if (sudo.length) throw new Error(`a box command ran sudo on this machine (the stand-in refused it): ${sudo.join("; ")}`);
   });
   // The runner beside the server dies where it stands (its process's crash: runner.ts kill, nothing released, no write of

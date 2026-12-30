@@ -64,6 +64,10 @@ export function held(text: string): string {
   return text.length <= HELD_MAX ? text : cutAt(text, HELD_MAX);
 }
 
+/** Whether `text` may have lost its tail to `held`, here or in the process that posted it: it is as long as that leaves
+ *  one, a unit less where the cut would have split a surrogate pair. */
+const full = (text: string): boolean => text.length >= HELD_MAX - 1;
+
 /** The first `units` UTF-16 code units of `text`, one fewer where the last would split a surrogate pair. */
 function cutAt(text: string, units: number): string {
   let end = Math.max(0, Math.min(units, text.length));
@@ -92,7 +96,24 @@ export function cutBytes(text: string, max: number = CONTENT_MAX): string {
  *  than half of it, so that tail is far past the CONTENT_MAX its attribute keeps. */
 function redacted(text: string, redact: Redact, cut: boolean): string {
   const out = redact(text);
-  return cut && out.length <= HELD_MAX / 2 ? CUT_MARK : out;
+  if (!cut) return out;
+  if (out.length <= HELD_MAX / 2) return CUT_MARK;
+  const end = countedEnd(out);
+  return end >= CONTENT_MAX ? out : end > 0 ? `${cutAt(out, end)}${CUT_MARK}` : CUT_MARK;
+}
+
+/** What is not counted of a cut text's end: whitespace, and characters that render as nothing. */
+const UNCOUNTED = /[\s\p{Default_Ignorable_Code_Point}]{1,4096}/gu;
+/** The most of `text`'s head a cut text may show: HELD_MAX / 2 less CONTENT_MAX counted characters stand after it. */
+function countedEnd(text: string): number {
+  let left = HELD_MAX / 2 - CONTENT_MAX;
+  let end = text.length;
+  while (end > 0 && left > 0) {
+    const from = cutAt(text, Math.max(0, end - Math.min(4096, left))).length;
+    left -= text.slice(from, end).replace(UNCOUNTED, "").length;
+    end = from;
+  }
+  return left > 0 ? 0 : end;
 }
 
 /** `text` (an attribute's value, its strings each redacted already) through `redact` once more, whole: a held value
@@ -108,7 +129,7 @@ function checked(text: string, redact: Redact): string {
  *  names) through `redact`, and is written again, then checked whole (checked); any other text is redacted whole. Then
  *  cut at CONTENT_MAX. */
 export function capturedValue(text: string, redact: Redact = same): string {
-  const cut = text.length >= HELD_MAX;
+  const cut = full(text);
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -204,7 +225,7 @@ export function maskTypedText(tool: string | undefined, value: unknown): unknown
  *  redaction and cut. Arguments that are no whole JSON value (a call its stream cut off, a value past HELD_MAX) are
  *  their marker alone (unparsedArgumentsMarker), never the fragment. */
 export function capturedArguments(text: string, tool: string | undefined, redact: Redact = same): string {
-  if (text.length >= HELD_MAX) return unparsedArgumentsMarker(text);
+  if (full(text)) return unparsedArgumentsMarker(text);
   let value: unknown;
   try {
     value = JSON.parse(text);
@@ -260,17 +281,17 @@ export function claimContent(redact: Redact = same) {
   return {
     /** The session's system prompt: the first said in the claim (a restart's is the same). */
     instructions(parts: readonly string[]) {
-      instructions ??= parts.slice(-MESSAGES_MAX).map((part) => cutBytes(redacted(held(part), redact, part.length > HELD_MAX)));
+      instructions ??= parts.slice(-MESSAGES_MAX).map((part) => cutBytes(redacted(held(part), redact, full(part))));
     },
     /** A message the run's model was given. */
     input(text: string) {
-      keep(inputs, held(text), text.length > HELD_MAX);
+      keep(inputs, held(text), full(text));
     },
     /** A piece of the model's message. */
     text(delta: string) {
       if (sayingCut) return;
       saying += delta;
-      if (saying.length > HELD_MAX) [saying, sayingCut] = [held(saying), true];
+      if (full(saying)) [saying, sayingCut] = [held(saying), true];
     },
     /** The model's message ended (its text_end, a tool call after it, its turn's end): kept, unless it said nothing. */
     said,

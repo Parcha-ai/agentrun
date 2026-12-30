@@ -1,11 +1,13 @@
 // The text of an answer while the model still writes it, as a person's terminal is sent it (claude-run-screen.ts): in
-// whole words, each once nothing it can be the beginning of is cut any more. The end of a text is held back and never
-// sent from here: the whole answer follows, redacted whole, and takes the place of its pieces. An answer that is stopped
-// or refused has no more of it sent.
+// whole words, each once nothing it can be the beginning of is cut any more. The end of a text is held back: of a block with
+// another after it until that one's text shows whether a held value runs over the two (liveBlocks), of the last one for
+// good, as the whole answer follows, redacted whole, and takes the place of its pieces. An answer that is stopped or
+// refused has no more of it sent.
 import { widestForm } from "../held-form.js";
 import { tailStart } from "../key-refusal.js";
 import { privateKeyEnd } from "../redact/match.js";
 import { beginningOf, beginsHeld, endsInScheme, foldsHeld, MIN_SECRET } from "../redact/secrets.js";
+import { coveredEdges, headsOf } from "./redact.js";
 
 /** How much new text is gathered before what is held back is read again: an eighth of that, no less than the first and
  *  no more than the second, so a long hold costs about what a short one does. */
@@ -43,6 +45,11 @@ function openBlock(text: string): number {
  *  - only where the text up to there and the rest, redacted apart, are what they are redacted together: nothing that is
  *    cut runs across it. */
 export function liveAnswer(redact: (text: string) => string, held: () => readonly string[]): (more: string) => string {
+  return liveText(redact, held).more;
+}
+
+/** liveAnswer (`more`), and what it holds back by now, as it came (`rest`): undefined once no more is sent. */
+function liveText(redact: (text: string) => string, held: () => readonly string[]): { more(more: string): string; rest(): string | undefined } {
   let values: readonly string[] = [];
   /** Each of them as a set of its own, for beginsHeld. */
   let apart: readonly (readonly string[])[] = [];
@@ -75,7 +82,7 @@ export function liveAnswer(redact: (text: string) => string, held: () => readonl
     text = text.slice(end);
     return shown;
   };
-  return (more) => {
+  const more = (more: string): string => {
     if (over) return "";
     text += more;
     fresh += more.length;
@@ -90,4 +97,115 @@ export function liveAnswer(redact: (text: string) => string, held: () => readonl
     if (over || text.length > LIVE_HELD_MAX) (over = true), (text = "");
     return out;
   };
+  return { more, rest: () => (over ? undefined : text) };
+}
+
+/** Reads an answer's text over its blocks for a value of `values`, as written, that runs over an edge between two:
+ *  `edge` says a block ends here, `reads` takes the text that follows, up to where none can any more. Each answers whether
+ *  one still may: a value's beginning before the last edge, or before the end of one that runs over it, goes on. */
+function edgeReader(values: readonly string[]): { edge(): boolean; reads(text: string): boolean } {
+  const heads = values.map(headsOf);
+  /** How much of each value's head the text read ends in. */
+  const stands = new Int32Array(values.length);
+  let read = 0;
+  let until = 0;
+  const open = (): boolean => {
+    for (let n = 0; n < values.length; n++) if (stands[n]! > 0 && read - stands[n]! < until) return true;
+    return false;
+  };
+  const take = (code: number): void => {
+    read++;
+    for (let n = 0; n < values.length; n++) {
+      const value = values[n]!;
+      let fits = stands[n]!;
+      while (fits > 0 && code !== value.charCodeAt(fits)) fits = heads[n]![fits - 1]!;
+      if (code === value.charCodeAt(fits)) fits++;
+      if (fits === value.length) {
+        if (read - fits < until) until = read;
+        fits = heads[n]![fits - 1]!;
+      }
+      stands[n] = fits;
+    }
+  };
+  return {
+    edge: () => ((until = read), open()),
+    reads: (text) => {
+      let may = open();
+      for (let at = 0; at < text.length && (may || until === 0); at++) take(text.charCodeAt(at)), (may = open());
+      return may;
+    },
+  };
+}
+
+/** The blocks of text of one answer being written, by their place in it: takes a block's text as it comes, and gives what
+ *  may be shown by now, of which block, in order. Each block is a text of its own (liveAnswer). Its end, held back there,
+ *  waits for the next block's text, and that text for as long as it goes on as a held value begun before it does; then
+ *  both go on, a value that runs over them covered in each as the whole answer's are (redact.ts coveredEdges). Text that
+ *  comes for a block another has followed is not shown: the whole answer has it. `whole`: the blocks so far went out
+ *  whole (Claude Code says each block in a message of its own), so no more is sent of them, and their text is only read
+ *  for a value that goes on in the next. `before`: the end of what was said before this answer. */
+export function liveBlocks(redact: (text: string) => string, held: () => readonly string[], before = ""): { more(at: number, more: string): { at: number; text: string }[]; whole(): void } {
+  /** The blocks that ended and wait, each with its end; `quiet`: one no more is sent of. */
+  let ended: { at: number; text: string; quiet: boolean }[] = [];
+  /** The block being written: `raw`, its last LIVE_HELD_MAX characters at least; `waits`, its text while it waits. */
+  let now: { at: number; live: ReturnType<typeof liveText>; raw: string; waits: string; whole: boolean } | undefined;
+  let values: readonly string[] = [];
+  let edges: ReturnType<typeof edgeReader> | undefined;
+  let waiting = false;
+  if (before) {
+    ended.push({ at: -1, text: before, quiet: true });
+    values = held().filter((value) => value.length >= MIN_SECRET);
+    edges = edgeReader(values);
+    edges.reads(before);
+    waiting = edges.edge();
+    if (!waiting) (ended = []), (edges = undefined);
+  }
+  /** The block being written ends: its end waits, read up to the edge after it. */
+  const end = ({ at, live, raw, waits, whole }: NonNullable<typeof now>): void => {
+    if (waiting) ended.push({ at, text: waits, quiet: whole });
+    else {
+      const rest = live.rest();
+      ended.push({ at, text: rest ?? raw.slice(-LIVE_HELD_MAX), quiet: whole || rest === undefined });
+      values = held().filter((value) => value.length >= MIN_SECRET);
+      edges = edgeReader(values);
+      edges.reads(ended[0]!.text);
+    }
+    edges!.edge();
+    waiting = true;
+  };
+  const whole = (): void => {
+    for (const one of ended) one.quiet = true;
+    if (now) now.whole = true;
+  };
+  const more = (at: number, more: string): { at: number; text: string }[] => {
+    if (!more || (now && (at < now.at || (at === now.at && now.whole)))) return [];
+    if (now?.at !== at) {
+      if (now) end(now);
+      now = { at, live: liveText(redact, held), raw: "", waits: "", whole: false };
+    }
+    const block = now!;
+    block.raw += more;
+    if (block.raw.length > 2 * LIVE_HELD_MAX) block.raw = block.raw.slice(-LIVE_HELD_MAX);
+    const out: { at: number; text: string }[] = [];
+    let given = more;
+    if (waiting) {
+      block.waits += more;
+      if (edges!.reads(more)) return [];
+      const texts = [...ended.map((one) => one.text), block.waits];
+      const covered = coveredEdges(texts, values) ?? texts;
+      given = covered.at(-1)!;
+      for (const [n, one] of ended.entries()) {
+        if (one.quiet) continue;
+        try {
+          out.push({ at: one.at, text: redact(covered[n]!) });
+        } catch {
+          // Nothing more of that block is sent: the whole answer has it, or its shape.
+        }
+      }
+      (ended = []), (edges = undefined), (waiting = false), (block.waits = "");
+    }
+    out.push({ at, text: block.live.more(given) });
+    return out.filter((one) => one.text !== "");
+  };
+  return { more, whole };
 }

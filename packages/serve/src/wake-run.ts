@@ -21,14 +21,20 @@ export const watchedRun = (source: unknown): string | undefined => {
 };
 export const runSource = (run: string): Source => ({ kind: RUN, run });
 
-/** The line a woken run reads: `status` of an end, or `waits` (the wait's kind, "" when it names none). `capped`: its
- *  row says its spend cap stopped it. The cap has words of its own: it is no question for the one woken. */
-export const runNewsLine = (runId: string, status: string, waits?: string, capped = false): string => {
-  const news = waits === "budget" || (waits === "" && capped) ? "stopped at its spend cap"
-    : waits === undefined ? `ended: ${status}${capped ? ", at its spend cap" : ""}`
-    : waits === "question" ? "asks a question" : `waits: ${waits || "for its person"}`;
-  return `Run ${runId} ${news}.`;
+/** Whether a worker's wait of kind `waits` ("" when it names none) wakes its lead. A turn that broke off does: the lead can
+ *  write to the worker. What the worker's person alone can settle does not (an approval, a computer, its cap, a sign-in:
+ *  a stop with a `reason`). */
+export const wakesLead = (waits: string, reason?: string): boolean => {
+  if (waits === "question") return true;
+  return waits === "stopped" && reason === undefined;
 };
+
+/** The line a woken run reads: `status` of an end, or `waits`, the kind of a wait that wakes it (wakesLead). `capped`: its
+ *  row says its spend cap stopped it. */
+export const runNewsLine = (runId: string, status: string, waits?: string, capped = false): string =>
+  `Run ${runId} ${waits === undefined ? `ended: ${status}${capped ? ", at its spend cap" : ""}` : waits === "question" ? "asks a question" : `waits: ${waits}`}.`;
+/** The line beside other news of a worker that waits for its person as that news is told. */
+export const runWaitsLine = (runId: string): string => `Run ${runId} waits for its person.`;
 
 /** The lines of a team's lead for what came to nothing: a start of its, and a message in its team. */
 export const NOT_STARTED = "A worker you started did not start: list of the team tool says why.";

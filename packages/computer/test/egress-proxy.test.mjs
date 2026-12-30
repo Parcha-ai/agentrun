@@ -821,6 +821,24 @@ test('a hint that a status line cannot carry (a control character, or anything p
 	}
 });
 
+test('a list whose hosts are reached over TLS alone opens port 443 and no other; ports with no list to narrow, or none, refuse the start', async () => {
+	const t = await proxy({ options: { allow: ['origin.test'], ports: [443] } });
+	try {
+		assert.equal(head((await talk(t.path, CONNECT('origin.test:443'), ended)).got).status, 200);
+		assert.equal(head((await talk(t.path, CONNECT('origin.test:80'), ended)).got).line, "HTTP/1.1 403 origin.test:80 is not open on this box's network list, which takes port 443 only");
+		assert.equal(head((await talk(t.path, 'GET http://origin.test/ HTTP/1.1\r\nHost: origin.test\r\n\r\n', ended)).got).status, 403, 'plain HTTP');
+		assert.deepEqual(t.dials, [`${PUBLIC}:443`]);
+	} finally {
+		await t.close();
+	}
+	for (const given of [{ ports: [443] }, { allow: ['origin.test'], ports: [] }]) {
+		const path = socketPath();
+		mkdirSync(join(path, '..'), { recursive: true });
+		await assert.rejects(startEgressProxy({ socketPath: path, maxTunnels: 1, maxConnections: 1, log: () => {}, ...given }), /ports narrow a list/);
+		assert.equal(existsSync(path), false, 'no socket was made');
+	}
+});
+
 // CIDR entries: an IP literal inside one is reached on ports 80 and 443; a name never is by its address, only by its own
 // entry; and the address rule still decides, so a CIDR can never open a private or local address.
 test('parseAllow takes a CIDR, IPv4 or IPv6, lowercased, and refuses one with host bits set, past its family, or over any range the table refuses', () => {

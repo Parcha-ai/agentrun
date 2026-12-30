@@ -12,25 +12,25 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
-import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, endReason, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
  *  hold the Claude Code CLI it bundles, CLAUDE_VERSION (its CLAUDE_CODE_VERSION). A test holds the three equal. */
-export const CLAUDE_SDK_VERSION = "0.3.355";
-export const CLAUDE_VERSION = "2.1.355";
+export const CLAUDE_SDK_VERSION = "0.3.358";
+export const CLAUDE_VERSION = "2.1.358";
 /** Each platform package's npm integrity at CLAUDE_SDK_VERSION (`@anthropic-ai/claude-agent-sdk-<platform>`, the lockfile's). */
 export const CLAUDE_INTEGRITY = Object.freeze({
-  "linux-x64": "sha512-BAY9OFThLVV2U+m1PLFkYsOiifrV83pM5zBfANZ8GPKkTyyKGG0gOb1tJLhJvYdosL0AlkjwQ8zkmdLvk8YAEg==",
-  "linux-arm64": "sha512-jWqtzC2hGof1E0xSt5j8t0lpjmApx5vLRuRxDKcqvlb0cdoF8v25Zy6Cp4AAk8Y5USHQHj7VmbWOuso4vH6K/g==",
-  "darwin-x64": "sha512-rqrXcJsK7VEICMDGyyafbJzHvpYgY/NQn6y1ZwOBLZiVZdZUyPHOMPCS/nTQCNrnLRvhukvHzfN5Fs09exhRrQ==",
-  "darwin-arm64": "sha512-QSh2J//lY2glxWW7OZrlDVuOgD1uoZkofdz8qsmFEMGHgyuJzR/ulPp9qngD43EotkRbdiPqywRLHqZmBvtGjA==",
+  "linux-x64": "sha512-bZfCx2UTYBeCTNt/gPRSK+GnlHvqzbtgl0JYMsrWOh5cV71doO4Gg/cC4Qzf3cv+Jzj7Hjg5H4IG/3juMfnGXA==",
+  "linux-arm64": "sha512-QsDHgSqk7X3BJf5Vuk3qsPPb1LrvL2U3efaSw3fhiFeIB+XZLW+UbVLf3Yn1NiYLw9IAKuDnAtAKi0VjtBqb/g==",
+  "darwin-x64": "sha512-JL6Bu3evsZkuwRsW8B7wLTwZ9Qr2jFcdIqNeT1SDavEIc2Da03N8h9FXgo9Z4igahTg5P90REJ1jjCYbCE5Hew==",
+  "darwin-arm64": "sha512-JotRkabD+AyB/ZzADR04TVPAj03CNllYsBbtYiGaPXOHEsY2w/3PVGeeuIaTu14/FPSUwk/ZnqMleAxKaotJ7Q==",
 });
 /** Where the pinned CLI for `platform` is kept: the package's one file, `package/claude`. */
 const pinnedDir = (env, platform) => join(cacheOf(env), "claude", `${CLAUDE_VERSION}-${platform}`);
@@ -180,6 +180,7 @@ export const CLAUDE = {
     // The TUI's Claude Code, before anything is asked of the server: one that cannot run starts no run.
     let program;
     try {
+      roomIn(tmpdir(), "TMPDIR");
       program = await claudeToRun({ given: values.claude, env, io });
     } catch (error) {
       if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
@@ -345,7 +346,7 @@ export const CLAUDE = {
       if (shim.paused && wokenOf(answer) && !(status && shim.ended && movedAt(answer) === shim.movedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
-      if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
+      if (status && !GOES_ON.has(status)) return (ended = { status, run: answer }), close();
       for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
       // A completed run cut no call: one with no result here ran, and its end never reached this terminal.
       if (answer.state === "idle" && status !== "completed") shim.rested();
@@ -379,6 +380,12 @@ export const CLAUDE = {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
     }
+    // Ended by itself with nobody having seen the run (no terminal to draw on, another version); a Ctrl-C is the person's own.
+    if (code !== 0 && !ctrlC(signal ?? code) && !shim.opened && !ended && !closed) {
+      io.stderr.write(`${say}: ${unopened("Claude Code", signal ?? code, io)}\n`);
+      await (ownRun ? ownRun("its terminal never started") : io.stderr.write(`  To attach again: ${againCommand(say, values, runId, agent)}\n`));
+      return 1;
+    }
     // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
     if (signal && terminal) {
       // The cursor kept: leaving the other screen, when none is open, returns to the last one kept.
@@ -398,13 +405,13 @@ export const CLAUDE = {
     let read = (closed || (!ended && (shim.typedHere || shim.paused))) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
-    for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
+    for (const line of shim.refusedHere((ended?.run ?? read)?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
     if (!waits) {
       const status = endOf(read);
-      if (status || runEnded) ended = { status };
+      if (status || runEnded) ended = { status, run: read };
     }
     if (ended) {
-      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, back)}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${endReason(ended.run)}${goOn(ended.status, back)}\n`);
       sayKept();
       return 0;
     }

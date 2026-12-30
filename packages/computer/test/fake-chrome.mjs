@@ -1,13 +1,16 @@
 // A stand-in for Chrome, for the local browser's tests (local-provider.test.mjs): started as Chrome is, with the
-// arguments the supervisor gives, it serves /json/version and a DevTools websocket on a loopback port it picks, writes
-// that port to the profile's DevToolsActivePort as Chrome does, and answers every CDP command with an empty result. It
-// writes the arguments it was given to argv.json in its profile, and, given a proxy, asks it for a cloud's metadata
-// address and for its own loopback port, writing each status line to probe.json, so a test reads what the fence did.
+// arguments the supervisor gives, it serves /json/version and a DevTools websocket on a loopback port, the one
+// --remote-debugging-port names or, for 0, one it picks, writes
+// that port to the profile's DevToolsActivePort as Chrome does, and answers every CDP command with an empty result but the
+// few below: it has pages in window 7, page-1 at first, and writes the size it is given for that window, with the page in
+// front, to size.json, and the pages left when one closes to pages.json. It writes the arguments it was given to argv.json
+// in its profile, and, given a proxy, asks it for a cloud's metadata address and for its own loopback port, writing each
+// status line to probe.json, so a test reads what the fence did.
 // FAKE_CHROME_MODE: "sandbox" exits as a Chrome that cannot start its sandbox does; "hang" runs and never opens its
-// debugging port; anything else starts. FAKE_CHROME_LIST_PROBES set (a browser made with an allowlist): it also asks for
+// debugging port; "no-size" refuses to size its page, in Chrome's own words; anything else starts. FAKE_CHROME_LIST_PROBES set (a browser made with an allowlist): it also asks for
 // a name off the list and for loopback on port 443, both refused before any lookup, so no probe waits on DNS.
 import { createHash, randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -26,6 +29,7 @@ if (args.includes("--dump-dom")) {
 }
 
 const profile = flag("user-data-dir");
+mkdirSync(profile, { recursive: true });
 writeFileSync(join(profile, "argv.json"), JSON.stringify(args));
 if (mode === "hang") {
 	setInterval(() => undefined, 60_000);
@@ -40,6 +44,24 @@ function frame(text) {
 	return Buffer.concat([head, body]);
 }
 
+const pages = ["page-1"];
+/** What a CDP command is answered with, but for its id. */
+function answer({ method, params }) {
+	if (method === "Browser.getVersion") return { result: { product: "FakeChrome/1.0" } };
+	if (method === "Target.getTargets") return { result: { targetInfos: [{ targetId: "worker-1", type: "service_worker" }, ...pages.map((targetId) => ({ targetId, type: "page" }))] } };
+	if (method === "Target.createTarget") return { result: { targetId: pages[pages.push(`page-${pages.length + 1}`) - 1] } };
+	if (method === "Browser.getWindowForTarget") return pages.includes(params.targetId) ? { result: { windowId: 7 } } : { error: { code: -32000, message: "Browser window not found" } };
+	if (method === "Browser.setContentsSize") {
+		if (mode === "no-size") return { error: { code: -32000, message: "Active contents not found" } };
+		writeFileSync(join(profile, "size.json"), JSON.stringify({ ...params, front: pages.at(-1) }));
+	}
+	if (method === "Target.closeTarget") {
+		pages.splice(pages.indexOf(params.targetId), 1);
+		writeFileSync(join(profile, "pages.json"), JSON.stringify(pages));
+	}
+	return { result: {} };
+}
+
 const server = createServer((req, res) => {
 	if (req.url === "/json/version") {
 		res.setHeader("content-type", "application/json");
@@ -51,6 +73,7 @@ const server = createServer((req, res) => {
 });
 server.on("upgrade", (req, socket) => {
 	if (req.url !== path) return socket.destroy();
+	writeFileSync(join(profile, "upgrade.json"), JSON.stringify(req.rawHeaders));
 	const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
 	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 	let held = Buffer.alloc(0);
@@ -71,7 +94,7 @@ server.on("upgrade", (req, socket) => {
 			if (opcode === 8) return socket.end();
 			if (opcode !== 1) continue;
 			const message = JSON.parse(body.toString("utf8"));
-			socket.write(frame(JSON.stringify({ id: message.id, result: message.method === "Browser.getVersion" ? { product: "FakeChrome/1.0" } : {} })));
+			socket.write(frame(JSON.stringify({ id: message.id, ...answer(message) })));
 		}
 	});
 	socket.on("error", () => undefined);
@@ -98,7 +121,7 @@ function through(proxy, target) {
 	});
 }
 
-server.listen(0, "127.0.0.1", async () => { // key-gate: loopback-rule a test's fake Chrome on loopback
+server.listen(Number(flag("remote-debugging-port") ?? 0), "127.0.0.1", async () => { // key-gate: loopback-rule a test's fake Chrome on loopback
 	const { port } = server.address();
 	const proxy = flag("proxy-server");
 	if (proxy) {

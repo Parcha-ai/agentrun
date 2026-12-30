@@ -11,6 +11,10 @@ import { BACKGROUND_INPUT_BYTES, BACKGROUND_LIST_MAX, BACKGROUND_LOG_BYTES, BACK
  *  serverless exec), or nowhere (no shell tool at all, and a bash call is refused in words). */
 export type ShellPlace = "computer" | "local" | "none";
 
+/** The absolute names of a run's two folders where it works on a machine's own disk: `work`, the one its shell and its
+ *  file tools start in, and `files`, the run's own files (its background logs among them), apart from it. */
+export type RunFolders = { readonly work: string; readonly files: string };
+
 /** A tool the model sees. */
 export type ToolDef = {
   readonly name: string;
@@ -35,7 +39,7 @@ export const keepsEnd = (parameters: object): boolean => END_KEPT.has(parameters
 
 const READ_WORDS = "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.";
 /** read's sentence on a computer: it opens an image anywhere in the computer. */
-const READ_IMAGE_SENTENCE = " It also opens an image (png, jpg, gif, webp) at any path in the run's box, such as one rendered to /tmp, and returns it as an image; any other file only inside work/.";
+const readImageSentence = (folders: RunFolders | undefined): string => ` It also opens an image (png, jpg, gif, webp) at any path in the run's box, such as one rendered to /tmp, and returns it as an image; any other file only inside ${folders === undefined ? "work/" : `${folders.work}/ or ${folders.files}/`}.`;
 const READ_PARAMETERS = {
   type: "object",
   properties: {
@@ -76,7 +80,9 @@ const EDIT_PARAMETERS = {
 };
 const BASH_WORDS = "Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.";
 /** Said only on a computer, which ends what a command leaves running when the command ends. */
-const BASH_LEFT_RUNNING_SENTENCE = " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.";
+const leftRunningSentence = (background: boolean): string =>
+  " A program the command leaves running (with &, nohup or setsid) is ended with it" +
+  (background ? ": start one that should keep running, such as a server, with bash_background." : ".");
 
 /** bash's timeout, said: the default and this run's ceiling, and, where background processes run, where longer work goes. */
 export function bashTimeoutWords(maxExecS: number, background: boolean): { sentence: string; parameter: string } {
@@ -97,10 +103,10 @@ const GREP_PARAMETERS = schema({
   glob: { type: "string", description: "Match file names with *, ** and ?. A glob with a slash matches paths from the run's folder." },
   maxMatches: { type: "integer", minimum: 1, description: "Maximum number of matching lines to return." },
 }, ["pattern"]);
-const BACKGROUND_DEFS = [
+const backgroundDefs = (folders: RunFolders | undefined) => [
   {
     name: "bash_background",
-    description: `Start a shell command in the background in the run's box, from its work/, and answer at once with its id. Each call is a fresh shell (bash, else sh). The command runs until it and every child it left in its process group (a server started with &) have exited, bash_signal ends it, or the run ends, which ends it. Its stdout and stderr go together to work/background/<id>/output.log, which the run's files keep: the first ${MIB} MiB of them, later output dropped while it runs on. Its stdin is a pipe that bash_input writes; tty: true gives it a terminal instead. At most ${BACKGROUND_MAX} run at once in a run's box. Read its output with bash_output, list them with bash_list.`,
+    description: `Start a shell command in the background in the run's box, from ${folders === undefined ? "its work/" : `${folders.work}/`}, and answer at once with its id. Each call is a fresh shell (bash, else sh). The command runs until it and every child it left in its process group (a server started with &) have exited, bash_signal ends it, or the run ends, which ends it. Its stdout and stderr go together to ${folders?.files ?? "work"}/background/<id>/output.log, which the run's files keep: the first ${MIB} MiB of them, later output dropped while it runs on. Its stdin is a pipe that bash_input writes; tty: true gives it a terminal instead. At most ${BACKGROUND_MAX} run at once in a run's box. Read its output with bash_output, list them with bash_list.`,
     parameters: schema({
       command: { type: "string", minLength: 1, description: "The command, as you would give bash." },
       tty: { type: "boolean", description: "Run it on a terminal (a pty, through script in the box), for a program that needs one: a prompt, a REPL, a progress display. Its log then holds what the terminal shows (your input echoed, lines ending in \\r\\n); bash_input types into the terminal, and bash_signal INT is Ctrl-C to its foreground job." },
@@ -152,19 +158,29 @@ const host = (name: string, toolkit: "fs" | "shell", description: string, parame
   ...(toolkit === "shell" ? { shell: { family: "bash" as const, watcher: watcher === true } } : {}),
 });
 
+type HostToolOptions = { maxExecS: number; shell: ShellPlace; grep?: boolean; folders?: RunFolders };
+
 /** The model-visible host tools of a run, in the order the model sees them: read, write and edit always, grep where
  *  the host offers server-side search, bash where
- *  the run has a shell, its words bounded by `maxExecS`; and the five background tools on a computer. */
-export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; grep?: boolean }): readonly ToolDef[] {
-  const { maxExecS, shell } = options;
+ *  the run has a shell, its words bounded by `maxExecS`; and the five background tools on a computer. `folders`: the run's
+ *  two folders where it works on a machine's own disk (RunFolders); absent, its one folder, called work/. */
+export function hostToolDefs(options: HostToolOptions): readonly ToolDef[] {
+  return hostToolSet(options).defs;
+}
+
+/** The full catalog assumes every available tool. For a session, use its grants for both bash's
+ *  instructions and its timeout answers. The host still selects which tools to bind. */
+export function hostToolSet(options: HostToolOptions, granted?: readonly string[]) {
+  const { maxExecS, shell, folders } = options;
+  const background = shell === "computer" && (granted?.includes("bash_background") ?? true);
   const defs: ToolDef[] = [
-    { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${READ_IMAGE_SENTENCE}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
+    { ...host("read", "fs", shell === "computer" ? `${READ_WORDS}${readImageSentence(folders)}` : READ_WORDS, READ_PARAMETERS, true), lineOffset: true },
     host("write", "fs", WRITE_WORDS, WRITE_PARAMETERS, false),
     host("edit", "fs", EDIT_WORDS, EDIT_PARAMETERS, false),
   ];
   if (options.grep) defs.push(host("grep", "fs", GREP_WORDS, GREP_PARAMETERS, true));
-  if (shell === "none") return defs;
-  const words = bashTimeoutWords(maxExecS, shell === "computer");
+  if (shell === "none") return { defs, background };
+  const words = bashTimeoutWords(maxExecS, background);
   const bashParameters = {
     type: "object",
     properties: {
@@ -174,10 +190,10 @@ export function hostToolDefs(options: { maxExecS: number; shell: ShellPlace; gre
     required: ["command"],
   };
   END_KEPT.add(bashParameters);
-  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? BASH_LEFT_RUNNING_SENTENCE : ""}${words.sentence}`, bashParameters, false));
-  if (shell === "local") return defs;
-  for (const tool of BACKGROUND_DEFS) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
-  return defs;
+  defs.push(host("bash", "shell", `${BASH_WORDS}${shell === "computer" ? leftRunningSentence(background) : ""}${words.sentence}`, bashParameters, false));
+  if (shell === "local") return { defs, background };
+  for (const tool of backgroundDefs(folders)) defs.push(host(tool.name, "shell", tool.description, tool.parameters, tool.replaySafe, tool.name === "bash_output" || tool.name === "bash_list" || tool.name === "bash_signal"));
+  return { defs, background };
 }
 
 /** The kinds whose computer brings the computer's tools, each under its own settings key. */

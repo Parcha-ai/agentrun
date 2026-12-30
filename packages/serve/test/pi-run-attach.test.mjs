@@ -17,9 +17,10 @@ import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw } from "./store-target.mjs";
-import { goingOn, wakesStanding } from "./goes-on-support.mjs";
-import { agent, follow, serve, withEnv } from "./support.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
+import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
+import { agent, FAST_BEATS, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -27,11 +28,11 @@ import { callerProof } from "../dist/run-caller.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { SECRETS_FD_ENV } from "../dist/secrets.js";
-import { heldRedactor } from "../dist/runner/redact.js";
+import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
 import { ATTACH_ASKED_MAX, ATTACH_FD_ENV, startRunFront, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
-import { CLAUDE_FRAME_MAX, HISTORY_WITHHELD } from "../dist/runner/claude-run-screen.js";
-import { PI_TURN_MAX, piFrameIn, piFrameOut, TOO_LONG } from "../dist/runner/pi-run-screen.js";
+import { CLAUDE_FRAME_MAX, HISTORY_WITHHELD, screenClient } from "../dist/runner/claude-run-screen.js";
+import { PI_SCREEN, PI_TURN_MAX, piFrameIn, piFrameOut, TOO_LONG } from "../dist/runner/pi-run-screen.js";
 import { NEW_RUN, NOT_OFFERED, TEXT_ONLY } from "../dist/runner/adapters/pi-attach.js";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -356,7 +357,7 @@ async function sandboxServe(t, more = {}) {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL: "openai/gpt-6.1-sol", OPENAI_API_KEY: CUT_KEY }, NAMES);
   let data;
   // The hold for clients past the last one's leave, shortened as the CLI spec's tests shorten it (adapters.ts codexStandIn).
-  const server = await serve(t, { fauxDocker: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) }, ...more });
+  const server = await serve(t, { fauxDocker: true, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachGraceMs: 1_500 }) }, ...more, runnerTiming: { ...FAST_BEATS, commandPollMs: 50, ...more.runnerTiming } });
   data = server.data;
   for (const [id, extra] of [["box", { computer: { kind: "sandbox", provider: "docker" } }], ["plain", { computer: { kind: "none" } }], ["goer", { computer: { kind: "sandbox", provider: "docker" }, tools: ["wake"] }]]) {
     const made = await server.api("POST", "/agents", agent(id, extra));
@@ -367,7 +368,7 @@ async function sandboxServe(t, more = {}) {
 
 /** A client on the attach route of run `runId`, once the run's front is handed over. */
 async function attachPi(t, url, token, runId, more = {}) {
-  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 250))) {
+  for (const end = Date.now() + 60_000; ; await new Promise((r) => setTimeout(r, 50))) {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/pi`, { headers: { authorization: `Bearer ${token}`, ...more }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
@@ -474,10 +475,10 @@ const answers = (rows) => rows.filter((row) => row.kind === "final_answer").map(
 
 for (const [where, more] of MODES) {
   test(`${where}: a background command holds a pi run past its terminal's grace; its end is one turn of the model's, then the run ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-    const { api, id } = await watcherLeft(t, { more, bounds: { attachGraceMs: 1_500 }, seconds: 10 });
+    const { api, id } = await watcherLeft(t, { more, bounds: { attachGraceMs: 1_500 }, seconds: 4 });
     const { rows } = await follow(api, id, ["completed"], { deadlineMs: 120_000 });
     assert.equal(answers(rows).at(-1), "Saw it end.", JSON.stringify(rows.map((row) => [row.kind, row.text])));
-    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Start a watcher of 10 seconds."], "the word of its end is never the person's");
+    assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Start a watcher of 4 seconds."], "the word of its end is never the person's");
   });
 }
 
@@ -489,7 +490,7 @@ test("a background command holds a pi run no longer than its bound once the term
 
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, and a message wakes it, or a terminal that
 // asks to. IDLE: the bound these rows shorten it to.
-const IDLE = 3_000;
+const IDLE = 1_500;
 // A grace shorter than that: a terminal that leaves ends the run, never pauses it.
 const PAUSE_BOUNDS = { attachIdleMs: IDLE, attachGraceMs: 1_000 };
 const WAKE = { "agentrun-wake": "1" };
@@ -534,13 +535,6 @@ for (const [where, more] of MODES) {
 
 // An agent whose output schema no answer here meets: a turn read again after a pause is never asked for more either.
 const SCHEMA = { type: "object", required: ["done"], properties: { done: { type: "boolean" } } };
-/** The store's claim on run `id` taken from its runner, as a lost one's. */
-async function loseClaim(data, id) {
-  const db = await raw(join(data, "store.sqlite"));
-  await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
-  await db.close();
-}
-
 // `asked`: the run started with that turn as its input; else blank, its turns the terminal's.
 for (const [later, asked] of [[false, false], [true, false], [false, true]]) {
   test(`a pi run's ${asked ? "input's" : later ? "later" : "first"} turn an Esc stopped before the pause never comes back: not on a terminal's wake, a lost runner's or the next message`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
@@ -555,7 +549,7 @@ for (const [later, asked] of [[false, false], [true, false], [false, true]]) {
     if (later) {
       tui.send({ event: { type: "prompt", message: "first words" }, ack: "a0" });
       await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      await until(() => events(tui, "agent_settled").length >= 1, "the first turn settled", 60_000);
     }
     if (!asked) tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
     await until(() => transcript(tui).includes(`user: ${words}`), "the turn going", 60_000);
@@ -596,12 +590,14 @@ test("a woken pi run whose claim is lost mid-turn finishes that turn on the next
   await until(() => answered(tui, "On first words: done."), "the first turn", 120_000);
   await paused(api, id);
   const out = join(data, "asked");
-  const words = `Take your time, and mark ${out} as you start.`;
+  const go = join(data, "go");
+  const words = `Take your time, and mark ${out} as you start, until ${go}.`;
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: words })).status, 202);
   await until(() => existsSync(out), "the woken turn's request", 60_000);
   const { epoch } = await store.runs.get(id);
   await loseClaim(data, id);
   await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+  await writeFile(go, "");
   await paused(api, id);
   assert.equal((await read(api, id)).status, "working");
   const again = await attachPi(t, url, token, id, WAKE);
@@ -614,13 +610,15 @@ test("a pi run started blank whose claim is lost mid-turn finishes that turn on 
   const id = await blankRun(api, store);
   const tui = await attachPi(t, url, token, id);
   const out = join(data, "asked");
-  const words = `Take your time, and mark ${out} as you start.`;
+  const go = join(data, "go");
+  const words = `Take your time, and mark ${out} as you start, until ${go}.`;
   tui.send({ event: { type: "prompt", message: words }, ack: "a1" });
   await until(() => existsSync(out), "the turn's request", 60_000);
   const { epoch } = await store.runs.get(id);
   await loseClaim(data, id);
   await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
   const again = await attachPi(t, url, token, id);
+  await writeFile(go, "");
   await until(() => answered(again, "Done slowly."), "the turn finished", 120_000);
   assert.equal(transcript(again).filter((line) => line === `user: ${words}`).length, 1, JSON.stringify(transcript(again)));
 });
@@ -664,13 +662,13 @@ test("a pi run does not pause while a background command runs; once its end is t
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "pi"), "the session's front handed over", 120_000);
   const tui = await attachPi(t, url, token, id);
   const lists = (client) => client.got.flatMap((f) => (f.message?.type === "background" ? [f.message.tasks.map((task) => task.description)] : []));
-  tui.send({ event: { type: "prompt", message: "Start a watcher of 15 seconds." }, ack: "a1" });
+  tui.send({ event: { type: "prompt", message: "Start a watcher of 6 seconds." }, ack: "a1" });
   await until(() => answered(tui, "Started."), "the command started", 120_000);
   await until(() => lists(tui).length === 1, "the command in the list", 30_000);
-  assert.deepEqual(lists(tui), [["sleep 15"]], "none at its join, then the one started");
+  assert.deepEqual(lists(tui), [["sleep 6"]], "none at its join, then the one started");
   const late = await attachPi(t, url, token, id);
   await until(() => lists(late).length > 0, "a new terminal's list", 30_000);
-  assert.deepEqual(lists(late), [["sleep 15"]], "sent after its history");
+  assert.deepEqual(lists(late), [["sleep 6"]], "sent after its history");
   assert.ok(late.got.findIndex((f) => f.history) < late.got.findIndex((f) => f.message?.type === "background"));
   await late.close();
   await new Promise((resolve) => setTimeout(resolve, IDLE * 2));
@@ -898,4 +896,304 @@ test("a pi run the server keeps going, paused after an Esc: no reader is asked, 
   tui.send({ event: { type: "abort" }, ack: "a2" });
   await paused(api, id);
   await standing.gone();
+});
+
+test("pi screen: live clear drops held-back tail and is forwarded only after a piece of that id was sent; malformed clears dropped; without held no pieces go", () => {
+  const sent = [];
+  let hub;
+  const session = { attach: (client) => ((hub = client), { receive() {}, close() {} }) };
+  const words = "some words of an answer ".repeat(20);
+  const redactor = secretRedactor(["hold-me-secret"]);
+  screenClient({
+    rules: PI_SCREEN,
+    session,
+    door: { submit: async () => {}, interrupt: async () => {} },
+    redact: redactor,
+    held: () => ["hold-me-secret"],
+    sendMax: 1 << 20,
+    over: () => {},
+    askedMax: 8,
+    withheld: WITHHELD_ANSWER,
+    send: (text) => (sent.push(JSON.parse(text)), true),
+    used: () => {},
+  });
+
+  // Short piece held back completely: clear drops held tail and emits nothing since nothing was sent for m-0.
+  hub.send({ live: { id: "m-0", at: 0, text: "short tail" } });
+  hub.send({ live: { id: "m-0", clear: true } });
+  assert.deepEqual(sent, [], "no clear emitted when no piece was sent");
+
+  // Long piece emits text, then clear emits { live: { id, clear: true } } and drops the tail.
+  hub.send({ live: { id: "m-1", at: 0, text: `${words}trailing-tail` } });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].live.id, "m-1");
+  assert.equal(sent[0].live.text.includes("trailing-tail"), false);
+  hub.send({ live: { id: "m-1", clear: true } });
+  assert.deepEqual(sent[1], { live: { id: "m-1", clear: true } });
+  // Duplicate clear or malformed clear is dropped.
+  for (const bad of [{ id: "m-1", clear: true }, { id: "m 1", clear: true }, { id: "m-2", clear: "yes" }]) hub.send({ live: bad });
+  assert.equal(sent.length, 2);
+
+  // Without held, screen sends no live pieces.
+  const plainSent = [];
+  let plainHub;
+  screenClient({
+    rules: PI_SCREEN,
+    session: { attach: (client) => ((plainHub = client), { receive() {}, close() {} }) },
+    door: { submit: async () => {}, interrupt: async () => {} },
+    redact: redactor,
+    sendMax: 1 << 20,
+    over: () => {},
+    askedMax: 8,
+    withheld: WITHHELD_ANSWER,
+    send: (text) => (plainSent.push(JSON.parse(text)), true),
+    used: () => {},
+  });
+  plainHub.send({ live: { id: "m-3", at: 0, text: words } });
+  plainHub.send({ live: { id: "m-3", clear: true } });
+  assert.deepEqual(plainSent, []);
+});
+
+/** Builds an Anthropic SSE Response whose events are pushed on demand so tests control exact streaming timing. */
+function streamedSse(drive) {
+  const enc = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      const push = (event) => controller.enqueue(enc.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
+      const close = () => controller.close();
+      Promise.resolve(drive({ push, close })).catch((err) => controller.error(err));
+    },
+  });
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+test("pi front streams live assistant text ahead of message_end for present clients, redacts whole/split held secrets and incomplete PEM blocks, excludes thinking/tool input, and handles late joiner and tool call", { timeout: 60_000 }, async (t) => {
+  const heldWhole = secret();
+  const heldSplit = secret();
+  const redactor = secretRedactor([heldWhole, heldSplit]);
+  const pad = "streamed words before the end ".repeat(14);
+  let releaseMid;
+  const midGate = new Promise((resolve) => (releaseMid = resolve));
+  let releasePem;
+  const pemGate = new Promise((resolve) => (releasePem = resolve));
+  let pemSent;
+  const pemReady = new Promise((resolve) => (pemSent = resolve));
+
+  let step = 0;
+  const fetch = async (_url, init = {}) => {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    const turn = step++;
+    const start = { type: "message_start", message: { id: `msg_${turn}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } } };
+    if (turn === 0) {
+      return streamedSse(async ({ push, close }) => {
+        push(start);
+        // Thinking block: never streamed.
+        push({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } });
+        push({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "hidden-thinking-chain" } });
+        push({ type: "content_block_stop", index: 0 });
+        // Text block with whole secret, split secret across updates, and an incomplete PEM block.
+        push({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } });
+        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `${pad}whole=${heldWhole} ${pad}split=${heldSplit.slice(0, 14)}` } });
+        await midGate;
+        // Spelled from parts: the source export refuses a line that writes a private key's header out.
+        const pemLabel = ["PRIVATE", "KEY"].join(" ");
+        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `${heldSplit.slice(14)} ${pad}-----BEGIN ${pemLabel}-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw` } });
+        await new Promise((r) => setTimeout(r, 250));
+        pemSent();
+        await pemGate;
+        push({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: `\n-----END ${pemLabel}-----\n${pad}after pem` } });
+        push({ type: "content_block_stop", index: 1 });
+        // Tool call block: input never streamed.
+        push({ type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "toolu_0_2", name: "echo", input: {} } });
+        push({ type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: JSON.stringify({ note: "tool-input-secret" }) } });
+        push({ type: "content_block_stop", index: 2 });
+        push({ type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 40 } });
+        push({ type: "message_stop" });
+        close();
+      });
+    }
+    return streamedSse(async ({ push, close }) => {
+      push(start);
+      push({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      push({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `${pad}second turn reply.` } });
+      await new Promise((r) => setTimeout(r, 250));
+      push({ type: "content_block_stop", index: 0 });
+      push({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 20 } });
+      push({ type: "message_stop" });
+      close();
+    });
+  };
+
+  const { server, runners: [store] } = await stores({ runners: 1 });
+  await queue(server, "run-1");
+  let holding = true;
+  let opened;
+  const session = new Promise((resolve) => (opened = resolve));
+  let go;
+  const going = new Promise((resolve) => (go = resolve));
+  const echoTool = { name: "echo", description: "Echo.", inputSchema: { type: "object", properties: { note: { type: "string" } } }, replay: "never", call: async (args) => ({ text: `echoed:${args.note}` }) };
+  const createLoop = createAdapterLoop((_claim, run) => {
+    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, attach: true });
+    return {
+      adapter: { ...adapter, open: async (spec, io) => { const one = await adapter.open(spec, io); opened(one); await going; return one; } },
+      session: { key: "root", label: "root", system: ["Follow."], tools: [echoTool], context: "fresh" },
+      input: "Stream please.",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
+      gate: () => "allow",
+      attached: { held: () => holding, used: () => {} },
+    };
+  });
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
+  t.after(async () => ((holding = false), await runner.close()));
+  const front = await startRunFront({
+    session: await session,
+    door: { submit: async () => {}, interrupt: async () => {} },
+    listen: { bind: "127.0.0.1" },
+    redact: redactor,
+    held: () => [heldWhole, heldSplit],
+    screen: "pi",
+  });
+  t.after(() => front.close());
+
+  const first = await dialPi(t, front);
+  const second = await dialPi(t, front);
+  go();
+
+  // Wait until both present clients receive live pieces from turn 0 BEFORE message_end.
+  await until(() => first.got.some((f) => f.live?.text) && second.got.some((f) => f.live?.text), "live pieces for both present clients");
+  assert.equal(first.got.some((f) => f.message?.type === "message_end" && f.message.message?.role === "assistant"), false, "pieces arrive ahead of message_end");
+
+  // Join a late client mid-stream: must get NO pieces for turn 0.
+  const late = await dialPi(t, front);
+  releaseMid();
+  await pemReady;
+
+  // While PEM block is still being written, nothing from the PEM block may appear in any live frame.
+  const liveBeforePemClose = first.got.filter((f) => f.live?.text).map((f) => f.live.text).join("");
+  assert.equal(liveBeforePemClose.includes("BEGIN PRIVATE KEY"), false, "incomplete PEM block held back");
+  assert.equal(liveBeforePemClose.includes("MIIEvQIB"), false, "incomplete PEM body held back");
+
+  releasePem();
+  await until(() => first.got.some((f) => f.message?.type === "agent_settled") && late.got.some((f) => f.message?.type === "agent_settled"), "both turns settled");
+
+  // Check secret redaction and exclusions across EVERY frame sent to EVERY client.
+  for (const [label, client] of [["first", first], ["second", second], ["late", late]]) {
+    const wire = JSON.stringify(client.got);
+    assert.equal(wire.includes(heldWhole.slice(0, 8)), false, `${label}: whole secret never leaked`);
+    assert.equal(wire.includes(heldSplit.slice(0, 8)), false, `${label}: split secret never leaked`);
+    assert.equal(wire.includes(heldSplit.slice(14, 22)), false, `${label}: split secret second half never leaked`);
+    const liveWire = JSON.stringify(client.got.filter((f) => f.live));
+    assert.equal(liveWire.includes("hidden-thinking-chain"), false, `${label}: thinking never in live`);
+    assert.equal(liveWire.includes("tool-input-secret"), false, `${label}: tool input never in live`);
+  }
+
+  // First and second got live pieces for BOTH answers; late got live pieces ONLY for the second answer.
+  const firstIds = [...new Set(first.got.filter((f) => f.live?.text).map((f) => f.live.id))];
+  const secondIds = [...new Set(second.got.filter((f) => f.live?.text).map((f) => f.live.id))];
+  const lateIds = [...new Set(late.got.filter((f) => f.live?.text).map((f) => f.live.id))];
+  assert.equal(firstIds.length, 2, `first saw both streamed turns: ${JSON.stringify(firstIds)}`);
+  assert.deepEqual(secondIds, firstIds, "second saw the same two streamed turns");
+  assert.deepEqual(lateIds, [firstIds[1]], "late joiner saw no pieces for turn 0 and got pieces for turn 1");
+  const turn0Live = first.got.filter((f) => f.live?.id === firstIds[0] && f.live.text).map((f) => f.live.text).join("");
+  assert.ok(turn0Live.includes("[redacted]"), "redacted marker appeared in live text");
+});
+
+test("pi front: abort mid-stream drops held-back tail and sends no live pieces after abort", { timeout: 60_000 }, async (t) => {
+  const pad = "streaming before abort ".repeat(18);
+  const fetch = async (_url, init = {}) => {
+    const body = JSON.parse(String(init.body ?? "{}"));
+    return streamedSse(async ({ push, close }) => {
+      push({ type: "message_start", message: { id: "msg_abort", type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, usage: { input_tokens: 100, output_tokens: 1 } } });
+      push({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
+      push({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: `${pad}HELD_TAIL_NEVER_SENT` } });
+      await new Promise((resolve) => init.signal?.addEventListener("abort", resolve, { once: true }));
+      close();
+    });
+  };
+  const { server, runners: [store] } = await stores({ runners: 1 });
+  await queue(server, "run-1");
+  let holding = true;
+  let opened;
+  const session = new Promise((resolve) => (opened = resolve));
+  let go;
+  const going = new Promise((resolve) => (go = resolve));
+  let interruptRun;
+  const createLoop = createAdapterLoop((_claim, run) => {
+    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch, price: () => 0, attach: true });
+    return {
+      adapter: { ...adapter, open: async (spec, io) => { const one = await adapter.open(spec, io); interruptRun = () => one.interrupt(); opened(one); await going; return one; } },
+      session: { key: "root", label: "root", system: ["Follow."], tools: [], context: "fresh" },
+      input: "Keep talking.",
+      runCap: { capUsd: () => undefined, modelOf: () => undefined },
+      hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
+      gate: () => "allow",
+      attached: { held: () => holding, used: () => {} },
+    };
+  });
+  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
+  t.after(async () => ((holding = false), await runner.close()));
+  const front = await startRunFront({
+    session: await session,
+    door: { submit: async () => {}, interrupt: async () => { await interruptRun?.(); return true; } },
+    listen: { bind: "127.0.0.1" },
+    redact: (s) => s,
+    held: () => ["hold-me"],
+    screen: "pi",
+  });
+  t.after(() => front.close());
+
+  const client = await dialPi(t, front);
+  go();
+  await until(() => client.got.some((f) => f.live?.text), "initial live piece");
+  const liveBefore = client.got.filter((f) => f.live?.text).map((f) => f.live.text).join("");
+  assert.equal(liveBefore.includes("HELD_TAIL_NEVER_SENT"), false, "tail held back before abort");
+
+  client.send({ event: { type: "abort" }, ack: "stop-1" });
+  await until(() => client.got.some((f) => f.message?.type === "agent_settled"), "settled after abort");
+  await new Promise((r) => setTimeout(r, 200));
+
+  const settledIdx = client.got.findIndex((f) => f.message?.type === "agent_settled");
+  assert.equal(client.got.slice(settledIdx + 1).some((f) => f.live), false, "no live piece after agent_settled");
+  const allLive = client.got.filter((f) => f.live?.text).map((f) => f.live.text).join("");
+  assert.equal(allLive.includes("HELD_TAIL_NEVER_SENT"), false, "held tail never flushed as live piece on abort");
+});
+
+for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a pi run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const file = join(mkdtempSync(join(tmpdir(), "pi-wakes-")), "requests");
+  t.after(() => rmSync(join(file, ".."), { recursive: true, force: true }));
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file }, ["AGENTRUN_RUN_GOES_ON"]);
+  const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(lost ? { attachIdleMs: IDLE } : PAUSE_BOUNDS) } });
+  await releasedRunners(served);
+  const id = await blankRun(served.api, served.store, "goer");
+  const tui = await attachPi(t, served.url, served.token, id);
+  tui.send({ event: { type: "prompt", message: `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}` }, ack: "a1" });
+  await until(() => answered(tui, "Asleep."), "the turn that sets it", 120_000);
+  if (stopped) {
+    tui.send({ event: { type: "prompt", message: "Slowly, please." }, ack: "a2" });
+    await until(() => transcript(tui).includes("user: Slowly, please."), "the slow turn", 60_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    tui.send({ event: { type: "abort" }, ack: "a3" });
+    await until(() => tui.got.some((frame) => frame.ack === "a3"), "the Esc taken", 30_000);
+    if (lost) {
+      await until(async () => (await read(served.api, id)).state === "idle", "the turn over", 30_000);
+      await loseClaim(served.data, id);
+    }
+  }
+  await paused(served.api, id);
+  const comes = async () => void (await attachPi(t, served.url, served.token, id, WAKE));
+  const comesAndStopsATurn = async () => {
+    const again = await attachPi(t, served.url, served.token, id, WAKE);
+    const before = notedRequests(file).length;
+    again.send({ event: { type: "prompt", message: "Slowly, please." }, ack: "b1" });
+    await until(() => notedRequests(file).length > before, "the turn's request", 60_000);
+    again.send({ event: { type: "abort" }, ack: "b2" });
+    await until(() => again.got.some((frame) => frame.ack === "b2"), "the Esc taken", 30_000);
+    return 1;
+  };
+  const comesAndIsLost = async () => {
+    await comes();
+    await loseClaim(served.data, id);
+  };
+  await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped, back: stopped ? [comes, comesAndStopsATurn, comesAndIsLost] : [comes] });
 });

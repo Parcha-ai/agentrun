@@ -4,8 +4,12 @@
 // its claim's fence.
 import { createHash } from "node:crypto";
 import { endOpens, needsOwnKey, OFF_BY_PERSON, offReason, opensEnd, REMOVED_BY_PERSON, WAKE_GOAL_SETTLED, wakeOf } from "../run-wakes.js";
+import { IDLE_PAUSED_WORDS, idlePaused } from "../idle-pause.js";
+import { KINDS } from "../runner/journal-kinds.js";
+import { HOST_PHASE } from "../timeline/timeline.js";
 import type { Dialect } from "./dialect.js";
 import type { SqliteExecutor } from "./sqlite/connection.js";
+import { readableJson } from "./sqlite/run-launch.js";
 import type { GoalWake, ServerWake } from "./store.js";
 import { DELIVERY_CLEARED } from "./trigger-firings.js";
 
@@ -44,8 +48,7 @@ export async function writeGoalRow(tx: Tx, runId: string, wake: ServerWake, now:
   }
   // A stop is the run's until something goes on with it: taken by this end or an earlier claim, or refused by an end that
   // came first.
-  if (await tx.get(`SELECT 1 AS asked FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
-    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0)) LIMIT 1`, runId, runId)) return;
+  if (await askedToStop(tx, runId)) return;
   const run = await tx.get<{ agent_id: string; shelved: number | null }>("SELECT runs.agent_id, COALESCE(runs.archived_at, agents.archived_at) AS shelved FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id = ?", runId);
   if (!run || run.shelved !== null) return;
   const { nextAt } = wake.set;
@@ -69,13 +72,44 @@ export async function writeGoalRow(tx: Tx, runId: string, wake: ServerWake, now:
   await endFirings(tx, id);
 }
 
-/** The epoch of run `runId`'s failed or broken-off turn, where trigger `id` is its goal's wake, stands, and names that very turn. */
-export async function opensAt(tx: Tx, id: string, runId: string): Promise<number | undefined> {
-  if (id !== goalRowId(runId)) return undefined;
+/** Whether run `runId` was last asked to stop, nothing having gone on with it since: no message or raise after it, nor one
+ *  that waited at it (`went_on`, run-patch.ts refuseLeftovers). */
+const askedToStop = async (tx: Pick<Tx, "all">, runId: string): Promise<boolean> =>
+  (await tx.all<{ body: string | null }>(`SELECT body FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
+    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0))`, runId, runId)).some(({ body }) => (JSON.parse(body ?? "null") as { went_on?: unknown } | null)?.went_on !== true);
+
+/** The epoch of run `runId`'s failed or broken-off turn, where trigger `id` is a wake of it that stands and may open that
+ *  end: its goal's names that very turn, and one the run set itself opens a turn that its own claim saw break off
+ *  (EndData.brokeOff), unless the run was asked to stop. So does it a run paused idle after a turn that completed
+ *  (pauseOpens), with nothing waiting for it. */
+export async function opensAt(tx: Pick<Tx, "get" | "all"> & { readonly dialect: Dialect }, id: string, runId: string): Promise<number | undefined> {
   const row = await tx.get<{ target: string }>("SELECT target FROM triggers WHERE id = ? AND disabled IS NULL", id);
-  const end = await endOf(tx, runId);
-  return row && end && opensEnd(wakeOf(JSON.parse(row.target)), end) ? end.epoch : undefined;
+  const target = row && (JSON.parse(row.target) as { run_id?: unknown });
+  const wake = target?.run_id === runId ? wakeOf(target) : undefined;
+  const end = wake && (await endOf(tx, runId));
+  if (!wake || !end) return undefined;
+  if (wake.goal) return id === goalRowId(runId) && opensEnd(wake, end) ? end.epoch : undefined;
+  if (idlePaused(end)) {
+    const waits = await tx.get(`SELECT 1 AS waits FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL LIMIT 1`, runId);
+    return !waits && !(await askedToStop(tx, runId)) && (await tx.get(`SELECT 1 AS opens FROM runs WHERE id = ? AND ${pauseOpens(tx.dialect, "runs.id")}`, runId)) ? end.epoch : undefined;
+  }
+  if (end.state !== "stopped" || end.outcome !== "stopped" || (await askedToStop(tx, runId))) return undefined;
+  return (await endMarks(tx, runId)).brokeOff === true ? end.epoch : undefined;
 }
+
+/** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */
+export async function endMarks(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<{ readonly brokeOff?: unknown; readonly byItself?: unknown }> {
+  const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
+  const last = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
+  return (last && JSON.parse(last.record).data) ?? {};
+}
+
+/** Whether the newest idle pause of the run whose id is `run`, a column, says that its own wakes may open it (`takesWakes`). */
+export const pauseOpens = (d: Dialect, run: string): string => {
+  const record = readableJson(d, "p.record");
+  return `COALESCE((SELECT ${d.jsonValue(record, ["data", "takesWakes"])} FROM pi_entries p WHERE p.run_id = ${run} AND p.conversation_id = 1 AND ${d.jsonText(record, ["kind"])} = '${HOST_PHASE}'
+    AND ${d.jsonText(record, ["data", "summary"])} = '${IDLE_PAUSED_WORDS}' ORDER BY p.id DESC LIMIT 1), 'false') = 'true'`;
+};
 
 /** Whether trigger `id` is a wake of run `runId` that may not open it with no key brought: the run had one of its own. */
 export async function wakeNeedsKey(tx: Tx, id: string, runId: string): Promise<boolean> {
@@ -86,8 +120,8 @@ export async function wakeNeedsKey(tx: Tx, id: string, runId: string): Promise<b
   return needsOwnKey(JSON.parse(launch?.body ?? "null"), commands.map(({ body }) => ({ body: JSON.parse(body) as unknown })));
 }
 
-async function endOf(tx: Tx, runId: string): Promise<{ readonly epoch: number; readonly state: string; readonly outcome: string | null } | undefined> {
-  const run = await tx.get<{ epoch: number | string; state: string; outcome: string | null }>("SELECT epoch, state, outcome FROM runs WHERE id = ?", runId);
+async function endOf(tx: Pick<Tx, "get">, runId: string): Promise<{ readonly epoch: number; readonly state: string; readonly outcome: string | null; readonly summary: string | null } | undefined> {
+  const run = await tx.get<{ epoch: number | string; state: string; outcome: string | null; summary: string | null }>("SELECT epoch, state, outcome, summary FROM runs WHERE id = ?", runId);
   return run && { ...run, epoch: Number(run.epoch) };
 }
 

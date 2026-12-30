@@ -21,8 +21,8 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-attach-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 
 const jsonl = (name) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
-const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.355.jsonl');
-const SDK = jsonl('attach-sdk-cli-2.1.355.jsonl');
+const TRANSCRIPT = jsonl('attach-transcript-cli-2.1.358.jsonl');
+const SDK = jsonl('attach-sdk-cli-2.1.358.jsonl');
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 /** A client that keeps what it is sent, and a door that keeps what it is handed. */
@@ -44,6 +44,8 @@ function door({ refuse } = {}) {
     interrupt: async () => void calls.push(['interrupt']),
   };
 }
+/** What a client is sent as a turn begins. */
+const STARTS = { starts: true };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hubOn = (source = {}) => new ClaudeAttachHub({ history: async () => ({ lines: TRANSCRIPT, submissionOf: () => undefined }), open: () => false, used: () => false, ...source });
 
@@ -95,14 +97,14 @@ test('each message the CLI emits goes to every client, an answer\'s text in piec
   for (const message of SDK) hub.message(message);
   for (const one of [a, b]) {
     assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [
-      { id: 'msg_fake_1', at: 0, text: 'I will run the tests in the box first.' }, 'assistant', 'assistant', 'user',
+      STARTS, { id: 'msg_fake_1', at: 0, text: 'I will run the tests in the box first.' }, 'assistant', 'assistant', 'user',
       { id: 'msg_fake_2', at: 0, text: 'All 12 tests pass. Nothing else to do.' }, 'assistant', 'result',
     ]);
     const live = one.frames.slice(1).filter((f) => f.message).map((f) => f.message);
     const result = live.at(-1);
     assert.equal(result.total_cost_usd, 0);
     assert.equal(result.modelUsage, undefined);
-    // The CLI's estimate under any other name (2.1.355 repeats it by model in model_usage_since_last_result).
+    // The CLI's estimate under any other name (2.1.358 repeats it by model in model_usage_since_last_result).
     assert.doesNotMatch(JSON.stringify({ ...result, total_cost_usd: undefined }), /"[^"]*cost[^"]*":/i);
     assert.equal(result.subtype, 'success');
   }
@@ -130,9 +132,9 @@ test('the answer being written goes in pieces to the clients that were there whe
   hub.message(begins('m-2'));
   hub.message(writes('three'));
   const after = (one) => one.frames.slice(1).map((f) => f.live ?? f.message.uuid);
-  assert.deepEqual(after(first), [{ id: 'm-1', at: 0, text: 'one ' }, { id: 'm-1', at: 2, text: 'two' }, 'a-1', { id: 'm-2', at: 0, text: 'three' }]);
-  assert.deepEqual(after(late), ['a-1', { id: 'm-2', at: 0, text: 'three' }], 'never an answer from its middle');
-  assert.deepEqual(after(gone), [{ id: 'm-1', at: 0, text: 'one ' }], 'nothing once it left');
+  assert.deepEqual(after(first), [STARTS, { id: 'm-1', at: 0, text: 'one ' }, { id: 'm-1', at: 2, text: 'two' }, 'a-1', { id: 'm-2', at: 0, text: 'three' }]);
+  assert.deepEqual(after(late), [STARTS, 'a-1', { id: 'm-2', at: 0, text: 'three' }], 'never an answer from its middle');
+  assert.deepEqual(after(gone), [STARTS, { id: 'm-1', at: 0, text: 'one ' }], 'nothing once it left');
 });
 
 test('of the model\'s events only the main thread\'s text goes on as it is written: no thinking, no call\'s input, no sub-agent\'s words, and nothing after the turn\'s end', async () => {
@@ -150,7 +152,7 @@ test('of the model\'s events only the main thread\'s text goes on as it is writt
   hub.turnStarted();
   hub.turnEnded();
   hub.message(writes('after the stop', 2));
-  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [{ id: 'm-1', at: 2, text: 'shown' }, 'result']);
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [STARTS, { id: 'm-1', at: 2, text: 'shown' }, 'result']);
 });
 
 test('a message that comes while the history is read is sent after it, once, and one the history holds is not sent again', async () => {
@@ -166,7 +168,7 @@ test('a message that comes while the history is read is sent after it, once, and
   release({ lines: TRANSCRIPT, submissionOf: () => undefined });
   await tick();
   assert.ok(one.frames[0].history);
-  assert.deepEqual(one.frames.slice(1).map((f) => f.message.uuid), ['new-one']);
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.uuid), ['new-one', STARTS]);
 });
 
 test('a client\'s turn goes to the door under its own id (a UUID), as text; an image or a refused turn is answered in words', async () => {
@@ -236,6 +238,43 @@ const responses = (one) => one.frames.slice(1).map((f) => f.message.response);
 const refused = (id, error = CLAUDE_ATTACH_NOT_OFFERED) => ({ subtype: 'error', request_id: id, error });
 
 const LATER = 'agentrun: the run has nothing to count right now. Ask again after its next answer';
+
+test('file_suggestions is answered with what the door lists, as the terminal takes it; without that function it is refused as before; a list that fails is an empty one', async () => {
+  const hub = hubOn();
+  const [one, bare, failing] = [client(), client(), client()];
+  const asked = [];
+  const found = { suggestions: [{ path: 'src/' }, { path: 'src/alpha.ts' }], cwd: '/workspace' };
+  const listed = hub.join(one, { ...door(), files: async (query) => (asked.push(query), found) });
+  const without = hub.join(bare, door());
+  const broken = hub.join(failing, { ...door(), files: () => { throw new Error('the list broke in /srv/runs'); } });
+  await tick();
+  asks(listed, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(listed, 'r2', { subtype: 'file_suggestions', query: 7 });
+  asks(without, 'r3', { subtype: 'file_suggestions', query: 'al' });
+  asks(broken, 'r4', { subtype: 'file_suggestions', query: 'al' });
+  await tick();
+  assert.deepEqual(asked, ['al', '']);
+  assert.deepEqual(responses(one), ['r1', 'r2'].map((id) => ({ subtype: 'success', request_id: id, response: found })));
+  assert.deepEqual(responses(bare), [refused('r3')]);
+  assert.deepEqual(responses(failing), [{ subtype: 'success', request_id: 'r4', response: { suggestions: [] } }]);
+});
+
+test('a slow list of files holds back none of the client\'s next requests: a stop goes at once, and the list is answered when it comes', async () => {
+  const hub = hubOn();
+  const one = client();
+  let list;
+  const open = { ...door(), files: () => new Promise((resolve) => (list = resolve)) };
+  const attached = hub.join(one, open);
+  await tick();
+  asks(attached, 'r1', { subtype: 'file_suggestions', query: 'al' });
+  asks(attached, 'r2', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'r2' }]);
+  list({ suggestions: [], cwd: '/workspace' });
+  await tick();
+  assert.deepEqual(responses(one).map((r) => r.request_id), ['r2', 'r1']);
+});
 
 const SQUARE = { color: 'c', isFilled: true, categoryName: 'Messages', tokens: 5, percentage: 1, squareFullness: 0.5 };
 const FULL = {
@@ -389,7 +428,7 @@ test('the history keeps the main thread\'s user and assistant lines alone, and n
   hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, door());
   await tick();
   assert.deepEqual(one.frames[0].history.map((m) => m.uuid), ['keep']);
-  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
+  assert.deepEqual(Object.keys(one.frames[0].history[0]).sort(), ['message', 'parent_tool_use_id', 'session_id', 'timestamp', 'type', 'uuid'], 'no cwd, branch, version or other field of the line');
 });
 
 test('a history says a long tool result as its size, with none of its text; a short one, and what was asked and answered, stay whole', async () => {
@@ -687,6 +726,30 @@ test('prompts a stop left unread, said again in one message: the clients that dr
   }
 });
 
+test('a message sent again under a new id, its turn having failed before the model had it, is drawn once, by the clients that drew it and by one that joins later', async () => {
+  for (const sent of ['66666666-6666-4666-8666-666666666666', 'agentrun:command:7']) {
+    const again = `${sent}:77777777-7777-4777-8777-777777777777`;
+    const lines = [];
+    const ids = submissionsByUuid([sent, again]);
+    const hub = hubOn({ history: async () => ({ lines: [...lines], submissionOf: (one) => ids.get(one) }) });
+    const here = client();
+    hub.join(here, door());
+    await tick();
+    for (const id of [sent, again]) hub.message({ type: 'user', message: { role: 'user', content: 'one more' }, parent_tool_use_id: null, uuid: uuidFrom(id), session_id: 's' }, id, [id]);
+    const drawn = (one) => one.frames.flatMap((f) => [...(f.history ?? []), f.message]).filter((m) => m?.type === 'user');
+    assert.equal(drawn(here).length, 1, `drawn once: ${sent}`);
+    for (const held of [false, true]) {
+      if (held) lines.push({ type: 'user', uuid: uuidFrom(again), sessionId: 's', message: { role: 'user', content: 'one more' } });
+      const later = client();
+      hub.join(later, door());
+      await tick();
+      assert.equal(drawn(later).length, 1, `a later client, held by the journal ${held}: ${sent}`);
+      assert.equal(drawn(later)[0].uuid, drawn(here)[0].uuid, `a client that drew it and comes back knows it by its id, held by the journal ${held}: ${sent}`);
+      if (sent.startsWith('6')) assert.equal(drawn(later)[0].uuid, sent, 'under the id its client typed it with');
+    }
+  }
+});
+
 test('the list of tasks holds each sub-agent while it works, beside the commands, and none past the turn', async () => {
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
   const seen = [];
@@ -870,7 +933,7 @@ test('a turn that ended with no result sent gets one for its clients; a turn tha
   hub.turnStarted();
   hub.turnEnded();
   hub.turnEnded();
-  assert.deepEqual(one.frames.slice(1).map((f) => f.message.subtype ?? f.message.type), ['assistant', 'error_during_execution', 'success', 'error_during_execution']);
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.subtype ?? f.message.type), ['assistant', 'error_during_execution', 'success', STARTS, 'error_during_execution']);
 });
 
 test('a client joining as the next turn starts, before its first message, reads it as running', async () => {
@@ -938,14 +1001,21 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   const attached = session.attach(first, host);
   await tick();
   assert.deepEqual(first.frames, [{ history: [], open: false, again: true }]);
+  /** Whether a turn runs for the clients, and whether they have the last one's end. */
+  const reads = () => [session.turning, session.ending];
+  assert.deepEqual(reads(), [false, false], 'no turn yet');
 
   const uuid = '5e0bc1f2-8d0a-4c55-9a39-2f4b54b0a002';
   attached.receive({ event: { type: 'user', uuid, message: { role: 'user', content: 'hello' } }, ack: 'k1' });
   for (let i = 0; i < 100 && !first.frames.some((f) => f.ack); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.equal((await session.turnEnd()).status, 'completed');
+  const ended = session.turnEnd();
+  for (let i = 0; i < 1000 && !first.frames.some((f) => f.message?.type === 'result'); i++) await new Promise((resolve) => setTimeout(resolve, 1));
+  assert.deepEqual(reads(), [false, true], 'its end is sent');
+  assert.equal((await ended).status, 'completed');
+  assert.deepEqual(reads(), [false, true], 'and the session is done with it: over for them all the same, until the next begins');
   const live = first.frames.slice(1);
-  assert.deepEqual(live[0], { ack: 'k1' });
-  const shown = live.slice(1).map((f) => f.message);
+  assert.deepEqual(live.slice(0, 2), [{ live: STARTS }, { ack: 'k1' }]);
+  const shown = live.slice(2).map((f) => f.message);
   assert.deepEqual(shown[0], { type: 'user', message: { role: 'user', content: 'hello' }, parent_tool_use_id: null, uuid, session_id: shown[0].session_id }, 'the turn\'s user message, under the client\'s id');
   assert.ok(shown.some((m) => m.type === 'assistant'));
   assert.equal(shown.at(-1).type, 'result');
@@ -957,6 +1027,9 @@ test('a session made with attach: the client\'s turn runs under its id, and a la
   const [{ history }] = later.frames;
   assert.deepEqual(history.map((m) => m.type), ['user', 'assistant']);
   assert.equal(history[0].uuid, uuid, 'read from the journal under the same id');
+  await session.send('again', { id: '5e0bc1f2-8d0a-4c55-9a39-2f4b54b0a003' });
+  assert.deepEqual(reads(), [true, false], 'the next turn runs');
+  assert.equal((await session.turnEnd()).status, 'completed');
 });
 
 test('the runner\'s own text sent as a turn between turns is a notice to a client, live and read from the journal, the same id sent again too', async (t) => {
@@ -1206,6 +1279,60 @@ async function joined() {
   return { hub, one };
 }
 
+test('clients are told once that a turn begins, whoever began it: at the drive\'s start, as the CLI takes a message after an end, or as an answer starts by itself; one that joins a running turn is told after the history', async () => {
+  const { hub, one } = await joined();
+  const frames = (of, from = 1) => of.frames.slice(from).map((f) => f.live ?? f.message.type);
+  const ends = () => hub.message({ type: 'result', subtype: 'success', uuid: 'r', session_id: 's' });
+  const says = () => hub.message({ type: 'assistant', uuid: 'a', session_id: 's', parent_tool_use_id: null, message: { id: 'm', content: [{ type: 'text', text: 'said' }] } });
+  assert.equal(hub.rested, false, 'nothing has ended');
+  hub.turnStarted();
+  send(hub, A);
+  lifecycle(hub, 'started', A);
+  hub.message(begins('m'));
+  says();
+  assert.deepEqual(frames(one), [STARTS, 'user', 'assistant'], 'once, before the message');
+  const late = client();
+  hub.join(late, door());
+  await tick();
+  assert.deepEqual(late.frames.at(-1), { live: STARTS }, 'the last of what a client that joins is sent');
+  // A message the CLI holds since before the end is the next turn, begun as it takes it.
+  send(hub, B);
+  ends();
+  assert.equal(hub.rested, true, 'over for the clients');
+  const between = client();
+  hub.join(between, door());
+  await tick();
+  assert.ok(between.frames.every((f) => !f.live), 'none runs');
+  lifecycle(hub, 'started', B);
+  assert.equal(hub.rested, false);
+  assert.deepEqual(frames(one, 4), ['user', 'result', STARTS]);
+  says();
+  ends();
+  // The CLI goes on by itself, on a helper's answer.
+  hub.message(begins('m-3'));
+  hub.message(begins('m-4'));
+  assert.deepEqual(frames(one, 7), ['assistant', 'result', STARTS]);
+  ends();
+  // Only its helpers work: the main conversation rests, and no terminal is shown at work.
+  hub.turnGoesOn();
+  assert.equal(hub.rested, false, 'a message that comes now is this turn\'s');
+  hub.turnEnded();
+  assert.deepEqual(frames(one, 10), ['result', 'result']);
+});
+
+test('a turn the runner starts itself (a wake, "Continue.") is told as begun once too: the notice its prompt is drawn as takes nothing back', async () => {
+  const { hub, one } = await joined();
+  hub.turnStarted();
+  hub.message({ type: 'user', uuid: 'p', session_id: 's', parent_tool_use_id: null, message: { role: 'user', content: 'Continue.' } }, 'note:');
+  const late = client();
+  hub.join(late, door());
+  await tick();
+  assert.deepEqual(late.frames.at(-1), { live: STARTS }, 'one that joins before the first words sees the turn at work');
+  hub.message(begins('m'));
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [STARTS, 'system']);
+  assert.equal(late.frames.filter((f) => f.live).length, 1);
+});
+
 test('a message taken in the middle of a turn is named by the next answer alone, under the client\'s id', async () => {
   const { hub, one } = await joined();
   send(hub, A);
@@ -1224,7 +1351,7 @@ test('a message taken in the middle of a turn is named by the next answer alone,
   lifecycle(hub, 'completed', B);
   hub.turnEnded();
   assert.equal(one.frames.length, sent, 'no lifecycle frame reaches a client, and none opens a turn again');
-  assert.ok(one.frames.slice(1).every((f) => f.message.type !== 'command_lifecycle'));
+  assert.ok(one.frames.slice(1).every((f) => f.message?.type !== 'command_lifecycle'));
 });
 
 test('two messages taken before one answer are both named, in order; so is each submission one message carries', async () => {
@@ -1416,4 +1543,58 @@ test('a history\'s bound on a result is its content\'s: hunks within their own b
   assert.ok(JSON.stringify(hunks).length > 4_000, 'longer as JSON than a result may be');
   assert.deepEqual((await pastResult(answered('edited', { 'agentrun/editHunks': hunks }))).tool_use_result._meta, { 'agentrun/editHunks': hunks });
   assert.equal((await pastResult(answered('x'.repeat(4_001), { 'agentrun/editHunks': HUNKS }))).tool_use_result, undefined);
+});
+
+test('lineMessage passes a valid timestamp on for every kind of line it shows, and omits one that is missing or not a date', () => {
+  const at = '2026-12-22T17:48:07.415Z';
+  const fromRunner = (id) => (id === 'runner-u' || id === 'runner-q' ? 'runner:1' : undefined);
+  const kinds = [
+    ['user', { type: 'user', uuid: 'u-1', sessionId: 's', timestamp: at, message: { role: 'user', content: 'hello' } }],
+    ['assistant', { type: 'assistant', uuid: 'a-1', sessionId: 's', timestamp: at, message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }],
+    ['tool_result', { ...resultLine(ASKED, CALL, { text: 'ok', isError: false }), timestamp: at }],
+    ['queued_command', { type: 'attachment', uuid: 'att-1', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'q-1', prompt: 'wait' } }],
+    ['runner user notice', { type: 'user', uuid: 'runner-u', sessionId: 's', timestamp: at, message: { role: 'user', content: 'note' } }],
+    ['runner queued notice', { type: 'attachment', uuid: 'att-2', sessionId: 's', timestamp: at, attachment: { type: 'queued_command', source_uuid: 'runner-q', prompt: 'note' } }],
+  ];
+  for (const [label, line] of kinds) {
+    const shown = lineMessage(line, fromRunner);
+    assert.equal(shown?.timestamp, at, label);
+    for (const bad of [undefined, null, '', 'not-a-date', 1797961687415]) {
+      const without = bad === undefined ? (({ timestamp: _t, ...rest }) => rest)(line) : { ...line, timestamp: bad };
+      const plain = lineMessage(without, fromRunner);
+      assert.equal('timestamp' in plain, false, `${label} with ${String(bad)}`);
+    }
+  }
+});
+
+test('get_workspace_diff answers only its client and never holds up a stop', async () => {
+  const hub = hubOn();
+  const [one, other] = [client(), client()];
+  const pending = Promise.withResolvers();
+  const open = { ...door(), diff: () => pending.promise };
+  const attached = hub.join(one, open);
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+  asks(attached, 's1', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 's1' }]);
+  const diff = { source: { kind: 'working-tree' }, hunks: [] };
+  pending.resolve(diff);
+  await tick();
+  assert.deepEqual(responses(one)[1], { subtype: 'success', request_id: 'd1', response: { diff } });
+  assert.deepEqual(responses(other), []);
+});
+
+test('get_workspace_diff tells a run with no checkout from a read that failed', async () => {
+  const failed = async () => { throw new Error('failed'); };
+  for (const [diff, noDiffReason] of [[undefined, 'no-repository'], [async () => undefined, 'no-repository'], [failed, 'diff-failed']]) {
+    const one = client();
+    const attached = hubOn().join(one, { ...door(), diff });
+    await tick();
+    asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+    await tick();
+    assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason } }]);
+  }
 });

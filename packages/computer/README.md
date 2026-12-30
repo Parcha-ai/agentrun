@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/archil-browser`, `/tensorlake`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -366,7 +366,8 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
   and the reply says `INT` was not sent: `{note}`. A terminal with no foreground group left (the program let go of it, or is ending) has `INT` go to the
   program's group, and the reply says so: `{note}`. `TERM`, `KILL` and `HUP` always go to the program's group.
 - Starts take turns. A `process.start` cancelled while it waits for its turn, or before its program runs, is `aborted`,
-  and nothing it started is left.
+  and nothing it started is left. The 30 s wait for the guard to report back includes handing it the program.
+  If it gives no answer, the daemon ends that guard and its descendants and returns a `timeout` error.
 - Writes to one process take turns. A write waits at most 10 s, its turn included, for the program to read; the rest is
   a `timeout` error that says how much was written. A cancelled write, waiting for its turn or writing, is `aborted`.
 - The guard keeps no copy of a program's stdin, stdout or stderr pipes once the program runs. So when the program, and
@@ -504,7 +505,8 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
 - `PROVIDERS` is what Settings offers: each entry's `id`, `label`, `keys` (the serve-side names Settings accepts, each
   required or not; never a value), `mounts` (the mount kinds its computers take; `[]` cannot mount the run's folder),
   `metered` (the vendor bills by time), and `capabilities`, the machine kind and groups of each configuration it
-  offers. Its `kinds` are derived from those by `serves`, never written by hand.
+  offers. Its `kinds` are derived from those by `serves`, never written by hand, without the kinds its descriptor says it
+  gives no agent (`unserved`): Settings lists a provider under its `kinds` alone, so one with none is not offered.
 - An entry's `defaultImage` names the image a computer of each setting kind starts from when its setting names none,
   each the constant its provider module owns. A kind with no entry has no default, and the caller refuses the setting in
   words. Docker has none: serve builds its image itself.
@@ -848,7 +850,9 @@ by its rectangle), so a longer one ends the connection before anything is alloca
   xdotool does: the character is bound to a keycode with no keysym (`ChangeKeyboardMapping`), then typed with it.
   Unlike xdotool the binding is not undone, which would race a client still reading the map; it stays, so the
   character has a key from then on. When no keycode is free, the binding used longest ago is moved once it has
-  settled (250 ms after its last key, so clients have read the events bound to it). A `type` needing more keycodes at
+  settled (1 s after its last key, so clients have read the events bound to it). A program that hangs longer reads the
+  new character in place of the old: when a key pressed in the last 10 s was moved, the answer's `note` says to check
+  the text. A `type` needing more keycodes at
   once than the map can give is refused as `limit`, before any key, saying to type it in parts.
 
 ## Settings
@@ -3295,6 +3299,111 @@ AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chrom
   pnpm --filter @parcha/agentrun-computer run conformance --provider local-chrome --kind browser
 ```
 
+## A browser in a sandbox of its own: only the hosts you list
+
+`browser/Dockerfile` builds an image that runs one Chromium in a sandbox and lets it reach only the hosts it is given. Its
+programs are this package's own (`src/listed-browser`). The [`archil-browser` provider](#in-an-archil-sandbox-the-archil-browser-provider)
+runs it in an Archil sandbox. Anywhere else, you make the sandbox, start the browser in it and delete the sandbox.
+
+Build it from this repository's root, after `pnpm run build`. The tag is the recipe's hash, so a changed recipe is a new image:
+
+```sh
+docker build -t "agentrun-browser:$(node packages/computer/browser/recipe.mjs)" -f packages/computer/browser/Dockerfile packages/computer
+```
+
+A plain Debian 13 sandbox takes the same build: unpack the files `node packages/computer/browser/recipe.mjs files` lists,
+then run `sh browser/install.sh` as root.
+
+Start the browser once, as root, with its settings on stdin. Give the command's full path: a sandbox may run commands with a
+`PATH` that leaves out `/usr/local`.
+
+```sh
+/usr/local/sbin/agentrun-browser start < settings.json
+```
+
+```json
+{
+  "only": [{ "host": "example.com", "addresses": ["93.184.215.14"] }],
+  "secret": "<43 to 128 base64url characters, new for each browser>",
+  "deadline": "2030-01-01T00:30:00Z",
+  "window": { "width": 1280, "height": 800 }
+}
+```
+
+- `only`: 1 to 64 exact host names, each with the public addresses you looked up for it. The browser reaches them over
+  HTTPS on port 443 only. The sandbox resolves no name itself.
+- `deadline`: when the browser ends, at most a day from now.
+- `window`: optional. The size of the page, in pixels, 1280x800 if you leave it out. A tab in a window of its own has another size.
+
+It prints one line. `{"ready":true,"port":8722}` means the browser runs until its deadline. `{"failed":"..."}` says why it
+does not, with exit code 1. Settings with a wrong value or an unknown field are refused before anything starts.
+
+To drive it, open a WebSocket to `/devtools/browser` on that port and send the secret in the header
+`x-agentrun-browser-secret`. A client without the secret gets 401 and learns nothing else. The port speaks plain HTTP, so
+publish it only through your vendor's TLS address, with the vendor's own token too.
+
+What holds inside the sandbox:
+
+- The gate runs as a user of its own. It holds the only way out (the egress proxy of
+  [the local browser](#a-local-browser-this-machines-chrome-no-keys), with your list) and the only way in (the relay with the secret).
+- Chromium runs as another user, with its own sandbox on. Chromium's user can't read the secret, the gate's files or its
+  memory.
+- Neither user has a capability in your sandbox or can gain one. `/proc` shows `CAP_SYS_ADMIN` on one process, a Chromium
+  zygote. That is Chromium's own sandbox at work: the capability counts only inside a user namespace which that sandbox
+  made, and which holds no user but Chromium's.
+- The supervisor ends the gate first, then every process of Chromium's user, at the deadline, on SIGTERM, or when either
+  ends.
+- A sandbox takes one browser in its life. A second start is refused, so nothing a page left behind reaches another browser.
+
+What it needs from you:
+
+- **Set the same list in the sandbox's own network rule**, before you start the browser. A page that breaks out of
+  Chromium can reach Chromium's DevTools inside the sandbox, and can open a connection that does not go through the proxy.
+  Only a rule outside the sandbox stops that connection.
+- **A kernel that lets a user make a user namespace**, which Chromium's own sandbox is built on. A start without it is
+  refused, never made with the sandbox off. Docker's default seccomp profile does not let one.
+- **A new image for each Chromium security release.** Move the snapshot instant in `browser/install.sh`.
+
+### In an Archil sandbox: the archil-browser provider
+
+`src/archil-browser.ts`, provider id `archil-browser`, makes one Archil sandbox for each browser, and deletes it at the
+release. It needs the optional `disk` package, as [Archil's sandboxes](#archil) do.
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+const browsers = await providerFor("archil-browser", { apiKey, region: "aws-us-east-1" }); // serve passes ARCHIL_API_KEY and archilRegion
+const made = await browsers.create({ image: "chromium", lifetimeMs: 30 * 60_000, network: { allow: ["app.example.com"] } }, { requestId: "r1#3" });
+const connected = await browsers.connect(made.value); // connected.value.cdp: { url, headers, maxMessageBytes }
+await browsers.release(made.value, "delete");
+```
+
+- **A list, always.** `network` is `{ allow: [...] }`: 1 to 64 exact host names, reached over HTTPS on port 443. `open`,
+  `none`, a wildcard and an address are refused by `check()`. The list can't change afterwards.
+- **The list holds twice.** It is Archil's outbound rule, outside the sandbox, and the browser's own proxy, inside it. The
+  create answers once Archil reads that rule back exactly. Otherwise it deletes the sandbox and fails. `attach` and
+  `connect` read the rule again, and refuse a browser whose rule is not its list.
+- **Each host needs a public IPv4 address**, looked up on your machine at the create. A host without one fails the create.
+- **The way in has two locks**: Archil's own token for the port, and the image's secret. Both are headers in
+  `connect()`'s `cdp.headers`, never in the URL. The secret is derived from your API key and the sandbox's id, so any process
+  that holds the key can connect, and nothing stores it.
+- **The longest message is 32 MiB** (`cdp.maxMessageBytes`). Give it to your driver, so that a page can't fill its memory.
+- **Its end.** `lifetimeMs` is 1 minute to 6 hours. Archil deletes the sandbox at that deadline, even if your process has died.
+- **Size**: 1 vCPU and 2 GiB, which Archil bills by the second.
+- **The image** is `ghcr.io/parcha-ai/agentrun-browser:<recipe hash>`. To use your own, pass `image`, a public OCI image
+  built from `browser/Dockerfile`.
+- **Not declared**: saved profiles, stealth, downloads, a live view.
+
+No setting can give a browser a list, so its descriptor says it gives no agent a browser (`unserved`). Settings does not
+list it, `auto` never picks it, and an agent that names it is refused. A host that calls the package makes one as above.
+
+The conformance run makes one real, billed sandbox. Its browser may reach `example.com` alone:
+
+```sh
+AGENTRUN_COMPUTER_LIVE_ARCHIL_BROWSER=1 COMPUTER_ARCHIL_BROWSER_API_KEY=... COMPUTER_ARCHIL_BROWSER_REGION=aws-us-east-1 \
+  pnpm --filter @parcha/agentrun-computer run conformance --provider archil-browser
+```
+
 ## Phone harness (the phone kind)
 
 ```ts
@@ -4149,7 +4258,7 @@ status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invali
 
 `ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that
 is kept over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
-through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
+through it, but for the [listed browser](#in-an-archil-sandbox-the-archil-browser-provider)'s one port. Its caller names and labels these sandboxes itself, and must not use the `computer-`
 prefix: that is how the listing above, and the janitor behind it, never see one.
 
 | Call | What it does |
@@ -4191,6 +4300,38 @@ To make a template:
    exits 0 and prints an empty JSON array. A program made with `archil services create` starts by itself at each boot of
    every fork, before the outbound rule can be read, and Archil's API lists none of them.
 4. Stop it. `fork` refuses a template that is not stopped, and `admit` asks for the list again in each fork.
+
+#### A sandbox somebody else made
+
+`HostedProvider.openExisting(id, { holder, folder })` opens a sandbox that its owner makes, starts, pauses and pays for,
+for one caller at a time. It makes, starts, wakes, pauses, stops, limits and deletes nothing.
+
+```ts
+const opened = await archil.openExisting(id, { holder: 7, folder: "/work/repo" });
+if (opened.ok) {
+	const { connection } = opened.value; // yours alone
+	await connection.client.call("exec.run", { argv: ["git", "status"], cwd: "/work/repo", timeoutMs: 10_000 });
+	await connection.close(); // lets go of the sandbox; what you started there runs on
+}
+```
+
+1. It reads the sandbox's state and its outbound rule. Neither read wakes a sandbox. One that does not run is `refused`
+   with its state as the error's `standing` (`paused`, `stopped`, `starting`, `failed`; none for a state not known here),
+   and one whose rule is not "deny everything" is `invalid`. Nothing is sent to either.
+2. It makes the checks of `admit`, above, which puts this release's computerd there if none runs.
+3. It takes the sandbox for `holder`, your number. A higher number takes it over: the programs an earlier caller left
+   running end first, and that caller's calls are `refused` from then on. A lower one is `refused` with the standing
+   `other`, which means this alone. The same number again is the same caller's, whose programs run on. A computerd of a release before holders is
+   `unsupported` until the owner stops the sandbox and starts it again.
+4. It checks that the folder is there and that the programs' user, 2510 unless the provider's options say another, may write in it. If not, it is `invalid`.
+
+A sandbox with a name or labels of this adapter's own making is `invalid`, and no error gives the sandbox's id. After its
+owner paused and woke it, open it again: the old connection is gone.
+
+A sandbox its owner pauses while a caller has it open stays paused. Archil ends the connection, the caller's calls answer
+`gone`, and its `close` reads the state first and sends nothing to a sandbox that does not run. Archil does wake a paused
+sandbox for any new command, so two moments are left in which a pause may be undone: while a caller is opening the sandbox,
+and the instant between that read of a `close` and what it then sends. Pause it between callers.
 
 serve prices Archil's time at its list prices when no setting names one: $0.055 a vCPU-hour and $0.020 a GiB-hour
 ([pricing](https://archil.com/pricing), [billing](https://docs.archil.com/administration/billing)).

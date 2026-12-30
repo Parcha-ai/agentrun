@@ -38,8 +38,8 @@ const asksSummary = (request) => /Respond with TEXT ONLY/.test(JSON.stringify(re
 
 /** A capped run that reads files until its window is full, and on past the summary: what the provider billed, what the
  *  cap answered each request, what the run's records count, and what was sent. `lastOutput`: the output tokens billed for
- *  the answer before the summary, so how much of the cap is left for it. */
-async function longRun(t, capUsd, lastOutput = OUTPUT) {
+ *  the answer before the summary, so how much of the cap is left for it. `most`: the files it reads. */
+async function longRun(t, capUsd, lastOutput = OUTPUT, most = READS) {
   const root = mkdtempSync(join(tmpdir(), "agentrun-claude-summary-cap-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   let reads = 0, files = 0, cached = 0;
@@ -47,7 +47,7 @@ async function longRun(t, capUsd, lastOutput = OUTPUT) {
   const provider = await fakeAnthropic({
     reply: (request) => {
       if (asksSummary(request)) return { text: "<summary>THE-SUMMARY of the files read</summary>" };
-      if (reads >= READS) return { text: "all read" };
+      if (reads >= most) return { text: "all read" };
       reads += 1;
       return { tool: { name: "mcp__hands__read", input: {} } };
     },
@@ -129,4 +129,13 @@ test("a cap with little room left limits the summary to it, and one with none re
   assert.ok(Math.abs(refusals[0].asked.inputTokensMax - limited.answers[at].asked.inputTokensMax) < 500, "of the same size");
   assert.equal(refused.sent.length, at, "nothing is sent after it");
   assert.equal(refused.spend.requests.length, at, "nor booked for it");
+});
+
+test("a summary asked for near the cap takes no note of it: the note waits for the turn's answer that nears the cap after it", { skip, timeout: 90_000 }, async (t) => {
+  const { bills, sent } = await longRun(t, 1.8, 14_000, 40);
+  const noted = sent.flatMap((one, i) => (/finish now with your answer/.test(JSON.stringify(one.body.messages)) ? [i] : []));
+  const at = bills.findIndex((bill) => bill.summary);
+  assert.ok(at > 0, "summarised");
+  assert.ok(!noted.includes(at), "the summary carries no note");
+  assert.ok(noted.length > 0 && noted[0] > at, `requests with the note: ${noted.join(", ")}, the summary: ${at}`);
 });

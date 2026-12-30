@@ -6,6 +6,7 @@
 // bound; a new server that dies mid-takeover leaves the old one serving until the next one stands by.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { test } from "node:test";
 import { client as pgClient, postgresOnly } from "./store-target.mjs";
 import { admin, deployment, health, seed, sleep, TOKEN, until } from "./fixtures/deployment-pg.mjs";
@@ -29,14 +30,14 @@ test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service addres
   const base = `http://127.0.0.1:${service.port}/v2`;
   const old = await d.start("old");
   service.add(old.port);
-  await until("the old server in the rotation", () => service.ready().includes(old.port));
+  await until("the old server in the rotation", () => service.ready().includes(old.port), { server: old });
   const runId = await seed(base);
   const callers = load({ base, token: TOKEN, runId, agentId: "guide" });
   await sleep(1_000);
   // The new server stands by: ready to be routed to, holding what it gets, while the old one serves.
   const next = await d.start("new");
   service.add(next.port);
-  await until("the new server standing by", () => service.ready().includes(next.port));
+  await until("the new server standing by", () => service.ready().includes(next.port), { server: next });
   const standby = await health(next.port);
   assert.deepEqual(standby, { status: 200, body: { status: "standby", checks: { store: "standby", disk: "ok" } } });
   assert.deepEqual(healthProblems(standby), [], "the standby's health is the contract's");
@@ -45,11 +46,11 @@ test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service addres
   const stopAt = Date.now();
   old.child.kill("SIGTERM");
   service.terminating(old.port);
-  await until("the old server draining", () => old.said(/draining: serving/));
+  await until("the old server draining", () => old.said(/draining: serving/), { server: old });
   const draining = await health(old.port);
   assert.deepEqual(draining, { status: 503, body: { status: "draining", checks: { store: "draining", disk: "ok" } } }, "out of the rotation while it drains");
   assert.deepEqual(healthProblems(draining), [], "the draining health is the contract's");
-  await until("the new server serving the store", async () => (await health(next.port)).body.status === "ok");
+  await until("the new server serving the store", async () => (await health(next.port)).body.status === "ok", { server: next });
   const servedAt = Date.now();
   assert.equal(await old.exited, 0, old.err.join("\n"));
   assert.ok(old.said(/draining: a standby waits; handing over/), old.err.join("\n"));
@@ -66,18 +67,18 @@ test("a rolling deploy with AGENTRUN_HANDOFF: callers through the service addres
 test("an old server that hangs in its drain is taken over by the standby within AGENTRUN_HANDOFF_TAKEOVER, and ends without taking the store back once it runs again", { ...postgresOnly("a deployment's Postgres store"), timeout: 180_000 }, async (t) => {
   const d = await deployment(t, { AGENTRUN_HANDOFF_LINGER: "1s", AGENTRUN_HANDOFF_STANDBY_WAIT: "1s", AGENTRUN_HANDOFF_DRAIN: "2s", AGENTRUN_HANDOFF_TAKEOVER: "5s" });
   const old = await d.start("old");
-  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200, { server: old });
   const runId = await seed(`http://127.0.0.1:${old.port}/v2`);
   const next = await d.start("new");
-  await until("the new server standing by", async () => (await healthStatus(next.port)) === 200);
+  await until("the new server standing by", async () => (await healthStatus(next.port)) === 200, { server: next });
   old.child.kill("SIGTERM");
-  await until("the old server saying it drains", () => old.said(/draining: serving/));
+  await until("the old server saying it drains", () => old.said(/draining: serving/), { server: old });
   // Hung: it said it drains, and does nothing more.
   old.child.kill("SIGSTOP");
   const hungAt = Date.now();
   // A request sent to the standby now is held until it serves.
   const held = fetch(`http://127.0.0.1:${next.port}/v2/runs/${runId}`, { headers: { authorization: `Bearer ${TOKEN}` } });
-  await until("the new server serving the store", async () => (await health(next.port)).body.status === "ok", 60_000);
+  await until("the new server serving the store", async () => (await health(next.port)).body.status === "ok", { ms: 60_000, server: next });
   t.diagnostic(`hung to serving: ${Date.now() - hungAt} ms`);
   assert.ok(next.said(/still held it 5 s after it said it drains: its owner lock's session was ended, and this server takes the store over/), next.err.join("\n"));
   const answered = await held;
@@ -97,7 +98,7 @@ test("an old server that hangs in its drain is taken over by the standby within 
 test("a new server that dies mid-takeover leaves the old one serving until the next one stands by, which takes the store and replays its keys", { ...postgresOnly("a deployment's Postgres store"), timeout: 180_000 }, async (t) => {
   const d = await deployment(t, { AGENTRUN_HANDOFF_LINGER: "1s", AGENTRUN_HANDOFF_STANDBY_WAIT: "60s", AGENTRUN_HANDOFF_DRAIN: "2s", AGENTRUN_HANDOFF_TAKEOVER: "90s" });
   const old = await d.start("old");
-  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200, { server: old });
   const oldBase = `http://127.0.0.1:${old.port}/v2`;
   await seed(oldBase);
   const headers = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", "idempotency-key": "before-handoff" };
@@ -105,9 +106,9 @@ test("a new server that dies mid-takeover leaves the old one serving until the n
   const first = await create(oldBase);
   assert.equal(first.status, 202);
   const dying = await d.start("dying");
-  await until("the first new server standing by", async () => (await healthStatus(dying.port)) === 200);
+  await until("the first new server standing by", async () => (await healthStatus(dying.port)) === 200, { server: dying });
   old.child.kill("SIGTERM");
-  await until("the old server saying it drains", () => old.said(/draining: serving/));
+  await until("the old server saying it drains", () => old.said(/draining: serving/), { server: old });
   dying.child.kill("SIGKILL");
   await dying.exited;
   // No standby waits now: past its linger the old server still answers what reaches it.
@@ -116,7 +117,7 @@ test("a new server that dies mid-takeover leaves the old one serving until the n
   assert.equal(read.status, 200, "the old server keeps serving while no standby waits");
   assert.equal(read.headers.get("connection"), "close", "each answer closes its connection while it drains");
   const next = await d.start("next");
-  await until("the next server serving the store", async () => (await healthStatus(next.port)) === 200 && (await health(next.port)).body.status === "ok", 90_000);
+  await until("the next server serving the store", async () => (await healthStatus(next.port)) === 200 && (await health(next.port)).body.status === "ok", { ms: 90_000, server: next });
   assert.equal(await old.exited, 0, old.err.join("\n"));
   assert.ok(old.said(/draining: a standby waits; handing over/), old.err.join("\n"));
   const replay = await create(`http://127.0.0.1:${next.port}/v2`);
@@ -127,7 +128,7 @@ test("a new server that dies mid-takeover leaves the old one serving until the n
 test("a new server whose schema awaits a migration fails its start before it stands by, so the old server is never asked to hand over", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
   const d = await deployment(t, {});
   const old = await d.start("old");
-  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200, { server: old });
   // The schema one migration behind the build: the new server, with AGENTRUN_MIGRATE=off, may not serve it.
   await admin(`DELETE FROM ${d.schema}.schema_migrations WHERE version = (SELECT max(version) FROM ${d.schema}.schema_migrations)`);
   const behind = await d.start("behind", { AGENTRUN_MIGRATE: "off" });
@@ -140,13 +141,13 @@ test("a new server whose schema awaits a migration fails its start before it sta
 test("a new server whose schema check waits behind a table lock fails its start within the check's bound, never standing by, and the old server keeps the store", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
   const d = await deployment(t, {});
   const old = await d.start("old");
-  await until("the old server serving", async () => (await healthStatus(old.port)) === 200);
+  await until("the old server serving", async () => (await healthStatus(old.port)) === 200, { server: old });
   const locker = await pgClient();
   let stuck;
   try {
     await locker.query(`BEGIN; LOCK TABLE ${d.schema}.schema_migrations IN ACCESS EXCLUSIVE MODE`);
     stuck = await d.start("stuck", { AGENTRUN_MIGRATE: "off" });
-    await until("the new server's end", () => stuck.child.exitCode !== null, 45_000);
+    await until("the new server's end", () => stuck.child.exitCode !== null, { ms: 45_000, server: stuck });
   } finally {
     await locker.end();
   }
@@ -171,6 +172,29 @@ test("a request a closing drain did not start is answered as a restart's: 503, t
   assert.equal(error.message, "This AgentRun server is handing over to a new one, and did not start the request. Send it again in 1 s.");
   assert.equal(error.retryable, true);
   assert.equal(error.details?.reason, "server_unavailable");
+});
+
+for (const shared of [false, true]) test(`a request sent on a kept connection as the drain goes on to close is served, not dropped (${shared ? "beside other servers" : "handing the store over"})`, async (t) => {
+  const HEAD = "GET /v2/agents HTTP/1.1\r\nhost: a\r\n\r\n";
+  const drain = new HttpDrain(async () => "ok");
+  const server = createServer(drain.request((_req, res) => res.end("served")));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const connection = async () => {
+    const socket = connect(server.address().port, "127.0.0.1");
+    const caller = { said: "", ask: () => { caller.said = ""; socket.write(HEAD); }, closed: new Promise((resolve) => socket.on("close", resolve)) };
+    socket.on("data", (bytes) => { caller.said += bytes; }).on("error", () => {});
+    caller.ask();
+    await until("the first answer", () => caller.said.endsWith("served"));
+    return caller;
+  };
+  const [asks, quiet] = [await connection(), await connection()];
+  const store = { markDraining: async () => {}, standbyWaiting: async () => true };
+  // Its last line before it closes: the request is on its way, and this process has not read it yet.
+  await drain.drain({ server, store, shared, settings: { ...HANDOFF_DEFAULTS, lingerMs: 50 }, say: (line) => { if (/ waits; handing over$|serves the store; stopping$/.test(line)) asks.ask(); } });
+  await Promise.all([asks.closed, quiet.closed]);
+  assert.match(asks.said, /^HTTP\/1\.1 200 OK\r\n[^]*connection: close\r\n[^]*served$/i);
+  assert.ok(quiet.said.endsWith("served"), "a quiet one is closed at once, as before");
 });
 
 test("AGENTRUN_HANDOFF's settings: off unless set to 1, each bound a duration, and a takeover bound longer than a whole drain", () => {

@@ -143,6 +143,37 @@ test("on a computer, bash's description says a program the command leaves runnin
   assert.equal(bashOf("computer").description, `${start}${leftRunning}${bounded}; for longer work use bash_background.`);
 });
 
+for (const [shell, granted, leftRunning, longer, hint] of [
+  ["computer", ["bash"], " A program the command leaves running (with &, nohup or setsid) is ended with it.", "", ""],
+  ["computer", ["bash", "bash_background"], " A program the command leaves running (with &, nohup or setsid) is ended with it: start one that should keep running, such as a server, with bash_background.", "; for longer work use bash_background", " For longer work use bash_background."],
+  ["local", ["bash", "bash_background"], "", "", ""],
+]) {
+  test(`${shell} with ${granted.join(" and ")} granted gives consistent bash instructions and timeout answers`, async () => {
+    const bash = async ({ command }) => command === "slow" ? { text: "", error: "Command timed out after 295 seconds" } : { text: "ok" };
+    const registry = createRegistry({ maxExecS: 295, shell, executors: { ...injected, bash } }, granted);
+    const def = registry.list().find((tool) => tool.name === "bash");
+    const invoke = (command) => registry.invoke("bash", { command, timeout: 900 }, { hands: { maxExecS: 295 } });
+    const capped = "bash runs a command for at most 295 s: this one ran with 295 s, not the 900 s asked." + hint;
+    assert.deepEqual({
+      description: def.description,
+      parameter: def.parameters.properties.timeout.description,
+      warning: (await invoke("true")).diagnostics.at(-1).message,
+      error: (await invoke("slow")).error,
+    }, {
+      description: `Execute a bash command in the current working directory. Returns combined stdout and stderr. Output is truncated to last 2000 lines or 50KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.${leftRunning} Each command is stopped after 120 s by default, at most 295 s${longer}.`,
+      parameter: `Timeout in seconds: 120 s by default, at most 295 s${longer}.`,
+      warning: capped,
+      error: `Command timed out after 295 seconds. ${capped}`,
+    });
+  });
+}
+
+test("no shell offers no bash even with both tools granted", async () => {
+  const registry = createRegistry({ maxExecS: 295, shell: "none", executors: injected }, ["bash", "bash_background"]);
+  assert.deepEqual(registry.list().map((def) => def.name), NONE);
+  assert.equal((await registry.invoke("bash", { command: "true", timeout: 900 }, { hands: {} })).error, NO_SHELL);
+});
+
 test("a failure is an answer, its words apart from the output: a timed-out bash keeps what it printed first, then the timeout and the cap's words", async () => {
   // bash's own run over the hands, as a host gives it: the output as text, a timeout as the answer's error.
   const run = async (args, call) => {

@@ -8,13 +8,13 @@
 // here; scripts/check-daemon-version.mjs holds a pull request to that. `npm run build:daemon` prints the values to record.
 
 /** What the daemon reports in its hello, and prints for `computerd version`. */
-export const DAEMON_VERSION = "0.1.0-beta.1500";
+export const DAEMON_VERSION = "0.1.0-beta.1641";
 
 /** The digest of the source that version is built from (scripts/daemon-source.mjs, sourceDigest). */
-export const DAEMON_SOURCE = "sha256:93dc018ebaf18620df1f64ef1c5f4922d3bf33f1608bfdad149400106be0d65c";
+export const DAEMON_SOURCE = "sha256:e130a4aed0915e6b850f31eb23c3eb13c55a9f53b3b9b9bc13b06038e07177bd";
 
 /** The sha256 of dist/computerd-linux-<arch>, built with the Go version daemon/go.mod names. */
 export const DAEMON_SHA256 = {
-	amd64: "e9d3f8d41130ec24f6ddf6d524189e06a6de92bb6ac782af1ae8b68da5a4d677",
-	arm64: "35e3361ebe2e60202f5c713aeff4b5cf3631c76694bd839cc9a39297b12ede63",
+	amd64: "bfe11459446140216784f66c6448df6d4f3172d874716cb454b150c4acce791d",
+	arm64: "698efa6ea92dbe95fe264400287549df918bed06ee881679e816a7742c0aecbb",
 } as const;

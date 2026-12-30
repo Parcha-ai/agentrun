@@ -76,7 +76,7 @@ export async function readAgentAttach(store: AgentAttachStore, sealKey: Buffer, 
 export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId: string, cli: AttachCli): Promise<boolean> {
   const wanted = runAttachHarnessOf(cli);
   if (wanted === undefined) return false;
-  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown; place?: unknown } | undefined;
+  const body = (await store.runs.launch(runId).catch(() => undefined))?.body as { pane?: unknown; harness?: unknown; place?: unknown; existing_computer?: unknown } | undefined;
   if (!body || typeof body !== "object" || body.pane !== undefined) return false;
   if (typeof body.harness === "string" && body.harness !== wanted) return false;
   // Its revision: its harness where its launch names none, and its computer.
@@ -84,7 +84,7 @@ export async function harnessAttach(store: Pick<Store, "runs" | "agents">, runId
   const revision = run ? await store.agents.revision(run.revisionId) : undefined;
   if (nativeOf(revision?.body)) return false;
   const harness = typeof body.harness === "string" ? body.harness : run ? harnessOfBody((revision?.body ?? {}) as { harness?: string }) : undefined;
-  return runAttachCliOf(harness, revision?.body, body.place) === cli;
+  return runAttachCliOf(harness, revision?.body, body.place, body.existing_computer !== undefined) === cli;
 }
 
 /** How long an attach waits for a woken pane's session. */
