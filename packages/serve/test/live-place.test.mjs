@@ -505,6 +505,31 @@ test("an answer to another question goes on with it; ended by somebody else's me
   await follow(server.api, run.id, ["completed"]);
 });
 
+test("words sent after the run's end open it with no place shared, whoever sent them and by whichever road, and those refused there open nothing", { timeout: 240_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64") });
+  const server = await setup(t, READS);
+  const { api, store, data } = server;
+  const typed = (run, ownKey) => (text, { "agentrun-caller": name }) => attachMessage(store, Buffer.alloc(32, 7), run.id, text, "tui-1", async () => {}, { caller: `token:t/${name}`, proof: callerProof(Buffer.alloc(32, 7), run.id, `token:t/${name}`) }, data, undefined, false, ownKey);
+  await Promise.all([ADA, BOB].flatMap((who) => ["message", "terminal"].map(async (road) => {
+    const run = await shared(server);
+    await run.step("Here.");
+    await follow(api, run.id, ["completed"]);
+    assert.deepEqual([await run.kept(), await store.settings.get(liveOverKey(run.id))], [undefined, "done"]);
+    // On a run whose caller hands its model key the terminal's words are refused, and nothing of them is written.
+    await assert.rejects(typed(run, true)("Where are they?", who), /the run ended before it took this message/);
+    assert.equal((await run.view()).status, "completed");
+    const before = (await store.commands(run.id, 0)).length;
+    await (road === "message" ? run.says : typed(run))("Where are they?", who);
+    assert.equal((await store.commands(run.id, 0)).length, before + 1);
+    await run.works();
+    await over(run.put({ at: at(70_000) }, ADA), "done");
+    for (const what of ["look", "told"]) await run.step(what);
+    const { rows } = await follow(api, run.id, ["completed"]);
+    assert.match(JSON.stringify(rows), /Not shared\./);
+    assert.equal(await run.kept(), undefined);
+  })));
+});
+
 test("a stop while messages wait ends it, and of two ends the first is told", { timeout: 120_000 }, async (t) => {
   const server = await setup(t);
   for (const [senders, why] of [[[ADA], "stop"], [[ADA, BOB], "message"]]) {
