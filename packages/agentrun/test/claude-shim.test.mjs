@@ -3054,6 +3054,58 @@ test("one Esc with a message waiting: the terminal is shown at work until that m
   });
 });
 
+test("a message typed while there was no line waits behind the turn that went on: the terminal sends the second Esc on as well", async (t) => {
+  const hub = standIn();
+  const w = await watched(t, () => shimOf(t, hub));
+  hub.send({ live: { starts: true } });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  const sent = typeOne(w, "two");
+  await sleep(150); // it waits in the shim
+  hub.send({ history: [], open: true });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["end", "starts"]);
+});
+
+test("two messages wait, and Esc is pressed after the stopped turn has ended: the terminal is shown at work for the second as long as for the first, never for good", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 300 }));
+  const { hub, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await passes(0);
+  await sleep(200);
+  await pressEsc(w, "esc-2");
+  await sleep(200);
+  await passes(0);
+  const had = ["starts", "end", "starts", "r-1", "starts", "end", "starts"];
+  assert.deepEqual(turns(), had);
+  await pressEsc(w, "esc-3");
+  await sleep(200);
+  await passes(0);
+  assert.deepEqual(turns().slice(had.length), ["end"]);
+});
+
+test("a stop the run refuses after a second Esc leaves the turn its sign of work", async (t) => {
+  const w = await watched(t);
+  const { hub, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await pressEsc(w, "esc-1");
+  await pressEsc(w, "esc-2");
+  assert.equal(await passes(2_000), 2);
+  hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
+  assert.equal(await passes(2_000), 3);
+});
+
 test("no message waits behind the turn Esc stops: the terminal hears of its end from the run alone", async (t) => {
   const cases = {
     "the one typed is the turn's own": async (w) => {
