@@ -1477,6 +1477,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
+  const holds = await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1506,7 +1507,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
-    ...((await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true)) ? { not_exportable: "location" as const } : {}),
+    ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a
