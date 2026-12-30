@@ -384,7 +384,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { forgetPlace, keepPlace } from "./given-place.js";
+import { forgetPlace, holdsPlace, keepPlace } from "./given-place.js";
 import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
@@ -4508,7 +4508,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A lead's worker was compared with its lead at one version (runner/team-rows.ts start): it stays on it, whoever asks.
       if (await workerOf(store, row.id, row.labels)) throw new ApiError("not_continuable", "This run stays on the version it is on: it is a lead's worker, and its rights were compared with its lead's at that version. Start a new run on the new version.", { details: { reason: REVISION_CODES.kind, kind: "worker" } });
       const to = await agents.revision(run.agentId, asked);
-      return revisionMoveOf(startDeps, await needAgent(run.agentId), row, readLaunchBody((await store.runs.launch(run.id)).body), from as unknown as Revision, to ? { revision: to.revision as unknown as Revision, version: to.version } : undefined, { asked, ...given });
+      return revisionMoveOf(startDeps, await needAgent(run.agentId), row, readLaunchBody((await store.runs.launch(run.id)).body), from as unknown as Revision, to ? { revision: to.revision as unknown as Revision, version: to.version } : undefined, { asked, ...given, holds: () => holdsPlace(store, run.id) });
     },
     keyMove: async (run, key, keys) => {
       await refuseLoginMoveWhileEarlierRunner(store.runners);

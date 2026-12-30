@@ -27,6 +27,12 @@ export const offersOf = (value: unknown): readonly Offer[] => {
   return kinds.includes("location") && (value as unknown[]).includes(LIVE) ? [...kinds, LIVE] : kinds;
 };
 
+/** What a run's questions may ask for on a server that offers `server`: what the run was started with (`launch`), and no
+ *  more. A launch that does not say leaves it to the server: one that was offered nothing, on a computer that ends with it,
+ *  or one from before launches said so. */
+export const offeredTo = (server: readonly Offer[] | undefined, launch: readonly Offer[] | undefined): readonly Offer[] =>
+  (server ?? []).filter((offer) => launch === undefined || launch.includes(offer));
+
 /** Whether the operator turned the live place on. Throws, in words that name both settings, where it can't be. */
 export function liveLocationFrom(text: string | undefined, kinds: readonly DeviceKind[]): boolean {
   const value = (text ?? "").trim();
