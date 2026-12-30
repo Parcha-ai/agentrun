@@ -1,12 +1,13 @@
 // The kinds of answer a person can give from their device, one table: a new kind is one file here and one line below.
+import { calendar_entry, type EntryAsks, free_times, type FreeAsks } from "./calendar.js";
 import { contact } from "./contact.js";
 import type { DeviceKindSpec } from "./kind.js";
 import { location } from "./location.js";
 
-const KINDS = { location, contact };
+const KINDS = { location, contact, free_times, calendar_entry };
 export type DeviceKind = keyof typeof KINDS;
 /** What a question may carry beside `wants`. */
-export type Asks = { exact?: true; fields?: ("phone" | "email")[] };
+export type Asks = { exact?: true; fields?: ("phone" | "email")[] } & FreeAsks & EntryAsks;
 /** What a person hands over, as its kind's `given` says. */
 export type Given = Record<string, unknown>;
 
