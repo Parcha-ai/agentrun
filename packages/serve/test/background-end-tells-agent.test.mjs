@@ -1498,6 +1498,82 @@ test("a tool read the end before the computer was lost", async (t) => {
   assert.equal(run.sends.length, 1);
 });
 
+/** A turn in flight, its command lost with the computer in it. */
+async function lostInTurn(t, steers = false, open = true) {
+  const box = computer();
+  box.start("1", "long");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open, steers, tools: boundTools(box) });
+  await until(() => run.lists.at(-1)?.length === 1, "listed");
+  const list = async (callId) => (await run.tools.find((one) => one.name === "bash_list").call({}, { callId, signal: run.io.signal })).text;
+  backgroundLost(box.hands);
+  const over = async () => (run.finish(), await turnsOver(run, 1), await quiet(600));
+  return { box, run, list, over };
+}
+const SAID = "\n\n[Started before the computer was lost, and ended with it: background process 1. Output outside the run's folder is gone. A process started since may have the same number.]";
+
+for (const looked of [false, true]) test(`a command lost with its computer in a turn is said in the next tool's answer, once, and asks no turn after the job's answer${looked ? ", though the runner's looks took the loss for the next turn first" : ""}`, { timeout: 30_000 }, async (t) => {
+  const { run, list, over } = await lostInTurn(t);
+  if (looked) await quiet(600);
+  const words = await list("c1");
+  assert.ok(words.endsWith(SAID), words);
+  assert.equal(await list("c2"), words.slice(0, -SAID.length));
+  await over();
+  assert.deepEqual([run.sends.length, (await run.told()).length], [1, 0]);
+  await run.release();
+});
+
+for (const [whose, callId] of [["a tool's own nested call", "outer/1"], ["a call the harness's script made", "script-1"], ["a sub-agent's call", "sub-1"]]) {
+  test(`a command lost with its computer in a turn leaves the words of ${whose} as they are: the model's next answer says it`, { timeout: 30_000 }, async (t) => {
+    const { run, list, over } = await lostInTurn(t);
+    if (callId === "sub-1") {
+      run.io.onEvent({ type: "child", id: "kid", callId: "spawn", title: "Its task", model: "m-1", state: "running" });
+      assert.equal(await run.io.gate({ callId, tool: "bash_list", args: {}, conversation: "kid" }), "allow");
+    }
+    const words = await list(callId);
+    assert.doesNotMatch(words, /computer was lost/);
+    assert.equal(await list("c1"), words + SAID);
+    await over();
+    assert.deepEqual([run.sends.length, (await run.told()).length], [1, 0]);
+    await run.release();
+  });
+}
+
+test("a command lost with its computer in a turn is told once, as a text in it, by a session that takes texts there: no tool's answer says it", { timeout: 30_000 }, async (t) => {
+  const { run, list, over } = await lostInTurn(t, true);
+  assert.doesNotMatch(await list("c1"), /computer was lost/);
+  await until(() => run.steers.length === 1, "the steer");
+  await over();
+  assert.deepEqual([run.sends.length, run.steers.length], [1, 1]);
+  await run.release();
+});
+
+test("a command lost with its computer in a turn, told as the next turn: no tool's answer in that turn says it again", { timeout: 30_000 }, async (t) => {
+  const { run, list } = await lostInTurn(t, false, 2);
+  await quiet();
+  run.finish();
+  await until(() => run.sends.length === 2, "the text as the next turn");
+  assert.doesNotMatch(await list("c1"), /computer was lost/);
+  run.finish();
+  await turnsOver(run, 2);
+  await quiet(600);
+  assert.deepEqual([run.sends.length, (await run.told()).length], [2, 1]);
+  await run.release();
+});
+
+for (const [how, end] of [["no tool answered after it", "finish"], ["the turn whose tool said it failed", "fail"]]) {
+  test(`a command lost with its computer in a turn is told once as the next turn when ${how}`, { timeout: 30_000 }, async (t) => {
+    const { run, list } = await lostInTurn(t);
+    if (end === "fail") await list("c1");
+    run[end]();
+    await until(() => run.sends.length === 2, "the text as the next turn");
+    await quiet(600);
+    assert.match(run.sends[1].text, /^Background process 1 ended: its computer was lost\./);
+    assert.deepEqual([run.sends.length, (await run.told()).length], [2, 1]);
+    await run.release();
+  });
+}
+
 /** A job's turn that started a background command, its runner lost, and the claim after it on a new computer. */
 async function replacedMidTurn(t, more = {}) {
   const first = await scenario(t, { box: computer(), open: true });
@@ -1585,4 +1661,16 @@ test("a replacement leaves out recorded ends told or read, even when a later sta
   ];
   assert.deepEqual(backgroundIn(entries, true).lost, []);
   assert.deepEqual(backgroundIn([...entries, ...start("1", "new")], true).lost, [{ id: "1", command: "new", startedAt: 10 }]);
+});
+
+test("a command under the number of one lost before it, in one turn: the loss the turn's end tells is the older one's, and the newer one's own is still told", () => {
+  const start = (callId, at) => [
+    { kind: KINDS.callStart, data: { callId, tool: "bash_background", input: { command: callId } } },
+    { kind: KINDS.callEnd, data: { callId, status: "done", output: "Started background process 1.", at } },
+  ];
+  const turnEnd = (...endsRead) => ({ kind: KINDS.turnEnd, data: { endsRead } });
+  const entries = [...start("old", 10), ...start("new", 20), turnEnd("1@lost-10")];
+  assert.deepEqual(backgroundIn(entries, true).lost, [{ id: "1", command: "new", startedAt: 20 }]);
+  assert.deepEqual(backgroundIn([...entries, turnEnd("1@lost-20")], true).lost, []);
+  assert.deepEqual(backgroundIn([...entries, turnEnd("1@21")], true).lost, [], "or it ended by itself");
 });

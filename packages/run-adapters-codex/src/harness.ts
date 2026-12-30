@@ -1923,6 +1923,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         linked = {
           init,
           threadId,
+          // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
+          folders: new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]),
           children: () => children?.threads() ?? new Map(),
           keepQuestionTurn: async (record) => {
             journal.append(QUESTION_STREAM, record);

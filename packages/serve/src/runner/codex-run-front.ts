@@ -51,6 +51,8 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
   record?(text: string): Promise<void>;
+  /** The session's folders on the runner, each with the name a client is shown for it (CodexAttachHub.folders). */
+  folders?(): ReadonlyMap<string, string>;
   /** Whether a turn of the session runs now and no stop has reached it (AdapterSession.turning). */
   readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
@@ -430,7 +432,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // rewritten: checked one piece at a time, a value cut across pieces would pass each check and join whole in the
       // client. Its item's end carries the whole text, rewritten as one frame.
       const streamed = typeof message.method === "string" && STREAMED.some(([kind]) => kind.test(message.method as string));
-      const shown = streamed ? text : asRunFolderText(text, sessionFolder);
+      const shown = streamed ? text : asRunFolderText(text, sessionFolder, opts.session.folders?.());
       try {
         if (shown !== text && redact(shown) === shown) text = shown;
       } catch {}
@@ -847,16 +849,20 @@ export function sessionFolderOf(message: RpcMessage, answers?: string): string |
 }
 
 /** `text`, a message's JSON as a client is sent it, with the session's folder on the runner (`folder`), and every path
- *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: the folder alone, or
- *  followed by a `/`, a closing quote or an escape. A path split, encoded, or counted (a text element's byte range) is
- *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. */
-export function asRunFolderText(text: string, folder: string | undefined): string {
-  if (!folder) return text;
-  const said = JSON.stringify(folder).slice(1, -1);
-  if (!text.includes(said)) return text;
+ *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: never the start of a
+ *  longer name (`<folder>-old`, `<folder>.bak`). A path split, encoded, or counted (a text element's byte range) is
+ *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. `others`: more of
+ *  the session's folders, each with its own name (AttachableSession.folders). */
+export function asRunFolderText(text: string, folder: string | undefined, others?: ReadonlyMap<string, string>): string {
+  const names = new Map([...(others ?? []), ...(folder ? [[folder, RUN_FOLDER] as const] : [])].map(([path, name]) => [JSON.stringify(path).slice(1, -1), JSON.stringify(name).slice(1, -1)]));
+  // The longest first: a folder inside another has its own name.
+  const said = [...names.keys()].filter((path) => path.length > 1 && text.includes(path)).sort((a, b) => b.length - a.length);
+  if (!said.length) return text;
   // As a whole path only: never inside a longer one (`/var<folder>/x`: a path character before it), and at its end only
-  // (the folder itself, or a path under it, never a longer name it begins).
-  return text.replace(new RegExp(`(?<![A-Za-z0-9._~/-])${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+  // (the folder itself, or a path under it, never a longer name it begins). A line's start or a tab before it is an
+  // escape in this text, its letter no part of a path.
+  const paths = said.map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return text.replace(new RegExp(`(?:(?<![A-Za-z0-9._~/-])|(?<=\\\\[nrt]))(?:${paths})(?![\\p{L}\\p{N}_~+@%=#-]|\\.[\\p{L}\\p{N}_])`, "gu"), (path) => names.get(path)!);
 }
 
 /** `message` as a client is shown it (asRunFolderText). */
