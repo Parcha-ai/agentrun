@@ -337,14 +337,18 @@ for (const [opened, when] of [["silent", "before the first word of its answer: n
 
 // Codex saves a batch of rollout lines when the journal step ends. Stop immediately before the write or just
 // after its commit. Count UserMessage receipts, so the two messages with the same words have distinct positions.
+// The lost runner's last request can reach the gateway after its runner is lost, so the two runners' requests are told
+// apart by what each says of itself, not by when it came: the claim's attempt at its turn (request-metadata.ts), 1 for
+// the claim that is lost and 2 for the one that takes it over.
+const attemptOf = (post) => JSON.parse(post.headers["x-litellm-spend-logs-metadata"]).agentrun_attempt;
 function loseAtMessage(t, when, position) {
   const commit = RunStorage.prototype.commit;
   const batchesOf = new Map();
   let saved = 0;
   let at;
-  let before;
+  let dying = false;
   t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
-    if (before !== undefined) return commit.call(this, batches, ...rest);
+    if (dying) return commit.call(this, batches, ...rest);
     const entries = batches.flat().map((write) => write.value);
     for (const entry of entries) {
       if (entry?.kind !== "kernel.start" || entry.data.name !== "journal") continue;
@@ -363,16 +367,18 @@ function loseAtMessage(t, when, position) {
       saved += added;
       if (!lose) return result;
     }
-    before = at.posts().length;
+    dying = true;
     await at.crashRunner();
     throw new Error("the runner died");
   });
   return {
     arm: (server) => { at = server; },
     saved: (n) => until(() => saved >= n, 60_000, `Codex saved message ${n}`),
+    /** Once the runner is lost: the requests of the lost runner, and of the one that takes over. */
     lost: async () => {
-      await until(() => before !== undefined, 60_000, "the runner lost at the session write");
-      return before;
+      await until(() => dying, 60_000, "the runner lost at the session write");
+      const by = (attempt) => () => at.posts().filter((post) => attemptOf(post) === attempt);
+      return { old: by(1), next: by(2) };
     },
   };
 }
@@ -419,13 +425,14 @@ for (const [from, what] of [
           await loss.saved(n + 1);
         }
       }
-      const before = await loss.lost();
+      const { next } = await loss.lost();
       at.letGo(count + 1);
-      await at.request(before + 1);
+      await until(() => next().length > 0, 60_000, "the next runner's request");
       await completed();
       const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
       assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), Array(count).fill(trigger ? "trigger" : "user_message"));
-      assert.deepEqual(at.posts().slice(before).map((post) => times(post, words)), [count]);
+      assert.deepEqual(next().map((post) => times(post, words)), [count]);
+      assert.ok(at.posts().every((post) => times(post, words) <= count), "no request holds a message twice");
     });
   }
 }
@@ -475,7 +482,7 @@ test("codex: the first input and the follow-up each appear once when another run
   loss.arm(at);
   const words = "Also say the word crane.";
   await at.say(words, KEY_ONE);
-  assert.equal(await loss.lost(), 0);
+  assert.equal((await loss.lost()).old().length, 0, "the lost runner asked nothing");
   await at.request(1);
   at.letGo();
   await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
