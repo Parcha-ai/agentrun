@@ -126,7 +126,7 @@ type Matched = { readonly index: number; readonly id: number };
 /** Finds the record an expectation waits for in a commit's batches. */
 type Match = (batches: readonly (readonly StorageWrite[])[]) => Matched | undefined;
 /** What an expectation stages: the run patch and rows, and the commands it takes (by id; each keyed to the matched record). */
-type Expected = { readonly run?: Staged["run"]; readonly wake?: Staged["wake"]; readonly also?: Staged["also"]; readonly take?: readonly number[]; readonly answer?: { readonly command: number; readonly value: unknown } };
+type Expected = { readonly run?: Staged["run"]; readonly also?: Staged["also"]; readonly take?: readonly number[]; readonly answer?: { readonly command: number; readonly value: unknown } };
 
 /** The errors Gates refuse commits with once sealed. */
 const seals = new WeakSet<Error>();
@@ -227,8 +227,7 @@ function merge(all: readonly { expected: Expected; at: Matched }[]): Staged {
   // Each take keyed to the record its expectation matched: the store writes it only with that record's batch.
   // An answer is a value for one of the expectation's own take ids: it rides on that StagedTake.
   const take = all.flatMap(({ expected, at }) => (expected.take ?? []).map((command) => (expected.answer?.command === command ? { command, effect: at.id, answer: expected.answer.value } : { command, effect: at.id })));
-  const wake = all.find(({ expected }) => expected.wake !== undefined)?.expected.wake;
-  return { ...(run ? { run } : {}), ...(run && wake ? { wake } : {}), ...(also.length ? { also } : {}), ...(effect !== undefined && (run || also.length) ? { effect } : {}), ...(take.length ? { take } : {}) };
+  return { ...(run ? { run } : {}), ...(also.length ? { also } : {}), ...(effect !== undefined && (run || also.length) ? { effect } : {}), ...(take.length ? { take } : {}) };
 }
 
 /** Whether `batches` write an entry of `kind` whose data `test` accepts. */

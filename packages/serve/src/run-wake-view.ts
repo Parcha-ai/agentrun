@@ -5,7 +5,7 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_GOAL_SETTLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -38,7 +38,7 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
   const agents = [...new Set(asleep.values())];
   const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
   const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
-    .filter((row) => wakeOf(row.target) && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
+    .filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
   // A run reads as archived with its agent: whether a person archived the run itself is on its row alone.
   const itself = new Set<string>();
   await Promise.all([...new Set(wakes.map(runOf))].filter((id) => shelved.has(id)).map(async (id) => {
@@ -97,7 +97,7 @@ const endedByPerson = (row: TriggerRow): boolean => {
 /** Whether `firing` says nothing of its own: a person ended it, another firing told it or was fired in its place, or it is
  *  no news any more. */
 const elsewhere = ({ status, reason }: FiringRow): boolean =>
-  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || reason === WAKE_GOAL_SETTLED || (reason?.startsWith(TOLD_WITH) ?? false)));
+  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || (reason?.startsWith(TOLD_WITH) ?? false)));
 
 /** The ended wakes of a run whose firings are read for the one it missed, the newest to end: as many as
  *  a run keeps once it sets another. */

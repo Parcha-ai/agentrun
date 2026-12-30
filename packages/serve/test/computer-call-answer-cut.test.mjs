@@ -9,6 +9,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { syncingClient } from "@parcha/agentrun-computer";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
@@ -68,9 +69,9 @@ async function computerForClaim() {
 
 /** A held run on a server whose runner runs each run in a process of its own, its computer up and waiting: its call
  *  (each answered 200 and ok) and its release. */
-async function heldRun(t) {
+async function heldRun(t, claimed = computerForClaim) {
   withEnv(t, { PARALLEL_API_KEY: HELD, TAVILY_API_KEY: SHORT });
-  const server = await serve(t, { childRuns: {}, computerForClaim });
+  const server = await serve(t, { childRuns: {}, computerForClaim: claimed });
   const made = await server.api("POST", "/agents", agent("desk", { computer: { kind: "desktop", provider: "faux-desktop" } }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await server.api("POST", "/agents/desk/runs", { input: { content: "Hold the desktop." }, hold: true });
@@ -87,7 +88,7 @@ async function heldRun(t) {
     return said.body.value;
   };
   const release = async () => assert.equal((await server.api("POST", `/runs/${runId}/computer/release`, {})).status, 200);
-  return { call, release };
+  return { server, runId, call, release };
 }
 
 /** No form of the held value in `value` (its JSON) or in its `field`'s bytes. */
@@ -148,5 +149,25 @@ test("a computer call's bytes that hold the base64 of a held value of the shorte
     const value = await call(method, params);
     assert.equal(value[field], "[redacted]", `${method}: the ${field} is withheld whole`);
   }
+  await release();
+});
+
+test("a failed exec over the owner's API, its folder not saved, answers the save's words alone: no ran and no answer in the body", { timeout: 180_000 }, async (t) => {
+  const saves = [];
+  const unsaved = async () => {
+    const box = fakeComputer(await scratch());
+    box.overrides["exec.run"] = () => ({ exitCode: 0, stdout: Buffer.from("printed\n").toString("base64"), stderr: "", timedOut: false, truncated: false });
+    // The run's folder is not saved after an exec.run; any other call saves.
+    const client = syncingClient(box.client, async ({ why }) => {
+      saves.push(why);
+      return why === "exec.run" ? { ok: false, error: { code: "refused", message: "the disk is full" } } : { ok: true, value: undefined };
+    });
+    return { computer: { kind: "desktop", computer: { ...box, client }, hello: HELLO }, release: async () => {} };
+  };
+  const { server, runId, release } = await heldRun(t, unsaved);
+  const said = await server.api("POST", `/runs/${runId}/computer/call`, { method: "exec.run", params: { argv: ["build"], timeoutMs: 10_000 } });
+  assert.equal(said.status, 200, JSON.stringify(said.body));
+  assert.deepEqual(saves.filter((why) => why === "exec.run"), ["exec.run"]);
+  assert.deepEqual(said.body, { ok: false, error: { code: "refused", message: "exec.run ran, but the run's folder could not be made durable: the disk is full" } });
   await release();
 });

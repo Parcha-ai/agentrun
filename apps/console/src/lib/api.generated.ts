@@ -859,7 +859,6 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
-    run_goes_on?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -1105,10 +1104,6 @@ export interface components {
     max_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
-    };
     follow_up_after?: string;
     resolve_only?: true;
     expect_mode?: "steer" | "answer" | "follow_up";
@@ -1750,10 +1745,6 @@ export interface components {
       connection_id: string;
       generation: number;
     };
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
-    };
     cap_pricing?: "expected";
     ceiling_usd?: number;
     on_model_key_spent?: "wait" | "fail";
@@ -1868,10 +1859,6 @@ export interface components {
       provider: "claude" | "chatgpt" | "opencode";
       connection_id: string;
       generation: number;
-    };
-    goal?: {
-      host_key?: boolean;
-      by_host?: boolean;
     };
     cap_pricing?: "expected";
     ceiling_usd?: number;

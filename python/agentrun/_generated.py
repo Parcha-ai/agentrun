@@ -1161,7 +1161,6 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
-    "MessageCreateGoal",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1252,7 +1251,6 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
-    "QuestionAnswerCreateGoal",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
@@ -1354,13 +1352,11 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
-    "RunCreateGoal",
     "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
-    "RunCreateInlineGoal",
     "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
@@ -10909,7 +10905,6 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateInlineComputer
     model_access: RunCreateInlineModelAccess
-    goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -10990,11 +10985,6 @@ class RunCreateInlineModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateInlineGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11498,7 +11488,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
-    goal: MessageCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11512,11 +11501,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
-
-
-class MessageCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11548,7 +11532,6 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
-    goal: QuestionAnswerCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
@@ -11571,11 +11554,6 @@ class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, 
     picked: list[str]
     text: str
     note: str
-
-
-class QuestionAnswerCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class QuestionAnswerCreateModelAccess1(TypedDict):
@@ -11736,7 +11714,6 @@ class RunCreate(_RunCreateRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateComputer
     model_access: RunCreateModelAccess
-    goal: RunCreateGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -11812,11 +11789,6 @@ class RunCreateModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -12590,7 +12562,6 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
-    run_goes_on: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
@@ -17000,7 +16971,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "by_host"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getTimeline": Operation(method="GET", path="/runs/{run_id}/timeline", path_params=("run_id",), multi_segment=(), query=("after", "wait_ms", "limit", "calls"), headers=("Last-Event-ID",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunTrace": Operation(method="GET", path="/runs/{run_id}/trace", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17905,9 +17876,9 @@ class RunsResource(Group):
         """Start a held run's agent (POST /runs/{run_id}/start)."""
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
-    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, by_host: bool | None = None, timeout: float | None = None) -> StopRunResponse:
+    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopRunResponse:
         """End the current turn (POST /runs/{run_id}/stop)."""
-        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "by_host": by_host}, timeout=timeout)
+        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
         """Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over)."""
