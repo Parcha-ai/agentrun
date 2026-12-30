@@ -302,10 +302,37 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     expect(lead(true)).not.toContain(ONLY_BY_KEY);
   });
 
-  it("says nothing of a message to an archived run, and offers it no box", () => {
-    const shown = html(keyed(completed, { archived_at: "2026-11-05T09:00:00Z" }));
-    expect(words(shown)).not.toContain(ONLY_BY_KEY);
-    expect(boxed(shown)).toBe(false);
+  const ARCHIVED = "It is archived and takes no message.";
+  it.each([
+    ["it has completed", completed],
+    ["it was stopped", stopped.run],
+    ["it is between turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
+    ["a turn is going", { ...stopped.run, status: "working", state: "working", pending: null } as Run],
+    ["a question is open", asking.run],
+    ["its turn broke off", { ...stopped.run, pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as unknown as Run],
+  ])("says in place of the box that an archived run takes no message: %s", (_, run) => {
+    for (const one of [run, keyed(run)]) {
+      const shown = html({ ...one, archived_at: "2026-11-05T09:00:00Z" });
+      expect(boxed(shown)).toBe(false);
+      expect(times(words(shown), ARCHIVED)).toBe(1);
+      expect(words(shown)).not.toContain(ONLY_BY_KEY);
+      expect(words(shown)).not.toMatch(/Write to it|Send a (message|follow-up)|when you reply below/);
+      expect(words(html(one))).not.toContain(ARCHIVED);
+    }
+    // Unarchived again, its box is back.
+    expect(boxed(html({ ...run, archived_at: null }))).toBe(true);
+  });
+
+  it("says it on the lead's page, also beside its question, but not beside an open worker", () => {
+    const lead = (run: Run, opened: boolean) => words(html({ ...run, archived_at: "2026-11-05T09:00:00Z" }, { team: { workers: 1, open: true, opened, view: null } }));
+    for (const run of [stopped.run, asking.run]) {
+      expect(lead(run, false)).toContain(ARCHIVED);
+      expect(lead(run, true)).not.toContain(ARCHIVED);
+    }
+  });
+
+  it.each(["run.failed.idle.3", "run.cancelled.idle.1"])("says nothing of messages to an archived run that never took more: %s", (name) => {
+    expect(words(html({ ...runFixture(name).run, archived_at: "2026-11-05T09:00:00Z" }))).not.toContain(ARCHIVED);
   });
 
   it("keeps what was written when the turn ends, to read and not to send, and gives the box back with the next turn", () => {
@@ -333,6 +360,12 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
       show(working);
       expect([box()?.value, box()?.readOnly, send()?.disabled]).toEqual(["Also check the March invoice.", false, false]);
       expect(host.textContent).not.toContain(ONLY_BY_KEY);
+      // Archived while it was being written: the same, and unarchived it can be sent.
+      show({ ...working, archived_at: "2026-11-05T09:00:00Z" });
+      expect([box()?.value, box()?.readOnly, send()]).toEqual(["Also check the March invoice.", true, undefined]);
+      expect(times(host.textContent ?? "", ARCHIVED)).toBe(1);
+      show(working);
+      expect(send()?.disabled).toBe(false);
       // Nothing written: the sentence alone.
       write("");
       show(keyed(completed));

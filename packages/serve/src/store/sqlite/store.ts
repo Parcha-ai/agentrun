@@ -13,6 +13,7 @@ import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
+import { samePerson } from "../../workspace/owned-computers.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { COMPUTER_LABEL, heldKeyUsed } from "../../held-key-used.js";
 import { browserHoldKey } from "../../browser-hold.js";
@@ -320,12 +321,12 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
 
 /** Whether a command brings the model somebody's words: a message, or a tool call declined with a note. */
 const isWords = (kind: string, body: unknown): boolean => kind === "steer" || (kind === "deny" && !!(body as { note?: unknown } | null)?.note);
-/** A place is shared while nobody but the one who shares it writes to the run (live-place.ts): `by`'s words, or with none
+/** A place is shared while nobody but the one who shares it (samePerson) writes to the run (live-place.ts): `by`'s words, or with none
  *  words of a sender not known (a trigger's, a wake's), end the sharing in their own write, so before any model reads them.
  *  Under the commands lock, as a sharing begins. `moves`: that write goes on to take the run's row "update". */
 async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, moves = false): Promise<void> {
   const live = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", liveKey(runId));
-  if (!live || (by !== undefined && (JSON.parse(live.value) as { by?: string }).by === by)) return;
+  if (!live || samePerson((JSON.parse(live.value) as { by?: string }).by, by)) return;
   await tx.dialect.lockRow(tx, "runs", "id", runId, moves ? "update" : undefined);
   await tx.run(...endsLive(runId, by === undefined ? "other" : "message"));
 }
@@ -333,7 +334,7 @@ async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, mov
  *  their own, a message that waits or the record of somebody else's command in a terminal. */
 async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Promise<Ended | undefined> {
   const rows = liveFromRows(runId);
-  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => by === undefined || sender !== by);
+  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => !samePerson(sender ?? undefined, by));
   if (others.some((sender) => sender !== null)) return "message";
   return others.length > 0 || (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId)) ? "other" : undefined;
 }
@@ -2367,7 +2368,7 @@ class SqliteStore implements Store, LeaseStore {
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
       openedAgain: (agentId) => readOpenedAgain(db, agentId, NOT_A_LEARNING_RUN),
-      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
+      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, failedSince, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
@@ -2407,10 +2408,13 @@ class SqliteStore implements Store, LeaseStore {
               const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
               const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
                 AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
-              where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
+              // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
+              // no end goes by its start, the run's created_at.
+              const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;
+              where.push(`(${reviewed} OR (state = 'ended' AND id IN (${targets}))
                 OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
                   OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
-              params.push(...behind.params(n.params));
+              params.push(...(failedSince === undefined ? [] : [failedSince]), ...behind.params(n.params));
             }
           }
         }

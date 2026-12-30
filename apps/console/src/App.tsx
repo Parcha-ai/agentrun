@@ -79,7 +79,7 @@ import { createConnection } from "@/lib/connection";
 import type { ChatGPTView } from "@/lib/v2";
 import { appendRuns, keeper, keepersByRun, sendOnce, uuid } from "@/lib/idempotency";
 import { waitingOf } from "@/lib/learning";
-import { FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, needsPerson, pollSettled, rerunBody } from "@/lib/needs";
+import { FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeded, mergeNeeds, type Needed, type Needs, needsPerson, pollSettled, readNeeded, rerunBody } from "@/lib/needs";
 import { wakeOf } from "@/lib/wake";
 import { placesOf } from "@/lib/place";
 import { type Problem, problem } from "@/lib/problem";
@@ -101,6 +101,13 @@ const MODEL_CHECK_MS = 10_000;
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
 type Where = { workflow?: string | null; learned?: LearnedCopy; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
+/** The one runs list that holds all of the runs that wait, for the Needs input tile: null where no one list does, and
+ *  undefined for the tile's own (the runs that ask). */
+function waitingList(waiting: readonly Run[]): string | null | undefined {
+  if (waiting.every((r) => r.status === "input_required")) return undefined;
+  return waiting.every((r) => r.status === "paused") ? "#/runs?status=paused" : null;
+}
+
 /** The page an address opens. Exported for its test. An id with a malformed escape (`#/workflows/%E0/edit`) names
  *  nothing: the address opens its section's list (an observation's, the agents'). */
 export function route(h: string = location.hash): Where & AgentEditorLocation {
@@ -526,8 +533,11 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   const [needsProblem, setNeedsProblem] = useState<string | null>(null);
   const [ownRun, setOwnRun] = useState<boolean | null>(null);
   const [needsTry, setNeedsTry] = useState(0);
-  // The failed runs Mission Control's last read of Needs you listed (its effect below), kept across that effect's restarts.
+  // The failed runs Mission Control's last read of Needs you saw (its effect below), kept across that effect's restarts.
   const failedSeenRef = useRef<Set<string> | null>(null);
+  // Set while the server of this connection doesn't know the scope Needs you reads (lib/needs readNeeded), with the
+  // server's version once known: the scope is asked for again only when that changes.
+  const earlierServer = useRef<{ v2: typeof v2; version?: string } | null>(null);
   // Whether the runs asking a person have been read at least once: until then the Needs input tile's count is unknown,
   // never the empty list a failed first read leaves (a later failure keeps the last list, and its count).
   const [askingRead, setAskingRead] = useState(false);
@@ -729,28 +739,55 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
     return () => { live = false; missionPending.current = false; };
   }, [v2, where.section, missionTry, statsRange, statsAgent, sessionSelected, refreshed]);
   // Back after the server was away: Mission Control reads again what may have moved meanwhile, keeping the page.
-  useResumed(() => setMissionTry((n) => n + 1));
+  useResumed(() => { setMissionTry((n) => n + 1); if (earlierServer.current) void readCaps(); });
   // Coding-agent actions happen outside this tab. Read their results on return, and keep visible counts current.
   useEffect(() => {
     if (where.section !== "mission") return;
     const refresh = () => { if (!document.hidden && !missionPending.current) setMissionTry((n) => n + 1); };
+    const version = () => { if (earlierServer.current) void readCaps(); };
     window.addEventListener("focus", refresh);
+    window.addEventListener("focus", version);
     document.addEventListener("visibilitychange", refresh);
     const timer = setInterval(refresh, 15_000);
-    return () => { window.removeEventListener("focus", refresh); document.removeEventListener("visibilitychange", refresh); clearInterval(timer); };
+    return () => { window.removeEventListener("focus", refresh); window.removeEventListener("focus", version); document.removeEventListener("visibilitychange", refresh); clearInterval(timer); };
   }, [where.section]);
+  // The poll below reads the version as it is at each round, without starting over.
+  const serverVersion = useRef<string | undefined>(undefined);
+  serverVersion.current = caps?.server?.version;
   useEffect(() => {
     // Left Mission Control: its counts are read afresh on the way back, so the failed runs seen start over.
     if (where.section !== "mission") { failedSeenRef.current = null; setMissionAgents(null); setMissionAgentsError(null); return; }
     let live = true;
-    // The failed runs the last read listed: one it did not (a run that failed since) reads the page's counts again, so the
+    // The failed runs the last read saw: one it did not (a run that failed since) reads the page's counts again, so the
     // failed total under the Failed tile and list ("See all N") never falls behind them. GET /stats is no cheap read (the
     // store's counts and analytics, and every run's row), so it is read again only then, never on every poll. Kept across
     // the reads' restarts (Run again restarts them, needsTry): a run that fails before the restarted reads' first one is
-    // still one the last read did not list.
+    // still one the last read did not see.
     const failedSeen = failedSeenRef;
+    const sawFailures = (ids: string[]) => {
+      const seen = failedSeen.current;
+      if (seen && ids.some((id) => !seen.has(id))) setMissionTry((n) => n + 1);
+      failedSeen.current = new Set(ids);
+    };
     // Up to 100 runs of each status, newest first; each read lands apart, and one that fails keeps its section's last answer.
     const upTo = (status: RunStatus) => newestRuns((limit, cursor) => v2.listRuns(limit, cursor, { status }), 100).then((read) => read.runs);
+    // What needs a person: the server's one `needs_person` scope, or, from a server of an earlier build, the three lists.
+    const scoped = async (): Promise<Needed | null> => {
+      const earlier = earlierServer.current?.v2 === v2 ? earlierServer.current : null;
+      if (earlier) {
+        earlier.version ??= serverVersion.current;
+        if (earlier.version === serverVersion.current) return null;
+      }
+      const needed = await readNeeded((cursor) => v2.listRunsNeedingPerson(cursor), Date.now());
+      earlierServer.current = needed ? null : { v2, version: serverVersion.current };
+      return needed;
+    };
+    const person = async () => {
+      const needed = await scoped();
+      if (!needed) return { lists: await Promise.allSettled([upTo("input_required"), upTo("failed"), upTo("paused")]) };
+      // With more than is listed, a question could stand behind failures: the questions are read by themselves too.
+      return { needed, questions: needed.more ? (await Promise.allSettled([upTo("input_required")]))[0]! : null };
+    };
     // With them, every active agent, for which wait for their owner's OK on what they learned (`learning.pending`): a
     // run that ends leaving learned workflows shows in Needs you at the next read. A failed read keeps the last answer.
     const waiting = () => allPages((cursor) => v2.listAgents({ archived: false, cursor }), (p) => p.agents)
@@ -760,26 +797,37 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         setMissionAgents(agents);
         setMissionAgentsError(null);
       } }, (error) => { if (live) setMissionAgentsError(problemOf(error)); });
-    const read = () => Promise.allSettled([upTo("input_required"), upTo("failed"), upTo("working"), upTo("paused"), waiting()])
-      .then(([asking, failed, working, paused]) => {
+    const read = () => Promise.allSettled([person(), upTo("working"), waiting()])
+      .then(([found, working]) => {
         if (!live) return;
-        const reads = [asking, failed, working, paused];
-        const day = Date.now() - FAILED_WINDOW_MS;
-        setNeedsProblem(mergeNeeds(null, reads).problem);
-        // The tile counts the paused runs with those that ask, so it says no number before both were read once.
-        if (reads[0]?.status === "fulfilled" && reads[3]?.status === "fulfilled") setAskingRead(true);
-        if (reads[1]?.status === "fulfilled") {
-          setFailedRead(true);
-          const ids = reads[1].value.map((r) => r.run_id);
-          const seen = failedSeen.current;
-          if (seen && ids.some((id) => !seen.has(id))) setMissionTry((n) => n + 1);
-          failedSeen.current = new Set(ids);
+        const now = Date.now();
+        if (working.status === "fulfilled") setLiveRead(true);
+        if (found.status === "fulfilled" && found.value.lists) {
+          const [asking, failed, paused] = found.value.lists as [PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>, PromiseSettledResult<Run[]>];
+          const reads = [asking, failed, working, paused];
+          const day = now - FAILED_WINDOW_MS;
+          setNeedsProblem(mergeNeeds(null, reads).problem);
+          // The tile counts the paused runs with those that ask, so it says no number before both were read once.
+          if (asking.status === "fulfilled" && paused.status === "fulfilled") setAskingRead(true);
+          if (failed.status === "fulfilled") {
+            setFailedRead(true);
+            sawFailures(failed.value.map((r) => r.run_id));
+          }
+          setNeeds((prev) => {
+            const { needs: next } = mergeNeeds(prev, reads);
+            return { asking: next.asking.filter(needsPerson), failed: next.failed.filter((r) => !wakeOf(r) && Date.parse(r.ended_at ?? r.created_at) > day), live: next.live, paused: next.paused.filter(needsPerson) };
+          });
+          return;
         }
-        if (reads[2]?.status === "fulfilled") setLiveRead(true);
-        setNeeds((prev) => {
-          const { needs: next } = mergeNeeds(prev, reads);
-          return { asking: next.asking.filter(needsPerson), failed: next.failed.filter((r) => !wakeOf(r) && Date.parse(r.ended_at ?? r.created_at) > day), live: next.live, paused: next.paused.filter(needsPerson) };
-        });
+        const needed: PromiseSettledResult<Needed> = found.status === "fulfilled" ? { status: "fulfilled", value: found.value.needed! } : found;
+        const questions = found.status === "fulfilled" ? found.value.questions ?? null : null;
+        setNeedsProblem(mergeNeeded(null, needed, questions, working, now).problem);
+        if (needed.status === "fulfilled") {
+          if (questions?.status !== "rejected") setAskingRead(true);
+          setFailedRead(true);
+          sawFailures(needed.value.failures);
+        }
+        setNeeds((prev) => mergeNeeded(prev, needed, questions, working, now).needs);
       });
     // Never two reads at once: the next starts 10 s after the last has settled, so an older one can't land last.
     const stop = pollSettled(read, 10_000);
@@ -1017,8 +1065,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
                   ? <CodingAgentAction label="Ask about this session" prompt={queryObservedSessionPrompt(location.origin, statsAgent, rangeFrom(statsRange))} playgroundHref={observationHash(statsAgent)} playgroundLabel="Connected agent" />
                   : <CodingAgentAction label="Ask about runs" prompt={queryRunsPrompt(location.origin, statsAgent ?? undefined)} playgroundHref={queryPlaygroundHref(statsAgent ?? undefined)} />}<ConnectExistingAgents variant="primary" /></>}
                 scope={{ range: statsRange, onRange: setStatsRange, agent: statsAgent, onAgent: id => { setSessionSelected(!!id && !!observations.data?.sessions.some(session => session.id === id)); setStatsAgent(id); }, refreshing: missionReading && mission !== null }}
-                asking={needs && askingRead ? needs.asking.length + needs.paused.length : null} askingHref={needs?.paused.length ? (needs.asking.length ? null : "#/runs?status=paused") : undefined} failed={needs && failedRead ? failureCount(needs.failed) : null} live={needs && liveRead ? needs.live.length : null}
-                needsYou={needs && <NeedsYouStrip asking={[...needs.asking, ...needs.paused]} failed={needs.failed} failedAll={mission?.runs.failed} live={needs.live} learning={learningWaits} problem={needsProblem} agentName={agentName} onAnswer={answer} onApprove={approve} onHandBack={handBack} onRunAgain={runAgain} onStop={stop} />}
+                asking={needs && askingRead ? needs.asking.length + needs.paused.length : null} askingHref={needs ? waitingList([...needs.asking, ...needs.paused]) : undefined} failed={needs && failedRead ? failureCount(needs.failed) : null} partial={needs?.partial} live={needs && liveRead ? needs.live.length : null}
+                needsYou={needs && <NeedsYouStrip asking={[...needs.asking, ...needs.paused]} failed={needs.failed} more={needs.more} partial={needs.partial} failedAll={mission?.runs.failed} live={needs.live} learning={learningWaits} problem={needsProblem} agentName={agentName} onAnswer={answer} onApprove={approve} onHandBack={handBack} onRunAgain={runAgain} onStop={stop} />}
                 startHere={ownRun === false && !observations.data?.sessions.length ? <StartHere harnesses={editorCaps.harnesses} tools={editorCaps.tools} onTry={tryIt} imported={importedRuns}
                   keySettings={caps?.features?.tool_keys?.routes === true && caps.features.tool_keys.at_rest === "sealed"}
                   modelSetup={caps && (caps.models.ready === false || planShown || localShown) ? <>

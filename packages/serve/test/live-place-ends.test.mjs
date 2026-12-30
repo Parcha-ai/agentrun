@@ -291,6 +291,49 @@ test("an answer that shares while an earlier message still waits shares nothing,
   assert.deepEqual([await run.left(), await run.why(), answer.body.text], [undefined, "other", "Not shared."]);
 });
 
+test("whose words they are goes by the person a server token names: their own under another token end nothing, and nobody else is taken for them", { timeout: 60_000 }, async (t) => {
+  const { store: server } = await storeOn(t);
+  const ada = "token:one/user:ada";
+  let n = 0;
+  for (const [sharer, writer, own] of [
+    [ada, ada, true],
+    [ada, "token:two/user:ada", true],
+    [ada, "token:one/user:bob", false],
+    [ada, "token:two/user:bob", false],
+    // No person's name is behind these, whatever they are called; two that name nobody are two.
+    ["token:one/ada", "token:one/ada", true],
+    ["token:one/ada", "token:two/ada", false],
+    ["token:one", "token:two", false],
+    ["key:one", "key:two", false],
+    [ada, "token:one", false],
+    [ada, "key:one", false],
+    [ada, "key:one/user:ada", false],
+    [ada, "trigger:one", false],
+    [ada, "trigger:one/user:ada", false],
+    [ada, undefined, false],
+  ]) {
+    const what = `${sharer}, then ${writer}`;
+    const why = own ? undefined : writer === undefined ? "other" : "message";
+    for (const [road, write] of [
+      ["a message", (id) => server.command(id, { kind: "steer", body: { text: "Go on." } }, { by: writer })],
+      ["a call declined with words", (id) => server.command(id, { kind: "deny", body: { approval: "a1", note: "Not so." } }, { by: writer })],
+      ["a terminal's command", (id) => server.wroteBeside(id, writer, false)],
+    ]) {
+      const id = `run-whose-${n++}`;
+      await queued(server, id);
+      for (const [key, value] of Object.entries(await liveRows(server, id, sharer, given, T0))) if (value) await server.settings.put(key, value);
+      await write(id);
+      assert.deepEqual([(await server.settings.get(liveKey(id)))?.by, await server.settings.get(liveOverKey(id))], [own ? sharer : undefined, why], `${what}: ${road}`);
+    }
+    // Nor does one begin while the agent has the record of somebody else's command to read.
+    const id = `run-whose-${n++}`;
+    await queued(server, id);
+    await server.wroteBeside(id, writer, true);
+    await server.command(id, { kind: "steer", body: { text: "Shared." } }, { by: sharer, settings: await liveRows(server, id, sharer, given, T0), unshared: { text: "Not shared." } });
+    assert.deepEqual([(await server.settings.get(liveKey(id)))?.by, await server.settings.get(liveOverKey(id))], [own ? sharer : undefined, why], `${what}: begun after`);
+  }
+});
+
 test("another person's command in a terminal ends beside an answer that shares, by two servers: whichever is first, nothing is shared once its record goes to the model", { timeout: 60_000 }, async (t) => {
   const { begin, server, runner } = await sides(t);
   for (let round = 0; round < 8; round++) {

@@ -1077,7 +1077,7 @@ test("a folder over the entry cap for one subfolder: a new file beside it is sav
 	assert.deepEqual(written(sink), ["report.md"]);
 	assert.equal(synced.ok, false);
 	assert.equal(synced.error.code, "limit");
-	assert.equal(synced.error.message, `the run's folder holds ${SYNC_MAX_ENTRIES + 3} entries, more than ${SYNC_MAX_ENTRIES}, the most a synced folder holds, so this is not saved: deps/ (${SYNC_MAX_ENTRIES + 2} entries, less than 1 MiB). The rest is saved. Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy`);
+	assert.equal(synced.error.message, `the run's folder holds ${SYNC_MAX_ENTRIES + 3} entries, more than ${SYNC_MAX_ENTRIES}, the most a synced folder holds, so this is not saved: deps/ (${SYNC_MAX_ENTRIES + 2} entries, less than 1 MiB). Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy. The rest is saved`);
 	assert.deepEqual([synced.error.unsaved.left("report.md"), synced.error.unsaved.left("deps"), synced.error.unsaved.left("deps/f000001")], [false, true, true]);
 	assert.doesNotMatch(synced.error.message, /f0000/, "no file's name");
 	assert.deepEqual(state.tars, [], "nothing of it is read");
@@ -1130,7 +1130,7 @@ test("over the entry cap: a new folder whose whole content is left out is still 
 });
 
 /** What a sync that left `n` entries out by their name, or as folders its user can't read, answers: they are counted. */
-const keptOut = (n = 1) => `not saved: ${n} ${n === 1 ? "entry" : "entries"} that can't be kept. The rest is saved; until then files deleted since are kept in the saved copy`;
+const keptOut = (n = 1) => `not saved: ${n} ${n === 1 ? "entry" : "entries"} that can't be kept; until then files deleted since are kept in the saved copy. The rest is saved`;
 /** What it says of them to its caller: `entries`, with all listed under them. */
 const unkeptOf = (reason, paths, count = paths.length, entries = count) => ({ named: paths.map((path) => ({ path: path.replace(/\/$/, ""), dir: path.endsWith("/"), reason })), count, entries });
 /** The answer of a files.list the computer, or its provider, turns down. */
@@ -1189,7 +1189,7 @@ test("a sync's answer says an entry that can't be kept in its caller's words alo
 	state.entries = [file("a\\\nb")];
 	const told = [];
 	const { message, unsaved } = (await sync.sync({ unkept: (one) => (told.push(one), "one of them") })).error;
-	assert.deepEqual([message, unsaved.unkept, told], ["not saved: one of them. The rest is saved; until then files deleted since are kept in the saved copy", unkeptOf("name", ["a\\\nb"]), [unsaved.unkept]]);
+	assert.deepEqual([message, unsaved.unkept, told], ["not saved: one of them; until then files deleted since are kept in the saved copy. The rest is saved", unkeptOf("name", ["a\\\nb"]), [unsaved.unkept]]);
 	assert.equal((await sync.sync()).error.message, keptOut(), "none given: counted");
 });
 
@@ -1229,6 +1229,40 @@ test("a new folder that can't be read is left out and named, and rules out the a
 	state.entries.find(({ path }) => path === "/workspace/n/own").mtimeMs = 9;
 	await sync.sync();
 	assert.ok(asked.includes("n/own"));
+});
+
+test("a sync that skipped a file beside what it left out names both before it says that the rest is saved", async () => {
+	const skipped = "big is not saved; files deleted since are kept in the saved copy until it is";
+	for (const [more, words] of [
+		[[file("a\\b")], "not saved: 1 entry that can't be kept; until then files deleted since are kept in the saved copy"],
+		[many("deps", SYNC_MAX_ENTRIES + 1), `the run's folder holds ${SYNC_MAX_ENTRIES + 4} entries, more than ${SYNC_MAX_ENTRIES}, the most a synced folder holds, so this is not saved: deps/ (${SYNC_MAX_ENTRIES + 2} entries, less than 1 MiB). Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy`],
+	]) {
+		const { state, client } = overCap([]);
+		const sink = slowSink(new Set(["big"]));
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.baseline()).ok, true);
+		state.entries = sorted([...more, file("big"), file("n")]);
+		const { error } = await sync.sync();
+		assert.deepEqual([error.message, error.unsaved.paths, written(sink)], [`${words}; ${skipped}. The rest is saved`, ["big"], ["n"]]);
+	}
+});
+
+test("a sync that left something out does not say that the rest is saved while a file is still being written, a listed file went before it was read, or a folder listed empty holds something by now", async () => {
+	const big = file("big", 2 * 1024 * 1024);
+	for (const [name, more, answers] of [
+		["nothing else", [], () => undefined],
+		["being written", [big], (method, path) => (method === "files.stat" && path === "/workspace/big" ? { ok: true, value: { ...big, path, mtimeMs: big.mtimeMs + 1 } } : undefined)],
+		["went", [file("went")], (method, path) => (path === "/workspace/went" && method !== "files.list" ? NOT_THERE : undefined)],
+		["filled", [dir("d")], (method, path) => (method === "files.list" && path === "/workspace/d" ? { ok: true, value: { entries: [file("d/new")], truncated: false } } : undefined)],
+	]) {
+		const { state, sink, client, sync } = overCap(sorted([dir("d"), file("d/a")]));
+		assert.equal((await sync.baseline()).ok, true);
+		const call = client.call;
+		client.call = async (method, params) => answers(method, params.path) ?? call(method, params);
+		state.entries = sorted([file("a\\b"), file("n"), ...more]);
+		const { error } = await sync.sync({ moving: () => {} });
+		assert.deepEqual([error.message, written(sink)], [`not saved: 1 entry that can't be kept; until then files deleted since are kept in the saved copy${name === "nothing else" ? ". The rest is saved" : ""}`, ["n"]], name);
+	}
 });
 
 test("a folder that held nothing saved and whose own listing fails another way fails the sync with that code, before anything is read, written or removed", async () => {
@@ -1727,7 +1761,7 @@ test("such a name in a folder over the entry cap: what fits is saved, both are s
 	assert.deepEqual([written(sink), written(sink, "remove")], [["report.md"], []]);
 	assert.equal(code, "limit");
 	assert.match(message, /more than 20000, .* not saved: deps\/ \(20002 entries, /);
-	assert.ok(message.endsWith("; not saved: 1 entry that can't be kept"), message);
+	assert.ok(message.endsWith("; not saved: 1 entry that can't be kept. The rest is saved"), message);
 	assert.deepEqual([unsaved.leftEntries, unsaved.unkept], [SYNC_MAX_ENTRIES + 2, unkeptOf("name", ["a\\b"])]);
 	assert.deepEqual(["a\\b", "deps/f000001", "report.md"].map((path) => unsaved.left(path)), [true, true, false]);
 });
