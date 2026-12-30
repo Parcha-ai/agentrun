@@ -290,6 +290,47 @@ test("each run beside a run is counted once, and one at work or read again leave
   absent(await run.cost(), "most_learning_usd", "its end is read again");
 });
 
+test("a shadow or a replay the run named and no run is there for leaves its learning unsaid; one that dropped before its start, or a replay on another key, does not", async (t) => {
+  const name = (child) => ({ run: "not-made", kind: "replay", at: Date.now(), ...child });
+  for (const [said, child, says] of [
+    ["a replay not made yet", name({ keyed: true }), false],
+    ["a shadow not made yet", name({ run: shadowRunId("run-1"), kind: "shadow" }), false],
+    ["one with no run and no reason", name({ run: null, keyed: true }), false],
+    ["a replay that dropped", name({ run: null, keyed: true, dropped: "learning_bound" }), true],
+    ["a shadow that dropped", name({ run: null, kind: "shadow", dropped: "learning_bound" }), true],
+    ["a replay on another key", name({}), true],
+  ]) {
+    for (const [beside, records, most] of [["alone", undefined, 0], ["beside one ended at no price", broken(1, 0.05, 0.3), 0.3]]) {
+      const run = await runOf(t, { learning: true });
+      await run.turn([...answered(1, 0.02), sayAnswer], { costUsd: 0.02, ...learned(0.02, 0.005) });
+      if (records) await (await besideOf(run.store, "replay", records))();
+      await noteLearningChild(run.store.settings, "run-1", child);
+      const cost = await run.cost();
+      near(cost.most_usd, 0.02, said);
+      if (says) near(cost.most_learning_usd, 0.005 + most, `${said}, ${beside}`);
+      else absent(cost, "most_learning_usd", `${said}, ${beside}`);
+    }
+  }
+});
+
+test("an unknown part of the learning that no ended run explains is never read as nothing", async (t) => {
+  for (const kind of ["shadow", "replay"]) {
+    const run = await runOf(t, { learning: true });
+    await run.turn([...answered(1, 0.02), sayAnswer], { costUsd: 0.02, ...learned(0.02, 0.005) });
+    await besideOf(run.store, kind, answered(1, 0.03));
+    // Read at work in the run's snapshot, and gone by the read after it.
+    const gone = (target, over) => new Proxy(target, { get: (of, name) => over[name] ?? (typeof of[name] === "function" ? of[name].bind(of) : of[name]) });
+    const after = gone(run.store, {
+      settings: gone(run.store.settings, { get: async (key) => (key === "learning_work:run-1" ? undefined : run.store.settings.get(key)) }),
+      runs: gone(run.store.runs, { get: async (id) => (id === "run-1" ? run.store.runs.get(id) : undefined) }),
+    });
+    const { all, most } = await runCostOverStore(after, "run-1", 0.02);
+    assert.equal(all[kind === "shadow" ? "shadow_usd" : "check_usd"], null, kind);
+    assert.ok(most, "the job has ended");
+    absent(most, "beside", kind);
+  }
+});
+
 test("capabilities say the read has it", async (t) => {
   const { api } = await serve(t, { runner: false });
   assert.equal((await api("GET", "/capabilities")).body.budgets.most_usd, true);

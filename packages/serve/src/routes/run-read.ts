@@ -113,8 +113,7 @@ export function runReadRoutes({
     const told = cost.repair === "pending" ? undefined : most;
     const mostUsd = told && (!told.lookingBack && typeof display.usd === "number" && !display.upper_bound ? display.usd : told.job);
     const ownLearning = told && (compile_usd !== null && followup_usd !== null ? compile_usd + followup_usd : told.learning);
-    const besideLearning = shadow_usd !== null && check_usd !== null ? shadow_usd + check_usd : told?.beside;
-    const mostLearningUsd = ownLearning === undefined || besideLearning === undefined ? undefined : Math.round((ownLearning + besideLearning) * 1e12) / 1e12;
+    const mostLearningUsd = ownLearning === undefined || told?.beside === undefined ? undefined : Math.round((ownLearning + told.beside) * 1e12) / 1e12;
     const bounds = { ...(mostUsd === undefined ? {} : { most_usd: mostUsd }), ...(mostLearningUsd === undefined ? {} : { most_learning_usd: mostLearningUsd }) };
     return { cost: { ...display, ...bounds, ...unsplit, tools_usd, billable_usd, learning_usd, all_in_usd, compile_usd, followup_usd, shadow_usd, check_usd, share_usd, learning_spend } };
   };

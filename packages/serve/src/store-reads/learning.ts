@@ -461,18 +461,31 @@ async function ownCheckOf(store: Store, runId: string): Promise<{ row: RunRecord
   return out;
 }
 
-/** The runs that make up run `runId`'s `shadow_usd` and `check_usd`, each once: its audit's shadow and the replays of its
- *  own-key check, at the cost the ledger or its row has for it, null with neither. Undefined while one is at work. */
-export async function learningRunsOf(store: Store, runId: string): Promise<{ runId: string; usd: number | null }[] | undefined> {
+/** Whether run `runId` named a shadow or an own-key replay as its learning work that no run is there for: one named and not
+ *  made yet, or never made. One that dropped before its start (`dropped`) spends nothing and is not one. */
+export async function learningUnmade(store: Store, runId: string): Promise<boolean> {
+  for (const child of await learningChildrenOf(store.settings, runId)) {
+    if (child.dropped || (child.kind === "replay" && !child.keyed)) continue;
+    if (child.run === null || !(await store.runs.get(child.run))) return true;
+  }
+  return false;
+}
+
+/** The runs that make up run `runId`'s `shadow_usd` and `check_usd` (`part`), each once: its audit's shadow and the replays
+ *  of its own-key check, at the cost the ledger or its row has for it, null with neither. A ledger row's `usd` is never a
+ *  bound: its one writer (learn/ledger.ts record) keeps null for a run whose row holds one. Undefined while one is at work,
+ *  or named and not there. */
+export async function learningRunsOf(store: Store, runId: string): Promise<{ runId: string; part: "shadow" | "check"; usd: number | null }[] | undefined> {
   const run = await store.runs.get(runId);
-  if (!run) return undefined;
+  if (!run || (await learningUnmade(store, runId))) return undefined;
   const shadow = isShadowRun(runId) ? undefined : await store.runs.get(shadowRunId(runId));
-  const rows = [...(shadow ? [shadow] : []), ...(await ownCheckOf(store, runId)).map((one) => one.row)];
-  if (rows.some((row) => !FINAL_STATES.includes(row.state))) return undefined;
+  const rows = [...(shadow ? [{ row: shadow, part: "shadow" as const }] : []), ...(await ownCheckOf(store, runId)).map(({ row }) => ({ row, part: "check" as const }))];
+  if (rows.some(({ row }) => !FINAL_STATES.includes(row.state))) return undefined;
   const { spend } = await ledgerRowsOf(store, run.agentId, [runId, ...(shadow ? [shadow.id] : [])]);
-  const costs = new Map(spend.filter((one) => one.ofRun === runId && (one.kind === "audit" || ownCheck(one))).map((one) => [one.runId, one.usd]));
-  for (const row of rows) costs.set(row.id, costs.get(row.id) ?? row.costUsd);
-  return [...costs].map(([id, usd]) => ({ runId: id, usd }));
+  const runs = new Map(spend.filter((one) => one.ofRun === runId && (one.kind === "audit" || ownCheck(one)))
+    .map((one) => [one.runId, { runId: one.runId, part: one.kind === "audit" ? "shadow" as const : "check" as const, usd: one.usd }]));
+  for (const { row, part } of rows) runs.set(row.id, { runId: row.id, part, usd: runs.get(row.id)?.usd ?? row.costUsd });
+  return [...runs.values()];
 }
 
 /** `figures` with its own-key check unknown (a replay of it still running): its learning and all-in with it, never $0. */

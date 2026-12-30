@@ -88,7 +88,7 @@ import { wireName } from "./catalog.js";
 import { mcpToolName } from "./tool-names.js";
 import { heldAs, nameMapOf, pinnedEffect, settingsKeyOf, shellToolOf } from "./tool-gate.js";
 import { quotaCovers, quotaKeysOf, quotasView } from "./tool-quotas.js";
-import { laidOf, pathViewOf, type RunAllIn, learningRunsOf, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
+import { laidOf, pathViewOf, type RunAllIn, learningRunsOf, learningUnmade, runAllInOf, runLearningEnd, runOwnOverStore, usedOnly } from "./store-reads/learning.js";
 import { inReflect, reflectRanges } from "./runner/end-of-run.js";
 import { correctionCount } from "./learn/corrections.js";
 import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
@@ -1045,7 +1045,7 @@ export async function toolsUsdOverStore(store: Store, runId: string): Promise<nu
 
 /** The most a run's job and its own learning turns can have cost (mostOverStore). `lookingBack`: its learning is still at
  *  work, so its row's figures hold what that spent so far and `job` alone says the job's. `beside`: the most its shadow
- *  run and check replays can have cost (mostBesideOf), where a cost of theirs is unknown. */
+ *  run and check replays can have cost (mostBesideOf). */
 type MostCost = { readonly job?: number; readonly learning?: number; readonly beside?: number; readonly lookingBack?: true };
 
 type PaidParts = { tools_usd: number | null; absorbed_usd: number | null; exactBill?: { usd: number; billable_usd: number }; exactKnownUsd?: number };
@@ -1211,29 +1211,42 @@ async function mostOverStore(store: Store, runId: string, checked?: CheckedRecei
   };
 }
 
-/** The most ended run `runId`'s shadow run and check replays can have cost: each at its cost, or, where that is unknown, at
- *  the most its own journal says. Undefined while one is at work or its end is still repaired, and where one has no such
- *  figure. The bound its row keeps is not read: a request counts there at its hold, which can be below its most. */
-async function mostBesideOf(store: Store, runId: string): Promise<number | undefined> {
+/** The most ended run `runId`'s shadow run and check replays can have cost: `shadow_usd` and `check_usd`, each at its figure
+ *  where that is known. One that is unknown is the sum of its own runs, each at its cost or, where that is unknown, at the
+ *  most its own journal says. Undefined while one of those runs is at work or its end is still repaired, where one has no
+ *  such figure, and for an unknown part with no run to say why: an unknown is never read as nothing. The bound a run's row
+ *  keeps is not read: a request counts there at its hold, which can be below its most. */
+async function mostBesideOf(store: Store, runId: string, { shadow_usd, check_usd }: Pick<RunAllIn, "shadow_usd" | "check_usd">): Promise<number | undefined> {
+  if (shadow_usd !== null && check_usd !== null) return shadow_usd + check_usd;
   const runs = await learningRunsOf(store, runId);
-  if (!runs) return undefined;
   let sum = 0;
-  for (const { runId: id, usd } of runs) {
-    const most = usd ?? await outsideSnapshot(store, async (snapshot) => {
-      const row = await snapshot.runs.get(id);
-      if (row) await endRepairPending(snapshot.settings, row);
-      await costReadsAhead(snapshot, id, null, undefined);
-    }, async (snapshot) => {
-      const row = await snapshot.runs.get(id);
-      if (!row || (await endRepairPending(snapshot.settings, row))) return undefined;
-      const { job, learning } = await mostOverStore(snapshot, id);
-      return job === undefined || learning === undefined ? undefined : job + learning;
-    }, readAheadSaid("cost", id));
-    if (most === undefined) return undefined;
-    sum += most;
+  for (const [part, known] of [["shadow", shadow_usd], ["check", check_usd]] as const) {
+    if (known !== null) {
+      sum += known;
+      continue;
+    }
+    const its = runs?.filter((one) => one.part === part) ?? [];
+    if (!its.length) return undefined;
+    for (const { runId: id, usd } of its) {
+      const most = usd ?? await mostOfEnded(store, id);
+      if (most === undefined) return undefined;
+      sum += most;
+    }
   }
   return sum;
 }
+
+/** The most ended run `runId` can have cost, by its journal in a snapshot of its own; undefined while its end is repaired. */
+const mostOfEnded = (store: Store, runId: string): Promise<number | undefined> => outsideSnapshot(store, async (snapshot) => {
+  const row = await snapshot.runs.get(runId);
+  if (row) await endRepairPending(snapshot.settings, row);
+  await costReadsAhead(snapshot, runId, null, undefined);
+}, async (snapshot) => {
+  const row = await snapshot.runs.get(runId);
+  if (!row || (await endRepairPending(snapshot.settings, row))) return undefined;
+  const { job, learning } = await mostOverStore(snapshot, runId);
+  return job === undefined || learning === undefined ? undefined : job + learning;
+}, readAheadSaid("cost", runId));
 
 /** Keep learning room on the job's gross cost even when some lines are excluded from its bill. */
 export function billableOfRead(usd: unknown, jobUsd: number | null, absorbed: number | null, known?: { readonly usd: number; readonly billable_usd: number }): { billable_usd: number | null; usd: number | null } {
@@ -1276,12 +1289,14 @@ export async function runCostOverStore(store: Store, runId: string, own: number 
     const ended = mine && FINAL_STATES.includes((await snapshot.runs.get(runId))!.state);
     const priced = mine && !bound && !unchecked && mine.all.usd !== null && mine.all.compile_usd !== null && mine.all.followup_usd !== null;
     const most: MostCost | undefined = !mine || (!ended && !lookingBack) ? undefined : !ended ? { ...(await mostOverStore(snapshot, runId, checked)), lookingBack: true } : priced ? {} : await mostOverStore(snapshot, runId, checked);
-    return { mine, unchecked, ...parts, ...(known_lines ? { known_lines } : {}), ...(most ? { most } : {}) };
+    // A shadow or a replay it named and no run is there for can still be made, and spend.
+    const unmade = ended && (await learningUnmade(snapshot, runId));
+    return { mine, unchecked, unmade, ...parts, ...(known_lines ? { known_lines } : {}), ...(most ? { most } : {}) };
   }, readAheadSaid("cost", runId));
-  const { mine, unchecked, ...parts } = read;
+  const { mine, unchecked, unmade, ...parts } = read;
   const all = mine && await runAllInOf(store, mine);
   // Read after, as the share is: those runs have ended, so nothing they cost moves with this run's snapshot.
-  const beside = all && parts.most && !parts.most.lookingBack && (all.shadow_usd === null || all.check_usd === null) ? await mostBesideOf(store, runId) : undefined;
+  const beside = all && parts.most && !parts.most.lookingBack && !unmade ? await mostBesideOf(store, runId, all) : undefined;
   return { all: all && unchecked ? { ...all, usd: null, all_in_usd: null } : all, ...parts, ...(beside === undefined ? {} : { most: { ...parts.most, beside } }) };
 }
 
