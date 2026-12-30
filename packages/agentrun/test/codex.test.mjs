@@ -3,7 +3,6 @@
 // that dials the --remote socket it is given: the CLI starts a run (a new one each time, no pane), waits for its session,
 // and carries the TUI's handshake to the server's attach route with its token (the TUI never holds it).
 import assert from "node:assert/strict";
-import { terminalEnds } from "./pane-support.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -14,6 +13,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, onTerminal, scratch as scratchOf } from "./support.mjs";
 import { messagePost, startingSignals } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";

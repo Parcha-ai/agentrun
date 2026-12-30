@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { test } from "node:test";
 
 /** A git checkout whose origin is `url`: its .git folder. */
 export function checkout(dir, url) {

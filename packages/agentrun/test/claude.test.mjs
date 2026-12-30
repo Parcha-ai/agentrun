@@ -3,7 +3,6 @@
 // server (the agent's read, the run's create, read and cancel, and the attach route's WebSocket). Then the pin: the
 // platform package fetched from a stand-in registry and checked, the cache, the PATH rule, and the harness's own pin.
 import assert from "node:assert/strict";
-import { terminalEnds } from "./pane-support.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -17,6 +16,7 @@ import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeT
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";

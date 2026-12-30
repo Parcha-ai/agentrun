@@ -2,7 +2,6 @@
 // program, fetched from its vendor and checked; and the whole command on a stand-in server and a stand-in Grok, which
 // starts an agent of its own on this machine whenever the real one would. The command killed at any moment leaves neither.
 import assert from "node:assert/strict";
-import { terminalEnds } from "./pane-support.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -18,6 +17,7 @@ import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leade
 import { RUN_PAUSED } from "../lib/pane.mjs";
 import { unseen } from "../lib/run-line.mjs";
 import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, scratch } from "./support.mjs";
 
 const OWN = "the person's";
