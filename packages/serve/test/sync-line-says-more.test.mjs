@@ -30,8 +30,8 @@ const done = { ok: true, value: undefined };
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The saves of a folder that starts empty in the computer `client` reaches: `list` sets the files it then holds
- *  (path: size), `calls` is every request sent to it, `lines` each save's fields. */
-async function saves(client) {
+ *  (path: size), each listing answered after `listingTakes` ms, `calls` is every request sent to it, `lines` each save's fields. */
+async function saves(client, listingTakes = 0) {
   let entries = [];
   const calls = [];
   const lines = [];
@@ -40,7 +40,7 @@ async function saves(client) {
     call(method, params, options) {
       calls.push(method);
       if (method.startsWith("tar.push.")) return Promise.resolve({ ok: true, value: { id: "push" } });
-      if (method === "files.list") return Promise.resolve({ ok: true, value: { entries, truncated: false } });
+      if (method === "files.list") return pause(listingTakes).then(() => ({ ok: true, value: { entries, truncated: false } }));
       return client.call(method, params, options);
     },
     close() {},
@@ -91,6 +91,15 @@ test("a save whose tar came as one downloaded copy says way=copy, and counts the
   assert.ok(!calls.includes("ping"));
 });
 
+test("a save says how long the computer's folder took to be listed whole: every page, and none of the reads after it", async () => {
+  const save = await saves({ call: async () => (await pause(400), { ok: true, value: { data: Buffer.alloc(4).toString("base64"), eof: true, size: 4 } }) }, 150);
+  save.list({ "s.txt": 4 });
+  made(await save.sync());
+  const [{ list_ms, fetch_ms }] = save.lines();
+  assert.ok(Number(list_ms) >= 149 && Number(list_ms) < 400, `list_ms ${list_ms}`);
+  assert.ok(Number(fetch_ms) >= 399, `fetch_ms ${fetch_ms}`);
+});
+
 test("a save whose tar came over the daemon's line says way=line and counts every piece: a host with no download, and one whose copy fails", async () => {
   for (const fakeOptions of [{}, { download: true, treePieces: "fail" }]) {
     const { fields, calls } = await hosted(fakeOptions);
@@ -119,7 +128,8 @@ test("a save with one tar from a copy and one over the line says way=both; one o
       const pull = pulls.get(params.id);
       const data = pull.tar.subarray(pull.at, (pull.at += CHUNK));
       const value = { data: data.toString("base64"), eof: data.length < CHUNK };
-      return { ok: true, value: params.id === "a.bin" ? fromCopy(value) : value };
+      const answer = { ok: true, value };
+      return params.id === "a.bin" ? fromCopy(answer) : answer;
     },
   });
   save.list({ "s.txt": 4 });

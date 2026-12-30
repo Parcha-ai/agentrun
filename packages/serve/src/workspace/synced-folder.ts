@@ -556,7 +556,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
         const ping = mark ? setTimeout(() => tally.ping(), PING_AFTER_MS).unref() : undefined;
         try {
-          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries), fetched: () => void (tally.files += 1) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
+          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => { listed = entries; tally.listed(); }, fetched: () => void (tally.files += 1) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,

@@ -49,6 +49,8 @@ export class SyncTally {
   readonly #checks = { files: 0, bytes: 0, waitMs: 0, ms: 0 };
   /** The bytes read out of the computer, the time at least one such read was out, how many are, and since when. */
   readonly #fetched = { bytes: 0, ms: 0, out: 0, since: 0 };
+  /** How long the sync took to its first whole listing of the computer's folder. */
+  #listMs: number | undefined;
   /** The files read whole out of the computer, told by the sync (FolderSync.sync's `fetched`). */
   files = 0;
   /** The requests answered, the slowest of them, and since when each one still out is. */
@@ -126,6 +128,11 @@ export class SyncTally {
       requests.answered += 1;
     };
   }
+  /** The computer's folder is listed whole. */
+  listed(): void {
+    this.#listMs ??= stepNow() - this.#begunAt;
+  }
+
   /** Bytes of files came: a `chunk` that is a whole file, or a tar's, from a downloaded copy or over the line. */
   came(how: "copy" | "line" | "chunk"): void {
     this.#came[how] = true;
@@ -152,7 +159,8 @@ export class SyncTally {
     this.#over.abort();
   }
 
-  /** `fetch_bytes`, what the computer's answers brought of its files (as a tar, or a file on its own), and `fetch_ms`, the
+  /** `list_ms`, how long the sync took until the computer's folder was listed whole, where it was.
+   *  `fetch_bytes`, what the computer's answers brought of its files (as a tar, or a file on its own), and `fetch_ms`, the
    *  time at least one of those reads was waited for: several at once count once, and one still out counts up to now. None
    *  where none was sent. With them `files`, how many files came whole, and `way`: `copy` where the tars came from a copy
    *  downloaded in one go, `line` where they came over the daemon's own line, `both` where some did each; files of one chunk
@@ -177,6 +185,7 @@ export class SyncTally {
     const requests = this.#requests;
     const slowestMs = Math.max(requests.slowestMs, ...[...requests.out].map(({ at }) => now - at));
     return {
+      ...(this.#listMs === undefined ? {} : { list_ms: Math.round(this.#listMs) }),
       ...(read ? { fetch_bytes: fetched.bytes, fetch_ms: Math.round(fetchMs), files: this.files, ...(way === undefined ? {} : { way }) } : {}),
       ...(read || this.#pingMs !== undefined ? { requests: requests.answered + requests.out.size, slowest_ms: Math.round(slowestMs) } : {}),
       ...(this.#pingMs === undefined ? {} : { ping_ms: this.#pingMs }),
@@ -206,7 +215,7 @@ export function fetchTallied(client: ComputerClient): ComputerClient {
         const data = ended !== undefined && answer.ok ? (answer.value as { readonly data?: unknown }).data : undefined;
         if (answer.ok && typeof data === "string") {
           bytes = Buffer.byteLength(data, "base64");
-          if (pull && readFromCopy(answer.value)) copy = (params as { readonly id: string }).id;
+          if (pull && readFromCopy(answer)) copy = (params as { readonly id: string }).id;
           tally.came(!pull ? "chunk" : copy === undefined ? "line" : "copy");
         }
         return answer;
