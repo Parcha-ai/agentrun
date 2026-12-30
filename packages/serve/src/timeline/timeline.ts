@@ -1209,8 +1209,10 @@ function createProjector(options: TimelineOptions) {
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...(described(name, args) && { tool_input_described: true as const }), ...inputOf(args, raw), ...fields });
   };
-  /** Whether the preview is what the agent says of its call. A catalog tool's `description` is an argument like any other: a ticket's text. */
-  const described = (name: string, args: Obj): boolean => !withheldArgs.has(args) && !isCatalogTool(labelled(name)) && !!str(args.description);
+  /** Whether the preview is what the agent says of the command or code beside it. Alone, or on a tool that is another's (a catalog's, or
+   *  a pane's `<server>.<tool>`), a `description` is an argument like any other: a ticket's text. */
+  const described = (name: string, args: Obj): boolean => !withheldArgs.has(args) && !!str(args.description) && !!(str(args.command) ?? str(args.code))
+    && !isCatalogTool(labelled(name)) && !labelled(name).includes(".");
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's

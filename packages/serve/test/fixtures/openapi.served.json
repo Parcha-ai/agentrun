@@ -79601,7 +79601,7 @@
           },
           "tool_input_described": {
             "const": true,
-            "description": "On a `tool_use` row whose `tool_input_preview` is what the agent says of its call, the `description` it gave beside the command, and not the command: a client that shows it as the command would show words nobody ran. Never on a call of a catalog's tool (an MCP server's), whose `description` is an argument like any other, nor on a script's row once its preview names the tools it called, nor where the arguments are withheld whole. Without it nothing is said of where the preview comes from. The arguments themselves are in a `calls=whole` read.",
+            "description": "On a `tool_use` row whose `tool_input_preview` is what the agent says of its call, the `description` it gave beside a `command` or `code`, and not the command or code: a client that shows it as the command would show words nobody ran. On `tool_use` rows alone. Never on a call of another's tool (an MCP server's), nor where a `description` stands without a command, as a ticket's text does, nor on a script's row once its preview names the tools it called, nor where the arguments are withheld whole. Without it nothing is said of where the preview comes from. The arguments themselves are in a `calls=whole` read.",
             "x-agentrun-serve": "toolinputdescribed/1"
           },
           "tool_result_cut": {

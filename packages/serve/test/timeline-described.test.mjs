@@ -1,6 +1,7 @@
 // A call's preview is its own description where the agent gave one. The row says so, for the words can read like a command.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { withApprovalRows } from "../dist/run-view.js";
 import { rowCutsOnce, servedSince } from "../dist/store-reads/journal.js";
 import { timelineOf, timelineReducer } from "../dist/timeline/index.js";
 import { assistant, call, result, user } from "./timeline-lib-support.mjs";
@@ -28,7 +29,11 @@ test("a held value in the description is covered, and arguments withheld whole a
 });
 
 test("a catalog tool's description is an argument like any other: a ticket's text", () => {
-  for (const name of ["mcp__tracker__create_issue", "mcp:tracker/create_issue"]) assert.deepEqual(shown({ title: "Lamp", description: "The lamp is broken." }, name), ["The lamp is broken.", undefined, false], name);
+  // By its catalog name, as a harness calls it, and as a pane's record names it.
+  for (const name of ["mcp__tracker__create_issue", "mcp:tracker/create_issue", "tracker.create_issue"]) for (const more of [{ title: "Lamp" }, { command: "restart" }])
+    assert.deepEqual(shown({ ...more, description: "The lamp is broken." }, name), ["The lamp is broken.", undefined, false], name);
+  // Whatever its name: with no command beside it, it describes none.
+  assert.deepEqual(shown({ title: "Lamp", description: "The lamp is broken." }, "create_issue"), ["The lamp is broken.", undefined, false]);
 });
 
 test("a script's row that names the tools it called is not the agent's words any more", () => {
@@ -40,4 +45,15 @@ test("a script's row that names the tools it called is not the agent's words any
   assert.deepEqual([script().tool_input_preview, "tool_input_described" in script()], ["tools.read", false]);
   // Who follows the run gets the row again without it.
   assert.ok(changed.some((row) => row.tool_use_id === "p" && !("tool_input_described" in row)));
+});
+
+test("the rows made for an approval show the arguments, and are not called described", () => {
+  const args = { command: "rm -r old", description: "Clears the old folder" };
+  const row = useOf(args), approval = { call_id: row.tool_use_id, tool: "bash", args_json: JSON.stringify(args), asked_at: 1 };
+  for (const answers of [{}, { [row.tool_use_id]: { decision: "deny" } }]) {
+    const rows = withApprovalRows([row], new Map([["k", approval]]), answers, (text) => text), made = rows.filter((one) => one.kind !== "tool_use");
+    assert.ok(made.length, "no row was made");
+    assert.deepEqual(made.map((one) => "tool_input_described" in one), made.map(() => false));
+    assert.equal(rows.find((one) => one.kind === "tool_use").tool_input_described, true);
+  }
 });
