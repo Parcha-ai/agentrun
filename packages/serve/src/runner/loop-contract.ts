@@ -10,7 +10,6 @@ import type { HeldRedact } from "./redact.js";
 import type { RunProcesses } from "./memory-pressure.js";
 import type { Compared, GraderReply } from "../learn/promote.js";
 import type { FailureCause } from "./failure-cause.js";
-import type { ServerWake } from "../store/store.js";
 
 // The store's own: a claim (its epoch fences every write made under it; `until` in epoch ms) and a command row (taken_at
 // set once, by the loop's journal commit that applies it or by the runner's refusal, with `refused` its reason).
@@ -405,7 +404,7 @@ export interface LoopDeps {
   deliverNow?: () => Promise<void>;
   /** Closes the run to messages its end would refuse (Store.closeToMessages), once its last turn is over. False: one waits, which the
    *  loop takes first (deliverNow). `wake`: the wake the server sets on the run in the same write, or takes away. Never rejects. Absent: nothing to close. */
-  closeToMessages?: (wake?: ServerWake) => Promise<boolean>;
+  closeToMessages?: () => Promise<boolean>;
   /** Writes command row `commandId` refused in `reason`'s words, under this claim, as the runner writes a refusal its loop
    *  answered: for a row the loop said it took for now and refused later (the dispatch's buffered rows, replayed once its
    *  inner loop is chosen). Throws as the store does (a fenced claim). Absent: such a refusal is not written. */

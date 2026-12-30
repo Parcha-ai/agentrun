@@ -636,6 +636,9 @@ const ENDING = new Set<DaemonMethod>(["process.wait", "process.read"]);
  * that one did not land. A sync that left only files refused until they change (ComputerError.unsaved) fails no call but
  * the one that wrote such a file (wroteUnsaved): any other answers its own value, with the sync's words as its `note`.
  * A process.signal never waits for the sync it asks for, so a program is stopped at once: a failed one is told by `sync` alone.
+ * A call asked with `keepAnswer` that the sync fails keeps its own answer on the error (ComputerError.answer). Once a
+ * call's `saveFailed` fires, it answers as the computer did: it asks for no sync, and one already waiting waits no more
+ * (the sync goes on).
  */
 export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) => Promise<Result<void>>, stopping?: AbortSignal): ComputerClient {
 	// At most one sync in flight, and at most one follower shared by every call that comes during it. The hand-over from a
@@ -668,13 +671,14 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 		return follower.promise;
 	};
 	return {
-		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }) {
+		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; keepAnswer?: true; saveFailed?: AbortSignal }) {
 			const result = await client.call(method, params, options);
 			const ended = method === "process.read" && result.ok && (result.value as DaemonMethods["process.read"]["result"]).exited;
 			// A push write that failed has ended the push (the daemon drops it once its extraction stops): no tar.push.end
 			// will come to sync what it wrote before.
 			const pushEnded = method === "tar.push.write" && !result.ok;
-			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
+			const saveFailed = options?.saveFailed;
+			if (saveFailed?.aborted || (!MUTATING.has(method) && !ended && !pushEnded)) return result;
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
 			const shared = sync(method);
 			// A signal waits for no save: a program is stopped at once, and what it wrote is saved when its end is seen, or last.
@@ -698,18 +702,20 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			if (!result.ok && unanswered(result.error)) return result;
 			const ending = ENDING.has(method) ? stopping : undefined;
 			if (ending?.aborted) return result;
-			const synced = signal === undefined && ending === undefined ? await shared : await new Promise<Result<void> | "stopped" | "ending">((resolve) => {
+			const synced = signal === undefined && ending === undefined && saveFailed === undefined ? await shared : await new Promise<Result<void> | "stopped" | "unwaited">((resolve) => {
 				const onAbort = () => resolve("stopped");
-				const onEnding = () => resolve("ending");
+				const unwait = () => resolve("unwaited");
 				signal?.addEventListener("abort", onAbort, { once: true });
-				ending?.addEventListener("abort", onEnding, { once: true });
+				ending?.addEventListener("abort", unwait, { once: true });
+				saveFailed?.addEventListener("abort", unwait, { once: true });
 				shared.then((value) => {
 					signal?.removeEventListener("abort", onAbort);
-					ending?.removeEventListener("abort", onEnding);
+					ending?.removeEventListener("abort", unwait);
+					saveFailed?.removeEventListener("abort", unwait);
 					resolve(value);
 				});
 			});
-			if (synced === "ending") return result;
+			if (synced === "unwaited") return result;
 			if (synced === "stopped") return result.ok ? stopped() : result;
 			if (!result.ok || synced.ok) return result;
 			const { unsaved } = synced.error;
@@ -718,7 +724,10 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
 			}
 			await endBegun();
-			return fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
+			const failed = fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
+			// An accessor, so that a print of the error here does not show the output.
+			const { value: answer } = result;
+			return options?.keepAnswer && !failed.ok ? { ok: false, error: { ...failed.error, get answer() { return answer; } } } : failed;
 		},
 		close: () => client.close(),
 		brought: () => client.brought?.(),

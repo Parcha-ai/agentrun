@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import { inspect } from "node:util";
 import * as computer from "../dist/index.js";
 
 const {
@@ -1004,4 +1005,54 @@ test("syncingClient: with a file of the folder not saved, a program's answer sta
 	}
 	assert.equal((await syncingClient(client(), saying({ found: true })).call("tar.push.end", { id: "t" })).ok, false);
 	assert.equal((await syncingClient(client(), saying()).call("tar.push.end", { id: "t" })).ok, true);
+});
+
+test("syncingClient: a failed save keeps a command call's own answer only for a caller that asked (keepAnswer)", async () => {
+	const commands = [
+		["exec.run", { argv: ["true"], timeoutMs: 1000 }, { exitCode: 1, stdout: "b3V0", stderr: "", timedOut: false, truncated: false }],
+		["process.start", { argv: ["true"] }, { id: "p1", pid: 7 }],
+		["process.read", { id: "p1", stream: "stdout", offset: 0 }, { data: "b3V0", nextOffset: 3, dropped: 0, exited: true, size: 3 }],
+		["process.wait", { id: "p1", timeoutMs: 0 }, { running: false, exitCode: 0, signal: null }],
+	];
+	for (const [method, params, value] of commands) {
+		const call = (options) => archilSyncing(fakeClient({ syncs: [ok({ exitCode: 1 })], answer: () => ok(value) })).call(method, params, options);
+		const words = `${method} ran, but the run's folder could not be made durable: archil sync exited 1`;
+		assert.deepEqual(await call(), { ok: false, error: { code: "refused", message: words } }, `${method}: not asked, the error alone`);
+		const kept = await call({ keepAnswer: true });
+		assert.deepEqual(kept, { ok: false, error: { code: "refused", message: words, answer: value } }, method);
+		// Printed, as a log or a crash report prints it, the error shows none of the answer it holds.
+		for (const customInspect of [true, false]) assert.match(inspect(kept, { customInspect }), /answer: \[Getter\]/, method);
+		const saved = await archilSyncing(fakeClient({ answer: () => ok(value) })).call(method, params, { keepAnswer: true });
+		assert.deepEqual(saved, ok(value), `${method}: a good save answers as ever`);
+	}
+	// A call that failed on its own answers its own error, and nothing is kept of it.
+	const failed = await archilSyncing(fakeClient({ syncs: [ok({ exitCode: 1 })], answer: () => fail("invalid", "no such program") })).call("process.start", { argv: ["x"] }, { keepAnswer: true });
+	assert.deepEqual(failed, fail("invalid", "no such program"));
+	// A caller that stopped waiting is told that, with nothing of a save that had not answered.
+	const gone = new AbortController();
+	gone.abort();
+	const stopped = await archilSyncing(fakeClient({ answer: () => ok({ exitCode: 0 }) })).call("exec.run", { argv: ["true"], timeoutMs: 1000 }, { keepAnswer: true, signal: gone.signal });
+	assert.deepEqual([stopped.ok, stopped.error.code, "answer" in stopped.error], [false, "aborted", false]);
+	// A file left unsaved is a note beside the answer, as ever.
+	const noting = syncingClient(fakeClient({ answer: () => ok({ exitCode: 0 }) }), async () => ({ ok: false, error: { code: "refused", message: "big.bin was not saved", unsaved: { paths: ["big.bin"] } } }));
+	assert.deepEqual(await noting.call("exec.run", { argv: ["true"], timeoutMs: 1000 }, { keepAnswer: true }), ok({ exitCode: 0, note: "big.bin was not saved" }));
+});
+
+test("syncingClient: once saveFailed fires, a call makes no save and one waiting for a save waits no more: each answers as the computer did", async () => {
+	const answer = ok({ running: false, exitCode: 3, signal: null });
+	const failed = new AbortController();
+	failed.abort();
+	const client = fakeClient({ answer: () => answer });
+	assert.deepEqual(await archilSyncing(client).call("process.wait", { id: "p1", timeoutMs: 0 }, { saveFailed: failed.signal }), answer);
+	assert.deepEqual(client.methods(), ["process.wait"]);
+	// Waiting for a save that never answers.
+	const later = new AbortController();
+	const stuck = syncingClient(fakeClient({ answer: () => answer }), () => new Promise(() => {}));
+	const waiting = stuck.call("process.wait", { id: "p1", timeoutMs: 0 }, { saveFailed: later.signal });
+	let settled = false;
+	void waiting.then(() => (settled = true));
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.equal(settled, false);
+	later.abort();
+	assert.deepEqual(await waiting, answer);
 });

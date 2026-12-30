@@ -980,8 +980,6 @@ export class Triggers {
       if (still?.state !== "stopped" || still.endedAt !== run.endedAt) return;
     }
     if (waits === undefined) {
-      // An end the run goes on from is none.
-      if (news.goes_on) return;
       // An end from before the lead's wake is no news of its workers.
       if (Date.parse(marker) < wake.createdAt) return;
       // A run that only sleeps on a wake of its own has not ended.
