@@ -253,6 +253,7 @@ test("the third identical failure is refused without reaching the browser; a ses
 
   const ended = await session(t, [["snapshot"], ["snapshot"], ["snapshot"]], { between: { 1: (b) => b.endAll() } });
   assert.equal(failure(ended.texts[1]).code, "session_ended");
+  assert.match(failure(ended.texts[1]).message, /you are signed out everywhere and have to sign in again/);
   assert.match(ended.texts[2], /Acme Corp/);
   assert.deepEqual([ended.backend.tally().creates, ended.sessions.sessions[0].releaseReason], [2, "ended"]);
 });

@@ -332,7 +332,7 @@ async function markdown(html: string, fallback: string, signal: AbortSignal | un
   return { body: read.text + cut, extractor: "readability-md", ext: "md" };
 }
 
-export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS, pictures }: {
+export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: timings = RECONNECT, readDeadlineMs = READ_DEADLINE_MS, pictures, signIns = false }: {
   /** Each conversation's repeat guard; a host that owns the conversation's lifecycle passes it to evict one. */
   guards?: Map<number, RepeatGuard>;
   /** The reconnect timings, for tests; hosts keep the defaults. */
@@ -341,6 +341,8 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
   readDeadlineMs?: number;
   /** What the host lets a screenshot be: none, in the words the model is answered with, or each within a limit. */
   pictures?: PictureRule;
+  /** The conversation's sessions open on the agent's saved sign-ins; without them, one that ended says it is signed out. */
+  signIns?: boolean;
 } = {}): Pick<BrowserToolImpls<PageDriver>, "snapshot" | "run" | "screenshot" | "browser_read" | "browser_upload" | "browser_downloads"> {
   const limit = pictures && "maxBytes" in pictures ? pictures : undefined;
   const guardOf = ({ conversationId, redact, actionsOnly }: ToolCall) => guards.get(conversationId) ?? guards.set(conversationId, createRepeatGuard(redact, actionsOnly)).get(conversationId)!;
@@ -350,7 +352,7 @@ export function pageTools({ guards = new Map<number, RepeatGuard>(), reconnect: 
     const facts = { aborted: call.signal?.aborted === true, action, redact: call.redact };
     const first = classifyBrowserError(error, effectful, facts);
     if (first.code === "aborted" || first.code === "auth" || !(await port.ended().catch(() => false))) return first;
-    return classifyBrowserError(error, effectful, { ...facts, sessionEnded: true });
+    return classifyBrowserError(error, effectful, { ...facts, sessionEnded: true, signIns });
   }
 
   /** A replay-unsafe action is journaled before it acts and marked finished after; the entry stays until a later call

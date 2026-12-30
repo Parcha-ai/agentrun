@@ -41,8 +41,13 @@ export const asPartial = (failure: BrowserFailure, partial: PartialRun): Browser
 export const browserFailure = (code: FailureCode, message: string, options: { retryable?: boolean; effect?: BrowserFailure["effect"]; detail?: string } = {}): BrowserFailure =>
   ({ ok: false, code, retryable: options.retryable ?? false, effect: options.effect ?? "none", message, ...(options.detail === undefined ? {} : { detail: options.detail }) });
 
+/** What a fresh session means for the model where its browser opens on no saved sign-ins: every site forgot it. */
+export const SIGNED_OUT = "you are signed out everywhere and have to sign in again";
+
 export type FailureFacts = {
   sessionEnded?: boolean;
+  /** The next session opens on the agent's saved sign-ins (a host's kept profile), so an ended one signs it out of nothing. */
+  signIns?: boolean;
   aborted?: boolean;
   /** The call ran to the driver's batch deadline, which Stagehand reports as a plain Error. */
   timedOut?: boolean;
@@ -136,7 +141,7 @@ export function classifyBrowserError(error: unknown, effectful: boolean, facts: 
   if (status === 401) return browserFailure("auth", "The browser provider refused the credential (401). The browser plane is unavailable for this run; use fetch (executor tools).", { detail });
   if (status === 403) return browserFailure("auth", "The browser provider refused this session type (403). Retry without `verified`, or use web_fetch.", { detail });
   if (status === 429) return browserFailure("rate_limited", `The browser provider is rate limiting this run (429). ${effectful ? "Your call may have acted: take a snapshot before you act again." : "Wait a moment, then try again."}`, { retryable: !effectful, effect, detail });
-  if (facts.sessionEnded) return browserFailure("session_ended", "The browser session ended (the provider closed it at its timeout, or the browser died). Your next browser call opens a fresh session automatically; the old tabs, page state and cookies are gone — navigate to the page again with run, then continue from there.", { retryable: true, effect, detail });
+  if (facts.sessionEnded) return browserFailure("session_ended", `The browser session ended (the provider closed it at its timeout, or the browser died). Your next browser call opens a fresh session automatically; the old tabs, page state and cookies are gone${facts.signIns ? "" : `, so ${SIGNED_OUT}`} — navigate to the page again with run, then continue from there.`, { retryable: true, effect, detail });
   if (facts.timedOut || fact.errorName === "TimeoutError") return browserFailure("timeout", "The browser call timed out. Take a fresh snapshot before acting again; split a long `run` into smaller batches; if the page never loads, use web_fetch or another source.", { retryable: true, effect, detail });
   if (isStaleSnapshot(own)) return browserFailure("stale_snapshot", message, { retryable: true, detail });
   if (fact.errorName === NAVIGATION_DOWNLOAD_ERROR) {

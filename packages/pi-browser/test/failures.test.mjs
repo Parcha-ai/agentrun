@@ -43,6 +43,8 @@ test("an ended session outranks a timeout, and both are retryable", () => {
   assert.equal(ended.code, "session_ended");
   assert.equal(ended.retryable, true);
   assert.equal(ended.effect, "possibly_effected");
+  assert.match(ended.message, /cookies are gone, so you are signed out everywhere and have to sign in again/);
+  assert.doesNotMatch(classifyBrowserError(new Error("x"), true, { sessionEnded: true, signIns: true }).message, /signed out/, "a browser on saved sign-ins opens signed in again");
   assert.equal(code(new Error("x"), false, { timedOut: true }), "timeout");
   assert.equal(code(new DOMException("slow", "TimeoutError")), "timeout");
   assert.equal(classifyBrowserError(new Error("x"), false, { timedOut: true }).retryable, true);

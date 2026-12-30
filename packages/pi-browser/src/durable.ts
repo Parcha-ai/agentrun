@@ -198,6 +198,9 @@ type Owned = { cid: ConversationId; provider: BrowserProvider; ref: LeaseRef };
 type Bill = (tx: Tx, conversationId: ConversationId, record: SessionRecord, at: string, final: boolean, call?: { callId: string }) => Promise<ToolUsage | null>;
 type Readers<D extends PageDriver> = { options: BrowserExtensionOptions<D>; redact: Redact; Config: ConversationDocToken<BrowserConfig> };
 type PendingAttachment = { release: AbortController; relaunch: boolean };
+/** Whether the plane's sessions open on its agent's saved sign-ins (BrowserExtensionOptions.signIns). */
+const savedSignIns = <D extends PageDriver>({ options }: Pick<Readers<D>, "options">): boolean => options.signIns ?? !!options.sessionVault;
+
 type Custody<D extends PageDriver> = Readers<D> & {
   name: string;
   Sessions: ConversationDocToken<SessionsState>;
@@ -516,11 +519,11 @@ async function acquire<D extends PageDriver>(c: Custody<D>, scope: Scope, bound?
     const record = currentRecord(await stateOf(c, scope), scope.plane);
     if (record?.state === "held") {
       await refuseHeld(c, scope, record);
-      note = notices.ended(record.lastUrl);
+      note = notices.ended(record.lastUrl, savedSignIns(c));
     } else if (record?.state === "live") {
       const driver = await attachLive(c, scope, record, bound);
       if (driver) return { record, driver, note };
-      note = notices.ended(record.lastUrl);
+      note = notices.ended(record.lastUrl, savedSignIns(c));
     } else if (record?.state === "creating") {
       await settleCreating(c, scope, record);
     } else {
@@ -774,7 +777,7 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       if (dropped && c.held.driver(record.tag)) return { released: false, lastUrl: record.lastUrl, reconnected: true };
       await scope.commit(async (tx) => {
         await c.store.requestRelease(tx, rowOf(scope.cid, record), "lost", now());
-        c.store.addNotice(await tx.doc(c.Sessions, scope.cid), notices.unreachable(record.lastUrl));
+        c.store.addNotice(await tx.doc(c.Sessions, scope.cid), notices.unreachable(record.lastUrl, savedSignIns(c)));
       });
       await c.held.detach(record.tag);
       c.idle.cancel(scope.cid);
@@ -932,7 +935,7 @@ async function releasePlane<D extends PageDriver>(c: Custody<D>, conversation: P
       if (kept.gate) return [];
       await c.store.requestRelease(tx, rowOf(conversation.id, record), reason, now());
       if (reason === "close" && !c.stops.has(record.tag)) { let stop = () => {}; const stopped = new Promise<void>((resolve) => { stop = resolve; }); c.stops.set(record.tag, { stopped, stop, drained: false }); }
-      if (reason === "idle" || reason === "close") c.store.addNotice(state, notices.released(reason, record.lastUrl, idleS));
+      if (reason === "idle" || reason === "close") c.store.addNotice(state, notices.released(reason, record.lastUrl, idleS, savedSignIns(c)));
       return [record.tag];
     }, context).catch(async (error: unknown) => {
       c.failed = true;
@@ -992,7 +995,7 @@ const withSessionTime = (own: ToolOutput["usage"], charged: ToolUsage | null): T
 };
 
 function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<string, ToolImpl<D>>>): ToolRegistration[] {
-  return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault, c.options.driver, c.options.pictures)
+  return browserToolsFor(savedSignIns(c), c.options.driver, c.options.pictures)
     .filter((contract) => impls[contract.name] && listedFor(contract, { downloads: !!c.options.workspace, upload: !!c.options.files, handoff: !!c.options.handoff }))
     .map((contract) => defineTool({
       name: contract.name,
@@ -1035,7 +1038,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
 function sectionText<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>, tools: readonly string[], policy: { readonly idleReleaseS: number }): string | undefined {
   if (!tools.some((tool) => names.has(tool))) return undefined;
   const offered = (tool: string) => names.has(tool) && tools.includes(tool);
-  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver, pictures: c.options.pictures }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: savedSignIns(c), driver: c.options.driver, pictures: c.options.pictures }), c.options.section?.addendum].filter(Boolean).join("\n\n");
 }
 
 function sectionFor<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>): PromptSection {
@@ -1117,7 +1120,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
   };
   // Every browser tool is a model call on its session's driving gate: refused while a person drives the live view, and the viewer's input is held while it runs. The host's own
   // implementations (`options.tools`) are merged in first, so they are guarded too: one that calls `port.session()` could otherwise act while a person drives.
-  const own = drivingGuarded({ ...custodyTools, ...pageTools({ guards: c.guards, pictures: options.pictures }), ...options.tools } as Partial<Record<string, ToolImpl<D>>>, options.gates) as Partial<BrowserToolImpls<D>>;
+  const own = drivingGuarded({ ...custodyTools, ...pageTools({ guards: c.guards, pictures: options.pictures, signIns: savedSignIns(c) }), ...options.tools } as Partial<Record<string, ToolImpl<D>>>, options.gates) as Partial<BrowserToolImpls<D>>;
   // pi checks a call's arguments against the tool's schema before execute, so each implementation receives its own shape.
   const tools = toolsFor(c, own as Partial<Record<string, ToolImpl<D>>>);
   const names = new Set(tools.map((tool) => tool.name));
