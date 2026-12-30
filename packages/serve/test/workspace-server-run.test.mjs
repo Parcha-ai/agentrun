@@ -181,3 +181,4 @@ test("Mode 2: a run's recordings folder on its disk, beside its folder, read-onl
   await queued(mode1.store, "run-1");
   assert.equal(await serverRecordingsWorkspace(mode1.store, "run-1", { data: mode1.dir, sealKey: undefined }), null, "Mode 1: the folder on this machine is the one");
 });
+// Played once more on this commit.

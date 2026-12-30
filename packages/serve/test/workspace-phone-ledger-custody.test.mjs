@@ -304,3 +304,4 @@ test("ordinary phone create and release keep the compute ledger and interval tot
   const intervals = await store.computerIntervals.forRun("run-1");
   assert.deepEqual(Object.fromEntries(intervals.map((row) => [row.provider, row.bookedMs])), { [phone]: 0, [peer]: 100_000 });
 });
+// Played once more on this commit.

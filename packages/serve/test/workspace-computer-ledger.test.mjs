@@ -135,3 +135,4 @@ test("a provider's note is a line of the server's log, and none of the folder's 
     for (const [what, value] of Object.entries({ token, viewToken, hex, key: KEY })) assert.ok(!lines.join("").includes(value), `${step}: ${what} is in the log`);
   }
 });
+// Played once more on this commit.

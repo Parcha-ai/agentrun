@@ -209,3 +209,4 @@ test("an injected fallback retains the kind and reach already reported for the l
   assert.deepEqual(events.slice(-2), [["injected"], ["made", "desktop"]]);
   await result.release();
 });
+// Played once more on this commit.

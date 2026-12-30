@@ -143,3 +143,4 @@ test("the agent's own desktop detaches for the next run", async (t) => {
     ["ready", { provider: "Orgo", kind: "desktop", hello: linux }], ["close", "c1"], ["detach", "c1"], ["revoke"]]);
   assert.deepEqual(await intervals(), []);
 });
+// Played once more on this commit.

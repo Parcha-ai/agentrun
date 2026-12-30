@@ -531,3 +531,4 @@ test("local: writeNew makes a file only where nothing is: a file, a folder or a 
   }
   assert.deepEqual(readdirSync(join(root, "a/b")).filter((name) => name.endsWith(".tmp")), [], "no temporary file is left");
 });
+// Played once more on this commit.

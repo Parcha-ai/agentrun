@@ -444,3 +444,4 @@ test("a value split across appends to one file, or across a write and the append
   await ws.append("s/gone.txt", CANARY.slice(14));
   assert.equal(Buffer.from(file("s/gone.txt")).toString("utf8"), CANARY.slice(14));
 });
+// Played once more on this commit.

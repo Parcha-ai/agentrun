@@ -184,3 +184,4 @@ test("processesOf: the kernel's port over the attached Workspace's process calls
   const refusing = processesOf({ ...process, signal: async () => ({ ok: false, error: { code: "not_found", message: "no process p9" } }) });
   await assert.rejects(refusing.signal("p9", "TERM"), (error) => error.code === "not_found" && error.message === "no process p9");
 });
+// Played once more on this commit.

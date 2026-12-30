@@ -85,3 +85,4 @@ test("hands.exec: what the folder says after a command (a file not saved) comes 
   assert.deepEqual(ran, { exitCode: 3, signal: null, timedOut: false });
   assert.deepEqual(chunks, [["stdout", "out"], ["stderr", "err"], ["stderr", "\n[f is not saved]\n"]]);
 });
+// Played once more on this commit.

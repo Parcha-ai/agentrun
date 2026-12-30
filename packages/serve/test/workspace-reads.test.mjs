@@ -263,3 +263,4 @@ test("a capped read refuses a file that grows past its cap between its size chec
   seam(t, "afterSizeCheck", (rel) => appendFile(join(server.work, rel), Buffer.alloc(8, 2)));
   await assert.rejects(readWorkBytes(server.work, "grows.bin", { maxBytes: 10 }), (error) => error.reason === "over_cap");
 });
+// Played once more on this commit.

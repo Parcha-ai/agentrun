@@ -359,3 +359,4 @@ test("read of a folder lists at most FOLDER_ENTRIES names, and says how many mor
   assert.equal(lines.length, 1 + 200 + 1);
   assert.equal(lines.at(-1), "…and 5 more");
 });
+// Played once more on this commit.

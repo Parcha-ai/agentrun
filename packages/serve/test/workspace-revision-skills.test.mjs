@@ -124,3 +124,4 @@ test("at every claim the folder is made the revision's exactly: a rewrite is wri
   // A path leaving .agents/skills/ writes nothing.
   await assert.rejects(layOwnSkills(ws, { "../escape/SKILL.md": "x" }), (error) => error.code === "ESCAPE");
 });
+// Played once more on this commit.

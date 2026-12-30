@@ -134,3 +134,4 @@ test("a browser screenshot's save_as is written on the disk through the run's Wo
   for (const outside of ["../other-run/walk.png", "/etc/walk.png", "shots/../../walk.png"]) assert.deepEqual(await files.write(outside, Buffer.from("x")), { refused: `${outside} resolves outside the workspace, or a link is on the way to it` }, outside);
   assert.deepEqual([...disk.files.keys()].sort(), before, "nothing was written");
 });
+// Played once more on this commit.

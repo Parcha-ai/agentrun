@@ -154,3 +154,4 @@ test("any other computer, or none, gets no kind skill", async () => {
     assert.deepEqual(skillsIn(work), ["cite"], String(computer));
   }
 });
+// Played once more on this commit.

@@ -311,3 +311,4 @@ test("SQLite upgrades imported package keys in place within a schema version, wi
   assert.deepEqual((await store.importedTemplates.keys()).map((key) => `${key.workspace}|${key.id}`).sort(), [`null|${ID}`, "null|upload:plans", `${A}|${ID}`, `${B}|${ID}`]);
   assert.equal((await store.importedTemplates.stamp(ID, A)).sha, "a".repeat(64), "A's row as it was");
 });
+// Played once more on this commit.
