@@ -33,10 +33,12 @@ const failed = (extra: object = {}) => ({
 type HttpRequest = { method: string; path: string; body: unknown; key?: string };
 
 /** The real App/client over a loopback HTTP peer; only the browser origin is forwarded, never v2 methods mocked. */
-async function open(input: unknown, kind = "agentic") {
+async function open(input: unknown, kind = "agentic", { extra = {}, runs = 1 }: { extra?: object; runs?: number } = {}) {
   const requests: HttpRequest[] = [];
   const listed = failed({ kind }); // A list deliberately carries neither the whole input nor file ids.
-  const whole = { ...listed, ...(input !== undefined ? { input } : {}), file_ids: ["file-second", "file-first"], effort: "high", cost: { usd: null, cap_usd: 0.75 } };
+  const whole = { ...listed, ...(input !== undefined ? { input } : {}), file_ids: ["file-second", "file-first"], effort: "high", cost: { usd: null, cap_usd: 0.75 }, ...extra };
+  // More than one run that failed with the same words is one line with "Run all again".
+  const ids = Array.from({ length: runs }, (_, i) => `failed-${i + 1}`);
   server = createServer((request, response) => {
     void (async () => {
       const url = new URL(request.url!, "http://fixture.test");
@@ -51,8 +53,9 @@ async function open(input: unknown, kind = "agentic") {
       if (url.pathname === "/v2/health") return send(200, { status: "ok" });
       if (url.pathname === "/v2/stats") return send(200, { agents: 1, runs: { total: 1, active: 0, needs_input: 0, failed: 1, status_unknown: 0, needs_review: 0 }, per_agent: [], cost: { usd: null, basis: null, unknown_runs: 1 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS });
       if (url.pathname === "/v2/agents") return send(200, { agents: [], next_cursor: null });
-      if (url.pathname === "/v2/runs") return send(200, { runs: !url.searchParams.has("status") || url.searchParams.get("status") === "failed" ? [listed] : [], next_cursor: null });
-      if (url.pathname === "/v2/runs/failed-1") return send(200, whole);
+      if (url.pathname === "/v2/runs") return send(200, { runs: !url.searchParams.has("status") || url.searchParams.get("status") === "failed" ? ids.map((run_id) => ({ ...listed, run_id })) : [], next_cursor: null });
+      const read = ids.find((run_id) => url.pathname === `/v2/runs/${run_id}`);
+      if (read) return send(200, { ...whole, run_id: read });
       // The old reconstruction path is available as a negative control, but contains a shortened, untyped task.
       if (url.pathname === "/v2/runs/failed-1/timeline") return send(200, { rows: [{ kind: "user_message", text: "A shortened timeline message..." }], next_cursor: null });
       if (url.pathname === "/v2/agents/calc/runs" && method === "POST") return send(201, { ...listed, run_id: "restarted-1", status: "queued", state: "queued", ended_at: null, error: null });
@@ -69,7 +72,8 @@ async function open(input: unknown, kind = "agentic") {
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   await act(async () => root!.render(createElement(App)));
-  const again = () => [...host.querySelectorAll('section[aria-label="Needs you"] button')].find(button => button.textContent === "Run again") as HTMLButtonElement | undefined;
+  const label = runs > 1 ? "Run all again" : "Run again";
+  const again = () => [...host.querySelectorAll('section[aria-label="Needs you"] button')].find(button => button.textContent === label) as HTMLButtonElement | undefined;
   await wait(() => !!again() && !again()!.disabled, "the App offers the failed run");
   return { host, requests, again: () => again()!, starts: () => requests.filter(request => request.method === "POST") };
 }
@@ -92,6 +96,24 @@ describe("App Run again over HTTP", () => {
     expect(app.starts()[0].key).toBeTruthy();
     expect(app.requests.filter(request => request.path === "/v2/runs/failed-1")).toHaveLength(1);
     expect(app.requests.some(request => request.path.endsWith("/timeline"))).toBe(false);
+  });
+
+  // Run again must not give a run without a network its network back (RunCreate `egress`). An open egress is a server
+  // token's to ask, so a console's start never names it.
+  it.each([["Run again", 1], ["Run all again", 2]])("%s starts a run with no network with none, and names no egress for any other", async (_button, runs) => {
+    for (const [egress, sent] of [["none", "none"], [undefined, undefined], ["open", undefined]]) {
+      const app = await open({ content: "Review the code." }, "agentic", { runs, extra: egress ? { egress } : {} });
+      await act(async () => app.again().click());
+      await wait(() => app.starts().length === runs, "the App starts each run again");
+      expect(app.starts().map((request) => request.body)).toEqual(Array.from({ length: runs }, () => ({ input: { content: "Review the code." }, file_ids: ["file-second", "file-first"], effort: "high", max_cost_usd: 0.75, ...(sent ? { egress: sent } : {}) })));
+      await act(async () => root?.unmount());
+      root = undefined;
+      await new Promise<void>((resolve) => { server!.close(() => resolve()); server!.closeAllConnections(); });
+      server = undefined;
+      document.body.innerHTML = "";
+      vi.unstubAllGlobals();
+      location.hash = "";
+    }
   });
 
   it.each([null, undefined])("refuses withheld or absent input (%s) without a POST or timeline fallback", async input => {

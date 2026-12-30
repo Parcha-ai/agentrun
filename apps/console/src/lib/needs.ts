@@ -59,14 +59,15 @@ export function ago(iso: string, now: number): string {
 }
 
 /** The start of "Run again", from the run's read (a list's run carries no input): its input as the read serves it, whole,
- *  and its files, with its effort and its spend cap; or why it can't be started again from here: a workflow run starts
+ *  and its files, with its effort and its spend cap, and its `egress: "none"`, which only narrows (an open egress is a
+ *  server token's to ask, so it isn't sent); or why it can't be started again from here: a workflow run starts
  *  from its agent's page, and a run whose read serves no input (withheld, or one the server can't serve exactly as it was
  *  given) has none to send: never an altered one. */
-export function rerunBody(run: Run): { body: { input: Record<string, unknown>; file_ids?: string[]; effort?: string; max_cost_usd?: number } } | { refusal: string } {
+export function rerunBody(run: Run): { body: { input: Record<string, unknown>; file_ids?: string[]; effort?: string; max_cost_usd?: number; egress?: "none" } } | { refusal: string } {
   if (run.kind === "workflow") return { refusal: `"${run.title}" is a workflow run: start it again from its agent's page` };
   if (!run.input) return { refusal: `"${run.title}": its input can't be read back exactly as it was given; start it again from its agent's page` };
   const cap = run.cost?.cap_usd;
-  return { body: { input: run.input, ...(run.file_ids?.length ? { file_ids: run.file_ids } : {}), ...(run.effort ? { effort: run.effort } : {}), ...(typeof cap === "number" ? { max_cost_usd: cap } : {}) } };
+  return { body: { input: run.input, ...(run.file_ids?.length ? { file_ids: run.file_ids } : {}), ...(run.effort ? { effort: run.effort } : {}), ...(typeof cap === "number" ? { max_cost_usd: cap } : {}), ...(run.egress === "none" ? { egress: run.egress } : {}) } };
 }
 
 /** Calls `read` now, and again `every` ms after each read has settled (landed or failed), never two at once: an older

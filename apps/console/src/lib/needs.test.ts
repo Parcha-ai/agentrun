@@ -74,6 +74,10 @@ describe("rerunBody", () => {
     const input = { content, company: "Acme", limit: 5, tags: ["a ``` b"] };
     expect(rerunBody({ ...base, input })).toEqual({ body: { input, effort: "high", max_cost_usd: 0.5 } });
   });
+  it("keeps a run's egress \"none\", so it starts again with no network, and sends no open one", () => {
+    expect(rerunBody({ ...base, egress: "none" })).toEqual({ body: { input: { content: "Check invoice INV-2299." }, effort: "high", max_cost_usd: 0.5, egress: "none" } });
+    expect(rerunBody({ ...base, egress: "open" })).toEqual({ body: { input: { content: "Check invoice INV-2299." }, effort: "high", max_cost_usd: 0.5 } });
+  });
   it("refuses a workflow run, and a run whose read serves no input, never sending an altered one", () => {
     expect(rerunBody({ ...base, kind: "workflow" })).toEqual({ refusal: `"x" is a workflow run: start it again from its agent's page` });
     const refusal = `"x": its input can't be read back exactly as it was given; start it again from its agent's page`;
