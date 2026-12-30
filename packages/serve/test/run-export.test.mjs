@@ -112,7 +112,7 @@ test("golden: the bundle of a synthetic run with a planted secret of every kind 
   assert.equal(actual, readFileSync(GOLDEN, "utf8"));
 });
 
-test("a run that waits for its person on an open goal is shared with that alone, never why the goal is open", async () => {
+test("a run of an earlier version that waits on an open goal is shared with that alone, never why the goal is open", async () => {
   const view = { ...viewOf(), review: { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on. Still open: The offer to the bakery is not sent." } };
   const { doc } = await build({ view });
   assert.deepEqual(doc.run.review, { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on." });

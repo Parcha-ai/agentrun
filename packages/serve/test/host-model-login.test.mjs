@@ -1201,7 +1201,7 @@ for (const [what, options, code] of [
 ]) {
   const opens = code === "model_login_plan_limit";
   test(`a run whose turn ended at ${what}: ${opens ? "a wake it set itself may open it, and its read says when it comes" : "no wake of its own may"}`, { timeout: 240_000, skip: noPinnedCli }, async (t) => {
-    withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+    withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
     const refuses = [];
     let calls = 0;
     const run = await refusedRun(t, "conn-ok", refuses, { ...options, tools: ["wake"], reply: () => {

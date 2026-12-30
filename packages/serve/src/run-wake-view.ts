@@ -27,8 +27,8 @@ export async function shownReason(reason: string, runId: string, cut: ((runId: s
 
 type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown };
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
- *  that its agent's archive turned off, and only where nobody archived the run itself. `goes_on` where the server's own wake
- *  is to come, the run's goal still open. `wake` is said of a failed or broken-off end too, where that wake opens it. */
+ *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
+ *  failed or broken-off end too, where that wake opens it. */
 export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, WakesShown>> {
   const over = new Set<unknown>(["completed", "failed", "input_required"]);
   const completed = new Set((runs as readonly Shown[]).filter((run) => run.status === "completed").map((run) => String(run.run_id)));
@@ -52,24 +52,19 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
   const open = await Promise.all(wakes.map(async (row) => !itself.has(runOf(row)) && (completed.has(runOf(row)) || (comes(row) && (await store.triggers.opensEnd(row.id, runOf(row)))))));
   const rows = wakes.filter((_, i) => open[i]);
   const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows.filter((row) => completed.has(runOf(row))), due, cut)]);
-  return new Map([...new Set([...next.keys(), ...missed.keys()])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)!.wake, ...(next.get(id)!.goal ? { goes_on: true as const } : {}) } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}) }]));
+  return new Map([...new Set([...next.keys(), ...missed.keys()])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}) }]));
 }
 
-export type WakesShown = { wake?: NextWake; goes_on?: true; wake_missed?: MissedWake };
-/** Whether the server's own wake of the ended run `run` is to come (runWakesOf `goes_on`). */
-export async function goesOn(store: Pick<Store, "triggers" | "commands" | "runs">, run: { readonly run_id: string; readonly agent_id: string; readonly status: string }): Promise<boolean> {
-  return (await wakesOfRun(store, run))?.goes_on === true;
-}
+export type WakesShown = { wake?: NextWake; wake_missed?: MissedWake };
 /** What the ended run `run` shows of its wakes, no reason among it (runWakesOf). */
 export const wakesOfRun = async (store: Pick<Store, "triggers" | "commands" | "runs">, run: { readonly run_id: string; readonly agent_id: string; readonly status: string }): Promise<WakesShown | undefined> =>
   (await runWakesOf(store, [run], () => Promise.reject(new Error("no reason is read")))).get(run.run_id);
 
-/** The next of the wakes `rows` of each run, and whether one of its wakes to come is the server's own (`goal`): the soonest by time, else one that waits on an event. One whose time has come
+/** The next of the wakes `rows` of each run: the soonest by time, else one that waits on an event. One whose time has come
  *  and that has not reached the run yet counts, at that time; one whose events are still gathered, when they are told. The
  *  last day of a wake on a connection is no time it comes at. */
-async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, { wake: NextWake; goal: boolean }>> {
-  const next = new Map<string, { wake: NextWake; goal: boolean }>();
-  const goals = new Set<string>();
+async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, NextWake>> {
+  const next = new Map<string, NextWake>();
   const now = Date.now();
   const due = new Map<string, number>();
   for (const firing of waiting) {
@@ -83,12 +78,11 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
     if (at === undefined) continue;
     const runId = (row.target as { run_id: string }).run_id;
     const pull = row.enabled ? watchedPull((row.source as { pull_request?: unknown }).pull_request) : undefined;
-    if (wakeOf(row.target)!.goal) goals.add(runId);
     if (pull) pulls.set(runId, [...(pulls.get(runId) ?? []), pull]);
     if (!soonest.has(runId) || at < soonest.get(runId)!.at) soonest.set(runId, { id: row.id, why: wakeOf(row.target)!.reason, at });
   }
   for (const [runId, { id, why, at }] of soonest) {
-    next.set(runId, { goal: goals.has(runId), wake: { trigger_id: id, why: await shownReason(why, runId, cut), at: at === Infinity ? null : new Date(at).toISOString(), ...(pulls.has(runId) ? { pull_requests: pulls.get(runId)! } : {}) } });
+    next.set(runId, { trigger_id: id, why: await shownReason(why, runId, cut), at: at === Infinity ? null : new Date(at).toISOString(), ...(pulls.has(runId) ? { pull_requests: pulls.get(runId)! } : {}) });
   }
   return next;
 }

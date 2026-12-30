@@ -1420,3 +1420,51 @@ test("a line sent before the question shows goes back to the editor, and one lin
     assert.deepEqual([stand.seen.messages, stand.seen.ws], [[], []], "nothing sent");
   }
 });
+
+test("leaving with a stop waiting for reconnect names the command to stop the run", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    history: () => ({ ...HISTORY, open: true }),
+    answers: (n) => (n <= 2 ? undefined : 503),
+    closeWith: { code: 1006, reason: "" },
+    closeOnce: true,
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  await until(() => stand.seen.upgrades.length >= 3, "the reconnect dial");
+  run.term.type("\x1b");
+  await sleep(150);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(run.err(), /stop was not sent.*agentrun runs stop run-7/);
+  assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
+});
+
+for (const exit of ["quit", "quit at once", "ended", "ended at once", "close 1000"]) test(`a stop without an answer on exit: ${exit}`, { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    history: () => ({ ...HISTORY, open: true }),
+    answers: (n) => (n <= 2 ? undefined : 503),
+  });
+  const run = joined(t, stand, { watchMs: 100 });
+  await drawn(run);
+  run.term.type("\x1b");
+  await until(() => stand.seen.ws.length === 1, "stop sent");
+  const socket = [...stand.sockets].at(-1);
+  if (exit === "close 1000") socket.end(frame(8, Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from("the run ended")])));
+  else {
+    if (!exit.endsWith("at once")) {
+      socket.destroy();
+      await until(async () => (await run.term.screen()).includes("The stop is sent once the run is back."), "waiting to retry");
+    }
+    if (exit.startsWith("ended")) stand.run.status = "cancelled";
+    else run.term.type("\x04");
+  }
+  assert.equal(await within(run.code), 0, run.err());
+  assert.doesNotMatch(run.err(), /the stop was not sent/);
+  if (exit.startsWith("quit")) {
+    assert.match(run.err(), /the run may not have got your stop/);
+    assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
+  } else {
+    assert.match(run.err(), /run run-7 ended/);
+    assert.doesNotMatch(run.err(), /may not have got your stop|agentrun runs stop/);
+  }
+});
