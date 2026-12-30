@@ -99,7 +99,7 @@ export const NEW_RUN = "agentrun: a new conversation is a new run: start one wit
  *  refuses their RPC commands. */
 const NEW_RUN_COMMANDS = new Set(["new", "resume", "tree", "fork", "clone", "import", "name", "export", "share"]);
 /** pi's other built-in commands, and the pane TUI's /raise-cap: the run decides each itself (NOT_OFFERED). */
-const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped-models", "login", "logout", "reload", "trust", "session", "copy", "changelog", "hotkeys", "bug", "raise-cap"]);
+const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped-models", "login", "logout", "reload", "trust", "bug", "raise-cap"]);
 
 /** The close codes after which the TUI dials the run again (the connection lost, the server going away or restarting),
  *  as Claude's shim does. Any other close (the run's end, a refusal) is final. */
@@ -121,14 +121,34 @@ export { inert, inertPlain };
 
 /** The keys of pi's interactive mode this TUI has, on pi's default keys. */
 const APP_KEYS = {
-  "app.interrupt": { defaultKeys: "escape", description: "Stop the turn" },
+  "app.interrupt": { defaultKeys: "escape", description: "Stop the turn or a waiting message when the list is closed" },
   "app.clear": { defaultKeys: "ctrl+c", description: "Clear the editor (twice: leave)" },
-  "app.exit": { defaultKeys: "ctrl+d", description: "Leave, the run going on" },
+  "app.exit": { defaultKeys: "ctrl+d", description: "Leave with the editor empty and keep the run going" },
   "app.tools.expand": { defaultKeys: "ctrl+o", description: "Show tools' whole output" },
   "app.message.followUp": { defaultKeys: "alt+enter", description: "Queue a message for after the turn" },
 };
 
+const COMMANDS = [
+  { name: "help", description: "Show how to use this terminal" },
+  { name: "hotkeys", description: "List keyboard shortcuts" },
+  { name: "copy", description: "Copy the last answer to the local clipboard" },
+  { name: "session", description: "Show the run, model and command to reattach" },
+  { name: "quit", description: "Leave the terminal and keep the run going" },
+];
+
+// Pi's combined provider also searches local files and fuzzy-matches names. Only ask it about a
+// command prefix on its own, so a path or an unrelated prompt name goes to the run unchanged.
+const commandPrefix = (text) => text.startsWith("/") && COMMANDS.some(({ name }) => name.startsWith(text.slice(1)));
+class CommandCompletion extends T.CombinedAutocompleteProvider {
+  async getSuggestions(lines, line, column, options) {
+    if (options.force || lines.length !== 1 || column !== lines[0].length) return null;
+    if (!commandPrefix(lines[0])) return null;
+    return super.getSuggestions(lines, line, column, options);
+  }
+}
+
 const HELP = [
+  "Type / to list commands. Tab completes a command, Enter runs it and Esc closes the list.",
   "Enter sends a message to the run; while it works, Enter steers its turn and Alt+Enter queues a message for after it.",
   "Esc stops the turn. Ctrl+O shows tools' whole output. Ctrl+D or /quit leaves, and the run goes on.",
   "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
@@ -147,7 +167,7 @@ export function plainNotes(content, isError) {
 }
 
 /** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
- *  Alt+Enter), `{ local }` this TUI's own (help, quit), `{ refused }` the words for a command the run takes from no
+ *  Alt+Enter), `{ local }` this TUI's own, `{ refused }` the words for a command the run takes from no
  *  terminal, or undefined for nothing. A slash command of no one's here goes as typed, text for the model (a path, a
  *  prompt's name). */
 export function commandFor(text, { working = false, followUp = false } = {}) {
@@ -156,8 +176,9 @@ export function commandFor(text, { working = false, followUp = false } = {}) {
   // pi's `!command` runs a command beside pi: here that is the run's sandbox, which takes commands from its agent alone.
   if (trimmed.startsWith("!")) return { refused: NOT_OFFERED };
   const name = /^\/([^\s/]+)(?:\s|$)/.exec(trimmed)?.[1];
-  if (name === "help") return { local: "help" };
-  if (name === "quit" || name === "exit") return { local: "quit" };
+  if (name === "exit") return { local: "quit" };
+  if (COMMANDS.some((command) => command.name === name)) return { local: name };
+  if (name === "changelog") return { refused: "agentrun pi does not show Pi’s changelog." };
   if (NEW_RUN_COMMANDS.has(name)) return { refused: NEW_RUN };
   if (RUN_DECIDES.has(name)) return { refused: NOT_OFFERED };
   return { send: { type: followUp ? "follow_up" : working ? "steer" : "prompt", message: trimmed } };
@@ -442,11 +463,14 @@ const cutShort = (text) => text.length >= 1_999 && text.endsWith("...");
  *  line, the editor, the footer), fed by `frame` with each frame of the run's after it is made inert. `send` sends a
  *  command to the run and resolves with its ack; `quit` leaves. */
 export class PiScreen {
-  constructor({ terminal, send, quit, runId, wake, post }) {
+  constructor({ terminal, send, quit, runId, back = `agentrun pi --run ${runId}`, wake, post, copyToClipboard = P.copyToClipboard }) {
     if (!themed) {
       P.initTheme(undefined, false);
       themed = true;
     }
+    this.runId = runId;
+    this.back = back;
+    this.copyToClipboard = copyToClipboard;
     this.send = send;
     this.quit = quit;
     this.wake = wake;
@@ -471,7 +495,13 @@ export class PiScreen {
     this.status = new T.Text("", 1, 0);
     this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
-    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.previews, this.pending, this.stopNotice, this.status, this.editor, this.footer]) this.ui.addChild(part);
+    const completion = new CommandCompletion(COMMANDS, CWD);
+    this.editor.setAutocompleteProvider(completion);
+    this.editor.onChange = (text) => {
+      // Reset the list synchronously if Enter could arrive before pi refreshes the suggestions.
+      if (this.editor.isShowingAutocomplete() && !commandPrefix(text)) this.editor.setAutocompleteProvider(completion);
+    };
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. Type / for commands.`), 1, 0), new T.Spacer(1), this.chat, this.previews, this.pending, this.stopNotice, this.status, this.editor, this.footer]) this.ui.addChild(part);
 
     /** The conversation's model, as the history named it. */
     this.model = undefined;
@@ -853,6 +883,16 @@ export class PiScreen {
     this.drawStatus();
   }
 
+  async copyAnswer() {
+    if (!this.lastAnswer) return this.say("No answer to copy yet.", "warning");
+    try {
+      await this.copyToClipboard(this.lastAnswer);
+      this.say("Copied the last answer to the local clipboard.");
+    } catch {
+      this.say("Could not copy the last answer to the local clipboard.", "warning");
+    }
+  }
+
   submit(text, followUp) {
     const asked = commandFor(text, { working: this.working, followUp });
     // Paused: Enter wakes the run, and a message goes to it once it is back.
@@ -873,6 +913,15 @@ export class PiScreen {
     this.remember(text);
     if (asked.local === "quit") return this.quit("quit");
     if (asked.local === "help") return this.say(HELP);
+    if (asked.local === "hotkeys") {
+      const rows = Object.entries(APP_KEYS).map(([action, { description }]) => {
+        const keys = this.keys.getKeys(action).join("/").replace("escape", "esc").replace(/\b\w/g, (c) => c.toUpperCase());
+        return `${keys}  ${description}`;
+      });
+      return this.say(rows.join("\n"));
+    }
+    if (asked.local === "copy") return this.copyAnswer();
+    if (asked.local === "session") return this.say(`Run ${this.runId}\nModel ${this.model || "unknown"}\n${this.back}`);
     if (asked.refused) return this.say(asked.refused, "warning");
     if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
     // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn, and after a kept stop.
@@ -990,6 +1039,7 @@ export class PiScreen {
   history(frame) {
     this.streaming = undefined;
     this.chat.clear();
+    this.lastAnswer = "";
     this.waitingQuestion = undefined;
     this.asks = [];
     this.pending.clear();
@@ -1099,7 +1149,8 @@ export class PiScreen {
           this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
         }
         const reply = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim();
-        if (reply) this.lastAnswer = reply;
+        // As in pi, an empty final answer supersedes the previous one, a tool-only message does not.
+        if (reply || message.stopReason === "stop") this.lastAnswer = reply;
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
@@ -1202,7 +1253,7 @@ export class PiScreen {
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing, talk, talkMs = WATCH_MS }) {
+export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing, talk, talkMs = WATCH_MS }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -1215,7 +1266,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
   });
-  const screen = new PiScreen({ terminal, send, runId, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked), post: (sent) => post(sent, off.signal) });
+  const screen = new PiScreen({ terminal, send, runId, back, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked), post: (sent) => post(sent, off.signal) });
   let leaving = false;
   const off = new AbortController();
   /** While parked: the promise of what wakes it (true: Enter to wake, object: message to POST, false: woken elsewhere). */
