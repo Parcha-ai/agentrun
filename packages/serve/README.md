@@ -3235,8 +3235,9 @@ is `ollama/<tag>` in `harnesses[].models` and `harnesses[].free_models` for pi a
 route translates, and the console names it
 `<tag> · local (Ollama)`, on a run's page too (from the run's `tokens` usage line, `provider` `ollama` and `model` the
 tag), so a run on the default says which model it ran on. An embedding model is left out. A model pulled after the server shows in capabilities
-within half a minute (the listing is kept that long, and asked again behind the next answer). A down or stuck Ollama
-slows nothing: the listing has 2 seconds in all and follows no redirect. A listing that fails is never kept as one:
+within half a minute (the listing is kept that long, one with no models 3 seconds, and asked again behind the next
+answer). A down or stuck Ollama slows nothing: the listing has 2 seconds in all and follows no redirect. A listing
+that fails is never kept as one:
 past its deadline or with an answer of the wrong shape, the models listed before it stay; refused (Ollama is not
 running), none do. Either way Ollama is asked again behind the next answer, so an Ollama that comes back or starts
 after the server shows in the answer after that. A run never waits on the listing: one on `ollama/<tag>` asks that model's `/api/show` alone (10
@@ -5615,8 +5616,15 @@ revision saved it, another computer than the lead's (none at all is fine) or one
 provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
 a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
 back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
-don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+don't count. A run whose start gave it tool quotas or a budget for each turn starts no workers, nor does one
 that is denied the tool `wake`: no wake would tell it of their end.
+
+A lead with browser send limits can start workers only through a launch hook, and starts none if its start named
+no account. The host must send `AgentRun-Browser-Sends` for the same account (workspace or fetch group).
+For each of `run` and `day`, the worker keeps the lower limit when both the lead and host name one, or the only
+limit named. If the account no longer has limits, a server token can send `none` alone, without a note, on servers
+advertising `features.browser_sends.none`. The worker then runs without limits on sends. If the header is missing
+or the account differs, the worker does not start and the lead sees why in the team list.
 
 A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
 alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
@@ -5657,6 +5665,21 @@ runner that token is for, in one step with the run's own record, so two runners 
   the runner stopped is cut as before; a program the agent started in the background goes on.
 - **Turning it on and off.** Set it on every runner once all of them and every server run this version. A runner without
   it, or of an earlier version, never uses a computer that was let go for it: the run gets a new one.
+
+#### A sandbox kept for files that could not be saved: `AGENTRUN_KEEP_UNSAVED_FILES=1`
+
+Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
+files may be missing (`folder_sync_failed`).
+
+With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
+run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
+that files may be missing. The turn's end waits for them as for any save.
+
+- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
+  does one no message comes for in the ten minutes. An agent's runs keep three at once at most.
+- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
+- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
+  ended at its time.
 
 #### Conversations: one run per sender thread
 
@@ -7886,13 +7909,17 @@ Such a question can also ask to follow the person while the agent works (experim
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
 start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
-for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
-beside a server is. A runner started apart is not told, so its agents read none. The
-question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
-one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
-`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+for a single place. A runner started apart (`agentrun-serve runner`) takes both settings from its own environment:
+without them its agents are not offered this, a question that asks for it all the same is not asked, no shared place is
+read there, and one that is on ends as such a runner takes the run or the answer. Set both on the runners first and on
+the server last; to turn it off, begin with the server. Turn it on only once no runner of a build from before this
+setting works on the store: one that ends a run leaves the shared place there, and a message that opens the run again
+would find it, till its time is over. The question then carries `live: true`, and only an answer whose `given` has
+`live: true` too begins it: one without gives the one place. From then on the client that answered sends
+`PUT /v2/runs/{id}/location` with `latitude`, `longitude`, `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
-answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
+answer's own place was, and one sooner than 5 seconds after the last, or while the server still takes one, is `429` with
+`Retry-After`. `DELETE` is never refused for that. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
 earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
 sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until

@@ -64,6 +64,9 @@ export interface ChildInit {
   /** The runner found that its server serves its owner alone (serves-others.ts, from its AdapterSpecDeps.serverFacts).
    *  Absent, this process counts it as serving others (claude-skill-args.ts KNOWS_NOTHING). */
   readonly servesOwner?: true;
+  /** The runner is told that its server lets a person share where they are while the agent works
+   *  (AdapterSpecDeps.serverFacts). Absent, no question asks for that and nothing reads one. */
+  readonly livePlaces?: true;
   /** The folder the runner laid for this claim's harness (cli-run-spec.ts sweepAtStart), as it decided it. */
   readonly harnessFolder?: string;
   /** What its runner read of the claim's run at the claim, after its seed was read again (learning-reseed.ts): its launch's
@@ -289,7 +292,7 @@ export function childDeps(init: ChildInit, store: Store, journal: Journal, held:
     // Whom its server serves, as its runner found (ChildInit.servesOwner): no fact (servesOthers answers false for none)
     // where it serves its owner alone, which only `true` says (the init comes over a channel: a garbled value is no
     // answer); else a runner apart that knows nothing, serving others.
-    serverFacts: () => (init.servesOwner === true ? {} : KNOWS_NOTHING),
+    serverFacts: () => ({ ...(init.servesOwner === true ? {} : KNOWS_NOTHING), livePlaces: init.livePlaces === true }),
     // The run's trace, posted to the runner, which exports it: never one of this process's own (no OTLP setting reaches
     // it, and nothing here flushes). tryPost: an event past the channel's frame is not traced, never a throw into the run.
     tracing: Promise.resolve(init.traced ? postedTracing((method, args) => void channel.tryPost("trace", method, cutOf(args)), init.content === true) : undefined),

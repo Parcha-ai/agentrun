@@ -1131,7 +1131,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
       /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
        *  `header` from a server token, the operator's words in `note_header`. */
-      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME, none: true },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "compute_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1201,6 +1201,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
        *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
       files_from_run: false as boolean,
+      /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
+      run_files_incomplete: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -1295,7 +1297,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true, host_cap_with_caller: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -4263,7 +4265,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
-  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_cap.");
+  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token can set host_cap.");
 
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
@@ -4271,7 +4273,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
-    if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
+    if (body.host_cap !== undefined && !byServerToken(req)) throw hostCapHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -5068,7 +5070,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
+        if (body.host_cap !== undefined && !byServerToken(req)) throw hostCapHostOnly();
         if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
           const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
           if (extra.length) throw invalid(extra);
@@ -5108,15 +5110,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
-      case "putRunLocation": {
+      case "putRunLocation":
+      case "deleteRunLocation": {
+        // The run's row was read above (404 for another workspace's, 410 once purged); an id that is none reaches nothing.
+        const sees = async () => ID.test(id) && !(await runOutOfScope(id));
+        if (found.name === "deleteRunLocation") {
+          await endLive(store, { id }, (await sees()) ? callerOf(req) : undefined);
+          return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        }
         const body = await bodyOf(req);
         if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
-        const run = { sees: async () => ID.test(id) && !(await runOutOfScope(id)), whole: () => needRun(id) };
-        return send(res, 200, await sendLive(store, id, run, callerOf(req), body, Date.now), { "cache-control": "no-store" });
+        return send(res, 200, await sendLive(store, id, { sees, whole: () => needRun(id), ended }, callerOf(req), body, Date.now), { "cache-control": "no-store" });
       }
-      case "deleteRunLocation":
-        await endLive(store, await needRun(id), callerOf(req));
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
       case "cancelRun":

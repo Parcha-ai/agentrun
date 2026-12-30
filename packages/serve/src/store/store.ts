@@ -1669,6 +1669,10 @@ export interface Runs {
    *  `learning.seededAt`): a reset's watermark (learn/compile.ts sinceReset). Reads that one number of the runs started
    *  after `at` alone. */
   seededBefore(agentId: string, at: number): Promise<string[]>;
+  /** The ids of agent `agentId`'s ended runs (no built-in learning run's) that a message opened again after an end: a
+   *  person's, a trigger's or one of the run's own wakes, never a grade's words. One read for all of them, from their claims
+   *  and commands, never a journal. A run whose claims were made before each kept its row (RunAttemptRow) is not among them. */
+  openedAgain(agentId: string): Promise<string[]>;
   /** Newest first, at most `limit` (no limit: all). `archived` filters on the run's own archive time (true: archived,
    *  false: not); its agent's archive is read apart. A built-in learning run (one a kept learning names) is never listed. `labels`: only runs holding every one of these labels, key and value.
    *  `disk`: only the runs on that disk (RunRow.disk), null for the default disk's; not given, every disk's.

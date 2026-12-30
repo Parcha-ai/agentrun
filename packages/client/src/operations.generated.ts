@@ -1182,6 +1182,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
@@ -2026,6 +2027,7 @@ export type Capabilities = {
     allowances_used?: boolean;
     rates?: boolean;
     host_cap?: boolean;
+    host_cap_with_caller?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -2300,6 +2302,7 @@ export type Features = {
   egress_open?: boolean;
   files_from_run?: boolean;
   existing_computer?: boolean;
+  run_files_incomplete?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -2370,6 +2373,7 @@ export type Features = {
   };
   browser_sends?: {
     header: "AgentRun-Browser-Sends";
+    none?: true;
     note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {

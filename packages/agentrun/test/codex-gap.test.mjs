@@ -359,6 +359,19 @@ for (const [name, tells, line] of [
     assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), [line]);
   });
 
+test("question after disconnect: askedWords and pendingOf use questionText for choices, so only the reminder is said", { timeout: 60_000 }, async (t) => {
+  const { askedWords, questionsOf } = await import("../../serve/dist/questions.js");
+  const { pendingOf } = await import("../../serve/dist/run-view.js");
+  const args = { questions: [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }] };
+  const item = { ...QUESTION_TOLD.params.item, text: askedWords(args) };
+  const pending = pendingOf([{ kind: "waiting", timestamp: ASKED_AT, questions: questionsOf(args) }]);
+  assert.match(pending.question, /Small.*Large/);
+  const tells = [{ ...QUESTION_TOLD, params: { ...QUESTION_TOLD.params, item } }];
+  const readAway = { ...ASKS, body: { ...ASKS.body, pending } };
+  const { notices } = await attach(t, "shown-choices", { tells, awayMs: AWAY_BRIEFLY_MS, readAway }, { STAY_MS: "4000" });
+  assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), ["Your next message here is the answer."]);
+});
+
 const nextQuestion = (question, id, at = "2026-12-24T05:01:00.000Z") => ({
   status: 200,
   body: { ...ASKS.body, pending: { kind: "question", question, id, asked_at: at } },

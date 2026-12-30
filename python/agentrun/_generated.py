@@ -8474,6 +8474,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
     computer: RunComputer
@@ -12623,6 +12624,7 @@ class Features(_FeaturesRequired, total=False):
     egress_open: bool
     files_from_run: bool
     existing_computer: bool
+    run_files_incomplete: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -12800,9 +12802,13 @@ class FeaturesFetchBudget(TypedDict):
     groups: Literal[True]
 
 
-class FeaturesBrowserSends(TypedDict):
+class _FeaturesBrowserSendsRequired(TypedDict):
     header: Literal["AgentRun-Browser-Sends"]
     note_header: Literal["AgentRun-Browser-Sends-Note"]
+
+
+class FeaturesBrowserSends(_FeaturesBrowserSendsRequired, total=False):
+    none: Literal[True]
 
 
 class FeaturesApiKeys(TypedDict):
@@ -12915,6 +12921,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     allowances_used: bool
     rates: bool
     host_cap: bool
+    host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]

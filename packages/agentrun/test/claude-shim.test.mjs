@@ -3,7 +3,7 @@
 // and their refusals, resume and dedupe. Then the pinned TUI itself through the shim, in a loopback-only netns.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
@@ -568,6 +568,27 @@ test("Esc in the middle of an answer: what was drawn of it stays, said to be int
   await until(() => text.includes('"u-3"'));
   assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
   assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
+  // With a message waiting it is drawn as stopped at once, before the end that has the program draw that message: no more
+  // pieces of it are, and of one that ends all the same the rest.
+  await pieces("m-4", "Half of ");
+  await typeOne({ hub, post }, "waits-4");
+  await post({ ...esc, request_id: "esc-4" });
+  await until(() => drawn("m-4").at(-2) === "user: [Request interrupted by user]");
+  assert.equal(drawn("m-4").at(-3), "assistant: Half of ");
+  const before = drawn("m-4").length;
+  hub.send({ live: { id: "m-4", at: 0, text: "an answer" } });
+  ended("u-4");
+  await until(() => text.includes('"u-4"'));
+  assert.deepEqual(drawn("m-4").slice(before), ["u-4"]);
+  assert.equal(text.includes("an answer"), false);
+  await pieces("m-5", "Nearly ");
+  await typeOne({ hub, post }, "waits-5");
+  await post({ ...esc, request_id: "esc-5" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole-5", message: { id: "m-5", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-5");
+  await until(() => text.includes('"u-5"'));
+  assert.deepEqual(drawn("m-5").slice(-2), ["assistant: done.", "u-5"]);
+  assert.deepEqual(drawn("m-5").filter((one) => one.startsWith("assistant")), ["assistant: Nearly ", "assistant: done."]);
 });
 
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
@@ -1097,10 +1118,55 @@ test("a terminal that joins with calls that overlap in a chain: the page ends be
   assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1", "a-t-3", "u-t-2"]);
 });
 
+test("a terminal that joins while the run's first call runs: the page is empty, with nothing to go on from, and a stream from the start brings the call", async (t) => {
+  const shim = await shimOf(t, standIn({ history: [callOf("t-1")], open: true }));
+  for (const order of ["asc", "desc"]) {
+    const { data, has_more, next_cursor, first_id, last_id } = await shim.events(`sort_order=${order}`);
+    assert.deepEqual({ data, has_more, next_cursor, first_id, last_id }, { data: [], has_more: false, next_cursor: null, first_id: null, last_id: null }, order);
+  }
+  const { streamed } = await joined(shim, t);
+  await until(() => streamed().length === 1);
+  assert.deepEqual(streamed(), ["a-t-1"]);
+});
+
+test("a terminal that joins while a call runs, a message sent meanwhile: it is not on the page, and comes over the stream once, after the call", async (t) => {
+  const shim = await shimOf(t, standIn({ history: [typedOf("u-ask", "Run the tests"), callOf("t-1")], open: true }));
+  shim.hub.send({ message: typedOf("u-more", "and then the linter") });
+  const { page, streamed } = await joined(shim, t);
+  assert.deepEqual(page, ["u-ask"]);
+  await until(() => streamed().length === 2);
+  assert.deepEqual(streamed(), ["a-t-1", "u-more"]);
+});
+
+test("a terminal that joins while a call runs and reads pages of two: each event before the call once, in either order, and the older pages as ever", async (t) => {
+  const history = [typedOf("u-ask", "Run it"), callOf("t-1", "m-1"), resultOf("t-1"), typedOf("u-2", "Again"), typedOf("u-3", "go"), callOf("t-2", "m-2"), typedOf("u-4", "and wait")];
+  const { events } = await shimOf(t, standIn({ history, open: true }));
+  const before = ["u-ask", "a-t-1", "u-t-1", "u-2", "u-3"];
+  const uuids = (page) => page.data.map((event) => event.payload.uuid);
+  for (const [order, wanted] of [["desc", before.toReversed()], ["asc", before]]) {
+    const got = [];
+    let cursor = "";
+    do {
+      const page = await events(`limit=2&sort_order=${order}${cursor}`);
+      got.push(...uuids(page));
+      assert.equal(page.has_more, got.length < wanted.length, order);
+      cursor = page.next_cursor && `&cursor=${page.next_cursor}`;
+    } while (cursor && got.length < 10);
+    assert.deepEqual(got, wanted, order);
+  }
+  assert.deepEqual(uuids(await events("limit=2&sort_order=desc&cursor=4")), ["u-t-1", "a-t-1"]);
+});
+
 test("a call whose result never came here, once the model has answered: the page has it, as every call that is over", async (t) => {
   const answered = { type: "assistant", uuid: "a-2", message: { id: "m-2", role: "assistant", content: [{ type: "text", text: "Done." }] } };
   const { page } = await joined(await shimOf(t, standIn({ history: [callOf("t-1"), answered], open: true })), t);
   assert.deepEqual(page, ["a-t-1", "a-2"]);
+  // With another call under way after it, and then the turn's end: every call is over.
+  const shim = await shimOf(t, standIn({ history: [typedOf("u-ask", "Run it"), callOf("t-1"), callOf("t-2", "m-2")], open: true }));
+  const uuids = async () => (await shim.events("sort_order=asc")).data.map((event) => event.payload.uuid);
+  assert.deepEqual(await uuids(), ["u-ask", "a-t-1"]);
+  shim.hub.send({ message: ended("r-1") });
+  assert.deepEqual((await uuids()).slice(0, 4), ["u-ask", "a-t-1", "a-t-2", "r-1"]);
 });
 
 test("attached with no turn open: a call the history leaves with no result is drawn as interrupted only once the run reads idle", async (t) => {
@@ -1403,6 +1469,73 @@ test("the pinned TUI joined while a call runs: the call is drawn at work, and Es
   assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed}`);
   assert.match(out.caps.joined, /Bash\(npm test\)\s*\n\s*⎿\s+Running/);
   assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
+});
+
+test("the pinned TUI, Esc twice while the stopped turn is still ending and a message waits behind it: both reach the run, and the message is drawn under what was stopped", { skip: CONTRACT_SKIP, timeout: 120_000 }, async (t) => {
+  for (const writes of [undefined, "Half of an answer.\n\nThe other"]) await t.test(writes ? "in the middle of an answer" : "at a call", () => {
+    const steps = [
+      ["wait", "please run the tests", 40_000],
+      ["sleep", 1500],
+      ["type", "one to cut short"],
+      ["key", "Enter"],
+      ["wait", `one to cut short[\\s\\S]*${writes ? "Half of an answer" : "Bash\\(npm test\\)"}`],
+      ["sleep", 500],
+      ["type", "the one behind it"],
+      ["key", "Enter"],
+      ["sleep", 1000],
+      ["key", "Escape"],
+      ["sleep", 400],
+      ["key", "Escape"],
+      ["sleep", 3000],
+      ["rested"],
+      ["wait", "Interrupted"],
+      ["sleep", 500],
+      ["cap", "end"],
+      ["key", "C-c"],
+      ["sleep", 300],
+      ["key", "C-c"],
+      ["sleep", 1000],
+    ];
+    const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 2_000, writes })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+    const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+    assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+    const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+    assert.deepEqual(sent, ["one to cut short", "the one behind it", "Esc", "Esc"], out.caps.end);
+    assert.equal(out.caps.end.match(/❯ the one behind it/g)?.length, 1, `once\n${out.caps.end}`);
+    assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once both have ended");
+    assert.match(out.caps.end, writes ? /❯ one to cut short\s+● Half of an answer\.\s+The other\s+\S+\s+Interrupted[^\n]*\s+❯ the one behind it/ : /Bash\(npm test\)\s+⎿\s+Interrupted[^\n]*\s+❯ the one behind it/, out.caps.end);
+  });
+});
+
+test("the pinned TUI, an Esc the run refuses: its words are shown, and the next Esc reaches the run and stops the turn", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const steps = [
+    ["wait", "please run the tests", 40_000],
+    ["sleep", 1500],
+    ["type", "one to cut short"],
+    ["key", "Enter"],
+    ["wait", "one to cut short[\\s\\S]*Bash\\(npm test\\)"],
+    ["sleep", 500],
+    ["key", "Escape"],
+    ["wait", "stop it again"],
+    ["wait", "esc to interrupt"],
+    ["key", "Escape"],
+    ["sleep", 1500],
+    ["rested"],
+    ["wait", "Interrupted"],
+    ["sleep", 500],
+    ["cap", "end"],
+    ["key", "C-c"],
+    ["sleep", 300],
+    ["key", "C-c"],
+    ["sleep", 1000],
+  ];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 300, refuses: 1 })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+  assert.deepEqual(sent, ["one to cut short", "Esc", "Esc"], out.caps.end);
+  assert.equal(out.caps.end.match(/stop it again/g)?.length, 1, out.caps.end);
+  assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once the turn has ended");
 });
 
 test("the pinned TUI at a question with several choices: its own picker takes the picks and words of the person's own, and they reach the run as its answer, each whole", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
@@ -2814,7 +2947,12 @@ async function watched(t, make = () => shimOf(t)) {
   t.after(() => res.destroy());
   let text = "";
   res.on("data", (chunk) => (text += chunk));
-  const starts = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => one?.type === "stream_event" && one.event.type === "message_start");
+  const all = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload);
+  const isStart = (one) => one?.type === "stream_event" && one.event.type === "message_start";
+  const starts = () => all().filter(isStart);
+  /** The starts and the ends of turns the terminal has had since the history, in order: an end the run sent by its id, one
+   *  of the shim's own "end". */
+  const turns = () => all().flatMap((one) => (isStart(one) ? ["starts"] : one?.type === "result" ? [one.uuid.startsWith("r-") ? one.uuid : "end"] : [])).slice(1);
   let marks = 0;
   // A notice of the shim's own behind what the time made: once it is on the stream, so is all before it.
   const passes = async (ms) => {
@@ -2827,7 +2965,9 @@ async function watched(t, make = () => shimOf(t)) {
   // The shim and the stream clear their timers a moment after they close. That has to happen under this test's mocked
   // clock: a later one would take such a timer for one of its own.
   t.after(() => new Promise((resolve) => setTimeout(resolve, 20)));
-  return { ...shim, starts, passes };
+  /** The words the terminal was given of the answer `id`, message by message. */
+  const words = (id) => all().flatMap((one) => (one?.type === "assistant" && one.message.id === id ? one.message.content.map((block) => block.text) : []));
+  return { ...shim, all, starts, turns, passes, words };
 }
 
 test("while a turn works the terminal is given the sign of work again every 2 seconds: a dialog closed in it takes the sign away, and nothing says so", async (t) => {
@@ -2920,9 +3060,10 @@ test("no sign of work is given once the line to the run is lost, until the run s
   await until(() => hub.sockets.length === 2);
   assert.equal(await passes(10_000), 1);
   hub.send({ history: [], open: true });
-  hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 2);
-  assert.equal(await passes(2_000), 3);
+  hub.send({ live: { starts: true } });
+  assert.equal(await passes(0), 3);
+  assert.equal(await passes(2_000), 4);
 });
 
 test("no sign of work is given once Esc asked for a stop: not while the turn winds down, and the next turn has it", async (t) => {
@@ -2940,13 +3081,24 @@ test("no sign of work is given once Esc asked for a stop: not while the turn win
   assert.equal(await passes(2_000), 3);
 });
 
-test("a stop the run refuses leaves the turn working, and the terminal is given the sign of work again", async (t) => {
-  const { hub, post, passes } = await watched(t);
+test("a stop the run refuses leaves the turn working: its words are said, and the terminal is told of an end, so that it sends the next Esc on, and shown at work again", async (t) => {
+  const { hub, post, passes, turns, words, all } = await watched(t);
   hub.send({ live: { starts: true } });
+  hub.send({ live: { id: "m-1", at: 0, text: "Half of " } });
   await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
-  assert.equal(await passes(2_000), 1);
+  await passes(2_000);
+  const had = turns().length;
   hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
-  assert.equal(await passes(2_000), 2);
+  await passes(0);
+  // The second start is that of the answer, which is still being written: what was drawn of it is drawn again.
+  assert.deepEqual(turns().slice(had), ["end", "starts", "starts"]);
+  assert.equal(all().filter((one) => one?.event?.delta?.text === "Half of ").length, 2);
+  assert.equal(all().filter((one) => one?.type === "system" && JSON.stringify(one).includes("agentrun: not stopped")).length, 1);
+  hub.send({ message: says("m-1", "a-1", "Half of an answer.") });
+  await passes(0);
+  assert.deepEqual(words("m-1"), ["Half of an answer."]);
+  assert.equal(await passes(2_000), await passes(0));
+  assert.deepEqual(turns().slice(had + 3), ["starts"]);
 });
 
 test("an Esc that stopped no turn, only a message not begun, leaves the next turn its sign of work", async (t) => {
@@ -2955,6 +3107,289 @@ test("an Esc that stopped no turn, only a message not begun, leaves the next tur
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 1);
   assert.equal(await passes(2_000), 2);
+});
+
+const pressEsc = ({ post }, id) => post({ type: "control_request", request_id: id, request: { subtype: "interrupt" } });
+/** Types a message, which the run takes, or refuses with `refusal`. */
+const typeOne = async ({ hub, post }, uuid, refusal) => {
+  const at = hub.got.length;
+  const sent = post({ type: "user", uuid, message: { role: "user", content: `typed as ${uuid}` } });
+  await until(() => hub.got.length > at);
+  hub.send({ ack: hub.got.at(-1).ack, ...(refusal ? { error: { message: refusal } } : {}) });
+  await sent;
+};
+
+test("a message waits behind the turn Esc stops: the terminal is told at once that the turn ended, so that it sends the next Esc on, and is shown at work until that message has ended too", async (t) => {
+  for (const early of [true, false]) await t.test(early ? "Esc again before the turn has ended" : "Esc again after it", async (t) => {
+    const w = await watched(t);
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    hub.send({ message: callOf("t-1") });
+    await typeOne(w, "two");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts"]);
+    await pressEsc(w, "esc-1");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts", "end", "starts"]);
+    if (early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-1") });
+    await passes(0);
+    assert.deepEqual(turns().slice(3), early ? ["r-1"] : ["r-1", "starts"]);
+    if (!early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-2") });
+    await passes(10_000);
+    assert.deepEqual(turns().slice(3), early ? ["r-1", "r-2"] : ["r-1", "starts", "r-2"]);
+    assert.deepEqual(hub.got.flatMap(({ event }) => (event.type === "control_request" ? [event.request_id] : [])), ["esc-1", "esc-2"]);
+  });
+});
+
+test("one Esc with a message waiting: the terminal is shown at work until that message's turn begins, and no longer than a moment when it does not", async (t) => {
+  for (const begins of [true, false]) await t.test(begins ? "it begins" : "it does not", async (t) => {
+    const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 60 }));
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    hub.send({ message: ended("r-1") });
+    if (begins) hub.send({ live: { starts: true } });
+    await passes(0);
+    const had = ["starts", "end", "starts", "r-1", "starts"];
+    assert.deepEqual(turns(), begins ? [...had, "starts"] : had);
+    await sleep(120);
+    await passes(2_000);
+    assert.deepEqual(turns().slice(had.length), begins ? ["starts", "starts"] : ["end"]);
+  });
+});
+
+test("a message typed while there was no line waits behind the turn that went on: the terminal sends the second Esc on as well", async (t) => {
+  const hub = standIn();
+  const w = await watched(t, () => shimOf(t, hub));
+  hub.send({ live: { starts: true } });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  const sent = typeOne(w, "two");
+  await sleep(150); // it waits in the shim
+  hub.send({ history: [], open: true });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["end", "starts"]);
+});
+
+test("two messages wait, and Esc is pressed after the stopped turn has ended: the terminal is shown at work for the second as long as for the first, never for good", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 300 }));
+  const { hub, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await passes(0);
+  await sleep(200);
+  await pressEsc(w, "esc-2");
+  await sleep(200);
+  await passes(0);
+  const had = ["starts", "end", "starts", "r-1", "starts", "end", "starts"];
+  assert.deepEqual(turns(), had);
+  await pressEsc(w, "esc-3");
+  await sleep(200);
+  await passes(0);
+  assert.deepEqual(turns().slice(had.length), ["end"]);
+});
+
+test("a stop the run refuses after a second Esc leaves the turn its sign of work", async (t) => {
+  const w = await watched(t);
+  const { hub, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await pressEsc(w, "esc-1");
+  await pressEsc(w, "esc-2");
+  assert.equal(await passes(2_000), 2);
+  hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
+  assert.equal(await passes(0), 3);
+  assert.equal(await passes(2_000), 4);
+});
+
+/** The run's answer to an Esc. */
+const answerEsc = ({ hub }, id, error) => hub.send({ message: { type: "control_response", response: { request_id: id, ...(error ? { subtype: "error", error } : { subtype: "success" }) } } });
+const says = (id, uuid, ...texts) => ({ type: "assistant", uuid, message: { id, role: "assistant", content: texts.map((text) => ({ type: "text", text })) } });
+
+test("the run could not keep the stop of a waiting message: the terminal is told of an end again, so that it sends the next Esc on, and that one is the same message's", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 60_000 }));
+  const { hub, all, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  answerEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await pressEsc(w, "esc-2");
+  await passes(0);
+  const had = turns().length;
+  answerEsc(w, "esc-2", "agentrun: the message may not be stopped yet: stop it again");
+  await passes(0);
+  assert.deepEqual(turns().slice(had), ["end", "starts"]);
+  assert.equal(all().filter((one) => one?.type === "system" && JSON.stringify(one).includes("stop it again")).length, 1);
+  // Of "two" again: "three" waits for an Esc of its own still, and none waits behind that one.
+  await pressEsc(w, "esc-3");
+  answerEsc(w, "esc-3");
+  await passes(0);
+  assert.deepEqual(turns().slice(had + 2), ["end", "starts"]);
+  await pressEsc(w, "esc-4");
+  answerEsc(w, "esc-4");
+  await passes(0);
+  assert.deepEqual(turns().slice(had + 4), []);
+});
+
+test("the line is lost before the run has answered an Esc: that is said once it is back, while there is something to stop, and the terminal sends the next Esc on if the turn still runs", async (t) => {
+  for (const [name, { answered = false, waits = false, open = true, late = false, wanted, said }] of Object.entries({
+    "the turn still runs": { wanted: ["end", "starts"], said: 1 },
+    "pressed while there was no line": { late: true, wanted: ["end", "starts"], said: 1 },
+    "it is over": { open: false, wanted: ["end"], said: 0 },
+    "it is over, and a message waited behind it": { open: false, waits: true, wanted: ["end"], said: 1 },
+    "the run had answered": { answered: true, wanted: [], said: 0 },
+  })) await t.test(name, async (t) => {
+    const w = await watched(t);
+    const { hub, all, turns, passes, words } = w;
+    hub.send({ live: { id: "m-1", at: 0, text: "Half of " } });
+    if (waits) await typeOne(w, "two");
+    if (!late) await pressEsc(w, "esc-1");
+    if (answered) answerEsc(w, "esc-1");
+    await passes(0);
+    const had = turns().length;
+    // The line is lost once more before the history is in.
+    hub.history = undefined;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === 2);
+    const back = { history: [typedOf("u-back", "who asked")], open };
+    if (late) {
+      hub.sockets.at(-1).readyState = 0;
+      await pressEsc(w, "esc-1");
+      hub.sockets.at(-1).readyState = 1;
+      hub.send(back);
+    } else {
+      hub.history = back;
+      hub.drop(1006);
+    }
+    await until(() => JSON.stringify(all()).includes("who asked"));
+    await passes(0);
+    assert.deepEqual(turns().slice(had), wanted);
+    assert.equal(all().filter((one) => JSON.stringify(one ?? null).includes("before it answered your Esc")).length, said);
+    if (answered || waits) return;
+    // Nothing says that the answer was stopped, for the stop may never have arrived.
+    hub.send({ message: says("m-1", "a-1", "Half of an answer.") });
+    await passes(0);
+    assert.deepEqual(words("m-1"), ["Half of an answer."]);
+  });
+});
+
+test("an answer drawn as stopped before the message that waits, and whole all the same: only what was not drawn follows", async (t) => {
+  /** An answer of which `pieces` were drawn when Esc stopped it, with a message waiting. */
+  const cut = async (t, ...pieces) => {
+    const w = await watched(t);
+    for (const [at, text] of pieces) w.hub.send({ live: { id: "m-1", at, text } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    answerEsc(w, "esc-1");
+    return w;
+  };
+  await t.test("it comes in the history, after the line was lost", async (t) => {
+    const { hub, words } = await cut(t, [0, "Half of "]);
+    hub.history = { history: [says("m-1", "a-1", "Half of an answer.")], open: true };
+    hub.drop(1006);
+    await until(() => words("m-1").length === 2);
+    assert.deepEqual(words("m-1"), ["Half of ", "an answer."]);
+  });
+  await t.test("a later part of it begins with the same words", async (t) => {
+    const { hub, words, passes } = await cut(t, [0, "On"]);
+    hub.send({ message: says("m-1", "a-1", "On the way.", "One more.") });
+    await passes(0);
+    assert.deepEqual(words("m-1"), ["On", " the way.", "One more."]);
+  });
+  await t.test("a part before it was whole", async (t) => {
+    const w = await watched(t);
+    w.hub.send({ live: { id: "m-1", at: 0, text: "First." } });
+    w.hub.send({ message: says("m-1", "a-1", "First.") });
+    w.hub.send({ live: { id: "m-1", at: 1, text: "Second ha" } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    w.hub.send({ message: says("m-1", "a-2", "Second half.") });
+    await w.passes(0);
+    assert.deepEqual(w.words("m-1"), ["First.", "Second ha", "lf."]);
+  });
+});
+
+test("a message sent a second time whose turn runs already waits behind none: Esc is that turn's, and the terminal hears of its end from the run alone", async (t) => {
+  const hub = standIn({ history: [], open: false, again: true });
+  const w = await watched(t, () => shimOf(t, hub));
+  const uuid = randomUUID();
+  const sent = w.post({ type: "user", uuid, message: { role: "user", content: "do it" } });
+  await until(() => hub.got.length === 1);
+  hub.history = { history: [typedOf(uuid, "do it")], open: true, again: true };
+  hub.drop(1006);
+  await until(() => hub.got.length === 2);
+  assert.equal(hub.got[1].again, true);
+  hub.send({ ack: hub.got[1].ack });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  answerEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["r-1"]);
+});
+
+test("no message waits behind the turn Esc stops: the terminal hears of its end from the run alone", async (t) => {
+  const cases = {
+    "the one typed is the turn's own": async (w) => {
+      await typeOne(w, "one");
+      w.hub.send({ live: { starts: true } });
+    },
+    "an answer has taken the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      w.hub.send({ message: { ...callOf("t-1"), user_message_uuids: ["two"] } });
+    },
+    "the run refused the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two", "agentrun: refused here");
+    },
+    "the line is back in that turn, and no start of it was told": async (w) => {
+      w.hub.history = { history: [], open: true };
+      w.hub.drop(1006);
+      await until(() => w.hub.sockets.length === 2);
+      await sleep(30);
+      await typeOne(w, "two");
+      w.hub.send({ message: callOf("t-1") });
+    },
+    "an Esc before stopped the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      await pressEsc(w, "esc-a");
+      await pressEsc(w, "esc-b");
+      for (const id of ["r-a", "r-b"]) w.hub.send({ message: ended(id) });
+      await typeOne(w, "three");
+      w.hub.send({ live: { starts: true } });
+    },
+  };
+  for (const [name, plays] of Object.entries(cases)) await t.test(name, async (t) => {
+    const w = await watched(t);
+    await plays(w);
+    await w.passes(0);
+    const had = w.turns().length;
+    await pressEsc(w, "esc-1");
+    await w.passes(0);
+    assert.deepEqual(w.turns().slice(had), []);
+    w.hub.send({ message: ended("r-1") });
+    await w.passes(10_000);
+    assert.deepEqual(w.turns().slice(had), ["r-1"]);
+  });
 });
 
 test("a typed message refused late ends the terminal's wait, not the run's turn: the sign of work is given again", async (t) => {

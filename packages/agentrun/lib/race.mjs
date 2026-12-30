@@ -86,8 +86,11 @@ const parsed = (bytes) => {
  *  server not reached throws (cli.request's unreachable). */
 async function call(cli, target, io, method, path, value, headers = {}) {
   let said;
+  const own = cli.clientOf(target, io);
   const client = {
-    ...cli.clientOf(target, io),
+    ...own,
+    // A lane's agent is archived when its start is refused, so a bare 404's words link the agents, not that one.
+    bareNotFound: (...asked) => own.bareNotFound(...asked, true),
     refused: (response, bytes) => {
       const answer = parsed(bytes);
       const fields = Array.isArray(answer?.error?.fields) ? answer.error.fields.filter((one) => typeof one?.field === "string").map((one) => `${one.field}: ${one.reason ?? "refused"}`) : [];

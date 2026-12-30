@@ -1071,7 +1071,9 @@ test("a handed firing's hold on its trigger's room ends at its start_by: with ma
   assert.equal((await w.store.triggers.roomTaken(w.id, Date.parse("2026-06-01T00:10:00Z"))).length, 1, "held through its start_by");
   assert.equal((await w.store.triggers.roomTaken(w.id, Date.parse("2026-06-01T00:10:00.001Z"))).length, 0, "and no longer past it");
 
-  assert.ok(await until(() => w.hook.got.length === 2 || void w.clock.to(new Date(w.clock.now() + 500).toISOString())), "handed once start_by has passed");
+  // Whole polls, each at the engine's own time, to the first past start_by; from there the clock stands.
+  for (let polls = 0; polls < 10 && w.clock.now() <= sent.startBy; polls++) await w.poll();
+  assert.ok(await until(() => w.hook.got.length === 2, 30_000), `handed once start_by has passed: ${new Date(w.clock.now()).toISOString()}`);
   assert.deepEqual(w.handed(), [a, c]);
   assert.ok(w.clock.now() <= Date.parse("2026-06-01T00:10:02Z"), `on the first polls past start_by: ${new Date(w.clock.now()).toISOString()}`);
   const late = await hostStart(w.api, "triage", w.id, a);

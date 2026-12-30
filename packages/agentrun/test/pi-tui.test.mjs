@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
@@ -738,7 +739,23 @@ test("adding a last line keeps the preceding line as context", () => {
 
 test("a line added after a line break takes no empty line away", () => {
   assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
-  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\nbar", newText: "foo\n" }] }), ["edit example.txt", "foo", "- bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n\n", newText: "bar" }] }), ["edit example.txt", "- foo", "-", "+ bar"]);
+});
+
+test("a trailing line break after a mid-line old text shows as an empty line", async (t) => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  await t.test("appended line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import a\nimport b\n"), ["edit example.txt", "import a", "+ import b", "+"]);
+  });
+  await t.test("replaced line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import c\n"), ["edit example.txt", "- import a", "+ import c", "+"]);
+  });
+  await t.test("replaced line with two trailing breaks", () => {
+    assert.deepEqual(shown("import a", "import c\n\n"), ["edit example.txt", "- import a", "+ import c", "+", "+"]);
+  });
+  await t.test("removed trailing line replaced by break", () => {
+    assert.deepEqual(shown("foo\nbar", "foo\n"), ["edit example.txt", "foo", "- bar", "+"]);
+  });
 });
 
 test("line breaks alone added or taken away at the end each show", () => {
@@ -1416,6 +1433,32 @@ function questionScreen(history = []) {
 const chatText = (screen, width = 110) => screen.chat.render(width).map((line) => stripVTControlCharacters(line).trim()).filter(Boolean).join("\n");
 const showQuestion = (screen, pending) => screen.pause("question", parkOf({ pending: { kind: "question", asked_at: "now", ...pending } }));
 
+test("trigger and server inputs are dim notices, and only the person's own echo clears a lost draft", () => {
+  const words = "look again";
+  const screen = questionScreen([user("first message"), { ...user(words), origin: "trigger" }]);
+  const boxes = () => screen.chat.children.filter((child) => child instanceof UserMessageComponent);
+  assert.equal(boxes().length, 1);
+  assert.equal(screen.mine.has(words), false);
+  assert.equal(screen.mine.has(`agentrun: this came in through a trigger:\n${words}`), false, "nor for a person's draft that repeats the notice");
+  screen.editor.setText(words);
+  screen.lost = { text: words, had: 0 };
+  const echo = (message) => screen.frame(inert({ message: { type: "message_end", message } }));
+  echo({ ...user([{ type: "text", text: words }]), origin: "server" });
+  assert.equal(screen.editor.getText(), words);
+  assert.equal(boxes().length, 1);
+  echo({ ...user("one\x1b[2J\ntwo\u200dthree"), origin: "trigger" });
+  const trigger = "agentrun: this came in through a trigger:";
+  const server = "agentrun: the server wrote this:";
+  assert.equal(chatText(screen), ["first message", trigger, words, server, words, trigger, "one[2J", "two\u200dthree"].join("\n"));
+  const lines = screen.chat.render(110);
+  for (const line of lines.filter((line) => /agentrun:|look again|one\[2J|three/.test(line))) assert.ok(line.includes("\x1b[2m"), JSON.stringify(line));
+  echo(user(words));
+  assert.equal(screen.editor.getText(), "");
+  assert.equal(screen.mine.get(words), 1);
+  assert.equal(boxes().length, 2);
+  assert.equal(count(chatText(screen), words), 3);
+});
+
 test("a live question replaces the call and result once, below the streamed words, then shrinks above the accepted answer", () => {
   const screen = questionScreen();
   const text = "One last detail.";
@@ -1704,6 +1747,19 @@ for (const [name, history, open, notice] of [
   assert.doesNotMatch(screen, /not connected to the run/);
 });
 
+test("Esc in a trigger's turn during a reconnect is kept and sent once that turn is seen again", async (t) => {
+  const woken = { ...user("look again"), origin: "trigger" };
+  const hub = await hubOf(t, { history: [user("first"), woken], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await settle();
+  hub.send({ history: [user("first"), woken], open: true });
+  await decided(term, hub, undefined, 1);
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
 test("a stop for a just-sent message precedes a line typed during the cut", async (t) => {
   const hub = await hubOf(t, { history: [user("earlier")] });
   const { term } = await tuiOf(t, hub);
@@ -1796,6 +1852,80 @@ test("Esc with no socket keeps one stop and sends it only after the next history
   assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
   assert.equal(count(waiting, keptStop), 1);
   assert.doesNotMatch(await term.screen(), /not connected to the run/);
+});
+
+for (const acks of [true, false]) test(`a second Esc while the stopped turn winds down stops the message that waits, once${acks ? "" : ", also before the first is answered"}`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  const types = () => hub.got.map(({ event }) => event.type);
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  hub.acks = acks;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop, the turn not yet over");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(types(), ["steer", "abort", "abort"], "nothing is left to stop");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "message_end", message: user("second") });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "its turn seen to begin");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "it was stopped already");
+});
+
+test("a refused stop of the message that waits leaves the turn stopped: the next Esc is the message's again", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  hub.acks = false;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop");
+  hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: not now" } });
+  await until(async () => (await term.screen()).includes("agentrun: not now"), "the refusal");
+  hub.acks = true;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 4, "the message's stop once more");
+  await settle();
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 4, "the turn was stopped already, and now the message is");
+});
+
+test("a second Esc while the stopped turn winds down sends nothing with no message waiting, or one the turn has read", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "the turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing waits");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "another turn");
+  await term.type("read in it");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "the message");
+  hub.live({ type: "message_end", message: user("read in it") });
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "that turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "the message went with its turn");
 });
 
 test("Esc for a just-sent message stays one stop when its turn starts before settling", async (t) => {

@@ -13,6 +13,7 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { keepCutCommands } from "./loop/cut-commands.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
+import { COMMANDS_END_MS } from "../workspace/open-commands.js";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 import { leftOutLine, type outputsOf } from "./machine-files.js";
 
@@ -27,6 +28,9 @@ type Told = { readonly runId: string; readonly log: (line: string) => void; read
 type ReleaseHook = (harness: Pick<Harness, "commit">, room?: ReleaseRoom) => Promise<void>;
 /** What a claim's last copies may still wait past their own deadline while they move, in all: one a claim, both copies'. */
 type Spare = { ms: number };
+/** The most a run's end waits for its computer to be kept for the files its last copy left (ClaimComputer.finalSync.keepUnsaved):
+ *  its programs' end (open-commands.ts OpenCommands.quiet) and its row. */
+const KEEP_UNSAVED_MS = 2 * COMMANDS_END_MS + 2_000;
 
 /** What the run's root says of a final sync that did not land: never the provider's words. */
 const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
@@ -50,6 +54,14 @@ export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, c
 export function landedNote(entries: Parameters<typeof unlandedOf>[0], savedWhole: string | undefined): { readonly kind: string; readonly data: Record<string, string | number> } | undefined {
   if (savedWhole === undefined || !unlandedOf(entries).some((note) => note.computer === savedWhole)) return undefined;
   return { kind: FOLDER_SYNC_LANDED, data: { words: "The run's files that were still being saved when its runner stopped are saved now.", computer: savedWhole, at: Date.now() } };
+}
+
+/** What the run's root says of a last save that did not land, taken back at the final sync that landed out of the same
+ *  computer (`beside`, ClaimComputer.savedBeside), under the claim. Nothing where the turn went on in another one since. */
+async function sayLanded(beside: string, final: Pick<FinalSync, "computer">, harness: Pick<Harness, "commit">): Promise<void> {
+  if ((await Promise.resolve().then(() => final.computer?.()).catch(() => undefined)) !== beside) return;
+  const data = { words: "The run's folder is saved.", computer: beside, at: Date.now() };
+  await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_LANDED, data })), BACKGROUND_CONTEXT);
 }
 
 /** `lost` said on the run's root, in one commit under the claim (FOLDER_SYNC_FAILED). */
@@ -152,16 +164,35 @@ export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "m
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft" | "computer">, told: Told, spare: Spare): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare, beside?: string): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
   let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
+  let standing = beside;
   return {
     async release(harness, room) {
       const how = room?.ending ? { last: true as const } : undefined;
       const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
-      const say = (lost: LostCopy, deadlineMs: number): Promise<void> => (mine.cut ? Promise.resolve() : (mine.saying = tellLost(lost, final, deadlineMs, told, harness)));
+      const say = async (lost: LostCopy, deadlineMs: number): Promise<void> => {
+        if (mine.cut) return;
+        await (mine.saying = tellLost(lost, final, deadlineMs, told, harness));
+        // At the run's end the computer holds the only copy of those files, so it is kept for the run's next message. Not
+        // for what the folder's cap left out: no later copy takes it either.
+        if (!how || lost.left !== undefined || !final.keepUnsaved) return;
+        room?.extend(KEEP_UNSAVED_MS);
+        await final.keepUnsaved().catch(() => false);
+      };
       const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
       try {
-        await copyHook(() => final.sync(how), final, told, spare, leftOf(final), say)(harness, under);
+        let landed = false;
+        const copy = async () => {
+          const synced = await final.sync(how);
+          landed = synced?.ok === true;
+          return synced;
+        };
+        await copyHook(copy, final, told, spare, leftOf(final), say)(harness, under);
+        if (!landed || mine.cut || mine.saying || standing === undefined) return;
+        const saved = standing;
+        standing = undefined;
+        await (mine.saying = sayLanded(saved, final, harness));
       } finally {
         if (waiting === mine) waiting = undefined;
       }
@@ -237,7 +268,7 @@ export const MACHINE_OUTPUTS_MS = FINAL_SYNC_MAX_MS;
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending">, told: Told): void {
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending" | "savedBeside">, told: Told): void {
   const { endCommands, finalSync, settle, ending } = computer;
   if (endCommands) register.beforeRelease(async (harness) => {
     const cut = await endCommands();
@@ -253,7 +284,7 @@ export function registerComputerRelease(register: { beforeEnd?(wait: () => Promi
       return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
     };
     register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
-    const final = finalSyncHooks(finalSync, told, spare);
+    const final = finalSyncHooks(finalSync, told, spare, computer.savedBeside);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);
   }
