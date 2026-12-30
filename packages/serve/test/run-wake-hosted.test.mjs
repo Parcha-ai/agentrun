@@ -679,8 +679,9 @@ test("a wake that an earlier version's server set and its host had taken by then
     assert.deepEqual([brought.status, refusal(brought)], [422, "not_due"], JSON.stringify(brought.body));
   }
   await at.on(T + 12 * MINUTE);
-  await until(async () => (await at.row("w")).disabled !== null, 10_000, "the wake at rest");
-  assert.deepEqual((await at.fired("w")).map(({ status, reason }) => [status, reason]), [["skipped", WAKE_NOT_ITS_OWN]]);
+  // Its firing is settled after the wake is put to rest.
+  assert.deepEqual((await settled(at, "w", 1)).map(({ status, reason }) => [status, reason]), [["skipped", WAKE_NOT_ITS_OWN]]);
+  assert.notEqual((await at.row("w")).disabled, null, "the wake at rest");
   assert.deepEqual([(await at.messages(1)).length, at.hook.got.length], [1, 1], "no turn, and its host is asked no more");
 });
 
