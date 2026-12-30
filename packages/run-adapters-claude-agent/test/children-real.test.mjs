@@ -741,3 +741,18 @@ test('a terminal stops one background agent with a call open and the main conver
   assert.ok(w.events.some((e) => !e.conversation && e.delta === 'main continues'));
   assert.deepEqual(one.notices(), ['The agent "a" was stopped.']);
 });
+
+test('a background failure reported twice gives one notice, and a foreground stop gives none', () => {
+  const notices = [];
+  const children = new Children({
+    ctx: { live: () => {} }, journal: { records: () => [], append: () => {} }, open: () => 'talk',
+    attach: { said: (words) => notices.push(words) },
+  });
+  const task = (subtype, more) => children.observe({ type: 'system', subtype, task_id: 'a', run_id: 'r1', ...more });
+  task('task_started', { task_type: 'local_agent', is_backgrounded: true });
+  task('task_updated', { patch: { status: 'failed' } });
+  task('task_notification', { status: 'failed' });
+  task('task_started', { task_type: 'local_agent', run_id: 'r2' });
+  task('task_notification', { run_id: 'r2', status: 'stopped' });
+  assert.deepEqual(notices, ['The agent "a" failed.']);
+});

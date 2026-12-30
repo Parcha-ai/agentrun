@@ -739,7 +739,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const main = talkOf();
         const { bridge, gated } = main;
         options.childTurns?.clear();
-        const children = options.subagents ? new Children<Talk>({ ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id) }) : undefined;
+        const children = options.subagents ? new Children<Talk>({ attach: options.attach, ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id) }) : undefined;
         childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
@@ -1079,7 +1079,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const messages = q[Symbol.asyncIterator]();
         // `summary` counts from the last answer's usage and local estimates: no request to a model.
         const context = async () => q.getContextUsage({ detail: 'summary' });
-        if (options.attach) options.attach.context = context;
+        const stopAgent = (id: string) => q.stopTask(id);
+        if (options.attach) {
+          options.attach.context = context;
+          options.attach.stopAgent = stopAgent;
+        }
 
         /** The host's notes this drive has sent: due until the transcript holds the message they went with. */
         const noted = new Set<string>();
@@ -1458,6 +1462,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           for (const { builtins } of [main, ...(children?.talks() ?? [])]) if (builtins.size) await builtins.interruptAll();
           if (!input.closed) input.end();
           if (options.attach?.context === context) options.attach.context = undefined;
+          if (options.attach?.stopAgent === stopAgent) options.attach.stopAgent = undefined;
           q.close();
           const p = proc as SessionProcess | undefined;
           if (p?.alive()) await atMost(p.exited, 2000);

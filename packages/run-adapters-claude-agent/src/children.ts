@@ -8,6 +8,7 @@
 //  - A restart answers the calls each was cut in, in its own transcript (resume.ts). The CLI starts none of them again: the
 //    main conversation is told which were cut, and goes on with one by SendMessage.
 import { SERVER_NOTE_LABEL } from '@parcha/agentrun-kernel/kernel/cap';
+import { agentTitle, type AttachTap } from './attach.js';
 import type { DriveContext, HostTool } from './host/kernel.js';
 import { hostNoteText, type NativeJournal } from './host/process.js';
 import type { JournalSessionStore } from './store.js';
@@ -80,6 +81,7 @@ const noticeWords = (told: string): string => {
 };
 
 export interface ChildrenDeps<T> {
+  attach?: Pick<AttachTap, 'said'> | undefined;
   ctx: DriveContext;
   journal: NativeJournal;
   store: Pick<JournalSessionStore, 'notified'>;
@@ -275,6 +277,10 @@ export class Children<T> {
     // A stopped one has no answer.
     this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { unread: true as const } : {}) });
     this.say(id, status !== 'completed');
+    if (child.background) {
+      const outcome = status === 'completed' ? 'has finished' : status === 'failed' ? 'failed' : 'was stopped';
+      this.deps.attach?.said(`The agent ${agentTitle(id, child.record.title)} ${outcome}.`);
+    }
   }
 
   /**
