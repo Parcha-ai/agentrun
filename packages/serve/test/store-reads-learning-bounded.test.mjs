@@ -86,6 +86,28 @@ test("the learning view reads the store's rows as often for 300 runs as for 30, 
   assert.deepEqual(again[30], again[300]);
 });
 
+test("runs handed over once and never opened again cost the learning view no journal read, and no more row reads for 200 of them than for 20", { timeout: 300_000 }, async (t) => {
+  const rows = {};
+  for (const n of [20, 200]) {
+    const { store, clock } = await storeOn(t);
+    await store.agents.create({ id: "agent-1", name: "Works long" }, { id: "rev-1", kind: "agentic", body: { instructions: "Go.", tools: ["read"] } });
+    for (let i = 0; i < n; i++) {
+      const id = `run-${i}`;
+      clock.now = T0 + i * 60_000;
+      await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Go." }, title: id, place: { mode: "runner" } } });
+      await store.release(await store.claim(id, "runner-a", { leaseMs: 60_000 }), { cut: "drain" });
+      const claim = await store.claim(id, "runner-b", { leaseMs: 60_000 });
+      await store.take(claim, (await store.command(id, { kind: "steer", body: { text: "In two lines." } })).id);
+      await store.runs.update(claim, { state: "ended", costUsd: 0.3, endedAt: clock.now + 30_000 });
+    }
+    const c = counted(store);
+    await agentLearningOverStore(c.store, "agent-1");
+    assert.equal(c.journal(), 0, `${n} runs: no journal read`);
+    rows[n] = c.rows();
+  }
+  assert.equal(rows[200], rows[20]);
+});
+
 test("an agent's learning starts are read without any run's input or sealed bytes", async (t) => {
   const { store } = await storeOn(t);
   await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Go.", tools: ["read"], learning: true } });

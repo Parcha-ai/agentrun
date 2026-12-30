@@ -209,6 +209,7 @@ export async function agentLearningCountsOverStore(store: Store, agentId: string
 export async function agentLearningOverStore(store: Store, agentId: string): Promise<{ counts: Omit<LearningCounts, "runs">; impact: Impact }> {
   const listed = (await store.runs.list({ agentId })).filter((run) => run.agentId === agentId);
   const records = await agentRecordsOf(store, agentId, listed);
+  const openedAgain = new Set(await store.runs.openedAgain(agentId));
   const counts = await agentLearningCountsOverStore(store, agentId, records);
   const kinds = new Map<string, string | undefined>();
   const rows: RunRow[] = [];
@@ -227,7 +228,10 @@ export async function agentLearningOverStore(store: Store, agentId: string): Pro
     } as unknown as RunRow);
     // The workflows its claims laid of those it was offered (every learningLaid entry, laidOf): the run started from those alone.
     const laid = end && started?.workflows?.length ? await journalLaidOf(store, run) : undefined;
-    learnings.set(run.id, end ? impactLearningOf(end, started, laid, await roundsSpendOf(records, run.id), run.costUsd, await laterRoundsOf(store, records, run)) : null);
+    const later = kinds.get(run.revisionId) === "workflow" ? undefined : await laterRoundsOf(store, records, openedAgain, run);
+    // A run that kept no learning says one thing of its time: none, once a message opened it again.
+    const unlearned = later?.reopened ? { state: "off", reason: null, at: timeOf(run.endedAt ?? run.startedAt), answered_at: null } : null;
+    learnings.set(run.id, end ? impactLearningOf(end, started, laid, await roundsSpendOf(records, run.id), run.costUsd, later) : unlearned);
   }
   return { counts, impact: learningImpact(rows, (row) => learnings.get(row.id) ?? null) };
 }
@@ -699,11 +703,15 @@ async function journalLaidOf(store: Store, run: { readonly id: string; readonly 
   return FINAL_STATES.includes(run.state as never) ? settledLaid(store, run.id, run.epoch, read) : read();
 }
 
-/** What a run's rounds past its first say of its time to the answer; undefined for a run with one round, or none.
+/** What a run's ends past its first say of its time to the answer; undefined for a run that ended once, or whose claims all
+ *  worked one answer. `openedAgain`: the agent's runs a message opened again after an end (Runs.openedAgain), whatever
+ *  their follow-up's learning kept. Any other run with more than one round is read by its journal: a grade's rounds, and a
+ *  run whose claims have no rows.
  *  `reopened`: a message opened it again after its first end. A grade's round (runner/feedback-round.ts) does no work of
  *  the job's, so a run with those alone keeps `answered_at`, its first round's (absent when that round kept none). */
 type LaterRounds = { readonly reopened: boolean; readonly answered_at?: string };
-async function laterRoundsOf(store: Store, records: RunRecords, run: { readonly id: string; readonly state: string; readonly epoch: number }): Promise<LaterRounds | undefined> {
+async function laterRoundsOf(store: Store, records: RunRecords, openedAgain: ReadonlySet<string>, run: { readonly id: string; readonly state: string; readonly epoch: number }): Promise<LaterRounds | undefined> {
+  if (openedAgain.has(run.id)) return { reopened: true };
   if (((await records.learning.proposal(run.id))?.round ?? 1) < 2) return undefined;
   const read = () => journalReopened(store, run.id);
   const reopened = await (FINAL_STATES.includes(run.state as never) ? settledReopened(store, run.id, run.epoch, read) : read());
@@ -771,7 +779,7 @@ export async function roundsSpendOf(store: Pick<RunRecords, "learning">, runId: 
 
 /** What a run's learning end tells its impact: how it ended and when, the corrections and workflows it started from, when
  *  its job answered and its costs once it looked back (a look-back of 0 for an ended one that did not). `later`: what
- *  its rounds past the first say of that time (laterRoundsOf): none for a run a message opened again (null: learning-run.ts
+ *  its ends past the first say of that time (laterRoundsOf): none for a run a message opened again (null: learning-run.ts
  *  secondsOf), the first round's for one with grades' rounds alone. */
 export function impactLearningOf(end: RunLearningEnd, started: RunLaunch["learning"], laid: Laid | undefined, rounds?: Answered, rowUsd: number | null = null, later?: LaterRounds): ImpactLearning {
   const over = end.state === "merged" || end.state === "dropped";
