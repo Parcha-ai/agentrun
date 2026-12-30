@@ -71180,7 +71180,7 @@
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
-                                "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                                "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                               },
                               "suggested_cap_usd": {
                                 "type": "number",
@@ -72397,7 +72397,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. The `team` tool and cap refusals use the host's dollars. A refusal names no sum for `usd: \"none\"` or when the converted minimum would not raise the displayed cap. Admission and numeric pause fields use the dollars of `max_cost_usd`. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
@@ -75909,7 +75909,7 @@
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                    "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                   },
                   "suggested_cap_usd": {
                     "type": "number",
@@ -78746,7 +78746,7 @@
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
+                    "description": "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`."
                   },
                   "suggested_cap_usd": {
                     "type": "number",
@@ -81702,7 +81702,7 @@
                 "description": "The host's own dollars for one of this server's."
               }
             },
-            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. The `team` tool and cap refusals use the host's dollars. A refusal names no sum for `usd: \"none\"` or when the converted minimum would not raise the displayed cap. Admission and numeric pause fields use the dollars of `max_cost_usd`. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
             "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
