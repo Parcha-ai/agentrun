@@ -609,8 +609,8 @@ export type AdapterRun = PiRun & {
   /** LoopDeps.claimLost: the spec's holds leave the run's computer for this runner's next claim of the run when it says
    *  the claim was lost (spec-holds.ts). Absent where no loop gave one: a lost claim's computer goes as before. */
   readonly claimLost?: () => boolean;
-  /** Whether the loop's first stop was its runner's shutdown: the release then keeps the run's computer for the next claim
-   *  (loop/release.ts), so its mount keeps the claim's credential when the claim's signal aborts. */
+  /** Whether the runner stopped the loop for shutdown or the CLI heard the close first. A computer kept for the
+   *  next claim keeps its mount credential when the claim's signal aborts. */
   readonly shutDown?: () => boolean;
   /** LoopDeps.claimGone. */
   readonly claimGone?: AbortSignal;
@@ -1041,13 +1041,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const isoNow = () => new Date(now()).toISOString();
   const inbox: Command[] = [];
   let wakeInbox: () => void = () => {};
+  // Read the current pass at release. The CLI can hear its runner close before the loop gets a shutdown stop.
+  let closingUnder = () => false;
   const releaseWindow = createReleaseWindow(deps, {
     get gate() { return gate; },
     get settled(): Promise<LoopEnd> | undefined { return loopStop.snapshot.settled; },
     get specNow() { return specNow; },
     get parked() { return parkedNow; },
     // Read at the release, once the stop control below is made.
-    get shutDown() { return stopControl.loopStop.snapshot.reason?.kind === "shutdown"; },
+    get shutDown() { return stopControl.loopStop.snapshot.reason?.kind === "shutdown" || closingUnder(); },
     clearParked() { parkedNow = undefined; },
     get hostReleased() { return hostReleased; },
   });
@@ -1174,7 +1176,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const journal = gate;
     const letThrough = modelsSet || specNow?.record === "loop";
     if (!letThrough) releaseWindow.releaseHold?.();
-    await (journal ? journal.through(release, () => shutDown() && letThrough) : release());
+    // A CLI handover also seals the journal before the computer's final stretch is booked.
+    await (journal ? journal.through(release, () => (shutDown() || closingUnder()) && letThrough) : release());
   };
   /** The computers' settle the run's end left owed (releaseHost's `end`): their time booked up to now, under the same
    *  bound and through the same gate as the tool hosts' release. Once. */
@@ -2152,6 +2155,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     try {
       passes: for (let restarts = 0; ; restarts += 1) {
         fault = undefined;
+        /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
+        let pendingPause: Refusal | undefined;
+        // A late hostCloses answer belongs to this pass alone. A loop stop or a permanent cap refusal wins.
+        let cliFailedOnClose = false;
+        closingUnder = () => cliFailedOnClose && loopStop.snapshot.reason === undefined && !pendingPause?.forGood;
         const passGate = new Gate(deps.journal(claim));
         gate = passGate;
         // A callback can finish after a fault restarts the pass. Its admission and booking still belong to the old pass.
@@ -2418,7 +2426,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut };
+        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown: () => shutDown() || closingUnder(), ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2571,13 +2579,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** A request of the session's own answers was the one refused (no side call, title or host request): no answer
          *  came after it, whatever its harness says of the turn. */
         let refusedOwn = false;
-        /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
-        let pendingPause: Refusal | undefined;
         let capAtPause: number | undefined;
         /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
         let spentKey: { said: string; at: string } | undefined;
-        /** A turn failed with its CLI as this runner closes (hostCloses): the run is handed back, never failed. */
-        let closingUnder = false;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -3811,7 +3815,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
         };
         // A CLI that failed its turn as this runner closes: the run is handed back with the turn open.
-        const hostCloses = async () => (closingUnder = (await deps.closesUnder?.()) === true);
+        const hostCloses = async () => (cliFailedOnClose = (await deps.closesUnder?.()) === true);
         // A CLI's calls by its record, which reads the root itself; pi's by the root's entries, read before its session opens.
         let knownOfCut: ReturnType<typeof cutWordsOf> | undefined;
         const io: PiSessionIO = { writer, models: counted, crosses: heldCrossing(deps.redact), signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), cutWords: (callId) => (record ? record.cutWords(callId) : knownOfCut?.(callId)), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes, hostCloses } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
@@ -4654,7 +4658,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const outcome = end === "cut" ? await cutAtQuestion(session!, turn, spec.stopSettleMs ?? STOP_SETTLE_MS, spec.besideQuestionMs) : ((await turn) as TurnEnd);
           // A call beside the question still runs: its turn's next request stays held.
           if (outcome === "held") continue;
-          if (closingUnder) return await interrupted("its CLI failed as its runner closes");
+          if (cliFailedOnClose) return await interrupted("its CLI failed as its runner closes");
           // The person's message reached the CLI's model with its question's answer: the turn goes on.
           if (outcome === undefined) {
             turn = session!.turnEnd();
