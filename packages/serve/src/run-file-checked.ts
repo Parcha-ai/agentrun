@@ -201,7 +201,12 @@ function searched(store: CheckStore, runId: string, workspace: Workspace, rel: s
     if (said && said.cut === "whole" && said.mac === HOLDS_MAC) return { refused: HOLDS };
     if (waiting && waiting.mac === found.mac && waiting.cut.length > 0) return { refused: HOLDS };
     const asCounted = counted !== undefined && counted.mac === found.mac;
-    if (counted && !asCounted && !deps.uncounted) return { refused: UNCOUNTED };
+    if (counted && !asCounted && !deps.uncounted) {
+      // Changed since it was counted: by the turn that works now, it is read as one that turn wrote.
+      const now = deps.sealKey && await whileItWorks(store, runId, deps.sealKey, cut.values);
+      if (now === "waits") throw working();
+      if (now === undefined) return { refused: UNCOUNTED };
+    }
     if (counted && asCounted && !(Array.isArray(counted.cut) && counted.cut.length === 0)) return { refused: HOLDS };
     const clear: Searched = { pieces: found.pieces, ...(cut.censusDigest !== undefined && !asCounted ? { notSaid: true } : {}) };
     kept.set(key, clear);

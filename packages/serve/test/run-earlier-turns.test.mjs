@@ -158,6 +158,20 @@ test("earlier turns, 5", async (t) => {
   assert.deepEqual(await Promise.all(["a.txt", "b.txt", "big.txt"].map(read)), ["a", "b", BIG.slice(0, 40)]);
 });
 
+test("earlier turns, 11", async (t) => {
+  const { work, again, read } = await world(t, { onepassword: long("token") });
+  const other = `y${BIG}`;
+  await (await work({ "big.txt": BIG, "b.txt": "b" }))();
+  // Changed by the turn that works: large or small, as one it wrote.
+  let end = await again({ cover: [long("token")] }, { "big.txt": other, "b.txt": "b2" });
+  assert.deepEqual(await Promise.all(["big.txt", "b.txt"].map(read)), [other.slice(0, 40), "b2"]);
+  await end();
+  end = await again(undefined, { "big.txt": `z${BIG}`, "b.txt": "b3" });
+  assert.deepEqual(await Promise.all(["big.txt", "b.txt"].map(read)), ["unavailable", "unavailable"]);
+  await end();
+  assert.deepEqual(await Promise.all(["big.txt", "b.txt"].map(read)), ["forbidden", "forbidden"]);
+});
+
 test("earlier turns, 10", async (t) => {
   const key = (name) => ({ model: { key: long(name), origin: ORIGIN } });
   const { store, sealKey, work, again, read } = await world(t, { onepassword: long("one") });
