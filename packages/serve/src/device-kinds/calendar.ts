@@ -8,7 +8,7 @@ const isDay = (value: unknown): value is string => typeof value === "string" && 
 const when = (description: string) => ({ type: "string", description });
 
 export type Hours = { from: string; to: string };
-export type FreeAsks = { from?: string; to?: string; hours?: Hours };
+export type FreeAsks = { from?: string; to?: string; hours?: Hours; not_all?: true };
 /** What a phone looks at of each day when the question names no hours. */
 const HOURS: Hours = { from: "08:00", to: "20:00" };
 const isHours = (value: unknown): value is Hours => {
@@ -45,11 +45,12 @@ export const free_times: DeviceKindSpec<FreeAsks> = {
     served: {
       from: when("The first day asked about, or a moment."), to: when("The last day asked about, whole, or a moment."),
       hours: { type: "object", additionalProperties: false, required: ["from", "to"], properties: { from: { type: "string" }, to: { type: "string" } }, description: "The hours of each day asked about, by the device's clock. Absent, 08:00 to 20:00." },
+      not_all: { const: true, description: "The answer may carry `not_all`." },
     },
     read: ({ from, to, hours }) => {
       // The last day counts whole, a moment not. A question about no days, or too many, would take "at no time" for an answer nobody looked up.
       const long = isDay(from) && isDay(to) ? Date.parse(to) - Date.parse(from) + DAY_MS : isTime(from) && isTime(to) ? Date.parse(to) - Date.parse(from) : 0;
-      return long > 0 && long <= MOST_DAYS * DAY_MS ? { from: from as string, to: to as string, ...(isHours(hours) && { hours: { from: hours.from, to: hours.to } }) } : undefined;
+      return long > 0 && long <= MOST_DAYS * DAY_MS ? { from: from as string, to: to as string, ...(isHours(hours) && { hours: { from: hours.from, to: hours.to } }), not_all: true } : undefined;
     },
   },
   // Two moments with their offsets, and as much again for clients that write milliseconds.
@@ -57,14 +58,19 @@ export const free_times: DeviceKindSpec<FreeAsks> = {
   mark: "free",
   given: {
     type: "object", additionalProperties: false, required: ["free"],
-    properties: { free: { type: "array", maxItems: MOST_SPANS, items: { type: "object", additionalProperties: false, required: ["from", "to"], properties: { from: { type: "string", format: "date-time" }, to: { type: "string", format: "date-time" } } } } },
+    properties: { free: { type: "array", maxItems: MOST_SPANS, items: { type: "object", additionalProperties: false, required: ["from", "to"], properties: { from: { type: "string", format: "date-time" }, to: { type: "string", format: "date-time" } } } },
+      not_all: { const: true, description: "Some calendar on the device was not looked at, for whatever cause. Which one, and how many, is not said. Absent, the device said nothing of it." } },
     description: "For `free_times`: when the person is free in the days and hours the question asked about, each within one day, by the calendars they count as their own on that device. Empty: at no time. A run it was given to can't be exported (`not_exportable`), and nothing is learned from it.",
   },
-  check: (given, asks) => unknownField(given, ["free"])
+  check: (given, asks) => unknownField(given, ["free", "not_all"]) ?? (given.not_all !== undefined && given.not_all !== true ? { field: "not_all", reason: "wrong_type" } : undefined)
     ?? (given.free === undefined ? { field: "free", reason: "missing" } : !Array.isArray(given.free) ? { field: "free", reason: "wrong_type" } : asks.from !== undefined && given.free.length <= MOST_SPANS && given.free.every((one) => inside(one, asks)) ? undefined : { field: "free", reason: "not_allowed" }),
-  line: ({ free }, { from, to, hours = HOURS }) => {
+  line: ({ free, not_all }, { from, to, hours = HOURS }) => {
     const spans = (free as { from: string; to: string }[]).map((one) => `${one.from} to ${one.to}`);
-    return `when they are free by the calendars they count as their own (others may not have been looked at), from ${from} to ${to}, looked at between ${hours.from} and ${hours.to}: ${spans.join("; ") || "at no time"}`;
+    const all = `from ${from} to ${to}, looked at between ${hours.from} and ${hours.to}: ${spans.join("; ") || "at no time"}`;
+    // Not said is not "all were": there it stays "may".
+    return not_all === true
+      ? `when they are free by the calendars they count as their own, ${all}. Not every calendar on the phone was looked at${spans.length ? ", so the person may be busy at these times" : ""}.`
+      : `when they are free by the calendars they count as their own (others may not have been looked at), ${all}`;
   },
   // When somebody is busy or away is as private as where they are.
   stays: "when a person is free",

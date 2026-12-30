@@ -1,5 +1,5 @@
 import { LIVE_TOOL } from "../device-kinds/index.js";
-import { type Answer, type Offer, type Question, questionsOf } from "../questions.js";
+import { type Answer, type Offer, type Question, asCalled, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -1210,7 +1210,7 @@ function createProjector(options: TimelineOptions) {
       const questions = questionsOf(raw, text => scrubUrls((options.questionRedact ?? redactText)(text)), options.deviceAnswers);
       const input = questions.length ? { questions } : {};
       return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
-        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
+        tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: questions.length ? { questions: asCalled(questions) } : {} } : {}), ...fields });
     }
     return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...(described(name, args) && { tool_input_described: true as const }), ...inputOf(args, raw), ...fields });
   };
