@@ -381,6 +381,10 @@ test("display of results: Write, WebFetch, WebSearch, ok: false errors, and mess
   assert.deepEqual(shownAs(msg("f", `${JSON.stringify({ ok: true, status: 404, url: "https://example.org/missing", text: "gone" })}\nCharacters 0-4 of 4.`), tools).tool_use_result, {
     bytes: 4, code: 404, codeText: "Not Found", result: "", durationMs: 0, url: "https://example.org/missing",
   });
+  // A page answered with found chunks (objective fetch, no top-level text).
+  assert.deepEqual(shownAs(msg("f", JSON.stringify({ ok: true, status: 200, url: "https://example.org/sifted", found: [{ offset: 0, text: "hello" }, { offset: 50, text: " café" }] })), tools).tool_use_result, {
+    bytes: 11, code: 200, codeText: "OK", result: "", durationMs: 0, url: "https://example.org/sifted",
+  });
 
   // A search.
   const searchJson = JSON.stringify({ results: [{ title: "First", url: "https://a.test", snippet: "ignored" }, { title: "Second", url: "https://b.test" }] });

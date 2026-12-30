@@ -206,6 +206,11 @@ const firstJson = (content) => {
   }
 };
 const errorText = (json) => (typeof json.refused === "string" && json.refused) || (typeof json.error === "string" && json.error) || "failed";
+const fetchBytes = (json) => {
+  if (typeof json.text === "string") return Buffer.byteLength(json.text);
+  if (Array.isArray(json.found)) return json.found.reduce((sum, chunk) => sum + (typeof chunk?.text === "string" ? Buffer.byteLength(chunk.text) : 0), 0);
+  return 0;
+};
 
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text followed by the call under the run's name, so an error result still
@@ -278,7 +283,7 @@ export function shownAs(message, tools) {
         const json = firstJson(only.content);
         if (json && Number.isSafeInteger(json.status) && json.ok !== false) {
           const url = typeof json.url === "string" ? json.url : (typeof call.input.url === "string" ? call.input.url : "");
-          return { ...next, tool_use_result: { bytes: Buffer.byteLength(typeof json.text === "string" ? json.text : ""), code: json.status, codeText: STATUS_CODES[json.status] ?? "", result: "", durationMs: 0, url } };
+          return { ...next, tool_use_result: { bytes: fetchBytes(json), code: json.status, codeText: STATUS_CODES[json.status] ?? "", result: "", durationMs: 0, url } };
         }
       }
       if (call?.name === "WebSearch") {
