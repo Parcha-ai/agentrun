@@ -1,15 +1,12 @@
 // A run whose `wake` tool is denied, by its start (RunCreate `tool_settings`) or by its agent's own setting, isn't given the
-// tool and has no wake: none of its own, and none of the server's where it keeps runs going (AGENTRUN_RUN_GOES_ON). A deny
-// of any other tool is as it always was: the run has the tool, and each call is refused.
+// tool and sets no wake. A deny of any other tool is as it always was: the run has the tool, and each call is refused.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { runRevision } from "../dist/default-tools.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { RUN_TOOL_DENIES_FLOOR } from "../dist/runner/presence.js";
-import { goalRowId } from "../dist/store/goal-row.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { server } from "./goes-on-support.mjs";
 import { chatgptServer } from "./host-login-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
@@ -44,16 +41,15 @@ for (const [who, definition, start, has] of [
   ["nobody denies", {}, {}, true],
   ["has beside another denied tool", {}, { tool_settings: { web_fetch: DENY } }, true],
 ]) {
-  test(`a wake tool ${who}: ${has ? "the model has it, its call sets a wake" : "the model never sees it, a call for it is refused, and an open goal's end sets no wake and says nothing of going on"}`, { timeout: 120_000 }, async (t) => {
+  test(`a wake tool ${who}: ${has ? "the model has it, its call sets a wake" : "the model never sees it, a call for it is refused, and no wake is set"}`, { timeout: 120_000 }, async (t) => {
     const seen = [];
     const gateway = await startFauxGateway({ text: "Turn over.", call: ({ body }) => {
       const tools = (body?.tools ?? []).map((tool) => tool.name ?? tool.function?.name);
-      if (tools.includes("answer")) return { name: "answer", input: { reason: "x", nearer: false, answer: "not_yet" } };
       seen.push(tools);
       return seen.length === 1 ? { name: "wake", input: { action: "set", reason: "Look again.", in_s: 3600 } } : undefined;
     } });
     t.after(() => gateway.close());
-    withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "openai/gpt-6.3-astra", AGENT_MODEL_API_KEY: ["not-a-secret", "gateway"].join("-"), AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" }, NAMES);
+    withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "openai/gpt-6.3-astra", AGENT_MODEL_API_KEY: ["not-a-secret", "gateway"].join("-"), AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1" }, NAMES);
     const { api, store } = await serve(t, { faux: undefined, childRuns: { log: () => {} } });
     await runnerKnows(store);
     const made = await api("POST", "/agents", agent("keeper", { tools: ["wake", "web_fetch"], ...definition }));
@@ -63,40 +59,25 @@ for (const [who, definition, start, has] of [
     const run = began.body.run_id;
     await follow(api, run, ["completed"], { deadlineMs: 60_000 });
     assert.ok(seen.length >= 2 && seen.every((tools) => tools.includes("wake") === has), JSON.stringify(seen));
-    const wakes = (await store.triggers.list("keeper")).filter(({ target }) => target.run_id === run && target.wake && !target.wake.goal);
+    const wakes = (await store.triggers.list("keeper")).filter(({ target }) => target.run_id === run && target.wake);
     assert.equal(wakes.length, has ? 1 : 0);
-    if (has) return;
-    assert.equal((await api("GET", `/runs/${run}`)).body.goes_on, undefined);
-    assert.equal(await store.triggers.get(goalRowId(run)), undefined);
   });
 }
 
-test("an outage opens no such run again", { timeout: 120_000 }, async (t) => {
-  const { api, store, answers } = await server(t, { answer: "not_yet", reason: "x" }, { inProcess: true });
-  await runnerKnows(store);
-  assert.equal((await api("POST", "/agents", agent("keeper", { tools: ["wake"] }))).status, 201);
-  const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep it current.\nFail with 503 the service is overloaded" }, max_cost_usd: 1, tool_settings: { wake: DENY } });
-  assert.equal(began.status, 202, JSON.stringify(began.body));
-  const run = began.body.run_id;
-  await follow(api, run, ["failed"], { deadlineMs: 60_000 });
-  assert.deepEqual([(await answers(run)).length, (await api("GET", `/runs/${run}`)).body.goes_on, await store.triggers.get(goalRowId(run))], [0, undefined, undefined]);
-});
-
-test("codex: on its host's model login with the deny, the model never sees the tool and an open goal's end sets no wake; the deny stays when the run moves to a key", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  const at = await chatgptServer(t, { gateway: true, env: { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" }, definition: { tools: ["wake"] } });
+test("codex: on its host's model login with the deny, the model never sees the tool; the deny stays when the run moves to a key", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const at = await chatgptServer(t, { gateway: true, env: { AGENTRUN_RUN_WAKES: "1" }, definition: { tools: ["wake"] } });
   const seen = () => /"name":\s*"(?:mcp__\w+__)?wake"/.test(at.codexSaw());
-  const state = async (run) => [seen(), (await at.api("GET", `/runs/${run}`)).body.goes_on, (await at.store.triggers.get(goalRowId(run)))?.enabled];
   const run = await at.start("conn-ok", { tool_settings: { wake: DENY } });
   const { view } = await at.end(run);
   assert.equal(view.status, "completed", JSON.stringify(view.error));
-  assert.deepEqual(await state(run), [false, undefined, undefined]);
+  assert.equal(seen(), false);
   await at.say(run, { content: "On a key now.", model_access: { kind: "model_key" }, model_key: ["not-a-secret", "own"].join("-") });
   const { body } = await at.store.runs.launch(run);
   assert.equal(body.model_access, undefined, "moved");
   assert.equal(runRevision({ kind: "agentic", body: { tools: ["wake"] } }, readLaunchBody(body)).body.tools.includes("wake"), false);
-  assert.deepEqual(await state(run), [false, undefined, undefined]);
-  // The same agent's run without the deny has the tool, and the server's wake.
+  assert.equal(seen(), false);
+  // The same agent's run without the deny has the tool.
   const other = await at.start("conn-ok");
   await at.end(other);
-  assert.deepEqual(await state(other), [true, true, true]);
+  assert.equal(seen(), true);
 });

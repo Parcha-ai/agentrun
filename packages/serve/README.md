@@ -5137,8 +5137,9 @@ One URL hears of your runs without anyone watching the page. `PUT /v2/settings/w
 or `https` address, with no user or password in it, on a public host: a loopback or private-network address is refused
 unless the operator allows it (`AGENTRUN_WEBHOOK_PRIVATE_TARGETS=1`, below; [start-time switches](#start-time-switches)). Two kinds of message are POSTed to it about runs: `run.needs_input` when a run comes to
 need its person (`input_required`: a question, a call held for approval, a pause at its cap, an ask for its person in
-its browser, desktop or phone, or a stopped turn) and `run.ended` when it ends
-(completed, failed or cancelled, once the run's end is written). A [schedule](#schedules) whose firing fails sends a third,
+its browser, desktop or phone, or a stopped turn) and `run.ended` when its turn is over
+(completed, failed or cancelled, once that end is written). The run may go on afterwards, with a message or a wake of its
+own: its next end sends `run.ended` again, under a `webhook-id` of its own. A [schedule](#schedules) whose firing fails sends a third,
 `trigger.failed`; a server with no triggers never sends one.
 
 For a computer started with `POST /v2/computers/held` or `computers_start`, both messages use the computer's `id`.
@@ -5548,37 +5549,39 @@ For whoever runs the server:
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
-#### Runs that go on until their goal is reached: `AGENTRUN_RUN_GOES_ON`
+#### One heavy command on a second computer: `AGENTRUN_OFFLOAD=1`
 
-Off by default, and only with `AGENTRUN_RUN_WAKES=1`. A run may end its turn, set no wake, and still not be done. With
-`AGENTRUN_RUN_GOES_ON=wakes` the server looks at every such end of a run that ever set a wake on itself; with `granted`, of
-every run whose agent has the tool `wake`.
+Off by default. Set it on the server and on each runner, and the runs of an agent that has the tool `offload` may take a
+second computer for one heavy command. The server needs a Modal key and Modal's prices,
+`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL` and `AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL`: with no price the call is
+refused. It is refused too where the run's own computer is a person's own, paired with the server, and where the run may
+not use `bash`, or `bash` asks for approval or has a `policy`. Which other runs may, and how many at once, is for the
+launch hook's host to say, below. The agent calls it so:
 
-One model request that did not do the work reads the person's messages and what the run did in its last turn. It has no
-tools and sees nothing else of the session. It says whether that turn came nearer to the goal, and one of three:
+```json
+{ "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
+```
 
-- the goal is reached: the run ends;
-- something is left: the server sets a wake on the run, which begins with the person's messages and says why;
-- only the person can go on: the run waits for their message.
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
+Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
+`.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
+behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
 
-The first wake comes at once, the next after 5 and after 30 minutes while no turn comes nearer. After three such wakes
-in a row, or 30 wakes in all, the server sets no more: the run's `review` (kind `goal_open`) says that it waits for the
-person. Both counts start anew when a person writes, or when a wake that the run set itself has come. A turn that failed
-because the model's service did not answer, that gave no answer or that broke off by itself is not read; the wake comes
-all the same, and the turn counts as no nearer. A turn that ends at the spend cap, or that a person ends at a terminal
-(Esc), gets no wake and takes away one that still stands; the goal stays. A person's stop ends the goal: only what they
-write afterwards counts. A run nobody wrote in, one that a webhook began for example, is left as it is.
+The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
+50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
+goes on. A command whose computer is lost is said to be lost and never run again.
 
-What the server's host does by its own decision is not the person's: a stop with `?by_host=true`, a message or a start with
-`goal: {"by_host": true}`. Such words are no part of the goal, and such a stop leaves it as it was; neither starts
-the counts of the server's wakes anew. Without the word a stop or a message is a person's.
-
-The request is paid as the run's own requests are, under its cap. `AGENTRUN_GOAL_READERS` names the models that may
-read, by comma: a run on one of them is read by its own model, any other by the first
-(`anthropic/claude-opus-5-6,openai/gpt-6.3-astra`). A run on a person's own key is never read by another model, and one
-on their sign-in by none: its ends count as unread, and the wake comes. A key a run brings counts as the person's own
-unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
-server says so in the run's `review` and sets no more wakes.
+On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
+`{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
+"max_seconds"}`, what the server doesn't know left out. It answers 200 with `{"verdict": "allow"}`, a yes for that one
+computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
+within the hook's time, is no computer. Once the computer is gone the host is told, once:
+`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
+the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
@@ -6826,10 +6829,15 @@ itself in the store, its name included, also for ones removed earlier.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
-no trigger messages a run on one.
+no trigger messages a run on one, a wake the run set for itself included. Such a run stays on the version of its agent it
+started on.
 
 Only the owner, in the computer's workspace, sends such a run on: a message or an answer, a raise of its cap, a resume, a
-grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A call
+grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A
+backend that sends a message, a raise or a resume on as itself, with no `AgentRun-Caller`, names the owner whose it is in
+`AgentRun-Owner: user:<name>`. The server compares that name with the computer's owner and uses it for nothing else: it
+makes nobody the caller, and nothing keeps it. Send it only after the backend has checked who asked. On any other route,
+beside `AgentRun-Caller`, or from any other token, the request is refused with `400`. A call
 to the computer, a take-over, a hand-back and a viewer link are refused to everybody: those routes take no request in a
 workspace, so none of them names the owner, who has the computer at hand. Whoever may stop, cancel,
 pause or delete the run still can, and may release its computer. **What the run shows is not held to the owner:** its
@@ -7041,12 +7049,6 @@ three before it in `earlier_firing_ids`, oldest first. A wake never lands in a t
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
-
-A wake the server set itself, the run's goal still open, has `goal` beside `made_by_run`: `messages`, the person's messages it
-repeats, each `{ message_id, text }` with the id its `202` answered (`null` for the run's first input), and `before_stop`,
-those written before a person's stop, left out when there are none. Each text stands word for word in `input.content`, in
-that order, `before_stop` first, with nothing but the server's fixed sentences before and between them. What comes after the
-last is the server's note and is to be read as words from outside. A message too long to repeat is in neither.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,

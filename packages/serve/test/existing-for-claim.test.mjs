@@ -67,6 +67,7 @@ test("a claim opens the machine its run's launch names, works in its owner's fol
   assert.deepEqual(got.computer.machine, { folder: REPO, files: "/tmp/agentrun-run-1" });
   assert.equal(statSync(join(machine.dir, "tmp", "agentrun-run-1")).mode & 0o777, 0o700);
   assert.deepEqual([got.outlives, got.reach, got.keeps, got.fresh, got.hold, got.port], [true, "none", undefined, undefined, undefined, undefined]);
+  assert.equal(got.offload, undefined, "no second computer is made beside it");
   assert.equal((await got.computer.computer.client.call("files.list", listing)).ok, true);
   const during = await row();
   assert.deepEqual([during.in_use, Date.parse(during.answered_at) > T0, machine.opens], [true, true, [{ holder: during.holder, folder: REPO }]]);

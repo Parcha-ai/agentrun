@@ -67,12 +67,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type {
-  ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
+  ComputerClient, ComputerError, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
 import { listProcesses } from "@parcha/agentrun-computer";
 import { logLine } from "../print.js";
+import { stderrLog } from "./computer-intervals.js";
 import { readUntil } from "../paid-calls.js";
 import { relativeSegments } from "./paths.js";
 import {
@@ -98,8 +99,9 @@ export type Behind = (wait: () => Promise<void>) => unknown;
 
 /** A computer call's options as a synced folder's client takes them (synced-folder.ts earlyAnswers): `landed` is told what
  *  the computer itself answered, and how many ms before, where the call's own answer still waits for the folder's sync
- *  once a command of the run was answered early. Never told in a run without such a command. */
-export type LandedOptions = { readonly signal?: AbortSignal; readonly landed?: (answer: Result<unknown>, sinceMs: number) => void };
+ *  once a command of the run was answered early. Never told in a run without such a command, but for a process.read that
+ *  says its program ended: at once, in any folder (mount-archil.ts syncingClient). */
+export type LandedOptions = { readonly signal?: AbortSignal; readonly landed?: (answer: Result<unknown>, sinceMs: number) => void; readonly keepAnswer?: true; readonly saveFailed?: AbortSignal };
 
 /** Who asked for a read-back of a computer's mount (the provider's read of the machine), as its step mark says it
  *  (computer.provider_attach's `caller`, step-marks.ts): the run's tools' attach as part of the sandbox's start (`setup`),
@@ -178,11 +180,15 @@ const CODES: Record<string, WorkspaceErrorCode> = {
   invalid: "REFUSED", denied: "REFUSED", unsupported: "REFUSED", is_dir: "REFUSED", not_dir: "REFUSED",
 };
 
-/** A computer call's value, or its error as a WorkspaceError (one D did not name is UNAVAILABLE). */
+/** A computer call's error as a WorkspaceError (one D did not name is UNAVAILABLE). */
+const failureOf = (error: ComputerError, path: string, ran?: ExecResult): WorkspaceError =>
+  new WorkspaceError(CODES[error.code] ?? "UNAVAILABLE", `${JSON.stringify(path === "" ? "." : path)}: ${error.message}`, { path, ...(ran === undefined ? {} : { ran }) });
+
+/** A computer call's value, or its error thrown (failureOf). */
 async function value<T>(call: Promise<Result<T>>, path: string): Promise<T> {
   const result = await call;
   if (result.ok) return result.value;
-  throw new WorkspaceError(CODES[result.error.code] ?? "UNAVAILABLE", `${JSON.stringify(path === "" ? "." : path)}: ${result.error.message}`, { path });
+  throw failureOf(result.error, path);
 }
 
 const bytesOf = (data: Uint8Array | string): Uint8Array => (typeof data === "string" ? Buffer.from(data, "utf8") : data);
@@ -193,6 +199,9 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
   return out.length === 0 ? [bytes] : out;
 };
 
+/** Where a failure behind an answer is said when nobody named a log for it. */
+const RUNNERS_LOG: { readonly runId?: string; readonly log: (line: string) => void } = { log: stderrLog };
+
 /**
  * The attached Workspace: `base` (the run's folder, as the computer mounts it) reached inside `computer`. File calls
  * and exec go to its computerd client at /workspace/<path>; grep goes to `base`; `process` is the computer's.
@@ -201,27 +210,28 @@ const chunks = (bytes: Uint8Array): Uint8Array[] => {
  * since nothing in the computer syncs a bind. With "file" it syncs only that file's bytes (a write's temporary file,
  * before the move). When it answers false, the host could not open the entry (another account's private file, as
  * the computer's own can be): the computer then syncs it itself, as its owner (`sync <path>`, exec.run), and a call
- * whose change cannot be made durable either way fails in words, never silently. `copied`, when given, says that the
- * folder is a copy the run syncs once more before its end or park is written: only then does a command past its limit
- * answer before its end and the sync after it are seen, and `copied.log` gets one line when the wait for them behind
- * that answer fails, naming `copied.runId`, or the computer's id without one; `copied.behind` is told of that wait before
- * the answer goes out. Without `copied`, exec waits for both. `root`: the absolute folder in the computer the paths are
+ * whose change cannot be made durable either way fails in words, never silently. A command past its limit answers
+ * whether or not its end and the sync after it are seen, and `late.log` gets one line when the wait for them behind that
+ * answer fails, naming `late.runId`, or the computer's id without one; on the runner's own log where neither `late` nor
+ * `copied` is given. `copied`, when given (`late` too, unless that is),
+ * says that the folder is a copy the run syncs once more before its end or park is written: `copied.behind` is told of
+ * that wait before the answer goes out. `root`: the absolute folder in the computer the paths are
  * under, MOUNT_AT unless given; `logs`: the one a background process's log is under, `root` unless given.
  */
-export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, computer: Pick<AttachableComputer, "id" | "client">, options: { readonly root?: string; readonly logs?: string; readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind } } = {}): Workspace {
+export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, computer: Pick<AttachableComputer, "id" | "client">, options: { readonly root?: string; readonly logs?: string; readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind }; readonly late?: { readonly runId?: string; readonly log: (line: string) => void } } = {}): Workspace {
   const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<Result<DaemonMethods[M]["result"]>> => (options === undefined ? computer.client.call(method, params) : computer.client.call(method, params, options));
-  /** What the computer's list says of process `id`: whether it ended, and whether it ran for less than `ms` by the
-   *  computer's own clock. No answer within LIST_MS, or a list without it: neither, and why is not read. */
-  const listedEnd = async (id: string, ms: number): Promise<{ ended: boolean; within: boolean }> => {
+  /** What the computer's list says of process `id`: whether it ended, whether it ran for less than `ms` by the
+   *  computer's own clock, and how it ended. No answer within LIST_MS, or a list without it: neither, and why is not read. */
+  const listedEnd = async (id: string, ms: number): Promise<{ ended: boolean; within: boolean; exitCode?: number | null; signal?: string | null }> => {
     const signal = AbortSignal.timeout(LIST_MS);
     // The wait ends here too: a client may not heed the signal.
     const cut = new Promise<undefined>((resolve) => signal.addEventListener("abort", () => resolve(undefined), { once: true }));
     const listed = await Promise.race([readUntil(UNREAD, () => listProcesses(computer.client, { signal })).catch(() => undefined), cut]);
     const one = listed?.ok ? listed.value.find((process) => process.id === id) : undefined;
     if (one === undefined || one.endedAt === null) return { ended: false, within: false };
-    return { ended: true, within: one.endedAt - one.startedAt < ms };
+    return { ended: true, within: one.endedAt - one.startedAt < ms, exitCode: one.exitCode, signal: one.signal };
   };
-  const { copied, root = MOUNT_AT } = options;
+  const { copied, late = copied ?? RUNNERS_LOG, root = MOUNT_AT } = options;
   /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
   const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
   /** `call`, for a step whose failure is dropped. */
@@ -229,7 +239,7 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
   /** One log line for what failed behind an answer that had gone out. */
   const say = (event: string, code: string): void => {
     try {
-      copied?.log(logLine(event, { ...(copied.runId === undefined ? { computer: computer.id } : { run: copied.runId }), code, level: "warn" }));
+      late?.log(logLine(event, { ...(late.runId === undefined ? { computer: computer.id } : { run: late.runId }), code, level: "warn" }));
     } catch { /* the log's own error: nobody waits for this */ }
   };
   /** The files of OUTPUT_DIR the computer has and the folder's sync has not answered for, by path. */
@@ -533,6 +543,21 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       const { stdin } = options;
       const over = new AbortController();
       const step = callUntil(over.signal);
+      // A step of the command whose folder was not saved after it (D's syncingClient) still did its work: it is asked for
+      // its own answer (keepAnswer), the command is followed to its end, and the first such failure is thrown then, with
+      // what the command printed and how it ended (WorkspaceError.ran). The call fails for that save whatever another
+      // would answer, so from then no step asks for one or waits for one (saveFailed).
+      let unsaved: ComputerError | undefined;
+      const saveFailed = new AbortController();
+      const commandStep = async <M extends "process.start" | "process.read" | "process.wait">(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<DaemonMethods[M]["result"]> => {
+        // A signal of the call's own, as claimCutClient gives: what listens for it never piles up on the command's.
+        const result = await step(method, params, { ...options, keepAnswer: true, saveFailed: AbortSignal.any([saveFailed.signal]) });
+        if (result.ok) return result.value;
+        if (result.error.answer === undefined) throw failureOf(result.error, rel);
+        unsaved ??= result.error;
+        saveFailed.abort();
+        return result.error.answer as DaemonMethods[M]["result"];
+      };
       // Once the process is sent KILL, a failed write of its input is dropped (feed).
       const killSent = new AbortController();
       // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
@@ -540,8 +565,12 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
       let landed: LandedOptions["landed"];
       const first = new Promise<{ id: string; sinceMs: number }>((resolve) => { landed = (started, sinceMs) => { if (started.ok) resolve({ id: (started.value as ProcessStartResult).id, sinceMs }); }; });
-      const start = value(step("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, ...(copied === undefined ? [] : [{ landed }])), rel);
-      const { id, sinceMs } = await Promise.race([start.then((started) => ({ id: started.id, sinceMs: undefined })), first]);
+      const started = { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) };
+      const asked = copied === undefined ? undefined : { landed };
+      // A program with input to write fails at its start as it did: following it on would end it at the first write its
+      // save fails, and a command that did not end has no output or exit code to hand on.
+      const start: Promise<ProcessStartResult> = stdin === undefined ? commandStep("process.start", started, asked) : value(step("process.start", started, asked), rel);
+      const { id, sinceMs } = await Promise.race([start.then((program) => ({ id: program.id, sinceMs: undefined })), first]);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -570,13 +599,12 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
         killSent.abort();
         void unread("process.signal", { id, signal: "KILL" }).catch(() => undefined);
       };
-      // The calls that end the process and see it ended answer once the folder is synced, which may take minutes. So a
-      // process the deadline ended in a copied folder is waited for EXEC_LATE_MS, then the answer goes without it: the
-      // KILL and the sync go on behind it (waitBehind). In any other folder, which has no last sync before the run's end,
-      // and for a process that ended before its deadline, the wait is as long as it takes.
+      // The calls that end the process and see it ended answer once the folder is synced, which may take minutes, and a
+      // computer may not say the end at all. So EXEC_LATE_MS after the deadline the answer goes without them, with what the
+      // program wrote: the KILL and the sync go on behind it (waitBehind).
       let answered = false;
-      // Whether the computer said, before the answer went without it, that the process ended.
-      let endListed = false;
+      // What the computer said, before the answer went without it, of the process's end.
+      let listed: Awaited<ReturnType<typeof listedEnd>> = { ended: false, within: false };
       let giveUp = (): void => {};
       const late = new Promise<undefined>((resolve) => { giveUp = () => resolve(undefined); });
       const orLate = <T>(work: Promise<T>): Promise<T | undefined> => Promise.race([work, late]);
@@ -586,14 +614,12 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       let lateTimer: NodeJS.Timeout | undefined;
       const timer = setTimeout(() => {
         timedOut = true;
-        if (copied === undefined) return kill();
         for (const stream of ["stdout", "stderr"] as const) {
           unread("process.read", { id, stream, offset: read[stream], waitMs: 0 }).then((page) => { if (page.ok) atDeadline.push({ stream, page: page.value }); }, () => undefined);
         }
         kill();
-        lateTimer = setTimeout(() => void listedEnd(id, timeoutMs).then(({ ended, within }) => {
-          if (within) return;
-          endListed = ended;
+        lateTimer = setTimeout(() => void listedEnd(id, timeoutMs).then((said) => {
+          listed = said;
           giveUp();
         }), EXEC_LATE_MS);
       }, sinceMs === undefined ? timeoutMs : Math.max(1, timeoutMs - sinceMs));
@@ -605,6 +631,8 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       const read = { stdout: 0, stderr: 0 };
       const have = { stdout: 0, stderr: 0 };
       const whole = { stdout: false, stderr: false };
+      // Each stream's last page as the computer answered it, while the read it is the answer of still waits for the sync.
+      const last: { stdout?: ProcessReadResult; stderr?: ProcessReadResult } = {};
       const take = (stream: "stdout" | "stderr", page: ProcessReadResult): void => {
         // A page asked at the deadline may start before what was read since.
         const all = Buffer.from(page.data, "base64");
@@ -630,7 +658,7 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       };
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
         for (;;) {
-          const page = await value(step("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS }), rel);
+          const page = await commandStep("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS }, { landed: (answer) => { if (answer.ok && (answer.value as ProcessReadResult).exited) last[stream] = answer.value as ProcessReadResult; } });
           if (answered) return;
           take(stream, page);
           if (page.exited) {
@@ -642,18 +670,22 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       let exit: ProcessExit | undefined;
       try {
         const ended = await orLate(Promise.all([readAll("stdout"), readAll("stderr"), start, ...(stdin !== undefined ? [feed(stdin)] : [])]));
-        if (ended !== undefined) exit = await orLate(value(step("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel));
+        if (ended !== undefined) exit = await orLate(commandStep("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }));
         if (exit === undefined) {
           for (const { stream, page } of atDeadline) take(stream, page);
           // Output is missing where a stream not read to its end has no page from the deadline, or had more than was read.
           for (const stream of ["stdout", "stderr"] as const) {
-            const last = atDeadline.find((one) => one.stream === stream)?.page;
-            if (!whole[stream] && (last === undefined || last.size > read[stream])) truncated = true;
+            const page = last[stream] ?? atDeadline.find((one) => one.stream === stream)?.page;
+            if (last[stream] !== undefined && !whole[stream]) take(stream, last[stream]);
+            if (!whole[stream] && (page === undefined || page.size > read[stream])) truncated = true;
           }
         }
       } catch (error) {
         kill();
-        throw error;
+        // A save failed first, then a later step: the save's words are said, with what was read where a read had seen
+        // the program end.
+        if (unsaved === undefined) throw error;
+        throw failureOf(unsaved, rel, whole.stdout || whole.stderr ? { stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"), code: null, signal: null, timedOut, truncated: true, ...(lost === 0 ? {} : { lost }) } : undefined);
       } finally {
         answered = true;
         over.abort();
@@ -668,25 +700,34 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
           void (async () => copied?.behind?.(() => wait))().catch(() => undefined);
         });
       }
-      if (aborted) throw abortError(signal);
+      // A save that failed is said also to a caller that aborted, as the step that saw it would say it.
+      if (aborted && unsaved === undefined) throw abortError(signal);
       // A program that ended by itself answers only once the folder is synced after it, so the deadline may pass in that
       // wait: it did not time out. 137 may be a shell's word for a program the KILL ended, so the computer is asked when
       // it ended; no answer leaves it timed out.
       if (timedOut && exit !== undefined && exit.exitCode !== null) {
         timedOut = exit.exitCode === 137 && !(await listedEnd(id, timeoutMs)).within;
       }
+      // One the computer lists as ended within its limit did not time out: it answers as it ended.
+      const byItself = exit === undefined && listed.within ? listed : undefined;
+      if (byItself) timedOut = false;
       // An answer without the end seen says what is not confirmed, and names the KILL only once the computer said the
       // program ended. Else the note is what the runner's sync after the program's end says (D's syncingClient), beside the
       // daemon's own answer.
-      const { note } = (exit ?? { note: endListed ? SAVE_NOT_CONFIRMED : END_NOT_CONFIRMED }) as { readonly note?: string };
-      const killed = timedOut && (exit !== undefined || endListed) ? "SIGKILL" : null;
-      return {
+      const { note } = (exit ?? { note: listed.ended ? SAVE_NOT_CONFIRMED : END_NOT_CONFIRMED }) as { readonly note?: string };
+      const killed = timedOut && (exit !== undefined || listed.ended) ? "SIGKILL" : null;
+      const ended = exit ?? byItself;
+      const ran: ExecResult = {
         stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"),
         // computerd names a signal without SIG ("TERM"); the port says it as Node does ("SIGTERM").
-        code: timedOut || exit === undefined ? null : exit.exitCode, signal: exit === undefined || exit.signal === null ? killed : `SIG${exit.signal.replace(/^SIG/, "")}`, timedOut, truncated,
+        code: timedOut ? null : ended?.exitCode ?? null, signal: ended?.signal ? `SIG${ended.signal.replace(/^SIG/, "")}` : killed, timedOut, truncated,
         ...(lost === 0 ? {} : { lost }),
         ...(note === undefined ? {} : { note }),
       };
+      // The output is handed on only for a command seen to have ended.
+      const seen = whole.stdout || whole.stderr || listed.ended || exit?.running === false;
+      if (unsaved !== undefined) throw failureOf(unsaved, rel, seen ? ran : undefined);
+      return ran;
     },
 
     mountSpec: () => base.mountSpec(),

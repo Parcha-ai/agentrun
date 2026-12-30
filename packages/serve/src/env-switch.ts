@@ -58,29 +58,6 @@ export const WORKSPACE_MCP_PUBLIC_HTTPS_ENV = "AGENTRUN_API_ONLY_WORKSPACE_MCP_P
  *  a plain message_run trigger. Off, a wake stays in the store as it is: none is fired, and none is lost. */
 export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
 
-/** Which runs the server keeps going whose turn ended with no wake set (going-on.ts), where AGENTRUN_RUN_WAKES is on:
- *  `wakes`, those that ever set a wake on themselves; `granted`, every run whose agent has the wake tool. Unset: none. */
-export const RUN_GOES_ON_ENV = "AGENTRUN_RUN_GOES_ON";
-/** The models that may read a turn's end, each `provider/model`, by comma: a run on one of them is read by its own, whoever
- *  serves it, any other by the first. */
-export const GOAL_READERS_ENV = "AGENTRUN_GOAL_READERS";
-const GOAL_READERS = "anthropic/claude-opus-5-6,openai/gpt-6.3-astra";
-export function runGoesOn(env: NodeJS.ProcessEnv): "wakes" | "granted" | undefined {
-  try {
-    return runWakes(env) ? runGoesOnFrom(env) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-/** AGENTRUN_RUN_GOES_ON as given, refused in words when it is neither: what the CLI checks at start. */
-export function runGoesOnFrom(env: NodeJS.ProcessEnv = process.env): "wakes" | "granted" | undefined {
-  const given = env[RUN_GOES_ON_ENV]?.trim() ?? "";
-  if (given === "wakes" || given === "granted") return given;
-  if (given === "") return undefined;
-  throw new TypeError(`${RUN_GOES_ON_ENV} is wakes or granted, not ${JSON.stringify(env[RUN_GOES_ON_ENV])}`);
-}
-export const goalReaders = (env: NodeJS.ProcessEnv): readonly string[] => (env[GOAL_READERS_ENV]?.trim() || GOAL_READERS).split(",").map((name) => name.trim()).filter(Boolean);
-
 /** A run of an agent that lists agents starts and leads runs of them (team.ts). It needs AGENTRUN_RUN_WAKES, since a lead
  *  hears of its workers by its wake. */
 export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
