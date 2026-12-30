@@ -109,7 +109,7 @@ export async function otherWrote(store: Pick<Store, "runs" | "wroteBeside">, run
 
 /** What the agent of run `runId` reads. A place is as old as its own time says, never younger than its arrival does. One
  *  that was old when the answer gave it is their last known place, until a new one has come. `off`: the server does not
- *  offer this any more, so what is still kept is read by nobody. */
+ *  offer this any more, or this runner is not told that it does, so what is still kept is read by nobody. */
 export async function liveWords(store: Settings, runId: string, now: number, off = false): Promise<string> {
   const live = off ? undefined : await read(store, runId);
   if (!live || timeOver(live, now)) {
@@ -132,14 +132,11 @@ export async function sweepLive(store: Settings & Pick<Store, "runs">, now: numb
   }
 }
 
-/** sweepLive now and every minute, until the answer is called. Where the server does not offer this (`on` false), only
- *  until none is left: a store that failed, or a point that came meanwhile, is no reason to keep one. */
+/** sweepLive now and every minute, until the answer is called. Also where the server does not offer this (`on` false): one
+ *  shared through another server on the store can come at any time. */
 export function startLiveSweep(store: Parameters<typeof sweepLive>[0], on: boolean): () => Promise<void> {
   let at: Promise<void> = Promise.resolve();
-  const sweep = () => void (at = at.then(async () => {
-    await sweepLive(store, Date.now(), !on);
-    if (!on && !(await store.settings.all({ prefix: liveKey("") })).length) clearInterval(timer);
-  }).catch(() => undefined));
+  const sweep = () => void (at = at.then(() => sweepLive(store, Date.now(), !on)).catch(() => undefined));
   const timer = setInterval(sweep, SWEEP_MS).unref();
   sweep();
   return async () => {

@@ -826,7 +826,56 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
 });
 
-test("a server that does not offer it goes on until no place is left in the store: after a store that failed, and a point that came meanwhile", async (t) => {
+test("a server that does not offer it looks each minute for good: a place shared through another one after a look that found none goes too", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const stop = startLiveSweep(store, false);
+  // Longer than a look at a store with nothing in it takes.
+  const looked = () => new Promise((resolve) => setTimeout(resolve, 500));
+  await looked();
+  for (const run of ["run-beside", "run-later"]) {
+    await begin(store, run, "token:a", { ...gate(), live: true }, Date.now());
+    for (let look = 0; look < 2; look += 1) {
+      t.mock.timers.tick(60_000);
+      await looked();
+    }
+    assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), [], run);
+  }
+  await stop();
+});
+
+test("a question asked while it was on, answered at a server on the same store that has it off, is one for a single place", { timeout: 120_000 }, async (t) => {
+  const { data, api, start, stop } = await setup(t);
+  const [run, sharing] = [await start(live), await start(live)];
+  for (const { id } of [run, sharing]) await follow(api, id, ["input_required"]);
+  const key = { "idempotency-key": "where-i-am" };
+  const share = { answers: [{ question: 0, given: { ...gate(), live: true } }], question_asked_at: (await sharing.view()).pending.asked_at };
+  const { body: taken } = await answered(api("POST", `/runs/${sharing.id}/messages`, share, key), 202);
+  await sharing.works();
+  assert.ok(await sharing.kept());
+  // On SQLite one server at a time holds the store.
+  await stop();
+  const off = await serve(t, { ...ON, liveLocation: undefined, data, runner: false });
+  const rows = async (id) => Promise.all([liveKey, liveByKey, liveOverKey].map((name) => off.store.settings.get(name(id))));
+  // A repeat of the answer the other one took is answered as before and begins nothing.
+  await until(async () => !(await rows(sharing.id))[0]);
+  const before = await rows(sharing.id);
+  assert.deepEqual((await answered(off.api("POST", `/runs/${sharing.id}/messages`, share, key), 202)).body, taken);
+  assert.deepEqual(await rows(sharing.id), before);
+  const { pending } = (await off.api("GET", `/runs/${run.id}`)).body;
+  assert.deepEqual(pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const page = (await off.api("GET", `/runs/${run.id}/timeline`)).body.rows;
+  assert.deepEqual([page.some((row) => row.questions), page.some((row) => row.questions?.[0].live)], [true, false]);
+  const send = (given) => off.api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  const place = gate();
+  refused(await send({ ...place, live: true }), "answers[0].given", "not_allowed");
+  assert.deepEqual(await rows(run.id), [undefined, undefined, undefined]);
+  assert.equal((await off.api("GET", `/runs/${run.id}`)).body.pending.asked_at, pending.asked_at);
+  await answered(send(place), 202);
+  assert.deepEqual(await rows(run.id), [undefined, undefined, undefined]);
+});
+
+test("a server that does not offer it removes what is left: after a store that failed, and a point that came meanwhile", async (t) => {
   const { store } = await serve(t, { ...ON, runner: false });
   await begin(store, "run-left", "token:a", { ...gate(), live: true }, Date.now());
   let looks = 0;
@@ -844,11 +893,10 @@ test("a server that does not offer it goes on until no place is left in the stor
   await passed(1);
   assert.ok(await store.settings.get(liveKey("run-left")), "the first pass failed");
   t.mock.timers.tick(60_000);
-  await passed(3);
+  await passed(2);
   assert.ok(await store.settings.get(liveKey("run-left")), "the second one met a new point");
   t.mock.timers.tick(60_000);
-  await passed(5);
-  assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), []);
+  await until(async () => !(await store.settings.get(liveKey("run-left"))));
   await stop();
 });
 
