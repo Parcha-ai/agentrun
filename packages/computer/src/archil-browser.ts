@@ -307,9 +307,10 @@ export class ArchilBrowserProvider implements ComputerProvider {
 		const kept = listed.ok ? convergedBrowser(listed.value.map(heldOf), mine) : "mine";
 		const older = kept === "mine" || !listed.ok ? undefined : listed.value.find((one) => one.id === kept.id);
 		if (older !== undefined) {
-			const undone = await this.#undo(id);
-			const answered = await this.#answered(spec, hosts, older, request, signal);
-			return answered.ok ? answered : fail(answered.error.code, `${answered.error.message}; ${undone}`);
+			// One that is not deleted runs on beside the older: the create says so, and the request made again answers the older.
+			const released = await this.#discard(id);
+			if (!released.ok) return fail(released.error.code, `${request} keeps the browser ${older.id}, the older of its two, and the sandbox ${id} made for it was not deleted (${released.error.message}): it ends at its deadline`);
+			return this.#answered(spec, hosts, older, request, signal);
 		}
 		this.#requests.made(request);
 		return ok(refOf(id));
@@ -357,12 +358,18 @@ export class ArchilBrowserProvider implements ComputerProvider {
 		}
 		if (exitCode === 0 && line?.ready === true && line.port === RELAY_PORT) return ok(undefined);
 		const why = typeof line?.failed === "string" ? line.failed : `exit ${exitCode}: ${`${stdout} ${stderr}`.replace(/\s+/g, " ").trim()}`;
-		return this.#said(fail("not_ready", `${what} failed: ${why.slice(0, 300)}`), id);
+		// Cut only once its secrets are out: a part of one left at the cut would not be found.
+		return fail("not_ready", `${what} failed: ${this.#redacted(why, id).slice(0, 300)}`);
 	}
 
-	/** What a create says of the sandbox it made and gives up on, deleted under a bound of its own. */
+	/** A sandbox a create made and does not hand over, deleted under a bound of its own. */
+	#discard(id: string): Promise<Result<void>> {
+		return boundedRelease("browser", id, this.#cleanupMs, (bound) => this.#delete(id, bound));
+	}
+
+	/** What a create says of the sandbox it made and gives up on. */
 	async #undo(id: string): Promise<string> {
-		const released = await boundedRelease("browser", id, this.#cleanupMs, (bound) => this.#delete(id, bound));
+		const released = await this.#discard(id);
 		return released.ok ? "its sandbox was deleted" : `its sandbox ${id} was not deleted (${released.error.message}), and ends at its deadline`;
 	}
 
@@ -495,8 +502,11 @@ export class ArchilBrowserProvider implements ComputerProvider {
 	/** A result whose failure's words hold neither the API key nor, for a browser's own, the secret of its relay. */
 	#said<T>(result: Result<T>, id?: string): Result<T> {
 		if (result.ok) return result;
-		const message = redact(result.error.message, [this.#apiKey, id === undefined ? undefined : this.#secretOf(id)]);
-		return { ok: false, error: { ...(result.error as ComputerError), message } };
+		return { ok: false, error: { ...(result.error as ComputerError), message: this.#redacted(result.error.message, id) } };
+	}
+
+	#redacted(words: string, id?: string): string {
+		return redact(words, [this.#apiKey, id === undefined ? undefined : this.#secretOf(id)]);
 	}
 
 	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal }: CallContext = {}): Promise<Result<AttachedComputer>> {

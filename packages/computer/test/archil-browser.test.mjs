@@ -205,6 +205,18 @@ test("a browser that does not start leaves nothing, and says why without its sec
 	}
 });
 
+test("a start's long words are cut after its secrets are taken out, so no part of one is left at the cut", async (t) => {
+	for (const which of ["relay", "key"]) {
+		let hidden;
+		for (let before = 200; before < 300; before += 3) {
+			const { provider } = setup(t, { start: ({ settings }) => ((hidden = which === "key" ? KEY : settings.secret), { exitCode: 1, stdout: `${JSON.stringify({ failed: `${"x".repeat(before)} ${hidden} ${"y".repeat(400)}` })}\n` }) });
+			const { message } = refused(await provider.create(SPEC, request()), "not_ready", /its sandbox was deleted/);
+			assert.ok(!message.includes(hidden.slice(0, 6)), `${which} after ${before} characters: ${message}`);
+			assert.ok(message.length < 500, "it is still cut");
+		}
+	}
+});
+
 test("a create cut off while the browser starts deletes its sandbox", async (t) => {
 	const abort = new AbortController();
 	const { fake, provider } = setup(t, { start: () => (abort.abort(), new Promise(() => {})) });
@@ -276,6 +288,25 @@ test("two processes that made one for the same request at the same moment keep t
 	fake.vendor.onCreate = () => fake.records.set(older.id, { ...hidden, createdAt: new Date(Date.now() - 60_000) });
 	assert.deepEqual(value(await make().create(SPEC, context)), older);
 	assert.deepEqual(left(fake).map(({ id }) => id), [older.id]);
+});
+
+test("a second browser of a request that can't be deleted fails its create in words; the request made again answers the older", async (t) => {
+	const { fake, make, provider } = setup(t);
+	const context = request();
+	const older = value(await provider.create(SPEC, context));
+	const hidden = fake.records.get(older.id);
+	fake.records.delete(older.id);
+	fake.vendor.onCreate = () => {
+		fake.records.set(older.id, { ...hidden, createdAt: new Date(Date.now() - 60_000) });
+		fake.vendor.onCreate = undefined;
+	};
+	fake.vendor.fail("delete", { status: 500, times: 2 });
+	const second = make();
+	const { message } = refused(await second.create(SPEC, context), "vendor", /was not deleted .*ends at its deadline/);
+	const [mine] = left(fake).filter(({ id }) => id !== older.id);
+	assert.ok(message.includes(older.id) && message.includes(mine.id), message);
+	assert.deepEqual(value(await second.create(SPEC, context)), older);
+	assert.equal(fake.named("create").length, 2);
 });
 
 test("attach and list read it back: its list, its deadline and its caller's labels alone; another computer of the account is none of its own", async (t) => {
