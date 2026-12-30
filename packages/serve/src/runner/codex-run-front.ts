@@ -178,7 +178,7 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
-  /** How long a client's stop of its waiting message is unanswered at most (STOP_WAIT_MS). */
+  /** How long a client's stop of its waiting message is unanswered at most (STOP_ANSWER_MS). */
   readonly stopWaitMs?: number;
   /** Whether a background command still runs (the loop's look, no look of its own): the run then holds `backgroundMs` past
    *  the last client, not `graceMs`. */
@@ -313,7 +313,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         if ((await kept.sent) && !kept.used()) await given.stopWaiting?.(kept.id);
       };
       let timer: NodeJS.Timeout | undefined;
-      const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_WAIT_MS)));
+      const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_ANSWER_MS)));
       const held = holds().then(() => true as const, (error: unknown) => kept.used() || { cause: error });
       const told = await Promise.race([held, late]);
       clearTimeout(timer);
@@ -1288,7 +1288,7 @@ export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it ag
 export const STOP_NOT_KEPT = "agentrun: the message may not be stopped yet: stop it again";
 /** How long a client's stop of its waiting message is unanswered: the message's check may still be out, and what the client
  *  sends next waits for the answer. */
-const STOP_WAIT_MS = 10_000;
+const STOP_ANSWER_MS = 10_000;
 async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();
