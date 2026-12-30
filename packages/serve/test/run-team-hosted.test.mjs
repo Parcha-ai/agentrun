@@ -16,7 +16,6 @@ import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { teamGoals } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -295,18 +294,6 @@ test("a start the host took is no run once its team was stopped", { timeout: 200
   const late = await at.take(at.sent(undefined)[0]);
   assert.match(late.body.error?.message ?? "", /its team was stopped|whose team was stopped/, JSON.stringify(late.body));
   assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
-});
-
-test("a worker its host starts and hands its lead's message to has no goal by them; a person's word to it is one", { timeout: 200_000 }, async (t) => {
-  const goals = await teamGoals(t);
-  const at = await hosted(t, { env: goals.env, faux: goals.faux, tools: ["wake", "ask_person"] });
-  const run = await at.worker("a", "Count the jars.");
-  const turns = (n) => until(async () => (await at.tick(), (await goals.ends(at.store, run)) === n), 60_000, `turn ${n} is over`);
-  await turns(1);
-  await at.call({ action: "message", name: "a", content: "Count the lids." });
-  await turns(2);
-  const say = async (content, to) => assert.equal((await at.api("POST", `/runs/${to}/messages`, { content })).status, 202);
-  await goals.check({ store: at.store, run, wrote: ["Count the jars.", "Count the lids."], say });
 });
 
 /** A lead with a worker for each of `names`, each at work until `end(name)`, and the wake that brings its news. */

@@ -285,6 +285,14 @@ test('a script of a shape ci-shard does not know fails the shard, naming it, bef
   assert.doesNotMatch(byDefault.output, /--test-timeout=600000/, byDefault.output);
 });
 
+test('the list of every shard reaches a reader that starts late whole', async (t) => {
+  const { NODE_TEST_CONTEXT: _nested, CI_AFFECTED_BASE: _base, CI_ANY_PLAN: _plan, ...env } = process.env;
+  const late = execFileSync('sh', ['-c', '"$0" "$1" --list | { sleep 2; cat; }', process.execPath, script], { cwd: dirname(dirname(script)), env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  const { output } = await shard(t, dirname(dirname(script)), '--list', {});
+  assert.equal(late.length, output.length);
+  assert.equal(late, output);
+});
+
 test('a cancel that reaches ci-shard stops its suite as the limit does: SIGTERM to its group, SIGKILL 10 s on to what ignores it, and ci-shard exits with the signal\'s status', { timeout: 90_000 }, async (t) => {
   const pidFile = join(scratch, 'stubborn.pid');
   // The suite's test starts a process that ignores SIGTERM, in the suite's group, and never settles. That process writes its pid

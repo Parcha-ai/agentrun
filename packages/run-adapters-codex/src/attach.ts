@@ -153,10 +153,46 @@ function asks(item: unknown): item is Fields {
   return call?.type === 'dynamicToolCall' && call.tool === 'ask_person' && call.status === 'completed' && call.success !== false;
 }
 
+/** Only the client's view of host bash. The harness answers with one text item. A successful command can
+ *  print anything, including the diagnostic the host appends to an unsuccessful command. */
+function bashCommandItem(raw: unknown): unknown {
+  const call = raw as Fields | null;
+  if (call?.type !== 'dynamicToolCall' || call.tool !== 'bash' || call.namespace != null) return raw;
+  const { id, status, success, contentItems, durationMs, startedAtMs, completedAtMs } = call;
+  const command = (call.arguments as Fields | null)?.command;
+  if (typeof id !== 'string' || !id || typeof command !== 'string' || !command.trim()) return raw;
+  for (const ms of [durationMs, startedAtMs, completedAtMs]) {
+    if (ms != null && (typeof ms !== 'number' || !Number.isSafeInteger(ms) || ms < 0)) return raw;
+  }
+
+  let aggregatedOutput: string | null = null;
+  let exitCode: number | null = null;
+  if (status === 'inProgress') {
+    if (success != null || contentItems != null || completedAtMs != null) return raw;
+  } else {
+    if ((status !== 'completed' && status !== 'failed') || typeof success !== 'boolean') return raw;
+    if (!Array.isArray(contentItems) || contentItems.length !== 1) return raw;
+    const output = contentItems[0];
+    if (output?.type !== 'inputText' || typeof output.text !== 'string') return raw;
+    aggregatedOutput = output.text;
+    if (!success) {
+      const code = /(?:^|\n\n)Command exited with code ([1-9]\d{0,2})(?:\n\nFull output: [^\n]+)?$/.exec(output.text)?.[1];
+      if (code && Number(code) <= 255) exitCode = Number(code);
+    }
+  }
+  // The front names the run's folder /workspace. No PTY belongs to the client.
+  return {
+    type: 'commandExecution', id, command, cwd: '/workspace', source: 'agent', processId: null,
+    pluginId: null, scriptPath: null, commandActions: [{ type: 'unknown', command }],
+    status: success === false ? 'failed' : status, aggregatedOutput, exitCode,
+    durationMs: durationMs ?? null, startedAtMs: startedAtMs ?? null, completedAtMs: completedAtMs ?? null,
+  };
+}
+
 /** A thread's item as a client reads it back: a question that was asked, as the agent's message of its words (`asked`).
  *  One whose arguments give no words stays the call. */
 function toldItem(item: unknown, asked: (args: unknown) => string | undefined): unknown {
-  if (!asks(item)) return item;
+  if (!asks(item)) return bashCommandItem(item);
   const text = asked(item.arguments);
   if (text === undefined) return item;
   const { id, startedAtMs, completedAtMs } = item;
@@ -358,13 +394,17 @@ export class CodexAttachHub implements AttachPoint {
     for (const refuse of this.asking) refuse(new Refused(INVALID_REQUEST, reason));
   }
 
-  /** Only the runner's own words become warnings. Drop app-server warnings as before. */
+  /** Show host bash as a command. Only the runner's own words become warnings. */
   private shown(notification: { method: string; params?: unknown }): RpcMessage[] {
     const { method } = notification;
     if (method === 'warning') return [];
     const params = notification.params as { threadId?: unknown; item?: { type?: unknown; id?: string; clientId?: unknown; content?: unknown } } | undefined;
     const item = params?.item;
-    if ((method !== 'item/started' && method !== 'item/completed') || item?.type !== 'userMessage' || typeof item.clientId !== 'string') return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
+    const lifecycle = method === 'item/started' || method === 'item/completed';
+    if (lifecycle && item?.type === 'dynamicToolCall') {
+      return [{ method, params: { ...params, item: bashCommandItem(item) } }];
+    }
+    if (!lifecycle || item?.type !== 'userMessage' || typeof item.clientId !== 'string') return [{ method, ...(notification.params === undefined ? {} : { params: notification.params }) }];
     if (!RUNNER_ID.test(item.clientId)) return [{ method, params: { ...params, item: { ...item, clientId: givenId(item.clientId) } } }];
 
     const content = Array.isArray(item.content) ? (item.content as { type?: unknown; text?: unknown }[]) : [];

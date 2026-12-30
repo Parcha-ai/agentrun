@@ -7,7 +7,7 @@
 // it as a person's. An earlier server sends `target.input`, which holds the server's sentence and no reason.
 import type { Json } from "./validate.js";
 import type { GoalShown, GoalWords } from "./going-on.js";
-import type { GoalWake, ServerWake } from "./store/store.js";
+import type { GoalWake } from "./store/store.js";
 
 /** validate.ts's, which the store can't import: it reaches the model table, and that the store. */
 const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -45,15 +45,8 @@ export const endOpens = (run: { readonly state: string; readonly outcome: string
   run.state === "failed" || (run.state === "stopped" && run.outcome === "stopped");
 /** The furthest ahead a run's process may have the server's wake set: past its longest wait (going-on.ts GOAL_GAPS_MS). */
 export const GOAL_WAKE_AHEAD_MS = 3_600_000;
-/** What `value`, sent by the process of run `runId`, says of the run's server-set wake, or undefined: the time (GOAL_WAKE_AHEAD_MS from
- *  now at the latest) and the reason alone are taken from it, and only where the server keeps that run going (`may`). */
-export function serverWakeOf(value: unknown, runId: string, may: boolean): ServerWake | undefined {
-  if (!may || !isObject(value)) return undefined;
-  if (value.clear === true) return { clear: true, ...(value.stays === true ? { stays: true as const } : {}) };
-  const set = goalWakeOf(value.set, runId, may);
-  return set && { set };
-}
-/** serverWakeOf of a wake to set alone, as an end carries it (Staged.wake). */
+/** The wake that `set`, sent by the process of run `runId` with its end (Staged.wake), asks for, or undefined: the time
+ *  (GOAL_WAKE_AHEAD_MS from now at the latest) and the reason alone are taken from it, and only where it `may`. */
 export function goalWakeOf(set: unknown, runId: string, may: boolean): GoalWake | undefined {
   const wake = may && isObject(set) ? wakeOf(set.target) : undefined;
   const at = (set as { nextAt?: unknown } | undefined)?.nextAt;
