@@ -17,14 +17,17 @@ const BIN = new URL("../bin/agentrun.mjs", import.meta.url).pathname;
 const BARE = { detail: "Not Found" };
 
 /** A stand-in server answering every request with `status` and `body` (a string goes as a page); the read of agent a1
- *  or mine answers, as a key that may deploy gets it. `sent` lists the requests. */
-async function server(t, body, status = 404) {
+ *  or mine answers, as a key that may deploy gets it, and what `more` gives for a request (its method and path) goes in
+ *  place of the rest. `sent` lists the requests. */
+async function server(t, body, status = 404, more = () => undefined) {
   const sent = [];
   const http = createServer((req, res) => {
     req.resume();
     req.on("end", () => {
       sent.push(`${req.method} ${req.url}`);
       const agent = req.method === "GET" && ["/v2/agents/a1", "/v2/agents/mine"].includes(req.url);
+      const other = more(req.method, req.url.replace(/^\/v2/, ""));
+      if (other) return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(other));
       const page = !agent && typeof body === "string";
       res.writeHead(agent ? 200 : status, { "content-type": page ? "text/html" : "application/json" });
       res.end(page ? body : JSON.stringify(agent ? { agent_id: req.url.split("/").at(-1), definition: { harness: "codex", computer: { kind: "sandbox" } } } : body));
@@ -104,6 +107,18 @@ test("agentrun codex: a start's bare 404 for an agent that is there says these w
   assert.ok(err.includes(`Start the run from the console: ${origin}/#/agents/mine. Or use a key that may start runs.`), err);
   assert.ok(err.endsWith("check the server's address.\n"), err);
   assert.equal(code, 1);
+});
+
+test("race start: a lane's bare 404 links the agents, for the lane's own agent is archived", async (t) => {
+  const { origin, base, sent } = await server(t, BARE, 404, (method, path) =>
+    path === "/capabilities" ? { tools: [], places: { default_place: { mode: "runner" } } }
+    : path === "/computers" ? { kinds: [] }
+    : method === "POST" && !path.endsWith("/runs") ? {} : undefined);
+  const got = await cli(["race", "start", "--lane", "pi/one", "--lane", "pi/two", "--task", "x", "--label", "l"], base);
+  assert.doesNotMatch(got.err, /Not Found|#\/agents\/race/);
+  assert.equal(got.err.split(`Start the run from the console: ${origin}/#/agents. Or use a key that may start runs.`).length, 3, got.err);
+  assert.deepEqual(sent.filter((one) => one.endsWith("/archive")).sort(), ["POST /v2/agents/race-l-1-1/archive", "POST /v2/agents/race-l-2-1/archive"]);
+  assert.equal(got.code, 1);
 });
 
 const startWords = (agent) => target.bare404Words(`${target.CLOUD_URL}/v2`, "POST", `/agents/${agent}/runs`, 404, BARE);

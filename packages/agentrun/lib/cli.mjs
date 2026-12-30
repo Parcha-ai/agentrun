@@ -414,8 +414,8 @@ function clientOf(target, io) {
     },
     // A bare 404 to a request a key may be refused (target.mjs bare404Words), as this CLI's error in its place. Its code is
     // the one refusalOf gives a bare 404, never `not_found`, which a pane's start takes for a missing agent.
-    bareNotFound(method, path, response, bytes) {
-      const message = bare404Words(target.base, method, path, response.status, jsonOf(bytes)?.value);
+    bareNotFound(method, path, response, bytes, list) {
+      const message = bare404Words(target.base, method, path, response.status, jsonOf(bytes)?.value, list);
       return message === undefined ? undefined : Buffer.from(JSON.stringify({ error: { code: "http_404", status: 404, message } }));
     },
     refused(response, bytes) {
