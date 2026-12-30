@@ -828,7 +828,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // Read only for a run not working now (a working run reads working anyway), so a run list adds no read for those; and
   // only a message that may answer a person counts (a trigger's, answers: false, never does: it waits, untaken, for a turn of its own after the answer).
   // A run paused idle waits on no answer, so there a trigger's message counts too: it wakes the run (claimableIn).
-  // A run parked at its cap counts its raises not taken yet the same way: raised, it reads as going on from the raise's
+  // A run parked at its cap counts its raises, and the moves of its budgets, not taken yet the same way: raised, it reads as going on from the raise's
   // row, never input_required again until its runner takes it (and parks it anew if the raise falls short). A message
   // counts for nothing there, nor at any park it was marked to wait out (`wakes: false`, as claimableIn reads it).
   // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
@@ -839,7 +839,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
-    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
+    ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || ((command.kind === "raise" || command.kind === "move") && budget?.kind === "budget"));
   };
   const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;

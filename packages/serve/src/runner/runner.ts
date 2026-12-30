@@ -536,8 +536,9 @@ interface Fence {
   state: ClaimState;
 }
 
-/** The commands that answer what a parked run waits on: a person's message, an approval's answer, a raise. */
-const ANSWERS_A_PAUSE: ReadonlySet<string> = new Set(["steer", "approve", "deny", "raise"]);
+/** The commands that answer what a parked run waits on: a person's message, an approval's answer, a raise, a
+ *  move of its budgets. */
+const ANSWERS_A_PAUSE: ReadonlySet<string> = new Set(["steer", "approve", "deny", "raise", "move"]);
 
 /** Install the next snapshot before any caller effects. An ignored loss leaves the old one in place. */
 function advance(fence: Fence, event: ClaimEvent): boolean {

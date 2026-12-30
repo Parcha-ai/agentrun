@@ -1265,9 +1265,11 @@ __all__ = [
     "RaiseRunCapBodyHostCap",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
+    "RaiseRunCapBodyMove",
     "RaiseRunCapResponse",
     "RaiseRunCapResponseLimits",
     "RaiseRunCapResponseLimitsAllowancesItem",
+    "RaiseRunCapResponseMove",
     "ReadLearningFileResponse",
     "ReceiveHookComposioResponse",
     "ReceiveHookComposioResponseObject11",
@@ -11655,6 +11657,7 @@ class RaiseRunCapBody(TypedDict, total=False):
     host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+    move: RaiseRunCapBodyMove
 
 
 class RaiseRunCapBodyHostCap(TypedDict):
@@ -11673,6 +11676,9 @@ class RaiseRunCapBodyLimitsAllowancesItem(TypedDict):
     usd: float
 
 
+RaiseRunCapBodyMove = TypedDict("RaiseRunCapBodyMove", {"id": "str", "from": "str", "usd": "float"})
+
+
 class _RaiseRunCapResponseRequired(TypedDict):
     run_id: str
     max_cost_usd: float
@@ -11683,6 +11689,7 @@ class _RaiseRunCapResponseRequired(TypedDict):
 
 class RaiseRunCapResponse(_RaiseRunCapResponseRequired, total=False):
     limits: RaiseRunCapResponseLimits
+    move: RaiseRunCapResponseMove
     message_id: str
     note: str
 
@@ -11700,6 +11707,14 @@ class RaiseRunCapResponseLimits(_RaiseRunCapResponseLimitsRequired, total=False)
 class RaiseRunCapResponseLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+_RaiseRunCapResponseMoveRequired = TypedDict("_RaiseRunCapResponseMoveRequired", {"id": "str", "from": "str", "usd": "float", "state": "Literal[\"pending\", \"taken\", \"refused\"]"})
+_RaiseRunCapResponseMoveOptional = TypedDict("_RaiseRunCapResponseMoveOptional", {"reason": "Literal[\"below_used\", \"no_allowance\", \"run_ended\", \"unsupported\", \"not_resumed\"]"}, total=False)
+
+
+class RaiseRunCapResponseMove(_RaiseRunCapResponseMoveRequired, _RaiseRunCapResponseMoveOptional):
+    pass
 
 
 class ListRunRecordingsResponse(TypedDict):
@@ -12933,6 +12948,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
+    moves: bool
     tool_providers: list[str]
 
 

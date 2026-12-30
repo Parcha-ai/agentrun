@@ -2037,6 +2037,7 @@ export type Capabilities = {
     host_cap_with_caller?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
+    moves?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
   };
@@ -7616,6 +7617,11 @@ export type RaiseRunCapBody = {
       usd: number;
     }>;
   };
+  move?: {
+    id: string;
+    from: string;
+    usd: number;
+  };
 };
 export type RaiseRunCapResponse = {
   run_id: string;
@@ -7630,6 +7636,13 @@ export type RaiseRunCapResponse = {
     rates?: Record<string, number>;
   };
   resumed: boolean;
+  move?: {
+    id: string;
+    from: string;
+    usd: number;
+    state: "pending" | "taken" | "refused";
+    reason?: "below_used" | "no_allowance" | "run_ended" | "unsupported" | "not_resumed";
+  };
   message_id?: string;
   note?: string;
   status: RunStatus;

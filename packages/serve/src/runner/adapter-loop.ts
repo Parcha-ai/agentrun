@@ -26,7 +26,7 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { heldSince } from "./run-front-open.js";
 import type { FailureCause } from "./failure-cause.js";
-import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, type RaiseData, type ToolCalls, type TurnRecordData, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
+import { allowancesNowOf, type AnswerData, type AskData, type BudgetData, capNowOf, ceilingNowOf, endedAnswer, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, keyNowOf, KINDS, loweringOf, movesTakenIn, type RaiseData, type ToolCalls, type TurnRecordData, type TurnStop, toolCalls, withdrawnAnswers } from "./journal-kinds.js";
 import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, OUTPUT_CONTINUE_WORDS } from "./output-continuation.js";
 import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
@@ -39,7 +39,8 @@ import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
 import { computerStartRefused, errorOfRow } from "../run-failure.js";
-import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
+import { allowancesAfterMoves, type BudgetMove, budgetMoveOf, dollars, limitsAfterMoves, raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
+import { MOVE_BELOW_USED, MOVE_FOLLOW_UP, MOVE_NO_ALLOWANCE } from "./budget-move-words.js";
 import { claimAbsorbed } from "../absorbed.js";
 import { absorbedOffKey, capAbsorbs } from "../prices.js";
 import { learningCeilingOf, learningOverCapOf } from "../learning-work.js";
@@ -998,6 +999,9 @@ function turnStopOf(refusal: Refusal, kind?: string): TurnStop {
 /** A host check's refusal as the cap's rule reads it (AdapterRunSpec.cap.park). */
 const refusalOf = (refusal: Refusal) => ({ message: refusal.refuse, forGood: refusal.forGood ?? true, ...(refusal.figures ? { figures: refusal.figures } : {}) });
 
+/** What a move on its way is held under while its entry lands: no charge names it. */
+const MOVING = "\0moving";
+
 /** Loops for runs on the adapter contract: `spec(claim, run)` gives each Session what it runs. */
 export function createAdapterLoop(spec: (claim: Claim, run: AdapterRun) => AdapterRunSpec | Promise<AdapterRunSpec>, options: AdapterLoopOptions = {}): LoopFactory {
   return (deps) => adapterLoop(spec, options, deps);
@@ -1349,9 +1353,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** The raises this claim has: the state the ones before left (the kernel cap's takeRaises, in arrival order), the rows
    *  to take in the raise entry's commit, whether any resumes a paused run, and the budget it answered. `landing`: the raise
-   *  on its way to its entry; a request refused meanwhile is judged again once it is in. `owed`: the pause an earlier
+   *  on its way to its entry; a request refused meanwhile is judged again once it is in. `moves`: the moves judged and not
+   *  in an entry yet, each with its command row, which only the entry that holds the move takes. `keyLimits`: the budgets of
+   *  the newest raise whose host grew the run's own model key with it. `owed`: the pause an earlier
    *  claim's raise answered whose follow-up was never sent. */
-  const raising: { landing?: Promise<unknown>; owed?: string; state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; ceiling?: { usd: number | undefined }; keyUsd?: number; budget?: BudgetData; resuming: boolean } = { takes: [], resumes: false, resuming: false };
+  const raising: { landing?: Promise<unknown>; owed?: string; state?: RaiseState; takes: number[]; resumes: boolean; capUsd?: number; allowances?: RaiseData["allowances"]; raised?: true; moves: (BudgetMove & { readonly row: number })[]; ceiling?: { usd: number | undefined }; keyLimits?: RunLimits; budget?: BudgetData; resuming: boolean } = { takes: [], moves: [], resumes: false, resuming: false };
   /** The cap the run is held to after a raise: the newest raise entry's (read from the run's root when a claim opens, then
    *  each one this claim's raise commit lands), else none and the spec's figure (its launch's) holds. The spec gives the
    *  launch's cap and nothing more (a raise is a command row, all the server writes), so this is the one place a raise
@@ -1387,6 +1393,25 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The allowances the run is held to after a raise of its budgets that names them (RaiseData.allowances), read and kept
    *  as raisedCapUsd is, else none and the spec's (its launch's) hold. */
   let raisedAllowances: RaiseData["allowances"];
+  /** The moves of the run's budgets its journal has taken, already out of raisedAllowances: a raise's row, whose budgets
+   *  are the raises' alone, is read less them. */
+  let moved: readonly BudgetMove[] = [];
+  /** What the charges naming a provider have spent and hold now (the kernel RunCap.drawn), once the claim's cap is built. */
+  let drawnNow: RunCap["drawn"] | undefined;
+  /** The run's allowances now. */
+  const allowancesNow = (): RaiseData["allowances"] => raisedAllowances ?? specNow?.runCap.allowances?.();
+  /** The allowances the run goes on under once this claim's raises and moves on their way land. */
+  const allowancesNext = (): RaiseData["allowances"] =>
+    raising.allowances ? allowancesAfterMoves(raising.allowances, [...moved, ...raising.moves]) : allowancesNow() && allowancesAfterMoves(allowancesNow()!, raising.moves);
+  /** What each admission reads: while a move is on its way to its entry, what it moves is in no step's reach, neither its
+   *  allowance's nor the shared budget's. */
+  const allowancesAdmitting = (): RaiseData["allowances"] => {
+    const now = allowancesNow();
+    if (!now || raising.moves.length === 0) return now;
+    return [...allowancesAfterMoves(now, raising.moves), { provider: MOVING, usd: raising.moves.reduce((sum, move) => sum + move.usd, 0) }];
+  };
+  /** The cap and how many moves split it anew: what a refusal for room was judged under. */
+  const budgetsNow = (): string => `${capNow()}/${moved.length}`;
   const mcp = claimMcpLifetime();
   /** The pass's phase row (AdapterRun.phase), until the pass ends; and whether a message of the pass was left for the
    *  run's next turn, as one handing the credential of a server its claim left out (steer): every message after it waits
@@ -1448,6 +1473,56 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (raising.landing === landing) raising.landing = undefined;
     }
   };
+  /** A move of the run's budgets: refused where its allowance is not the run's, or would fall below what it has spent and
+   *  holds, read in turn with the run's admissions; else taken as a raise is, the cap as it was, and a paused run goes on. */
+  const move = async (command: Command): Promise<CommandOutcome> => {
+    await ready;
+    if (pausing) return { later: "the run is parking at its cap: the move is judged on its next claim" };
+    if (loopStop.snapshot.reason) return { later: "the run is stopping: its end answers the move" };
+    const landing = landMove(command);
+    raising.landing = landing;
+    try {
+      return await landing;
+    } finally {
+      if (raising.landing === landing) raising.landing = undefined;
+    }
+  };
+  const landMove = async (command: Command): Promise<CommandOutcome> => {
+    raising.state ??= await raiseStateOf();
+    const asked = budgetMoveOf(command.body);
+    const capUsd = capNow();
+    if (!asked || !drawnNow || capUsd === undefined) return { refused: MOVE_NO_ALLOWANCE };
+    // One whose entry's commit failed is delivered again: judged already, and in the journal once another's take carried it,
+    // so only its row is to take.
+    if (![...moved, ...raising.moves].some((one) => one.id === asked.id)) {
+      let refused: string | undefined;
+      const read = drawnNow(asked.from, (drawnUsd) => {
+        if (loopStop.snapshot.reason) return;
+        const has = allowancesNext()?.find((one) => one.provider === asked.from)?.usd;
+        if (has === undefined) refused = MOVE_NO_ALLOWANCE;
+        else if (drawnUsd === null) refused = `${MOVE_BELOW_USED}: how much that is can't be told now.`;
+        else if (asked.usd > has - drawnUsd + FIT_TOLERANCE) refused = `${MOVE_BELOW_USED}: ${centsMoney(Math.max(0, has - drawnUsd))} of it is free.`;
+        else raising.moves.push({ ...asked, row: command.id });
+      }, stopAbort.signal);
+      try {
+        await read;
+      } catch (error) {
+        if (!loopStop.snapshot.reason) throw error;
+      }
+      if (refused !== undefined) return { refused };
+      if (loopStop.snapshot.reason) {
+        raising.moves = raising.moves.filter((one) => one.id !== asked.id);
+        return { later: "the run is stopping: its end answers the move" };
+      }
+    }
+    // In the journal already, its row not taken: the row alone is.
+    if (moved.some((one) => one.id === asked.id)) raising.takes.push(command.id);
+    raising.resumes ||= raising.state.pause !== undefined;
+    raising.capUsd ??= capUsd;
+    raising.state = { ...raising.state, lastRaise: { to: raising.state.capUsd ?? capUsd, pause: raising.state.pause ?? raising.owed } };
+    if (!raising.resuming) await takeRaises();
+    return { taken: true };
+  };
   const landRaise = async (command: Command, check: NonNullable<NonNullable<AdapterRunSpec["cap"]>["checkRaise"]>): Promise<CommandOutcome> => {
     raising.state ??= await raiseStateOf();
     const usd = (command.body as { capUsd?: unknown } | null)?.capUsd;
@@ -1457,6 +1532,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (answer.raised) {
       raising.resumes ||= answer.resumes;
       raising.capUsd = usd as number;
+      raising.raised = true;
       // A raise of the run's budgets carries them whole (its `limits`): its allowances, when it names any, hold with its cap.
       raising.allowances = raisedAllowancesOf(command.body) ?? raising.allowances;
       // Its ceiling (ceiling/1): the one it names, else none (the raised cap alone). A row that names one says its host grew
@@ -1465,8 +1541,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       const named = typeof ceiling === "number" && Number.isFinite(ceiling) && ceiling > 0 ? ceiling : undefined;
       raising.ceiling = { usd: named };
       const limits = runLimitsOf((command.body as { limits?: unknown } | null)?.limits);
-      const keyOf = specNow?.runCap?.keyOf;
-      if (named !== undefined && limits && keyOf) raising.keyUsd = keyOf(limits);
+      if (named !== undefined && limits) raising.keyLimits = limits;
       raising.state = { ...raising.state, capUsd: usd as number, lastRaise: { to: usd as number, pause: raising.state.pause ?? raising.owed } };
     }
     if (!raising.resuming) await takeRaises();
@@ -1487,13 +1562,29 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   });
   const { handBack, computerCommand, heldCommand, channelCommand, settleCalls } = commands;
 
-  /** The raise entry, taking every raise row this claim has in its one commit (each take keyed to the entry). */
+  /** What the run's own model key holds once `moves` are taken: what the newest raise that grew it gives it (keyLimits, by
+   *  the launch's rule), every move out of those budgets; else what it holds now and what these moves bring to it from an
+   *  allowance billed off it. None while no raise and no move changes it, or the run holds no key of its launch. */
+  const keyAfter = (moves: readonly BudgetMove[]): number | undefined => {
+    const { keyOf, offModelKey, modelKeyUsd } = specNow?.runCap ?? {};
+    if (!keyOf) return undefined;
+    if (raising.keyLimits) return keyOf(limitsAfterMoves(raising.keyLimits, [...moved, ...moves]));
+    const launched = modelKeyUsd?.();
+    const brings = moves.filter((move) => offModelKey?.(move.from)).reduce((sum, move) => sum + move.usd, 0);
+    return launched === undefined || brings === 0 ? undefined : dollars((raisedKeyUsd ?? launched) + brings);
+  };
+  /** The raise entry, taking every raise row this claim has in its one commit (each take keyed to the entry), and the row
+   *  of each move it holds. */
   async function takeRaises(): Promise<void> {
-    const takes = raising.takes.splice(0);
+    const pending = [...raising.moves];
+    const takes = [...new Set([...raising.takes.splice(0), ...pending.map((move) => move.row)])];
     if (takes.length === 0) return;
     // The ceiling the newest raise named; a take of retries alone keeps the run's.
     const ceilingUsd = raising.ceiling ? raising.ceiling.usd : ceilingNow();
-    const data: RaiseData & { pause?: string } = { capUsd: raising.state?.capUsd ?? raising.capUsd ?? 0, takes, ...(raising.allowances ? { allowances: raising.allowances } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(raising.keyUsd !== undefined ? { keyUsd: raising.keyUsd } : {}), ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
+    const moves: readonly BudgetMove[] = pending.map(({ id, from, usd }) => ({ id, from, usd }));
+    const keyUsd = keyAfter(moves);
+    const allowances = raising.allowances || moves.length > 0 ? allowancesNext() : undefined;
+    const data: RaiseData & { pause?: string } = { capUsd: (moves.length > 0 && !raising.raised ? capNow() : raising.state?.capUsd) ?? raising.capUsd ?? 0, takes, ...(allowances ? { allowances } : {}), ...(moves.length > 0 ? { moves, ...(raising.raised ? { raised: true as const } : {}) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(keyUsd !== undefined ? { keyUsd } : {}), ...(raising.state?.lastRaise?.pause ? { pause: raising.state.lastRaise.pause } : {}) };
     // A raise that resumes the pause answers it: the run's row no longer says the cap's words, in the same commit.
     const landed = gate!.expect(writesEntry(KINDS.raise), { take: takes, ...(raising.resumes ? { run: { summary: null } } : {}) });
     // A seal while the commit is in flight (the claim lost) fails it before it is awaited: handled here, read below.
@@ -1508,6 +1599,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The raise holds from here, at every admission and park: once its entry is in, never before.
     if (data.capUsd > 0) raisedCapUsd = data.capUsd;
     if (data.capUsd > 0 && data.allowances) raisedAllowances = data.allowances;
+    moved = [...moved, ...moves];
+    raising.moves = raising.moves.filter((move) => !pending.includes(move));
+    raising.raised = undefined;
+    raising.keyLimits = undefined;
     if (data.capUsd > 0) raisedCeiling = { usd: data.ceilingUsd };
     if (data.capUsd > 0 && data.keyUsd !== undefined) raisedKeyUsd = data.keyUsd;
   }
@@ -2227,7 +2322,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A step waiting for room leaves once the run has a pause (pendingPause, below): nothing more is sent until a
           // raise, and it is refused in the pause's words (beforeRequest). It leaves at the run's stop too, unsent.
           // Its allowances are the run's now too: a raise's (raisedAllowances), else the spec's (its launch's).
-          const launched = config.allowances;
           const absorbs = capAbsorbs(claimAbsorbed(process.env, mcp.current), process.env, ownKey);
           // Its model key the run's now too: one a raise's host grew (raisedKeyUsd), else the spec's, and none while the run
           // holds no key of its own (the spec's reads undefined). A host that grows the key with a raise (a ceiling above
@@ -2251,8 +2345,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (leastCapUsd !== undefined && claimPhase.reflecting) return false;
             return cap !== undefined && ceiling !== undefined && ceiling > cap + CAP_TOLERANCE && (leastCapUsd === undefined || leastCapUsd <= ceiling + CAP_TOLERANCE);
           };
-          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: () => raisedAllowances ?? launched?.(), absorbs }));
+          return (capBuilt ??= runCap({ sessions, keepBackUsd: (request, asked) => keepBackOf?.(request, asked), parked: () => pendingPause !== undefined, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), ...config, ...(drainReports && { reportSignal: reports.signal }), ...keyed, keyGrows, judged, capUsd: capNow, learningCeilingUsd, compiling: learnsPastCap, allowances: allowancesAdmitting, absorbs }));
         };
+        drawnNow = (provider, read, signal) => theCap().drawn(provider, read, signal);
         const flushed = { flush: () => deps.flush() };
         const decisionsBefore = await sessions.read(DECISION_SESSION);
         const paidBefore = await sessions.read(TOOL_SESSION);
@@ -2573,6 +2668,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** A paid call's refusal that pauses the run (ledger.pause): the run's next request is refused in its words. */
         let pendingPause: Refusal | undefined;
         let capAtPause: number | undefined;
+        let movesAtPause = 0;
         /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
         let spentKey: { said: string; at: string } | undefined;
         /** A turn failed with its CLI as this runner closes (hostCloses): the run is handed back, never failed. */
@@ -2634,8 +2730,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const cap = capNow();
           if (spec.runCap.turnBudget || !step || cap === undefined) return pending;
           const allowance = pending.figures?.allowance;
-          if (allowance && (capAtPause === undefined || cap <= capAtPause)) return pending;
-          const allowances = allowance && (raisedAllowances ?? spec.runCap.allowances?.());
+          if (allowance && (capAtPause === undefined || (cap <= capAtPause && moved.length <= movesAtPause))) return pending;
+          const allowances = allowance && allowancesAdmitting();
           if (allowance && !allowances) return pending;
           const beside = await capSessions.beside();
           if (beside === null) return pending;
@@ -2737,7 +2833,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!over && answer && "refuse" in answer && pendingPause !== undefined) answer = pendingPause;
             return { over, answer };
           };
-          let cap = capNow();
+          let budgets = budgetsNow();
           let { over, answer } = await judged();
           // Refused for room: a raise the run was already sent is taken first, and the request judged again under it.
           let asked = false;
@@ -2749,12 +2845,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               clear();
             }
             while (raising.landing) await raising.landing.catch(() => undefined);
-            if (capNow() === cap) {
+            if (budgetsNow() === budgets) {
               // Nothing awaited since the raises were in: from here a raise waits for the next claim, which it wakes (raise).
               if (!over && spec.cap?.park(refusalOf(answer), raisedCapUsd ?? spec.cap.capUsd).outcome === "parked") pausing = true;
               break;
             }
-            cap = capNow();
+            budgets = budgetsNow();
             ({ over, answer } = await judged());
           }
           if (answer && "refuse" in answer && claimPhase.reflecting) learningRefused ??= answer;
@@ -2781,6 +2877,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         pauseFor = async (refusal) => {
           if (pendingPause?.forGood) return;
           capAtPause = capNow();
+          movesAtPause = moved.length;
           pendingPause = refusal;
           await keepPending(refusal);
         };
@@ -3977,6 +4074,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const launched = spec.runCap.turnBudget ? spec.runCap.capUsd() : spec.cap.capUsd;
           raisedCapUsd = capNowOf(launched, entries) ?? raisedCapUsd;
           raisedAllowances = allowancesNowOf(entries) ?? raisedAllowances;
+          moved = movesTakenIn(entries);
           // Its ceiling and its model key the same way (ceilingNowOf, keyNowOf: the same raise's, else the launch's).
           raisedCeiling = { usd: ceilingNowOf(spec.runCap?.ceilingUsd?.(), entries) };
           raisedKeyUsd = keyNowOf(entries) ?? raisedKeyUsd;
@@ -3992,6 +4090,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // Only a raise after this refusal can release its allowance pause.
             const at = entries.findLastIndex((entry) => entry.kind === KINDS.pausePending);
             capAtPause = capNowOf(spec.cap.capUsd, entries.slice(0, at));
+            movesAtPause = movesTakenIn(entries.slice(0, at)).length;
           }
         }
         // A raise that answered its pause and whose follow-up was never sent: a newer raise names that pause too, so this
@@ -4169,6 +4268,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // included, waits for the run's next claim (raise), never taken by a claim that is parking, which would leave the
           // run parked with nothing to wake it.
           if (paused && (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf)) pausing = true;
+          const movedOnly = raising.moves.length > 0 && !raising.raised;
           await takeRaises();
           if (paused) {
             // No raise resumed it (each refused, or a retry of one before): its pause stands as it was, its budget entry
@@ -4176,7 +4276,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
             // The server's words, shown as its row ("AgentRun: …"), never as the person's; under the id a raise's answer named.
-            const followUp = (await spec.cap.followUpOf(raising.capUsd)).text;
+            const followUp = movedOnly ? MOVE_FOLLOW_UP : (await spec.cap.followUpOf(raising.capUsd)).text;
             const followUpId = raiseFollowUpId(raising.state?.lastRaise?.pause ?? "follow-up");
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
@@ -4194,7 +4294,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const entries = await entriesOf(gate.journal, root.id, context);
           const answered = answeredPauseOf(entries);
           if (state.pause === undefined && state.lastRaise && answered !== undefined && !pausedSinceRaise(entries)) {
-            const followUp = (await spec.cap.followUpOf(state.lastRaise.to)).text;
+            const followUp = foldCapRaiseState(entries).lastRaise?.moved ? MOVE_FOLLOW_UP : (await spec.cap.followUpOf(state.lastRaise.to)).text;
             const followUpId = raiseFollowUpId(answered);
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
@@ -6061,7 +6161,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     async command(command) {
       // A command row resumes a loop that may have sat past a token's life: its MCP credentials are made fresh again
       // before its next model request.
-      if (command.kind === "steer" || command.kind === "approve" || command.kind === "deny" || command.kind === "raise") {
+      if (command.kind === "steer" || command.kind === "approve" || command.kind === "deny" || command.kind === "raise" || command.kind === "move") {
         mcp.markStale();
         // The run's own model key, read again from its launch before the command reaches the session: the message's key
         // was written with its command row, so the next request's credential (which the model proxy reads before its
@@ -6101,6 +6201,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         return { taken: true };
       }
       if (command.kind === "raise") return raise(command);
+      if (command.kind === "move") return move(command);
       if (command.kind === HAND_BACK) return handBack(command);
       if (isComputerCommand(command)) return computerCommand(command);
       if (isHeldCommand(command)) return heldCommand(command);

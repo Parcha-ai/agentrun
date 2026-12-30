@@ -675,6 +675,7 @@
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
         "Capabilities.budgets.allowances_used",
+        "Capabilities.budgets.moves",
         "Capabilities.budgets.host_cap",
         "Capabilities.budgets.host_cap_with_caller",
         "Capabilities.budgets.rates",
@@ -1916,6 +1917,35 @@
                     },
                     "description": "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).",
                     "x-agentrun-serve": "budgets/1"
+                  },
+                  "move": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "from",
+                      "usd"
+                    ],
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "description": "The caller's own name for this move, one per move for the run's whole life."
+                      },
+                      "from": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "The provider whose allowance the amount leaves. It goes to `other_usd`, which any charge may draw."
+                      },
+                      "usd": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "The dollars moved, at most 6 decimals, in the run's own dollars, as `limits` are."
+                      }
+                    },
+                    "description": "Moves part of a run's unused allowance to its shared budget, its cap unchanged: the allowance falls by `usd` and `limits.other_usd` rises by it. Sent alone (422 beside any other field), by a server token without `AgentRun-Caller` (403 otherwise), for an agent's run started with `limits` and without `features.turn_budget_v1` (422 `not_allowed` otherwise). The run's runner takes or refuses it, so the first answer is normally `pending`: send the same body again to read what became of it. The same `id` has one effect; with another `from` or `usd` it is 409 `idempotency_mismatch`. A run paused at its cap goes on once the move is taken, with one follow-up turn. 422 at `move.from` for an allowance the run does not have, and at `move.usd` for more than the whole allowance; a run takes at most 200 moves. 409 `not_continuable` for a run that is over or has a stop on its way.",
+                    "x-agentrun-serve": "budgetmoves/1"
                   }
                 }
               }
@@ -2002,7 +2032,57 @@
                     },
                     "resumed": {
                       "type": "boolean",
-                      "description": "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go."
+                      "description": "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go. On a `move` still `pending`, it goes on if the move is taken."
+                    },
+                    "move": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "id",
+                        "from",
+                        "usd",
+                        "state"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string",
+                          "minLength": 1,
+                          "maxLength": 200,
+                          "description": "The caller's own name for this move, one per move for the run's whole life."
+                        },
+                        "from": {
+                          "type": "string",
+                          "minLength": 1,
+                          "description": "The provider whose allowance the amount leaves. It goes to `other_usd`, which any charge may draw."
+                        },
+                        "usd": {
+                          "type": "number",
+                          "exclusiveMinimum": 0,
+                          "description": "The dollars moved, at most 6 decimals, in the run's own dollars, as `limits` are."
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "pending",
+                            "taken",
+                            "refused"
+                          ],
+                          "description": "`pending`: written, not judged yet. `taken`: in force, `limits` shows it. `refused`: nothing moved, and nothing will under this `id`."
+                        },
+                        "reason": {
+                          "type": "string",
+                          "enum": [
+                            "below_used",
+                            "no_allowance",
+                            "run_ended",
+                            "unsupported",
+                            "not_resumed"
+                          ],
+                          "description": "Why it was refused, on a refused move alone. `below_used`: the allowance would fall below what it has spent and holds. `no_allowance`: the run has no such allowance. `run_ended`: the run ended, or was stopped, before the move was taken. `unsupported`: the run's runner is of an earlier version, which takes no move. `not_resumed`: the paused run could not be started again to take it, and stands paused as it was."
+                        }
+                      },
+                      "description": "On a `move`: it, and how it stands.",
+                      "x-agentrun-serve": "budgetmoves/1"
                     },
                     "message_id": {
                       "type": "string",
@@ -2025,6 +2105,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -66795,6 +66878,11 @@
               "raises": {
                 "type": "boolean",
                 "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)."
+              },
+              "moves": {
+                "type": "boolean",
+                "description": "Whether PATCH /runs/{run_id} takes `move`: part of an allowance moved to `other_usd`, the run's cap unchanged. False while a runner of an earlier version is there: a move is then 503 `unavailable`, and so is a raise of a run that took one, with nothing written. Absent on an earlier server, which refuses the field (422).",
+                "x-agentrun-serve": "budgetmoves/1"
               },
               "tool_providers": {
                 "type": "array",

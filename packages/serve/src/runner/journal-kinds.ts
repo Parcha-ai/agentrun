@@ -6,6 +6,7 @@
 // `agentrun.session.key` entry on the run's root conversation. Every entry inside a session's conversation is resume log
 // only (kernel.submission, kernel.start, kernel.end, kernel.retry, kernel.blob, runner.response, runner.submit,
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
+import type { BudgetMove } from "../run-limits.js";
 import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
@@ -219,13 +220,17 @@ export interface HandoverAnswered {
  *  with none. `ceilingUsd`: the ceiling its newest row named (ceiling/1), how far its host may raise the cap from here;
  *  absent, the cap alone. `keyUsd`: what the run's own model key holds after a raise of its budgets whose host grew the
  *  key with it (a row that names a ceiling), by the launch's rule (run-limits.ts modelKeyUsdOf); absent, the key is as
- *  it was. */
+ *  it was. `moves`: the moves of an allowance to the shared budget taken with it (run-limits.ts BudgetMove), already out
+ *  of its `allowances`; with no raise beside them, `capUsd` is the cap as it was. `raised`: on an entry with
+ *  moves, that a raise is in it too: its rows alone don't say so, since a raise sent again, which raises nothing, is one. */
 export interface RaiseData {
   readonly capUsd: number;
   readonly takes: readonly number[];
   readonly allowances?: readonly { readonly provider: string; readonly usd: number }[];
   readonly ceilingUsd?: number;
   readonly keyUsd?: number;
+  readonly moves?: readonly BudgetMove[];
+  readonly raised?: true;
   /** A LOWER cap a message carried: the id of that message's steer command. It takes no raise row. */
   readonly lowers?: number;
 }
@@ -287,6 +292,12 @@ export function allowancesNowOf(entries: readonly { readonly kind: string; reado
   const raised = entries.findLast((entry) => raisedEntry(entry) && named(entry) !== undefined);
   return raised && named(raised);
 }
+
+/** Every move of its budgets a run's journal has taken, oldest first. */
+export const movesTakenIn = (entries: readonly { readonly kind: string; readonly data?: unknown }[]): BudgetMove[] =>
+  entries.flatMap((entry) => (entry.kind === KINDS.raise ? [...((entry.data as RaiseData | undefined)?.moves ?? [])] : []));
+/** Whether a KINDS.raise entry holds moves alone: the cap was not raised with them. */
+export const movesAlone = (data: Pick<RaiseData, "moves" | "raised">): boolean => data.moves !== undefined && data.raised !== true;
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;
  *  none for a run launched with no cap. The one figure every reader of the run's cap takes: each request's admission

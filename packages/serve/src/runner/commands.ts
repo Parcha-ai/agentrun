@@ -2,6 +2,7 @@
 // sendCommand; a runner reads them with store.commands(run, after) and hands each to the run's loop. A command's
 // taken_at is set once: by the loop's journal commit that applies it, or by the runner's refusal with a reason.
 import { originOf } from "../timeline/index.js";
+import { budgetMoveOf } from "../run-limits.js";
 import type { Command } from "./loop-contract.js";
 import type { CommandReceipt } from "../store/mutation-receipt.js";
 import type { CommandWrite } from "../store/store.js";
@@ -12,7 +13,7 @@ import type { CommandWrite } from "../store/store.js";
  *  computer_call is the computer call channel's: one protocol call on the run's computer (computer-channel.ts,
  *  runner/computer-channel.ts). computer_start and computer_release are the owner's, for a computer the run holds
  *  (computer-held.ts, runner/held-run.ts). pause and resume are a workflow run's (runs.ts pause). */
-export const COMMAND_KINDS: ReadonlySet<string> = new Set(["stop", "cancel", "steer", "approve", "deny", "raise", "browser_hand_back", "computer_take_over", "computer_hand_back", "computer_start", "computer_call", "computer_release", "pause", "resume"]);
+export const COMMAND_KINDS: ReadonlySet<string> = new Set(["stop", "cancel", "steer", "approve", "deny", "raise", "move", "browser_hand_back", "computer_take_over", "computer_hand_back", "computer_start", "computer_call", "computer_release", "pause", "resume"]);
 
 export interface CommandInput {
   readonly kind: string;
@@ -64,6 +65,8 @@ function bodyProblem(kind: string, body: Record<string, unknown>): string | unde
       return typeof body.capUsd === "number" && Number.isFinite(body.capUsd) && body.capUsd > 0
         ? undefined
         : "a raise names its new cap in dollars (capUsd), above zero";
+    case "move":
+      return budgetMoveOf(body) ? undefined : "a move names its id, the allowance it leaves (from) and its dollars (usd), above zero";
     case "browser_hand_back":
       // The person's two answers: an expiry is the run's own, never a person's.
       if (!text(body.ask)) return "a browser hand-back names the hand-over it answers (ask)";
