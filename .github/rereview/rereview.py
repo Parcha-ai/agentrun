@@ -275,13 +275,23 @@ def score(findings, left):
     return 1 if "P0" in p else 2 if "P1" in p else 3 if left else 4
 
 
+CODE = re.compile(r"(?m)(?<=\n)(`{3,})[^`\n]*\n(?:.*\n)*?\1[ \t]*$|(?<![\\`])(`+)(?!`)[^\n]*?(?<!`)\2(?!`)")  # a block between fences, or a span on one line
+
+
 def safe(text, most):
-    """Text of the answer as it may stand on GitHub: nobody is pinged, nothing links, no HTML, no hidden marks."""
-    t = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
-    t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
-    t = t.replace("<", "<\u2060").replace("@", "@\u2060"); t = re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", t)
+    """Text of the answer as it may stand on GitHub: nobody is pinged, nothing links, no HTML, no hidden marks. Code stays
+    sign for sign, so that it can be copied: GitHub makes nothing of what is in it. A backtick without its pair becomes a
+    quote, so none can open code, or close it, in the text around it."""
+    t = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
     t = re.sub(r"(?i)(confidence score|last reviewed commit)", lambda m: m[0].replace(" ", "\u00a0"), t)
-    return t if len(t) <= most else t[:most].rstrip() + " (cut)"
+    if len(t) > most: t = t[:most].rstrip() + " (cut)"
+    if t.startswith("```"): t = "\n" + t
+    out, at = [], 0
+    for m in [*CODE.finditer(t), None]:
+        p = t[at:m.start() if m else len(t)]; p = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", p)
+        out.append(re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", p.replace("`", "'").replace("<", "<\u2060").replace("@", "@\u2060")))
+        if m: out.append(m[0]); at = m.end()
+    return "".join(out)
 
 
 def review(repo, head, findings, left, fixed, summary, media=(), by_person=()):

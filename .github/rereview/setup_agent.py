@@ -12,7 +12,7 @@ def main(ar):
     except R.Stop:
         if any(R.same(a["definition"], want) for a in ar("GET", "/agents?limit=100")["agents"]): raise SystemExit("more than one such agent is there: nothing made")
         ar("POST", "/agents", {"definition": want}); R.reviewer(ar); print("The agent is made and reads back word for word.")
-    print("::warning::NOW DELETE THE KEY agent-setup in the workspace and the secret REREVIEW_SETUP_KEY here. Nothing needs them again until agent.json changes.")
+    print("::warning::NOW DELETE THE KEY reviewer-setup in the workspace and the secret REREVIEW_SETUP_KEY here. Nothing needs them again until agent.json changes.")
 
 
 if __name__ == "__main__": main(R.Http(R.env("AGENTRUN_BASE_URL"), R.env("AGENTRUN_API_KEY")))

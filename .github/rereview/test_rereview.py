@@ -236,7 +236,15 @@ class T(unittest.TestCase):
     def test_hostile_text(self):
         t = R.safe("@miguel [x](https://e.invalid) https://a.b <img src=x> <!-- settled:5 --> #12 <!-- open", 500)
         for bad in ("@miguel", "https:", "<img", "settled", "#12", "<!--"): self.assertNotIn(bad, t)
-        t = R.safe("`left < many` and `a<b>`", 90); self.assertNotIn("&lt;", t); self.assertEqual(t.replace("\u2060", ""), "`left < many` and `a<b>`"); self.assertNotIn("<b", t)  # reads right inside code too
+
+    def test_code_in_the_text(self):
+        """Code can be copied out sign for sign; what only looks like code is text like any other."""
+        for c in ("`if left < many:`", "`@property`", "``a ` b @x``", "`handlers[name](event)`", "text\n```python\n@property\n\nif a < b: f[x](y)  # 12\n```\nmore"):
+            with self.subTest(c): self.assertEqual(R.safe(c, 500), c)
+        for c in ("one ` @bob", "\\`@bob\\`", "\\`@bob`", "`a\n@bob`", "``@bob`", "```\n@bob", "x\n```\n@bob\n``", "`a` @bob `b`", "`a`@bob`"):
+            with self.subTest(c): t = R.safe(c, 500); self.assertNotIn("@bob", t); self.assertEqual(R.CODE.sub("", t).count("`"), 0)
+        t = R.safe("x `" + "y" * 50 + " @bob`", 40); self.assertNotIn("`", t); self.assertTrue(t.endswith("(cut)"))
+        self.assertNotIn("settled:5", R.safe("`<!-- settled:5 -->`", 99)); self.assertNotIn("Last reviewed commit", R.safe("`Last reviewed commit: x`", 99))
 
     def test_code(self):
         """What the reviewer gets of a hostile pull request: plain text of our own making, each line under its file's name."""
