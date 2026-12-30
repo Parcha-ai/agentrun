@@ -35,8 +35,8 @@ const brokeOff = ({ status, error, pending }: Sleeper) =>
 export const wakeOf = (run: Sleeper): Wake | null => ((run.status === "completed" && !run.review) || brokeOff(run) ? run.wake ?? null : null);
 
 /** What a run says of its wakes, and a lead of its team: how many of its workers wait for their person while none is at
- *  work (`team.waiting`). */
-export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null; team?: { workers?: number; waiting?: number } };
+ *  work (`team.waiting`). `wake_held`: its turn was interrupted, and its own wake opens nothing until somebody writes. */
+export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null; wake_held?: boolean; team?: { workers?: number; waiting?: number } };
 
 /** The wake that left a run lying: it came and couldn't start it, and no other is to come, which the server's own wake for
  *  its workers' news is while one of them is open. Null for an archived run, which nobody can write to. */

@@ -359,6 +359,9 @@ export function disabledWords(t: Pick<Trigger, "disabled">, failuresToPause?: nu
 /** Whether a trigger is a wake: a run set it on itself. */
 export const isWake = (t: Pick<Trigger, "target">) => "wake" in t.target && !!t.target.wake;
 
+/** What a wake says in place of its time while its interrupted run holds it back (served `wake_held`); null for any other. */
+export const heldWords = (t: Trigger) => ((t as { wake_held?: boolean }).wake_held ? "Held: its run was interrupted. It wakes nothing until somebody writes to the run." : null);
+
 /** What came of a firing. A started one's run is linked beside it. `ofWake`: its trigger is a wake, whose refusal can be
  *  its host's bare code, which nobody is shown. */
 export function firingWords(f: Firing, ofWake = false): string {
