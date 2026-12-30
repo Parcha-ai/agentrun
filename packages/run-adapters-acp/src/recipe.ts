@@ -280,6 +280,7 @@ export function recipeProblems(recipe: AcpRecipe): string[] {
   if (ownTools !== undefined && ownTools !== "refused") problems.push(`ownTools ${JSON.stringify(ownTools)} is not "refused"`);
   const { holdStops } = recipe as { holdStops?: unknown };
   if (holdStops !== undefined && typeof holdStops !== "boolean") problems.push(`holdStops ${JSON.stringify(holdStops)} is not true or false`);
+  if (holdStops === true && String(recipe.command).includes("=")) problems.push("a command with \"=\" in its path cannot have holdStops: env would read it as a variable");
   if (work !== undefined && work !== "fresh") problems.push(`work ${JSON.stringify(work)} is not "fresh"`);
   problems.push(...helperProblems((recipe as { helpers?: unknown }).helpers, ownTools));
   const reserved = Object.keys(recipe.env ?? {}).filter((name) => RESERVED_ENV.has(name));

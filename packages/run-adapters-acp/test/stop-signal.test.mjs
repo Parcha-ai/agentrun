@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { test as nodeTest } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
-import { AGY_MODELS, agyAdapter, grokAdapter, museAdapter } from '@parcha/agentrun-harness-acp';
+import { AGY_MODELS, agyAdapter, grokAdapter, museAdapter, recipeProblems } from '@parcha/agentrun-harness-acp';
 import { startAgent } from '../dist/host/agent.js';
 import { fakeAnthropic } from './fake-anthropic.mjs';
 import { recoveryNote } from '@parcha/agentrun-kernel/process';
@@ -208,6 +208,14 @@ for (const [name, [installed, originOf, adapterOf]] of Object.entries(REAL)) {
     await until(() => !below().length, 'nothing of it left', 10_000);
   });
 }
+
+test('holdStops is true or false, and refused for a command env would read as a variable', () => {
+  const base = { id: 'x', command: '/bin/true', declares: { load: false, mcp: 'http' }, billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 0 } };
+  assert.deepEqual(recipeProblems({ ...base, holdStops: true }), []);
+  assert.deepEqual(recipeProblems({ ...base, command: '/opt/a=b/agent' }), []);
+  assert.match(recipeProblems({ ...base, command: '/opt/a=b/agent', holdStops: true }).join(' '), /cannot have holdStops/);
+  assert.match(recipeProblems({ ...base, holdStops: 'yes' }).join(' '), /not true or false/);
+});
 
 test('an agent started with the stop signals held runs on through each of them, and kill() ends it; without, the first ends it', { skip: process.platform !== 'linux' && 'the stop signals are held on Linux alone' }, async () => {
   const start = (holdStops) => startAgent({ command: '/bin/sleep', args: ['60'], cwd: scratch(), env: {}, holdStops, signal: new AbortController().signal, onUpdate() {}, onPermission: async () => ({ outcome: { outcome: 'cancelled' } }) });
