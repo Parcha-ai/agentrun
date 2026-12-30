@@ -62,6 +62,9 @@ export type RunNews = { readonly run_id: string; readonly ended: string; /** Its
 /** Where a firing keeps it, among its attrs. */
 const NEWS_ATTR = "_news";
 export const newsAttrs = (news: RunNews): Record<string, string> => ({ [NEWS_ATTR]: JSON.stringify(news) });
+/** Where the firing of a worker's wait keeps which wait it tells of (triggers.ts waitEvent): its key is another one once the
+ *  wake is fired again. */
+export const WAIT_ATTR = "_wait";
 /** The news the firings of `attrs` were made with, one for each: two starts refused are two. Undefined when one was written before firings kept it: a list
  *  that is there names every line. */
 export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {

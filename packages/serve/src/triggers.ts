@@ -52,7 +52,7 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, waitOverLine, wakesLead, watchedRun, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
+import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
@@ -358,6 +358,8 @@ const REAL_CLOCK: TriggerClock = {
 const iso = (ms: number) => new Date(ms).toISOString();
 /** How many times a PATCH carrying a source is checked again when the trigger changed between its read and its write. */
 const SOURCE_EDIT_TRIES = 3;
+/** What a worker's wait for its person is told under, once: the run, what it waits for, and that wait's own mark. */
+const waitEvent = ({ run, kind, mark }: Pick<Waiting, "run" | "kind" | "mark">): string => `${run} waits ${kind ?? ""} ${mark}`;
 export const firingKey = (by: string, triggerId: string, what: string) => `fir_${createHash("sha256").update(`${by}\n${triggerId}\n${what}`).digest("hex").slice(0, 32)}`;
 /** The adapter of `kind`, among `adapters`. */
 const adapterIn = (adapters: readonly TriggerAdapter[], kind: string): TriggerAdapter | undefined => adapters.find((a) => a.id === kind);
@@ -1012,7 +1014,8 @@ export class Triggers {
     const waiting = await onlyWaiting(this.store, (target as { run_id: string }).run_id, this.clock.now()).catch((error: unknown) => (line === undefined ? Promise.reject(error) : []));
     for (const { name, run, kind, mark } of waiting) {
       // A question woke the lead as it was asked, and a run's own news says itself that it waits.
-      if (kind !== "question" && !key?.startsWith(`${run} `)) await this.receive(id, `${run} waits ${kind ?? ""} ${mark}`, workerWaitsLine(name, kind), { worker: name, ...newsAttrs(workerWaitsNews(run, kind)) });
+      const event = waitEvent({ run, kind, mark });
+      if (kind !== "question" && !key?.startsWith(`${run} `)) await this.receive(id, event, workerWaitsLine(name, kind), { worker: name, [WAIT_ATTR]: event, ...newsAttrs(workerWaitsNews(run, kind)) });
     }
     if (key !== undefined && line !== undefined) await this.receive(id, key, line, attrs);
   }
@@ -2041,6 +2044,7 @@ export class Triggers {
       if (now < gathered) return later(due, gathered, WAKE_GATHERS);
     }
     let waitsTold: readonly Waiting[] | undefined; // the workers its text says wait for their person, where it says so as they stand now
+    let waitsOver = false; // its text says of workers alone that they wait no longer
     const told = (await Promise.all([...rows.values()].map(async (row) => {
       const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
       if (!mine.length) return [];
@@ -2048,14 +2052,21 @@ export class Triggers {
       if (one.source !== RUN) return [one];
       // The workers that wait for their person are said as they stand now, but for those the other news names itself.
       const news = (one.news ?? []).filter((line) => !isWaitsLine(line));
+      if (one.news?.length && news.length === 0) {
+        // It has waits alone to tell. With none of them left it is a turn for nothing, whoever else waits: the lead heard of
+        // each other one under its own mark. Where that can't be read, it is told as heard; where its host has the message
+        // already, in words that hold now.
+        const left = await waitingWorkers(this.store, runId, true).catch(() => undefined);
+        if (left === undefined) return [one];
+        if (!left.some((wait) => mine.some((f) => isObject(f.attrs) && f.attrs[WAIT_ATTR] === waitEvent(wait)))) {
+          waitsOver = true;
+          return asked ? [{ ...one, news: one.news.map(waitOverLine) }] : [];
+        }
+      }
       const waiting = (await waitingWorkers(this.store, runId)).filter(({ run }) => !news.some((line) => line.startsWith(`Run ${run} `)));
       const all = [...news, ...waiting.map(({ name, kind }) => workerWaitsLine(name, kind))];
       if (all.length) waitsTold = waiting;
-      if (all.length || !one.news?.length) return [all.length ? { ...one, news: all } : one];
-      // It had waits alone to tell, and none is left: a turn for nothing. Where that can't be read, it is told as heard; where
-      // its host has the message already, in words that hold now.
-      if (await waitingWorkers(this.store, runId, true).then((left) => left.length > 0, () => true)) return [one];
-      return asked ? [{ ...one, news: one.news.map(waitOverLine) }] : [];
+      return [all.length ? { ...one, news: all } : one];
     }))).flat();
     if (told.length === 0) return skip(due, WAKE_WAITS_OVER);
     const input = wakeInput(told);
@@ -2079,7 +2090,7 @@ export class Triggers {
       if (!asked) await this.store.triggers.hooked(lead.triggerId, lead.key, { max_cost_usd: null });
       const histories = new Map(await Promise.all([...new Set([lead, ...others].map((f) => f.triggerId))].map(async (id) => [id, await this.store.triggers.firings(id)] as const)));
       const earlier = earlierFirings([...histories.values()]);
-      const news = newsAsTold([lead, ...others].filter((f) => rows.get(f.triggerId)!.source.kind === RUN).sort((a, b) => a.nominalAt - b.nominalAt).map((f) => f.attrs), waitsTold);
+      const news = waitsOver ? undefined : newsAsTold([lead, ...others].filter((f) => rows.get(f.triggerId)!.source.kind === RUN).sort((a, b) => a.nominalAt - b.nominalAt).map((f) => f.attrs), waitsTold);
       const sent: HookMessage = {
         kind: "message", firing_id: lead.key, trigger_id: lead.triggerId, agent_id: trigger.agentId, run_id: runId, conversation: null,
         input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}), ...(news ? { news } : {}),

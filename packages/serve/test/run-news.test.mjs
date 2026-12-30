@@ -412,6 +412,31 @@ test("a worker that goes on and waits again is told each time, never twice witho
   assert.ok((await one.triggers()).every((row) => !row.enabled), "its wake is at rest");
 });
 
+test("a wait that is over before the lead is woken takes no turn of it, though another worker waits still: the lead heard of that one", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  const asks = await one.worker([list, list], { tools: ["wake"], hold: gate });
+  const first = await pendingOf(one, asks);
+  const other = await one.worker([list], { tools: ["wake"] });
+  await pendingOf(one, other);
+  await one.heard(2);
+  await one.settle();
+  assert.equal((await one.messages(2)).length, 2, "both waits are one turn");
+  await allow(one, asks, first);
+  await allow(one, asks, await pendingOf(one, asks, first).then(async (second) => (await one.heard(3), second)));
+  await until(async () => !(await one.read(asks)).pending, 60_000, "it goes on");
+  await one.settle();
+  const settled = await until(async () => { const all = await one.firings(); return all.some(({ status }) => status === "due") ? undefined : all; }, 60_000, "the wake is settled");
+  assert.deepEqual(settled.filter(({ reason }) => reason === WAKE_WAITS_OVER).map(({ status }) => status), ["skipped"]);
+  assert.equal((await one.messages(2)).length, 2, "no turn");
+  await writeFile(gate, "");
+  await one.done(asks);
+  await one.heard(4);
+  await one.settle();
+  const [, , last, ...more] = await one.messages(3);
+  assert.ok(more.length === 0 && last.includes(`Run ${asks} ended: completed.`) && last.includes("agent-3 waits for its person"), last);
+});
+
 test("a worker's end told in one message with a wait of it that is over: the lead's turn opens, and tells the end alone", { timeout: 240_000 }, async (t) => {
   const one = await leading(t, asking);
   const asks = await one.worker([list], { tools: ["wake"] });

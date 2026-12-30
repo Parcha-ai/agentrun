@@ -7096,8 +7096,8 @@ true` when the worker's spend cap stopped it; `{"run_id": "...", "waits": "quest
 "not_started"}` or `"not_delivered"`, for a start or a message of the team that came to nothing. Each worker that
 waits for its person has one as well, with what it waits for: `"waits": "approval"`, `"budget"`, `"browser"`,
 `"computer"`, `"question"`, `"model_key_spent"`, `"model_login"`, or `"person"` where that can't be read. The list is
-whole or absent: it is left out when the wake tells of no worker, or holds news an earlier version of the server
-wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news:
+whole or absent: it is left out when the wake tells of no worker, when all it says is that workers wait no longer, or
+when it holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news:
 true` on a server that sends it.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
