@@ -49,7 +49,7 @@ describe("the compare page", () => {
     const { host, client } = await shown(["run_a", "run_b"]);
     expect([client.getRun.mock.calls.map((c) => c[0]), client.runTrace.mock.calls.map((c) => c[0])]).toEqual([["run_a", "run_b"], ["run_a", "run_b"]]);
     const heads = [...host.querySelectorAll("section[aria-label='The runs in figures'] thead th")];
-    expect(heads.map((th) => th.textContent)).toEqual(["Figure", "FirstScreen run_aCompleted", "SecondScreen run_bCompleted", "Second against first"]);
+    expect(heads.map((th) => th.textContent)).toEqual(["Figure", "FirstScreen run_aResting", "SecondScreen run_bResting", "Second against first"]);
     // A run's name is a link to its own page.
     expect(heads[1]!.querySelector("a")!.getAttribute("href")).toBe("#/runs/run_a");
     const figures = table(host, "The runs in figures");
