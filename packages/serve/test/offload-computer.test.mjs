@@ -166,6 +166,26 @@ test("a run with no cap: an hour of 16 processors goes through, its whole time b
   assert.ok(Math.abs(one.run.spent() - usd(16, 64, 3600)) < 1e-6, `${one.run.spent()}`);
 });
 
+test("a program that takes all it can get for the whole hour costs no more than its host was asked to allow, though the provider gave more; one given less is billed less", async (t) => {
+  const disk = { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_MODAL: "10" };
+  for (const [given, billed] of [[{ cpus: 32, memoryMb: 131_072, diskGb: 512 }, [16, 64]], [{ cpus: 8, memoryMb: 32_768 }, [8, 32]]]) {
+    const one = await setUp(t, { cap: Infinity, on: { create: async (make) => make(given) } });
+    let asked;
+    const claim = await one.claim({ env: disk });
+    assert.equal((await claim.offload.take(16, undefined, { ask: async (of) => void (asked = of), ended() {} })).ok, true);
+    for (let at = 1; at <= 13; at++) {
+      one.clock.at = T0 + at * 5 * MINUTE;
+      one.time.tick();
+      await until(async () => (await one.rows())[0].bookedMs === Math.min(at * 5, 60) * MINUTE, "the stretch is booked");
+    }
+    await claim.offload.letGo("done");
+    assert.ok(one.run.spent() <= usd(asked.cpus, asked.memory_mb / 1024, asked.max_seconds) + 1e-9, `${one.run.spent()}`);
+    assert.ok(Math.abs(one.run.spent() - usd(...billed, 3600)) < 1e-6, `${one.run.spent()}`);
+    assert.deepEqual((await usageOf(one)).map((line) => line.slice(1, 3)), [["vcpu", billed[0] * 3600], ["memory", billed[1] * 3600]]);
+    await claim.release();
+  }
+});
+
 test("no time past its 60 minutes is billed: a silent step from minute 58 on books 2 minutes, and its dollars are its quantity's", async (t) => {
   const one = await setUp(t, { cap: Infinity });
   const claim = await one.claim();
