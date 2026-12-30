@@ -33,31 +33,36 @@ const NOT_SENT = "agentrun: your message was not sent: the run asks you somethin
 const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 /** A call can supply both forms. In a pending question the single string is already a summary of the list. */
-function questionsOf(args) {
-  const list = Array.isArray(args?.questions) ? args.questions : [];
-  const questions = [{ question: args?.question }, ...list].filter((q) => typeof q?.question === "string" && q.question.trim());
+function visibleQuestions(list, question) {
+  const entries = [{ question }, ...(Array.isArray(list) ? list : [])];
   // As in the run's questionText, a plain question yields to a later copy with the same words.
-  return questions.filter((q, i) => q.header || q.wants || q.options?.length || !questions.slice(i + 1).some((later) => later.question.trim() === q.question.trim()));
+  const later = new Set();
+  const questions = [];
+  for (const q of entries.reverse()) {
+    const text = typeof q?.question === "string" && q.question.trim();
+    if (!text) continue;
+    const options = Array.isArray(q.options) ? q.options.filter((o) => typeof o?.label === "string" && o.label.trim()) : [];
+    if (q.header || q.wants || options.length || !later.has(text)) questions.push({ question: text, options, multiSelect: q.multiSelect });
+    later.add(text);
+  }
+  return questions.reverse();
 }
 
-const optionsOf = (q) => Array.isArray(q.options) ? q.options.filter((o) => typeof o?.label === "string" && o.label.trim()) : [];
-
-function questionText(q) {
-  const labels = optionsOf(q).map((o) => o.label);
-  return q.question.trim() + (labels.length ? ` [${labels.join(", ")}]` : "");
+function compactQuestion({ question, options }) {
+  return question + (options.length ? ` [${options.map((o) => o.label).join(", ")}]` : "");
 }
 
 function questionNotice(question, questions) {
   const prefix = "agentrun: the run asks you:";
   const hint = "Your next message here is the answer.";
-  if (!questions.some((q) => optionsOf(q).length)) return `${prefix} ${question} ${hint}`;
+  if (question && !questions.some((q) => q.options.length)) return `${prefix} ${question} ${hint}`;
   const lines = questions.flatMap((q, i) => {
-    const options = optionsOf(q);
+    const options = q.options;
     const number = questions.length > 1 ? `${i + 1}. ` : "";
     const many = options.length && q.multiSelect === true ? " (choose one or more)" : "";
     return [
-      number + q.question.trim() + many,
-      ...options.map(({ label, description }) => `  ${label}${description ? ` — ${description}` : ""}`),
+      number + q.question + many,
+      ...options.map(({ label, description }) => `  ${label}${typeof description === "string" && description ? ` — ${description}` : ""}`),
     ];
   });
   return `${prefix} ${lines.join("\n")}\n${hint}`;
@@ -72,8 +77,8 @@ export function parkOf(answer) {
   }
   if (answer?.pending?.kind === "question") {
     const question = inert(String(answer.pending.question ?? "")).trim();
-    const list = questionsOf({ questions: inert(answer.pending.questions) });
-    const questions = list.length ? list : [{ question }];
+    const list = visibleQuestions(inert(answer.pending.questions));
+    const questions = list.length ? list : visibleQuestions([], question);
     return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, questions, notice: questionNotice(question, questions) };
   }
   return undefined;
@@ -390,18 +395,24 @@ class QuestionLine extends T.Text {
   }
 
   compact() {
-    const text = this.questions.map(questionText).join("\n");
-    this.setText(text ? DIM(inert(text)) : "");
+    const text = this.questions.map(compactQuestion).join("\n");
+    this.setText([text && DIM(inert(text)), this.error].filter(Boolean).join("\n"));
+  }
+
+  fold(words) {
+    if (this.error) return;
+    this.questions = this.questions.filter((q) => !words.has(q.question) && !words.has(compactQuestion(q)));
+    this.compact();
   }
 
   updateResult(result) {
     if (result.isError) {
-      this.failed = true;
-      this.setText(RED(inert(`ask_person: ${resultText(result)}`)));
+      this.error = RED(inert(`ask_person: ${resultText(result)}`));
+      this.compact();
     } else if (!this.questions.length) {
       const question = /^Asked the person: (.+?)\.? Waiting for their answer\.$/s.exec(resultText(result))?.[1];
-      const list = questionsOf({ questions: result.details?.questions });
-      this.questions = list.length ? list : questionsOf({ question: result.details?.question ?? question });
+      const list = visibleQuestions(result.details?.questions);
+      this.questions = list.length ? list : visibleQuestions([], result.details?.question ?? question);
       this.compact();
     }
   }
@@ -571,9 +582,9 @@ export class PiScreen {
         } else if ((one.kind === "text_block" || one.kind === "final_answer") && text.trim()) {
           this.addMessage({ role: "assistant", content: [{ type: "text", text }] });
         } else if (one.kind === "tool_use" && one.tool_name === "ask_person") {
-          const questions = questionsOf({ questions: one.questions });
+          const questions = visibleQuestions(one.questions);
           const question = one.summary?.replace(/^Asked you: /, "");
-          this.addQuestion(questions.length ? questions : [{ question: question || one.tool_name }]);
+          this.addQuestion(questions.length ? questions : visibleQuestions([], question || one.tool_name));
         } else if (one.kind === "tool_use") {
           this.chat.addChild(new DimLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
         }
@@ -788,10 +799,8 @@ export class PiScreen {
     // A question is the run's own words: its joiners stay, as in a message.
     if (!same && notice && questions) {
       // The run read and the attach frames arrive independently. Only fold calls covered by this notice.
-      const words = new Set(questions.flatMap((q) => [q.question.trim(), ...q.question.split("\n\n"), questionText(q)]));
-      for (const line of this.asks) {
-        if (!line.failed && line.questions.every((q) => words.has(q.question.trim()))) this.chat.removeChild(line);
-      }
+      const words = new Set(questions.flatMap((q) => [q.question, ...q.question.split("\n\n"), compactQuestion(q)]));
+      for (const line of this.asks) line.fold(words);
       this.asks = [];
       this.waitingQuestion = new QuestionLine(questions);
       this.waitingQuestion.setText(DIM(inert(notice)));
@@ -873,7 +882,7 @@ export class PiScreen {
 
   tool(name, id, args) {
     if (name === "ask_person") {
-      const line = this.addQuestion(questionsOf(args));
+      const line = this.addQuestion(visibleQuestions(args?.questions, args?.question));
       this.tools.set(id, line);
       return line;
     }
