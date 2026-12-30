@@ -92,6 +92,27 @@ test("a question waits, its admission closed, for what a command answered early 
   }
 });
 
+for (const escaped of [false, true]) test(`a message no request carried as a turn is cut at its question ${escaped ? "takes no turn up again that a person stopped meanwhile" : "goes on in that turn"}`, async () => {
+  const log = [];
+  const session = {
+    state: "open_turn",
+    async interrupt() { log.push("interrupt"); },
+    async recover() { log.push("recover"); },
+    async settleOpenTurn() { log.push("settle"); },
+  };
+  const { cutAtQuestion } = createPersonWait({
+    settlePlacing: async () => ({}),
+    steersTaken: async () => undefined,
+    standsAtAsk: async () => ({}),
+    unreadSteers: () => ["1"],
+    stopping: false,
+    escaped,
+    askCut: turnCut(),
+  });
+  assert.deepEqual(await cutAtQuestion(session, Promise.resolve(), 5_000), escaped ? { status: "interrupted" } : undefined);
+  assert.deepEqual(log, escaped ? ["interrupt"] : ["interrupt", "recover"]);
+});
+
 for (const state of ["open_turn", "idle", "timeout"]) {
   test(`a question interrupts before refusing the request and clears its timer (${state})`, async t => {
     const log = [];

@@ -1523,6 +1523,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   return {
     adapter,
     ...(attached ? { attached } : {}),
+    stoppedMessage: async (id: number) => ((await deps.store.commands(claim.runId, id - 1)).find((row) => row.id === id)?.body as { stopped?: unknown } | null | undefined)?.stopped === true,
     hands: tools.hands,
     facts: factsOn(ownerFacts, chosen.model),
     session,

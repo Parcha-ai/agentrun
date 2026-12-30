@@ -80,3 +80,64 @@ test("a message that comes while a stopped message's turn is still ending joins 
   assert.deepEqual(seen, ["turn Go.", "turn drop 2", "stop", "turn say 3"]);
   turns.at(-1).end("completed");
 });
+
+for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
+  const opened = await stores({ runners: 1 });
+  const seen = [];
+  let here = true;
+  let state = "new";
+  let end, escape;
+  const adapter = {
+    id: "stand-in-cli",
+    check: () => [],
+    async open(_spec, io) {
+      let turn;
+      return {
+        get state() { return state; },
+        async send(text) {
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          state = "running";
+          turn = new Promise((resolve) => (end = (status) => (io.onEvent({ type: "turn_end", status }), resolve({ status }))));
+          seen.push(`turn ${text}`);
+        },
+        async steer(text) { seen.push(`joined ${text}`); },
+        holds: () => false,
+        async recover() { seen.push("taken up again"); },
+        async stopUnread() {},
+        async settleOpenTurn({ givenBack }) { state = "idle"; seen.push(`settled, ${givenBack.length} given back`); },
+        turnEnd: () => turn,
+        async interrupt() {},
+        async close() {},
+      };
+    },
+  };
+  await queue(opened.server, "run-1");
+  const createLoop = createAdapterLoop((_claim, run) => {
+    escape = run.escape;
+    return {
+      adapter, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} }, record: "loop", input: "Go.", agentId: "agent-1",
+      session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+      attached: { held: () => here, used() {}, idle: () => false, stopped: () => false, begun: () => false },
+    };
+  });
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-0", ...TIMING });
+  t.after(async () => {
+    here = false;
+    await runner.close().catch(() => {});
+    await release(opened);
+  });
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  // The stop cut the turn, and its end is not with the runner yet.
+  await escape();
+  state = "open_turn";
+  await sendCommand(opened.server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT, ...news } });
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go."], "it is not handed over");
+  end("interrupted");
+  await until(() => seen.length === 3, "the next turn", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "settled, 0 given back", "turn say 3"]);
+  state = "idle";
+  end("completed");
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(seen.length, 3, "once");
+});

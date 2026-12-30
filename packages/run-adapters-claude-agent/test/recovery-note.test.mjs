@@ -154,8 +154,9 @@ for (const late of [true, false]) test(`a message a person stops once the CLI re
 });
 
 // Between turns two may write at once: what settles the stopped turn, and the message that starts the next. The store is
-// slow, so that each is in the middle of its write when the other comes.
-for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of ['the stop', 'the message']) test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, async (t) => {
+// slow, so that each is in the middle of its write when the other comes. A steer there before settleOpenTurn belongs to the
+// turn that is settled, and goes with it.
+for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of act === 'settleOpenTurn' && by === 'steer' ? ['the stop'] : ['the stop', 'the message']) test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, async (t) => {
   const store = memorySessionStore();
   const search = paidSearch(60_000);
   const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
@@ -175,6 +176,8 @@ for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by o
   ms = 3;
   const both = [() => session[act](act === 'stopUnread' ? ['none'] : { stopped: true }), () => (by === 'steer' ? session.steer('what is new', 'second') : session.send('what is new'))];
   await Promise.all((first === 'the stop' ? both : both.reverse()).map((one) => one()));
+  // A steer starts nothing in a turn a stop left open: the host goes on with it.
+  if (session.state === 'open_turn') await session.recover();
   assert.deepEqual(await session.turnEnd(), { status: 'completed' });
   assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
   assert.equal(systems.length, 2, 'one start of the CLI for each turn');
@@ -185,9 +188,9 @@ for (const act of ['recover', 'stopCalls', 'settleOpenTurn', 'stopUnread']) test
   const { session, search, users } = await atWork(t);
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, 'interrupted');
-  const steered = session.steer('what is new', 'second');
+  const sent = session.send('what is new');
   await soon(session[act](act === 'stopUnread' ? ['none'] : {}), act);
-  await steered;
+  await sent;
   while (search.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(session.state, 'idle', 'the turn is not open: it runs');
   await session.interrupt();
@@ -203,6 +206,23 @@ test('a stop while a second message waits for the turn: the turn ends at once, a
   while (search.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
   await soon(session.interrupt(), 'the second stop');
+});
+
+test('a message that comes once a stop has ended the turn starts nothing in it: given back, it is sent again once, and any other goes with the next message', async (t) => {
+  const { session, search, users } = await atWork(t);
+  await session.interrupt();
+  await session.steer('mine', 'second');
+  await session.steer('from a trigger', 'third');
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.deepEqual([session.state, search.runs, users.length], ['open_turn', 1, 1], 'no turn began');
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.settleOpenTurn({ stopped: true, givenBack: ['second'] });
+  assert.equal(session.state, 'idle');
+  await session.send('mine', { id: 'second:again' });
+  while (search.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+  await session.interrupt();
+  assert.equal(users.length, 2);
+  assert.deepEqual(['mine', 'from a trigger'].map((words) => users.join('\n').split(words).length - 1), [1, 1]);
 });
 
 /** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does. */
@@ -275,6 +295,8 @@ for (const settle of ['first', 'second']) test(`a message that comes while its t
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal(systems.length, 1, 'no turn began by itself');
   await session.steer('what is new', 'second');
+  // A steer starts nothing in a turn a stop left open: the host goes on with it.
+  if (session.state === 'open_turn') await session.recover();
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
 });

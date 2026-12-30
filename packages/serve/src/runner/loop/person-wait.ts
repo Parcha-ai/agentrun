@@ -150,6 +150,8 @@ export function createPersonWait(live: {
   /** Calls stopped with their turn, whose end the program never says: ended on the record, interrupted. */
   endCut(calls: readonly string[]): Promise<void>;
   readonly stopping: boolean;
+  /** Whether a client stopped the turn under way (Esc). */
+  readonly escaped: boolean;
 }) {
   const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, standsAtAsk, parkClaim, openEndedBeforePark } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
@@ -235,6 +237,8 @@ export function createPersonWait(live: {
       if (theSession.state !== "open_turn") return "ended" as const;
       await steersTaken(0);
       if (unreadSteers().length > 0 || !(await standsAtAsk())) {
+        // A person's stop came as the turn was cut: it ends as any turn they stop, its unread messages each a turn of its own.
+        if (live.escaped) return "stopped" as const;
         await theSession.recover();
         return "goes on" as const;
       }
@@ -249,6 +253,7 @@ export function createPersonWait(live: {
     clearTimeout(timer);
     live.askCut.cutting = false;
     if (settled === "goes on") return undefined;
+    if (settled === "stopped") return { status: "interrupted" };
     return settled ? { status: "completed" } : { status: "failed", error: `the turn did not stop at its question to the person within ${settleMs / 1000} s` };
   }
 

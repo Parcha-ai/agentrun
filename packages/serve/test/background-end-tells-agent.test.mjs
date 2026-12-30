@@ -73,13 +73,31 @@ async function pricedTurn(models) {
   await models.afterRequest({ input: 1_000, output: 1_000, cacheRead: 0, usd: 0.002 }, ticket);
 }
 
+test("an end that comes after an Esc, before the stopped turn has ended, goes into no turn that is over: it is the run's next turn", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  box.start("2", "npm run dev", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open: true, steers: "being placed", withdraws: true });
+  await until(() => run.sends.length === 1, "the job's turn");
+  await run.escape();
+  box.end("1", 1, "failed\n");
+  await quiet();
+  assert.deepEqual([run.steers.length, run.sends.length], [0, 1]);
+  run.esc();
+  await until(() => run.sends.length === 2, "the end's turn");
+  assert.match(run.sends[1].text, /^Background process 1 ended/);
+  assert.deepEqual([run.steers.length, box.procs[1].running], [0, true]);
+  await run.release();
+});
+
 /** How long after its turn's end a first steer is placed, by `steers`. */
 const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
+async function scenario(t, { box, open = false, steers = false, withdraws = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -140,11 +158,12 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           await answer("Answer.");
         },
         async settleOpenTurn() { phase = "idle"; },
+        ...(withdraws ? { async stopUnread() {} } : {}),
         async interrupt() {}, async close() {},
       };
     },
   };
-  const loop = createAdapterLoop(() => ({
+  const loop = createAdapterLoop((_claim, { escape }) => (state.escape = escape, {
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
     session: { key: "root", label: "root", system: [], tools, context: "fresh" },
     runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? priced : undefined) },

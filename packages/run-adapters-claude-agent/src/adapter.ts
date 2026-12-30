@@ -878,7 +878,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
             }
             // What a stop left unsent starts nothing here, on the drive the stop halted: recover() sends it, or the next message.
-            if (!turning()) await session.inLine(async () => void (!drive.signal.aborted && kick()));
+            if (!turning()) await session.inLine(async () => void (!drive.signal.aborted && !session.stoppedOpen && kick()));
             return;
           }
           // steer() returns once the CLI has the message (the turn in flight then takes it at its next step), or once the
@@ -900,7 +900,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
                 if (!turning()) await ready();
                 await place();
               }
-              kick();
+              // Nor in one a stop had ended before it came.
+              if (!session.stoppedOpen) kick();
             });
             const turn = session.running;
             await Promise.race([sent, ...(turn ? [turn.then(() => undefined, () => undefined)] : [])]);
@@ -948,7 +949,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
             // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
             if (options.stopped) await answerStopped(transcript);
-            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
+            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
             session.settled();
           });
         },

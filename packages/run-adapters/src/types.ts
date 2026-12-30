@@ -745,8 +745,10 @@ export interface AdapterSession {
    *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
    *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
-   *  ended turn left has nothing to do for it. */
-  settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+   *  ended turn left has nothing to do for it. `givenBack`: the messages of the turn (steer) that the host sends again, each
+   *  as a turn of its own. They leave the turn, and every other one its harness never had is carried by the next prompt, told
+   *  as stopped. Read by an adapter that has `stopUnread`. */
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean; givenBack?: readonly string[] }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
    *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
