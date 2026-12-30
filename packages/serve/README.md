@@ -7889,7 +7889,8 @@ gave it and approves no tool call: one that waits for an approval still waits. A
 the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
 answered in words.
 
-A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted or
+offered.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
