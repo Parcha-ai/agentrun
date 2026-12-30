@@ -412,7 +412,7 @@ export function downloadingConnection(
 			trees.delete(pullId);
 			treeOver(tree);
 		}
-		return ok({ data: Buffer.from(got.buffer, got.byteOffset, got.byteLength).toString("base64"), eof }) as Result<DaemonMethods[M]["result"]>;
+		return fromCopy(ok({ data: Buffer.from(got.buffer, got.byteOffset, got.byteLength).toString("base64"), eof })) as Result<DaemonMethods[M]["result"]>;
 	};
 
 	const reading: ComputerClient = {
