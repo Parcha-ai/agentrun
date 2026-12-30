@@ -1,5 +1,3 @@
-import { backendSdkOf } from "./backendSdk";
-import { cliLearningOf } from "./cliLearning";
 import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 import { isPast, missedWakeOf, missedWords, sleepWords, stuckWakeOf, type Wakes, wakeOf } from "./wake";
@@ -117,14 +115,15 @@ export function setbackWords(run: Pick<Run, "status" | "state" | "kind" | "pendi
   return said ? `${words}: ${/[.!?]$/.test(said) ? said : `${said}.`}` : `${words}, and gave no reason.`;
 }
 
+type Runtime = Pick<Run, "native" | "sdk" | "cli_learning">;
 /** Whether a message can set a run going again: none can where its runtime takes a task per run (a native session), or
  *  runs in a person's own backend or CLI. */
-const takesMessages = (run: object) => !(run as { native?: unknown }).native && !backendSdkOf(run) && !cliLearningOf(run);
+const takesMessages = (run: Runtime) => !run.native && !run.sdk && !run.cli_learning;
 const UNBEGUN = "It hasn't begun yet.";
 
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
-export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Runtime & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
   const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run);
   const write = takesMessages(run) ? "Write to it to go on." : "";
   // As the hosted console says them. With a computer it may wait for a place or start that computer: the read can't tell.
