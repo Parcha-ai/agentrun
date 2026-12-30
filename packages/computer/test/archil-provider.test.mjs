@@ -130,6 +130,46 @@ test("an Archil sandbox is kind linux with daemon child in a microVM, ended by t
 	assert.deepEqual(provider.host.facts.labels, { count: 32, packed: { valueBytes: 63 } }, "Archil's labels, packed: at most 32, each value 1 to 63 of letters, digits and ._-");
 });
 
+test("a create that mounts the Archil folder says once how far it is, without waiting for it; a mount anew says it again; a synced folder says nothing", async () => {
+	let answer = { exitCode: 0, output: "ms=7\n" };
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: () => answer } } });
+	const told = [];
+	const measured = async (spec) => {
+		let tell;
+		const said = new Promise((resolve) => (tell = resolve));
+		const computer = made(await provider.create(spec, { requestId: `req-${++requests}`, mountDistance: (distance) => (told.push(distance), tell()) }));
+		await said;
+		return computer;
+	};
+	const first = await measured(archilSpec());
+	assert.deepEqual(told, [{ ms: 7 }]);
+	const runs = vendor.fake.events.filter((event) => event.machine === vendor.machineOf(first.id).id).map(({ what }) => what);
+	assert.ok(runs.indexOf("run serve") < runs.indexOf("run distance"), runs.join(", "));
+	assert.equal(made(await provider.release(first, "delete")), undefined);
+	answer = { exitCode: 0, output: "why=no_connection\n" };
+	const second = await measured({ ...archilSpec(), labels: runLabels(RUN, 2) });
+	assert.deepEqual(told, [{ ms: 7 }, { why: "no_connection" }]);
+	made(await provider.release(second, "delete"));
+	const synced = await provider.create({ ...SPEC, labels: runLabels(RUN, 3), mount: { kind: "sync" } }, { requestId: `req-${++requests}`, mountDistance: (distance) => void told.push(distance) });
+	made(synced);
+	await delay(20);
+	assert.equal(told.length, 2, "a copied folder is measured by no one");
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "distance").length, 2);
+});
+
+test("a measurement that never answers holds no create back, and is given up after 3 s", async () => {
+	const { provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: "hang" } } });
+	let tell;
+	const said = new Promise((resolve) => (tell = resolve));
+	let told;
+	const from = Date.now();
+	made(await provider.create(archilSpec(), { requestId: `req-${++requests}`, mountDistance: (distance) => (told = distance, tell()) }));
+	assert.equal(told, undefined, "the create answered first");
+	assert.ok(Date.now() - from < 2_500, `${Date.now() - from} ms`);
+	await said;
+	assert.deepEqual(told, { why: "timeout" });
+});
+
 test("create with an Archil mount: the image's root helper mounts the folder with the token on stdin alone, before init; create sends Archil no mounts; every exec detached before its shell ended, so init, the mount and sync-serve outlive it; release checks in, stops, then deletes", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const spec = archilSpec();

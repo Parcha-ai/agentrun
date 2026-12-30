@@ -46,6 +46,8 @@ import {
 	claimEpoch,
 	endPrograms,
 	MOUNT_LABEL,
+	type MountDistance,
+	mountDistance,
 	mountDrift,
 	type ProviderNote,
 	type RecordedFolder,
@@ -1001,6 +1003,7 @@ export class HostedProvider implements ComputerProvider {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
 				if (context.archilForce !== undefined) this.#forces.set(name, context.archilForce);
+				if (context.mountDistance !== undefined) this.#distances.set(name, context.mountDistance);
 				if (context.attachAhead === true) this.#asksAhead.add(name);
 				if (context.startWithinMs !== undefined) this.#startsWithin.set(name, context.startWithinMs);
 				try {
@@ -1008,6 +1011,7 @@ export class HostedProvider implements ComputerProvider {
 				} finally {
 					this.#takeOvers.delete(name);
 					this.#forces.delete(name);
+					this.#distances.delete(name);
 					this.#asksAhead.delete(name);
 					this.#startsWithin.delete(name);
 				}
@@ -1019,6 +1023,8 @@ export class HostedProvider implements ComputerProvider {
 	readonly #takeOvers = new Map<string, ArchilTakeOver>();
 	/** What hears of a forced mount of each create in flight (CreateContext.archilForce), by its computer's name. */
 	readonly #forces = new Map<string, ArchilForce>();
+	/** Who is told how far each create in flight is from its files (CreateContext.mountDistance), by its computer's name. */
+	readonly #distances = new Map<string, (distance: MountDistance) => void>();
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
@@ -1930,6 +1936,11 @@ export class HostedProvider implements ComputerProvider {
 		}
 		const done = await started();
 		if (!done.ok || signal?.aborted) await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
+		else {
+			// Mounted and read back: measured beside what the caller does next, never waited for.
+			const told = this.#distances.get(ref.name);
+			if (told !== undefined) void mountDistance(root, this.#archilEgress ? { egress: this.#archilEgress } : {}).then(told).catch(() => undefined);
+		}
 		return done;
 	}
 

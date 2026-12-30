@@ -5296,6 +5296,56 @@ for (const [name, method, hadOne, options, launch = {}] of [
   });
 }
 
+/** `one`'s vendor, a create of it given to `said` first: what the claim hands a create to say how far it is. */
+function measuring(one, said) {
+  const { create } = one.account.provider;
+  one.account.provider.create = async (spec, context) => {
+    const answer = await create(spec, context);
+    said(context.mountDistance);
+    return answer;
+  };
+}
+const SANDBOXED = { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} };
+/** Daytona takes an image its setting names. */
+const OWN_IMAGES = { setting: { kind: "sandbox", provider: "daytona" }, groups: SANDBOX.groups, keys: { DAYTONA_API_KEY: "fake-test-key" } };
+/** The step lines of `step` among `lines`, each without its time. */
+const stepsNamed = (lines, step) => lines.filter((line) => line.includes(` event=step run=run-1 step=${step} `)).map((line) => line.slice(line.indexOf("step=")));
+
+test("a resumed claim's release of older computers says its step before the new one's create, once, and also where that start fails", async () => {
+  for (const fails of [false, true]) {
+    // Nothing kept: the claim finds no older machine to let go, and says the step all the same.
+    const one = await server(SANDBOXED);
+    if (fails) one.account.provider.create = async () => ({ ok: false, error: { code: "refused", message: "no" } });
+    const logged = [];
+    const claimed = one.claim(5, { hadComputer: async () => true, log: (line) => void logged.push(line) }, { ...RESUMED });
+    if (fails) await assert.rejects(claimed);
+    else await (await claimed).release();
+    const steps = logged.flatMap((line) => / event=step run=run-1 step=(computer\.release_older|computer\.create) /.exec(line)?.[1] ?? []);
+    // A create its provider refused says its own step too, after the release's.
+    assert.deepEqual(steps, ["computer.release_older", "computer.create"], logged.join("\n"));
+  }
+});
+
+test("how far a mounted computer is from its files is one step line: the measured ms or why not, the provider's id, and whose image where the claim knows it", async () => {
+  const { boxImageRef } = await import("@parcha/agentrun-computer");
+  // [measured, the image the provider prepares, the one the setting names, the line's fields]
+  for (const [measured, prepared, named, fields] of [
+    [{ ms: 12 }, undefined, undefined, "ms=12 provider=docker"],
+    [{ why: "refused" }, undefined, undefined, "provider=docker why=refused"],
+    [{ ms: 0 }, boxImageRef(), undefined, "ms=0 provider=docker image=box"],
+    [{ ms: 3 }, undefined, "registry.example/mine:1", "ms=3 provider=daytona image=own"],
+  ]) {
+    const own = named !== undefined;
+    const one = await server(own ? { ...OWN_IMAGES, setting: { ...OWN_IMAGES.setting, image: named } } : SANDBOXED);
+    if (prepared) one.account.provider.prepareImage = async () => ({ ok: true, value: prepared });
+    measuring(one, (tell) => tell(measured));
+    const logged = [];
+    const claimed = await one.claim(3, { ...(own ? { noFolder: true, startNow: true } : {}), log: (line) => void logged.push(line) });
+    assert.deepEqual(stepsNamed(logged, "computer.mount_distance"), [`step=computer.mount_distance ${fields}`], logged.join("\n"));
+    await claimed.release();
+  }
+});
+
 // A box kept through its run's park holds the daemon the server of that day put in it. A later version's claim takes it
 // back only where it reports the version the kept row records (Kept.daemon), as written by the server that made it.
 const OLDER = "0.0.1-earlier";
