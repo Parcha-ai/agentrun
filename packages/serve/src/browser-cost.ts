@@ -57,6 +57,8 @@ const describedPrice = (provider: string): { usdPerHour: number; minimumS: numbe
   const entry = PROVIDERS.find((one) => one.id === provider && one.capabilities.some(({ kind }) => kind === "browser"));
   return entry?.usdPerHour === undefined ? undefined : { usdPerHour: entry.usdPerHour, minimumS: 0 };
 };
+/** Every provider with a price of its own here, by its name: BROWSER_PRICES' and each computer provider that has one. */
+export const pricedBrowsers = (): string[] => [...Object.keys(BROWSER_PRICES), ...PROVIDERS.filter(({ id }) => (unmeteredPrice(id) ?? describedPrice(id)) !== undefined).map(({ id }) => id)];
 /** An operator's price for a provider, in USD an hour: this prefix and the provider's name in capitals
  *  (AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE, _KERNEL, _CDP). */
 export const BROWSER_PRICE_ENV = "AGENTRUN_BROWSER_USD_PER_HOUR_";

@@ -88,13 +88,16 @@ test("every metered computer provider says whether its create answers the size i
   assert.deepEqual(computers.filter((entry) => entry.sized !== true).map((entry) => entry.id).sort(), ["boxd", "cloudflare", "morph", "smolcloud", "sprites", "vercel"]);
 });
 
-test("a provider that gives an agent no kind has no price row, whatever a setting says", async (t) => {
+test("a provider that gives an agent no kind has no compute row, whatever a setting says; one whose browser a run's list opens has that browser's price, under its own id", async (t) => {
   const { PROVIDERS } = await import("@parcha/agentrun-computer");
   const none = PROVIDERS.filter((entry) => entry.kinds.length === 0).map((entry) => entry.id);
   assert.deepEqual(none, ["archil-browser"], "a browser that needs a list, which no agent setting can give");
   const body = await pricesOf(t, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL_BROWSER: "0.00002" });
   assert.deepEqual(body.compute.filter((row) => none.includes(row.provider)), []);
-  assert.deepEqual(body.browser.filter((row) => none.includes(row.provider)), []);
+  // A run whose launch lists hosts pays for its time under that name (listed-browser.ts).
+  assert.deepEqual(browser(body, "archil-browser"), { provider: "archil-browser", unit: "hour", usd: "0.095", minimum_s: 0, source: "list" });
+  const set = await pricesOf(t, { AGENTRUN_BROWSER_USD_PER_HOUR_ARCHIL_BROWSER: "0.2" });
+  assert.deepEqual(set.browser.filter((row) => /archil/.test(row.provider)), [{ provider: "archil-browser", unit: "hour", usd: "0.2", minimum_s: 0, source: "setting" }], "a setting's price is that row, never a second one");
 });
 
 test("Archil's compute has list prices, $0.055 a vCPU-hour and $0.020 a GiB-hour, read per second; a setting wins; its disk is unpriced", async (t) => {

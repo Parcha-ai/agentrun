@@ -184,9 +184,9 @@ test("prices reflect a change in this process between requests", async (t) => {
   const name = "AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA";
   withEnv(t, { [name]: "0.000014" }, Object.keys(process.env).filter((key) => /^AGENTRUN_(COMPUTE|BROWSER)_USD_/.test(key)));
   const { read } = await reporting(t);
-  await read("/settings/prices", 200, "97c36efc99f5d5c284f68fec44cc1d025739f6700902eb07585e6ae521be306f");
+  await read("/settings/prices", 200, "e0f362da843a474fa85c93fc0dce10648c352887310b1f4e183053afee298879");
   process.env[name] = "0";
-  await read("/settings/prices", 200, "270cd5675bb10a4e24b90a97e11920a3fc3b0f612121f472ad86f7e7b6a34259");
+  await read("/settings/prices", 200, "f957c86d616373673712cc6dd7314b0fb287d5132c0d2028c5ea8374cca9bd1d");
 });
 
 // Record which close listener actually aborted each controller. Other HTTP cleanup listeners do not abort one.

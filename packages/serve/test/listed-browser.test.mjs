@@ -227,7 +227,7 @@ for (const childRuns of [false, true]) test(`on a server where nothing can hold 
   assert.equal(run.usage?.model_requests ?? 0, 0, JSON.stringify(run.usage));
 });
 
-test("a run with a list is refused at its claim where its browser can't be given, whatever kept it from being: no account, a computer with a browser of its own, a run with no tools of the server's; one that can have it is let through", async (t) => {
+test("a run with a list is refused at its claim where its browser can't be given, whatever kept it from being: no account, a computer with a browser of its own, a run with no tools of the server's, a start that gave it no browser; one that can have it is let through", async (t) => {
   const { store } = await storeOn(t);
   const revise = async (id, kind, body) => {
     await store.agents.create({ id: `agent-${id}`, name: id }, { id: `rev-${id}`, kind, body });
@@ -236,6 +236,7 @@ test("a run with a list is refused at its claim where its browser can't be given
   await revise("plain", "agentic", { instructions: "Browse.", tools: ["browser"] });
   for (const kind of ["browser", "desktop", "phone", "sandbox"]) await revise(kind, "agentic", { instructions: "Browse.", tools: ["browser"], computer: { kind, provider: "sample" } });
   await revise("workflow", "workflow", { workflow: {}, skills: {}, tools: [] });
+  await revise("reader", "agentic", { instructions: "Read.", tools: ["read"] });
   const launch = { input: { content: "Browse." }, title: "Browse", place: { mode: "runner" }, browserOnly: ONLY };
   const set = { ARCHIL_API_KEY: KEY, AGENTRUN_ARCHIL_REGION: REGION };
   const refusal = (id, given = {}, env = set) => refuseUnlisted({ store, sealKey: SEAL_KEY, env }, { ...launch, ...given }, id).then(() => undefined, (error) => (assert.equal(error.name, "ClaimRefused"), error.message));
@@ -247,4 +248,13 @@ test("a run with a list is refused at its claim where its browser can't be given
   assert.match(await refusal("plain", {}, { ARCHIL_API_KEY: KEY }), /is not set up here/, "a key with no region");
   for (const kind of ["browser", "desktop", "phone"]) assert.match(await refusal(kind), new RegExp(`its agent's own computer is a ${kind}, whose browser can't be held to them`));
   for (const [id, given] of [["workflow", {}], ["plain", { sdk: {} }], ["plain", { native: {} }], ["plain", { cli_learning: {} }], ["plain", { mediaProgram: "video" }], ["plain", { pane: "claude" }]]) assert.match(await refusal(id, given), /a run of this kind opens no browser/);
+
+  // The browser is a tool its start gives it: by its agent's own word, or by default.
+  assert.equal(await refusal("reader", { defaultTools: ["browser"] }), undefined);
+  const leftOut = { toolsLeftOut: [{ tool: "browser", why: "browser is on by default, and this run has none: no key for it" }] };
+  assert.match(await refusal("reader", leftOut), /^This run did not run\. Its browser may reach only the hosts it lists, and it was started without one: browser is on by default, and this run has none: no key for it\.$/);
+  assert.match(await refusal("plain", leftOut), /it was started without one: .*no key for it/, "one its agent names, left out at its start");
+  assert.match(await refusal("reader"), /it was started without one: its agent's tools name no browser\.$/);
+  // A replay and an audit's shadow have their agent's own tools alone, listed or not: with no browser they reach nothing.
+  for (const given of [{ replay: { of: "plain" } }, { audit: { of: "plain" } }]) assert.equal(await refusal("reader", given), undefined, Object.keys(given)[0]);
 });

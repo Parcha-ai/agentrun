@@ -9,7 +9,7 @@
 //     runs outside the cap, as the meters say.
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { JEV_CHARGERS } from "./absorbed.js";
-import { BROWSER_PRICE_ENV, BROWSER_PRICES, browserPrice, priceEnvOf } from "./browser-cost.js";
+import { BROWSER_PRICE_ENV, browserPrice, pricedBrowsers, priceEnvOf } from "./browser-cost.js";
 import { COMPUTE_PRICE_ENV, COMPUTE_UNITS, type ComputeResource, computeListRate, computePriceEnvOf, unmetered, unsized } from "./compute-cost.js";
 import { FAL_TOOL } from "./fal-gateway-models.js";
 import { MODEL_KEYS } from "./model.js";
@@ -61,7 +61,7 @@ function gpuTypesOf(provider: string, env: NodeJS.ProcessEnv): string[] {
 }
 
 /** Every computer provider's prices: vCPU, memory and disk, and each GPU type a setting names. A provider that gives an
- *  agent no kind (descriptor.ts unserved) runs nothing a run pays for, so it has none, as Settings has no card for it. */
+ *  agent no kind (descriptor.ts unserved) is no agent's computer, so it has none, as Settings has no card for it. */
 export function computePrices(env: NodeJS.ProcessEnv): ComputePrice[] {
   const rows: ComputePrice[] = [];
   for (const provider of PROVIDERS.filter((entry) => entry.kinds.length > 0).map((entry) => entry.id).sort()) {
@@ -71,12 +71,12 @@ export function computePrices(env: NodeJS.ProcessEnv): ComputePrice[] {
   return rows;
 }
 
-/** Every browser provider's price an hour: each with a list price, each a setting names, and each computer provider that
- *  bills nothing; the setting wins, as browserPrice reads it. */
+/** Every browser provider's price an hour: each with a list price (one whose browser only a run's list of hosts opens
+ *  too), each a setting names, and each computer provider that bills nothing; the setting wins, as browserPrice reads it. */
 export function browserPrices(env: NodeJS.ProcessEnv): BrowserPrice[] {
   const set = Object.keys(env).filter((name) => name.startsWith(BROWSER_PRICE_ENV) && name.length > BROWSER_PRICE_ENV.length);
   // A setting names its provider in capitals; a provider the server knows is listed under its own id.
-  const known = [...Object.keys(BROWSER_PRICES), ...PROVIDERS.filter((entry) => !entry.metered).map((entry) => entry.id)];
+  const known = pricedBrowsers();
   const providers = new Set(known);
   for (const name of set) if (!known.some((id) => priceEnvOf(id) === name)) providers.add(name.slice(BROWSER_PRICE_ENV.length).toLowerCase());
   return [...providers].sort().map((provider) => {
