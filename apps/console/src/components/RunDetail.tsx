@@ -23,7 +23,7 @@ import { Timeline, Working } from "@/components/Timeline";
 import { tabPanelProps, Tabs } from "@/components/ui/tabs";
 import { APPROVAL_ROW, approvalOf } from "@/lib/approval";
 import { askedAt, askOf, computerRefusal } from "@/lib/computerAsk";
-import { capDollars, chargeWords, runEnded } from "@/lib/format";
+import { capDollars, chargeWords, runEnded, when } from "@/lib/format";
 import { asksPerson } from "@/lib/needs";
 import { wakeOf } from "@/lib/wake";
 import { stepCall, videoSteps } from "@/lib/runVideo";
@@ -417,13 +417,13 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {run.folder_sync_failed && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Files may be missing"><p className="caps text-label text-warning-text">Files may be missing</p>
               <p className="mt-2 break-words text-body">{run.folder_sync_failed.message}</p>
-              {run.folder_sync_failed.at && <p className="mt-1 font-mono text-small text-muted-foreground">{new Date(run.folder_sync_failed.at).toLocaleString()}</p>}</section>
+              {run.folder_sync_failed.at && <p className="mt-1 font-mono text-small text-muted-foreground">{when(run.folder_sync_failed.at)}</p>}</section>
           )}
           {!!run.refused_messages?.length && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
               <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (
                 <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
-                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
+                  <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {when(one.refused_at)}</p></li>))}</ul></section>
           )}
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
