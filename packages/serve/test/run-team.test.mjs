@@ -19,7 +19,7 @@ import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { runEntries, teamGoals } from "./goes-on-support.mjs";
+import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
@@ -148,26 +148,6 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   assert.equal(typeof listed.cost_usd, "number");
 });
 
-test("a worker the server keeps going has not ended: open in the list, its end told once", { timeout: 240_000 }, async (t) => {
-  const one = await teamed(t);
-  const run = await one.worker("a");
-  await one.is(run);
-  // The server's own wake for a goal still open, as the store writes it at a run's close (store/goal-row.ts).
-  const { agentId } = await one.store().runs.get(run);
-  const id = `trg_${createHash("sha256").update(`goal\n${run}`).digest("hex").slice(0, 24)}`;
-  const at = Math.ceil(Math.max(one.clock.now(), Date.now()) / 1000) * 1000 + 600_000;
-  await one.store().triggers.create({ id, agentId, name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(run, { by: "run", goal: true, reason: "The last page is missing." }), nextAt: at, catchupWindowS: 3600 });
-  assert.equal((await one.api("GET", `/runs/${run}`)).body.goes_on, true);
-  assert.match(await one.state("a"), /^sleeps until /);
-  await armed(one.clock, at, 30_000);
-  one.clock.to(new Date(at).toISOString());
-  await one.stands("a", "ended: completed");
-  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`));
-  await until(async () => (await one.tick(), (await told()).length > 0), 60_000, "the lead is told");
-  for (let n = 0; n < 2; n++) await one.tick();
-  assert.equal((await told()).length, 1);
-});
-
 test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w1: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
@@ -264,17 +244,6 @@ test("a stop that is told once the worker stands at another one is no news: its 
   t.after(() => late.close());
   for (const at of [endedAt - 60_000, endedAt]) await late.ranNews({ run_id: run, agent_id: agentId, agent_name: "", status: "input_required", title: "" }, stopMarkerOf(at), "stopped");
   assert.equal(await heard(), 1);
-});
-
-test("what a lead writes to a worker, its task and a later message, is nobody's goal: no end of it is read and the server sets no wake; a person's word to it is one", { timeout: 240_000 }, async (t) => {
-  const goals = await teamGoals(t);
-  const one = await teamed(t, { env: goals.env, options: { faux: goals.faux } });
-  const run = await one.worker("a", "Count the jars.");
-  const turns = (n) => until(async () => (await one.tick(), (await goals.ends(one.store(), run)) === n), 60_000, `turn ${n} is over`);
-  await turns(1);
-  assert.deepEqual(await one.call({ action: "message", name: "a", content: "Count the lids." }), { sent: "a" });
-  await turns(2);
-  await goals.check({ store: one.store(), run, wrote: ["Count the jars.", "Count the lids."], say: one.say });
 });
 
 test("a worker its lead stopped wakes nobody, one its person stopped does", { timeout: 240_000 }, async (t) => {

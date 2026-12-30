@@ -2,7 +2,7 @@
 // reading of a sleeping run and the engine all ask here.
 import { createHash } from "node:crypto";
 import { momentOverStore } from "./store-view.js";
-import { offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
+import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
 import { moneyOf, type RunMoney } from "./host-cap.js";
 import { readLaunchBody } from "./run-launch.js";
@@ -67,7 +67,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     // A name tried again: its last try's end is not this one's.
     if (row && yetToFire(row)) return { state: "starting", open: true };
     const [firing] = row ? await store.triggers.firings(row.id) : [];
-    if (!firing && row?.disabled) return { state: "ended: removed before it started", open: false };
+    if (!firing && row?.disabled) return { state: `ended: ${offReason(row.disabled) === OFF_BY_PERSON ? "a person turned it off" : "removed"} before it started`, open: false };
     if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `${NO_START}${firing.error?.message ?? firing.reason ?? ""}`, open: false };
     // Its host took it and may no longer start it.
     if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: `${NO_START}its host took it and started no run in time`, open: false };

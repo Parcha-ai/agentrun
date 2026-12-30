@@ -17,6 +17,7 @@ import { NEW_RUN, NO_SHELL, startGrokLeader, TEXT_ONLY } from "../lib/grok-leade
 import { RUN_PAUSED } from "../lib/pane.mjs";
 import { unseen } from "../lib/run-line.mjs";
 import { BIN, dialed, gone, quiet, said, saysRefused, saysRefusedAtClose, standIn, TOKEN, until, user } from "./run-tui-support.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, scratch } from "./support.mjs";
 
 const OWN = "the person's";
@@ -374,6 +375,16 @@ test("the command killed outright with a cache folder too long for a Unix socket
   await until(() => gone(tui.pid) && gone(tui.guard), "Grok's end", 5_000);
   assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok", "last"]], "neither folder left, only which run was open");
   clean();
+});
+
+terminalEnds("grok", "Grok Build", async (t, run, watch) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "Grok on its run");
+  seen.last = run;
+  if (!watch) seen.end(0);
+  return { ...await running, base };
 });
 
 test("the guard killed alone, or the run ended: the command ends Grok, says how it went, and leaves nothing", { timeout: 60_000 }, async (t) => {

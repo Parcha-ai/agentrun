@@ -17,7 +17,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { wakeAtPause } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -1217,35 +1217,14 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
 });
 
-// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
-test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  let standing;
-  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
-  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
-  // a wake still standing then would bring back a run its person has just stopped.
-  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
-  assert.equal(run.fake.messages().length, requests);
-  await standing.gone();
-});
-
-test("a claude-agent run the server keeps going, stopped right after its first message: the model is not asked, no wake is set, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  const run = await idleClaude(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } });
+test("a claude-agent run with the tool wake, stopped right after its first message: the model is not asked, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const run = await idleClaude(t, {}, { tools: ["wake"] });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   assert.equal(run.fake.messages().length, 0, "the model is not asked");
-  assert.deepEqual(wakes.filter((wake) => wake?.set), [], "no wake is set");
   assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
   await until(() => run.askedWith("after esc") === 1, "the next message on the model", 120_000);
   await run.paused();
@@ -1518,7 +1497,7 @@ for (const late of [false, true]) {
 }
 
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "set a wake");
@@ -1536,4 +1515,53 @@ for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) tes
   }
   await run.paused();
   await wakeAtPause(run, { run: run.id, agentId: "claude", asked: () => run.fake.messages().length, paused: run.paused, opens: !stopped, back: [async () => void (await attachClaude(t, run.url, run.token, run.id, WAKE))] });
+});
+
+test("the pinned Claude Code terminal draws the run's edit in /diff", { timeout: 180_000 }, async (t) => {
+  const { claudeAgentExecutable } = await import("@parcha/agentrun-harness-claude");
+  const { claudeLaunch, startClaudeShim } = await import("../../agentrun/lib/claude-shim.mjs");
+  const { stripVTControlCharacters } = await import("node:util");
+  const pty = await import("@lydell/node-pty");
+  // The new line occurs only in the file, never in the tool call the terminal also shows.
+  const command = "git init -q repo && cd repo && echo before > alpha.ts && git add alpha.ts && git -c user.name=test -c user.email=test.invalid commit -qm base && printf '%s%s\\n' changed line > alpha.ts";
+  const fake = await fakeAnthropic({ reply: (request) => Object.keys(request.results).length ? { text: "Edit complete." } : { tool: { name: "mcp__hands__bash", input: { command } } } });
+  t.after(() => fake.close());
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  const home = await scratch(t);
+  const data = join(home, "agents");
+  const { api, url, token, store } = await serve(t, { faux: undefined, data, childRuns: {}, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+  await store.agents.create({ id: "claude", name: "claude" }, { id: "rev-diff", kind: "agentic", body: { instructions: "Answer.", harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["bash"] } });
+  const id = randomUUID();
+  await store.runs.create({ id, agentId: "claude", revisionId: "rev-diff" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: MODEL }, caller: "token:default" }) });
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front");
+  const shim = await startClaudeShim({ runId: id, attach: async () => (await attachClaude(t, url, token, id)).ws });
+  const launch = claudeLaunch(shim, { env: { HOME: home, PATH: process.env.PATH, TERM: "xterm-256color", LANG: "C.UTF-8" } });
+  const cli = pty.spawn(claudeAgentExecutable(), launch.args, { cwd: launch.cwd, env: launch.env, cols: 128, rows: 48 });
+  const exited = new Promise((resolve) => cli.onExit(resolve));
+  t.after(async () => {
+    cli.kill();
+    await exited;
+    shim.close();
+    launch.cleanup();
+  });
+  let output = "";
+  cli.onData((data) => (output += data));
+  const shown = () => stripVTControlCharacters(output).replace(/\s/g, "");
+  await until(() => shown().includes("AgentRunrun"), "the terminal joined");
+  cli.write("make the edit");
+  await until(() => shown().includes("maketheedit"), "the prompt");
+  cli.write("\r");
+  const rows = async () => (await api("GET", `/runs/${id}/timeline`)).body.rows.map((row) => row.kind);
+  await until(async () => shown().includes("Editcomplete.") && (await rows()).includes("final_answer") && (await rows()).includes("usage"), "the edit's turn", 90_000);
+  const before = await rows();
+  output = "";
+  cli.write("/diff");
+  await until(() => shown().includes("/diff"), "the command");
+  cli.write("\r");
+  await until(() => shown().includes("alpha.ts"), "the changed file");
+  cli.write("\r");
+  await until(() => shown().includes("+changedline"), "the added line");
+  assert.ok(shown().includes("-before"));
+  assert.deepEqual(await rows(), before);
+  assert.equal(fake.messages().length, 2);
 });

@@ -319,6 +319,8 @@ export interface ClaudeCodeHarnessOptions {
   /** The session's attach point (attach.ts): told each message the CLI emits and each user message a drive sends it, for
    *  the clients attached to the session. It never answers: the harness drives every turn. */
   attach?: AttachTap;
+  /** Told as the CLI is about to ask for a summary of its conversation, with SUMMARY_NOTE in the request. */
+  onSummary?: () => void;
   /** The clock a user turn's day is read from (dateLine). Default the system's. */
   now?: () => Date;
   /** The IANA zone the day is read in (dateLine). Default UTC. */
@@ -929,7 +931,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             },
           ],
           // The pinned CLI adds this callback's message to its request for the summary, as "Additional Instructions".
-          PreCompact: [{ hooks: [async () => ({ systemMessage: SUMMARY_NOTE })] }],
+          PreCompact: [{ hooks: [async () => (options.onSummary?.(), { systemMessage: SUMMARY_NOTE })] }],
         };
 
         // A login handed as a token: its token as the host reads it now, for this start of the CLI (a token the host

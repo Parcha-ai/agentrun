@@ -338,3 +338,24 @@ test("an allowed call that failed by itself still reads failed", async (t) => {
     assert.equal(outcome?.text, `web_fetch ${ran}, and failed. Its result:\nboom`);
   }
 });
+
+test("an allowed call that a person's stop or cancel cut reads as cut, never that it was not run; one the stop came before reads not run", () => {
+  const use = { id: "1:a", kind: "tool_use", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command", text: "", tool_status: null };
+  const cut = { id: "1:b", kind: "tool_result", tool_use_id: "c1", tool_name: "bash", summary: "Ran a command interrupted", text: "", tool_status: "failed", interrupted: true };
+  const { interrupted: _interrupted, ...ended } = cut;
+  const never = { ...ended, summary: "Refused: a command", refused: true };
+  const asks = new Map([["c1", { id: "c1", call_id: "c1", tool: "bash", args_json: '{"command":"hostname"}', requested_at: "" }]]);
+  const same = (text) => text;
+  const own = (rows) => rows.filter((row) => row.kind === "tool_use" || row.kind === "tool_result");
+  for (const [decision, head, notRun] of [["withdrawn", "Withdrawn when the run was stopped", "Not run: the run was stopped while it waited"], ["canceled", "Withdrawn when the run was cancelled", "Not run: the run was cancelled while it waited"]]) {
+    const over = { c1: { decision, answered_at: "", superseded: { decision: "allow", answered_at: "" } } };
+    const rows = withApprovalRows([use, cut], asks, over, same);
+    assert.deepEqual(own(rows), [use, cut], JSON.stringify(rows));
+    assert.ok(rows.find((row) => row.kind === "tool_approval_requested")?.summary.startsWith(`${head}: bash`), JSON.stringify(rows));
+    assert.deepEqual(withApprovalRows(rows, asks, over, same), rows, "a second pass");
+    // The allow came, the call never began: its result is the refusal.
+    assert.deepEqual(own(withApprovalRows([use, never], asks, over, same)).map((row) => row.summary), [notRun, notRun]);
+    // No allow was given.
+    assert.deepEqual(own(withApprovalRows([use, cut], asks, { c1: { decision, answered_at: "" } }, same)).map((row) => row.summary), [notRun, notRun]);
+  }
+});
