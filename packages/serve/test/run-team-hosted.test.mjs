@@ -336,6 +336,11 @@ test("a person's message leaves a team's wake off that a person turned off, and 
   await at.rests();
   assert.equal(await at.write(), 202);
   assert.deepEqual(await at.stands(), [false, null]);
+  // Turned off while no worker is open, it stays off for the next one.
+  assert.equal((await at.api("PATCH", `/triggers/${(await at.wake()).id}`, { enabled: false })).status, 200);
+  assert.deepEqual(await at.stands(), [false, OFF_BY_PERSON]);
+  await at.worker("b");
+  assert.deepEqual(await at.stands(), [false, OFF_BY_PERSON]);
 });
 
 test("a person who turns a team's wake off, or stops its lead, as the server turns it on has the last word", { timeout: 200_000 }, async (t) => {

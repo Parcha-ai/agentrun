@@ -1140,7 +1140,9 @@ export class Triggers {
     const next = !enabled ? null : restarts ? nextFor(this.adapter(source ?? trigger.source), source ?? trigger.source, trigger.target, now) : trigger.nextAt;
     if (enabled && next === null && adapter.delivery === "clock") throw invalid([{ field: "enabled", reason: "invalid", message: `This ${adapter.label} has no time left to fire at: give it a new source.` }]);
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
-    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && (trigger.enabled || offReason(trigger.disabled) === WAKE_RESTS) ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
+    // A team's wake is off with no reason while no worker is open: a person's off then keeps it off for the next one too.
+    const takesNews = trigger.disabled === null && trigger.target.kind === "message_run" && trigger.id === teamWakeId(trigger.target.run_id);
+    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : wake && body.enabled === false && (trigger.enabled || offReason(trigger.disabled) === WAKE_RESTS || takesNews) ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.
