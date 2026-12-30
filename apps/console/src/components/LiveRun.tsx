@@ -212,10 +212,18 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // A grade's answer goes back to the Grade control (what round it opened, or the refusal it throws); the run and its
   // timeline are read again after it, since a round opens the run again.
   const grade = (body: GradeBody) => thenReread(() => v2.gradeRun(runId, body));
-  const message = async (text: string) => {
+  // A message whose reply was lost may have been taken: the same words sent again are that request, for the question it was for.
+  const lost = useRef<{ runId: string; text: string; askedAt?: string } | null>(null);
+  const message = async (text: string, shown?: string) => {
     let ok = true;
+    const askedAt = lost.current?.runId === runId && lost.current.text === text ? lost.current.askedAt : shown;
+    lost.current = null;
     // The same text sent again after a lost or refused answer goes under the same key: the server never takes it twice.
-    try { await sendOnce(messageKeys, runId, text, v2.sendMessage); setError(null); } catch (e) { setError(refusal(e)); ok = false; }
+    try { await sendOnce(messageKeys, runId, text, v2.sendMessage, askedAt); setError(null); } catch (e) {
+      if (!(e instanceof ClientError) || e.status >= 500) lost.current = { runId, text, askedAt };
+      setError(refusal(e));
+      ok = false;
+    }
     await completeReadback("restart-after-read");
     return ok;
   };

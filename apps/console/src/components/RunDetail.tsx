@@ -62,8 +62,9 @@ export type RunDetailProps = {
   actions?: RunActions;
   /** The run beside another page, which has its own way back: the header has no breadcrumb and its title is a section's. */
   embedded?: boolean;
-  /** Sends a message; resolves false when it failed, so the composer keeps the draft. */
-  onMessage?: (text: string) => void | boolean | Promise<void | boolean>;
+  /** Sends a message; resolves false when it failed, so the composer keeps the draft. `askedAt`: the question the run waits
+   *  on as this page shows it, by when it was asked. */
+  onMessage?: (text: string, askedAt?: string) => void | boolean | Promise<void | boolean>;
   /** Answers the tool call the run waits on the owner's approval of (`pending.id`): resolves with the refusal to show,
    *  in words, or null once the server took it. */
   onApprove?: (approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => Promise<string | null>;
@@ -310,6 +311,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The agent's ask at its computer: its card above the tabs' content, and the page moves to the Screen tab once per ask.
   const askKey = ask ? `${ask.kind}:${ask.asked_at}` : null;
   const askShown = useRef<string | null>(null);
+  const waitsOn = approval?.id ?? askKey ?? (run.pending?.kind === "question" ? run.pending.asked_at : "");
   useEffect(() => {
     if (!askKey || askShown.current === askKey || !hasScreen) return;
     askShown.current = askKey;
@@ -453,7 +455,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {view.canMessage && !(tab === "team" && team && (team.opened || asksPerson(run))) && (
-        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} onSend={onMessage} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
+        <div className="border-t px-5 py-4 md:px-8"><div className="mx-auto max-w-4xl"><Composer mode={view.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[view.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>
