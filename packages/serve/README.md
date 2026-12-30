@@ -2776,8 +2776,10 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
-requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for two cases. Refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more. Refused at a cost equal to the key's
+budget while the run itself has spent less than that budget, it is asked again after growing gaps, for about 65 seconds.
+The last answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -6795,6 +6797,35 @@ Known limits:
   (they choose a run's model differently from what this server admits): drain and stop them before this build's server
   starts, then start this build's runners. One still running stops at its next lease renewal, naming the floor.
 
+#### A person's own computers
+
+`AGENTRUN_OWNED_COMPUTERS=1` lets a backend that serves many people pair a computer that belongs to one of them in one
+workspace. It is off by default. Turn it on only once every server and runner of the store runs a version that has it,
+and set it on each of them. Only a token listed in `AGENTRUN_WORKSPACE_TOKENS` may ask, with `AgentRun-Workspace` and
+`AgentRun-Caller: user:<name>`; both name the owner. A caller of any other form is no person here, and gets `403`.
+
+1. The backend calls `POST /v2/owned-computers/pairings` with `{"account":"ada@example.com","place":"Team One"}`, what the
+   person and the workspace are called at the computer (1 to 128 characters each, on one line). It answers with a code,
+   good once, for ten minutes. A person has one code at a time in a workspace.
+2. The computer sends the code to `POST /v2/owned-computers/pairings/owner`, which answers `account`, `place` and `owner`
+   (a mark of the two names) and leaves the code good. The driver shows the account and the place, and asks its person.
+3. After their yes it calls `POST /v2/owned-computers/pair` with `code`, `name`, `hello` and that `owner`, and gets its
+   `computer` id and `token`. It dials the attach address with the token as any paired computer does.
+
+The code is the credential of steps 2 and 3. Without a live one both answer the `401` of any request that is not signed in,
+the same with the switch on or off: for a wrong, used or expired code, and after ten tries in a minute from one address.
+
+`GET` and `DELETE /v2/owned-computers/{id}` read and remove one of the person's computers. `GET /v2/owned-computers` lists
+them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
+the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
+runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+
+A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
+This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
+no trigger messages a run on one. **The server does not hold the run's messages, its page or its live screen to the owner:**
+whoever the backend lets reach the run reaches the computer through it, so a backend keeps such an agent and its runs
+the owner's alone.
+
 ### Share host
 
 `agentrun-serve --share-host` (or `AGENTRUN_SHARE_HOST=1`) is the server behind a public share link such as
@@ -7675,6 +7706,12 @@ alone still answer such a question. The agent repeats a place in its searches an
 is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
 that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
 the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
+
+With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
+(experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with
+the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
+question did not ask for. The name was written by others, so the agent reads it in quotes, on one line. A run that was given
+a contact is kept like one that was given a place, with `not_exportable: "contact"`.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

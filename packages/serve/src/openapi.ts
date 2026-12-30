@@ -1,6 +1,7 @@
+import { OWNED_TEXT_MAX } from "./workspace/owned-computers.js";
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { type DeviceKind, kindSpec, STAYING } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -1642,6 +1643,14 @@ const PAIRED_COMPUTER = closed({
   seen_at: { type: ["string", "null"], format: "date-time", description: "When it last attached; null before its first." },
 });
 const EMBEDDED_PROVIDER = { type: "string", pattern: "^cmp-[abcdefghijkmnpqrstuvwxyz23456789]{16}$" };
+/** A person's computer (computer-attach.ts ownedView): PAIRED_COMPUTER less what names the operator's runners. */
+const OWNED_COMPUTER = closed({
+  id: { type: "string", description: "Its id: an agent's `computer.provider` names it (`{kind: \"desktop\", provider: <id>}`), and DELETE /owned-computers/{provider} removes it." },
+  ...Object.fromEntries((["name", "kind", "os", "os_version", "device", "arch", "screen", "groups", "driver", "online", "held_by_run", "created_at", "seen_at"] as const).map((key) => [key, PAIRED_COMPUTER.properties[key]])),
+});
+const OWNED_BACKEND = "Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token listed in AGENTRUN_WORKSPACE_TOKENS, with AgentRun-Workspace and AgentRun-Caller `user:<name>`: the computers are that person's in that workspace.";
+const OWNED_TEXT = (description: string) => ({ type: "string", minLength: 1, maxLength: OWNED_TEXT_MAX, description });
+const OWNER_MARK = { type: "string", pattern: "^[0-9a-f]{64}$", description: "Marks whom the code is for, as POST /owned-computers/pairings/owner answered it." };
 const EMBEDDED_BACKEND = "API-only server, with AgentRun-Workspace and a server token listed in AGENTRUN_WORKSPACE_TOKENS, without AgentRun-Caller.";
 const sensorHello = (os: Json, arch: Json) => closed({
   protocol: { const: "0.3" }, version: { const: "0.3.0" }, os, arch, kind: { const: "embedded" },
@@ -3842,6 +3851,67 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ...ATTACH_MARK,
     },
   },
+  "/owned-computers": {
+    get: {
+      operationId: "listOwnedComputers", tags: ["local"], summary: "List a person's own computers in the workspace",
+      description: OWNED_BACKEND + " Oldest first; removed ones are left out.",
+      responses: { "200": json(closed({ computers: { type: "array", items: OWNED_COMPUTER } }), "This person's computers in this workspace. Cache-Control is no-store."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+    delete: {
+      operationId: "withdrawOwnedComputers", tags: ["local"], summary: "Remove every computer of a person in the workspace",
+      description: OWNED_BACKEND + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+      responses: { "200": json(closed({ removed: { type: "array", items: EMBEDDED_PROVIDER } }), "The computers removed."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pairings": {
+    post: {
+      operationId: "createOwnedPairing", tags: ["local"], summary: "Issue a code that pairs a computer for one person",
+      description: OWNED_BACKEND + " Replaces this person's code before it. 409 with 16 computers paired.",
+      requestBody: { required: true, content: { "application/json": { schema: closed({ account: OWNED_TEXT("What the person is called at the computer, such as the address they sign in with."), place: OWNED_TEXT("What the workspace is called there.") }) } } },
+      responses: { "201": json(closed({ code: { type: "string", pattern: PAIRING_CODE_PATTERN.source }, expires_at: { type: "string", format: "date-time" } }), "A single-use code and its expiry."),
+        ...errors(400, 401, 403, 404, 409, 413, 415, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pairings/owner": {
+    post: {
+      operationId: "readOwnedPairing", tags: ["local"], summary: "Ask whose computer a code would make this one",
+      description: "Asked by the computer, which shows account and place and pairs only once its person agrees there. The code is the sole credential and stays good. Without a live one the answer is the 401 of any route without its sign-in: for an unknown, used or expired code, past ten tries a minute from one address (the pairing's counted too), and where AGENTRUN_OWNED_COMPUTERS is off.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ code: { type: "string" } }) } } },
+      responses: { "200": json(closed({ owner: OWNER_MARK, account: { type: "string" }, place: { type: "string" } }), "Whom the code is for."), ...errors(400, 401, 403, 404, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/pair": {
+    post: {
+      operationId: "pairOwnedComputer", tags: ["local"], summary: "Trade a person's code for a computer token",
+      description: "Asked by the computer after its person agreed to the owner shown there. Whose it becomes is the code's alone; another `owner` is refused and leaves the code good. Without a live code, 401, as asking whose it is.",
+      security: [],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ ...PAIR_REQUEST.properties, owner: OWNER_MARK }) } } },
+      responses: { "201": json(closed({ computer: EMBEDDED_PROVIDER, token: { type: "string" }, account: { type: "string" }, place: { type: "string" } }), "The computer's id, its token, shown only here, and whose it is."),
+        ...errors(400, 401, 403, 404, 422, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
+  "/owned-computers/{provider}": {
+    get: {
+      operationId: "getOwnedComputer", tags: ["local"], summary: "Read one of a person's own computers",
+      description: OWNED_BACKEND + " Another person's, a removed and an unknown one return the same 404.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "200": json(OWNED_COMPUTER, "The computer."), ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+    delete: {
+      operationId: "deleteOwnedComputer", tags: ["local"], summary: "Remove one of a person's own computers",
+      description: OWNED_BACKEND + " Ends its token for good, its connection and a run's hold on it.",
+      parameters: [{ name: "provider", in: "path", required: true, schema: { type: "string" } }],
+      responses: { "204": { description: "Removed." }, ...errors(400, 401, 403, 404, 429, 500) },
+      ...ATTACH_MARK,
+    },
+  },
   "/embedded-device/pairings": {
     post: {
       operationId: "createEmbeddedPairing", tags: ["local"], summary: "Issue a code for a reserved board",
@@ -5712,7 +5782,8 @@ function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly Device
   run.pending = pending as unknown as Json;
   (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
   if (kinds.some((kind) => kindSpec(kind).stays)) {
-    run.not_exportable = { const: "location", description: "Somebody gave the run, or a run of its team, where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
+    // Every kind there is: a run keeps what it was given when a kind is switched off again.
+    run.not_exportable = { type: "string", enum: [...STAYING], description: "What a person gave the run, or a run of its team, from their device that stays with it, the first one found: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
     fields.push("Run.not_exportable");
   }
   return [...fields, "Features.device_answers"];
@@ -5828,8 +5899,9 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
+        broke_off: { const: true, description: "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up." },
       },
-      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
       "x-agentrun-serve": "stoppedpending/1",
     },
     {

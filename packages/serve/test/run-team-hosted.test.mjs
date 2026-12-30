@@ -8,28 +8,35 @@ import { test } from "node:test";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { teamWakeId } from "../dist/team-workers.js";
 import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { teamGoals } from "./goes-on-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
-/** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"] } = {}) {
+/** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
+ *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {} } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_TEST_TEAM_LOG: log, AGENTRUN_SEAL_KEY: sealKey.toString("base64"), ...env });
+  await serverStoreOnTarget();
   const token = randomBytes(24).toString("hex");
   const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
-  const host = { no: undefined, hold: false, taken: [] };
+  const host = { no: undefined, wakes: undefined, hold: false, taken: [] };
   let up;
   const hook = await hookServer(t, (res, sent) => {
     if (!sent.made_by_run && host.no?.[sent.kind ?? "start"]) return host.no[sent.kind ?? "start"](res);
+    // A worker's own wake, the lead's being the team's news.
+    if (sent.made_by_run && host.wakes && sent.trigger_id !== teamWakeId(sent.run_id)) return host.wakes(res);
     answers(202, {})(res);
     if (!host.hold && !sent.made_by_run) void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message]));
   });
@@ -37,17 +44,17 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
     return sent.kind === "message"
       ? server.api("POST", `/runs/${sent.run_id}/messages`, { content: `HOST SAYS ANOTHER AGENT WROTE: ${sent.input.content}`, trigger_firing }, headers)
-      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing }, headers);
+      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing, ...starts }, headers);
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, triggerClock: clock, faux, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
+  const server = await (up = serve(t, { data, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
   const api = (method, path, body) => server.api(method, path, body, headers);
   for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
-  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" } });
+  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" }, ...starts });
   const lead = run.body.run_id;
   await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
   const store = server.store;
@@ -65,7 +72,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const sent = (kind) => hook.got.map((one) => one.sent).filter((one) => one.team && one.kind === kind);
   const worker = async (name, content = "Hello.") => {
     assert.equal((await call({ action: "start", agent_id: "w1", name, content })).name, name);
-    return until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+    return until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(host.taken)}`); });
   };
   const told = async (of) => (await api("GET", `/runs/${of}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
   const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
@@ -92,6 +99,29 @@ test("the host is handed whose worker a start makes and who wrote a message, the
   await until(async () => (await at.told(a)).filter((text) => text.startsWith("HOST SAYS")).length === 2, 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
   // Nothing else says a team: not the lead's own wake.
   assert.ok(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run).every((one) => one.team === undefined));
+});
+
+test("a team's only worker whose key is spent wakes no lead, though its run is over; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
+  let refusal;
+  const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
+  t.after(() => gateway.close());
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
+  const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+  const worker = await at.worker("a");
+  const kind = async () => (await at.api("GET", `/runs/${worker}`)).body.pending?.kind;
+  await until(async () => (await kind()) === "model_key_spent", 60_000, "it waits for a key");
+  assert.notEqual((await at.store.runs.get(worker)).endedAt, null, "its run is over");
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.deepEqual(told(), [], "no turn of the lead's");
+  assert.equal((await at.listed("a")).state, "waits", "list says it");
+  refusal = undefined;
+  const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears of its end");
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.equal(told().length, 1, "once");
+  assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
 });
 
 test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
@@ -203,6 +233,30 @@ test("a message the host took, whose worker asks its person by the time it is br
   await until(async () => (await at.told(a)).some((text) => text.endsWith("Read me later.")), 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
   assert.equal((await at.told(a)).filter((text) => text.endsWith("Read me later.")).length, 1, "once");
 });
+
+const SPENT = answers(409, { code: "wake_tries_spent", wake: "rest", tries_spent: true });
+for (const [what, when, said, status, heard] of [
+  ["its host has no try left for", { in_s: 60 }, SPENT, "skipped", 1],
+  // The host may still bring that message: the worker then goes on, and its next end is told as any other.
+  ["its host can't say was heard", { in_s: 60 }, answers(202, { maybe_missed: true }), "skipped", 1],
+  ["its host refuses in words of its own", { in_s: 60 }, answers(409, { code: "not_now", message: "No." }), "skipped", 1],
+  ["its host never answers", { in_s: 60 }, answers(503, { code: "busy", message: "Later." }), "failed", 1],
+  ["its host has no try left for, with a next time to come", { every_s: 86_400 }, SPENT, "skipped", 0],
+]) {
+  test(`a worker asleep on a wake ${what}: its lead is ${heard ? "told once that it ended" : "told nothing"}`, { timeout: 200_000 }, async (t) => {
+    const at = await hosted(t, { tools: ["wake"] });
+    const a = await at.worker("a", `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", ...when }]])}`);
+    await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+    const news = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).length;
+    const wake = (await at.store.triggers.list("w1")).find(({ target }) => target.wake && target.run_id === a);
+    assert.equal(await news(), 0, "it sleeps");
+    at.host.wakes = said;
+    await until(async () => (await at.tick(when.every_s ? 3_600_000 : 301_000), (await at.store.triggers.firings(wake.id)).some((firing) => firing.status === status)), 90_000, "that time is over");
+    if (heard) await until(async () => (await news()) > 0, 30_000, "the lead hears of it");
+    for (let n = 0; n < 2; n++) await at.tick();
+    assert.equal(await news(), heard);
+  });
+}
 
 test("a start the host took is no run once its team was stopped", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);

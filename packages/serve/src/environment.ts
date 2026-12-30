@@ -10,6 +10,8 @@
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { validZone } from "./trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "./trigger-adapters.js";
+import { INPUTS_DIR, OUTPUTS_DIR } from "./inputs-dir.js";
+import type { MachineFolders } from "./workspace/machine-disk.js";
 
 /** A zone this server's ICU knows, else UTC. */
 const known = (zone: string | undefined): string => (zone !== undefined && validZone(zone) ? zone : "UTC");
@@ -47,10 +49,13 @@ export function dayLine(now: Date, zone: string = serverZone()): string {
 /**
  * The environment line on `now`'s day in `zone` (default: this server's zone, UTC when that is not valid). `folder`, the
  * run's folder by its absolute name, is told when the shell's home is elsewhere (a computer's own home, such as /work), so
- * a file the run keeps is written in the folder rather than in the home directory, where no one reads it.
+ * a file the run keeps is written in the folder rather than in the home directory, where no one reads it. `machine`: the
+ * two folders of a run on a machine's own disk (workspace/machine-disk.ts), in place of the one.
  */
-export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string): string {
-  const where = folder === undefined
+export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string, machine?: MachineFolders): string {
+  const where = machine
+    ? `you work on a computer that is there before and after this run. Its folder ${machine.folder} is your working directory, and file paths are relative to it: what you change in it stays there. Your own files of this run are in ${machine.files}, outside it, so give their absolute paths. Files you are given are in ${machine.files}/${INPUTS_DIR}. Put a file the user should get in ${machine.files}/${OUTPUTS_DIR}: it is copied out when your turn ends.`
+    : folder === undefined
     ? "your workspace is your working directory, and file paths are relative to it."
     : `your workspace is your working directory, ${folder}, and file paths are relative to it. Only files under ${folder} are the run's files: save what the run keeps there, not in your home directory.`;
   return `${dayLine(now, zone)} You are running on AgentRun; ${where}`;

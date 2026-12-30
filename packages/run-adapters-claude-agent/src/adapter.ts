@@ -698,7 +698,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // Every drive of this session writes through one serialized writer, so a drive opened after an interrupt reads only
       // once the halted drive's last writes are in (serial.ts).
       const writer = serialWriter(io.writer);
-      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -835,7 +835,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       if (io.signal.aborted) await closeHost();
       return {
         get state() { return session.state; },
-        get turning() { return session.phase === 'turning'; },
+        get turning() { return session.phase === 'turning' && hub?.rested !== true; },
+        get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.rested === true; },
         ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
