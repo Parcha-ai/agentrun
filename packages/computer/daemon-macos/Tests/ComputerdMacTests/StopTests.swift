@@ -15,7 +15,6 @@ private final class FakeServer: @unchecked Sendable {
 	private var got: [[String]] = []
 	private var order: [String] = []
 	private var held: [Data] = []
-	private var spoke = Set<Int>()
 	private(set) var port: UInt16 = 0
 
 	private var closes: UInt16?
@@ -46,7 +45,6 @@ private final class FakeServer: @unchecked Sendable {
 	private func hear(_ line: NWConnection, _ n: Int, _ first: String, open: Bool) {
 		line.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [self] data, _, done, error in
 			held[n].append(data ?? Data())
-			if data?.isEmpty == false { spoke.insert(n) }
 			var open = open
 			if !open, !(deaf && n > 0), let end = held[n].range(of: Data("\r\n\r\n".utf8)) {
 				let asked = String(decoding: held[n][..<end.lowerBound], as: UTF8.self)
@@ -103,8 +101,6 @@ private final class FakeServer: @unchecked Sendable {
 	var seen: [[String]] { queue.sync { got } }
 	/// Closes and ends of all sockets, in the order they came.
 	var ends: [String] { queue.sync { order } }
-	/// The same of those that asked for something.
-	var asked: [[String]] { queue.sync { got.indices.filter(spoke.contains).map { got[$0] } } }
 	/// The same without the connections' ends, which come when they come.
 	var said: [[String]] { seen.map { $0.filter { $0 != "end" } } }
 
@@ -123,7 +119,12 @@ private final class FakeServer: @unchecked Sendable {
 
 private final class Press: @unchecked Sendable {
 	weak var on: AttachClient?
-	func now() { on?.stopByPerson() }
+	/// The client's first word is that its line is open.
+	let opened = DispatchSemaphore(value: 0)
+	func now() {
+		XCTAssertEqual(opened.wait(timeout: .now() + 10), .success, "the line opens")
+		on?.stopByPerson()
+	}
 }
 
 /// The person's Stop, as a server gets it.
@@ -244,8 +245,8 @@ final class StopTests: XCTestCase {
 		XCTAssertEqual(Leftovers.of(getpid()), [], "an app that another one is responsible for ends nothing of that one's")
 	}
 
-	/// Pressed in the moment a line is dialed, before there is anything on it to end: it goes all the same.
-	func testAStopPressedWhileItDialsLeavesNoLineUp() async throws {
+	/// Pressed when a line has just opened and nothing works on it yet, so that there is nothing to end: it goes all the same.
+	func testAStopPressedAsALineOpensLeavesNoneUp() async throws {
 		let server = FakeServer()
 		try server.start(first: hello)
 		defer { server.stop() }
@@ -253,13 +254,11 @@ final class StopTests: XCTestCase {
 		let one = AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: {
 			press.now()
 			return MacPlatform.driver(.attached)
-		}) { _ in }
+		}) { _ in press.opened.signal() }
 		press.on = one
 		one.start()
 		await until("the stop", on: server) { server.said.contains(["close 4410"]) }
-		// The one called off had time to ask for its line. A connection that asked for nothing is none: macOS may leave it.
-		try await Task.sleep(nanoseconds: 700_000_000)
-		await until("the end of every line", on: server) { server.asked.allSatisfy { $0.contains("end") } }
+		await until("the end of every line", on: server) { server.seen.allSatisfy { $0.contains("end") } }
 		XCTAssertFalse(server.said.joined().contains("text"), "nothing is answered: \(server.said)")
 	}
 
