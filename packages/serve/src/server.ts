@@ -371,7 +371,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk, serverIdOf } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -2990,6 +2990,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
     runWorkspace: (_store, runId) => runWorkspaceOf(runId),
+    log: (line) => void log?.(line),
     // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
     gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {
@@ -5895,6 +5896,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     servesOthers = true;
     await probe("bound");
   }
+  // The id its computers' labels and its disks' names carry (serverIdOf): of a computer in a shared account, the logs say
+  // which server made it.
+  await serverIdOf(store).then((id) => attachLog("server_id", { server: id }), (error: unknown) => attachLog("server_id", { ok: "false", error: error instanceof Error ? error.message : String(error), level: "warn" }));
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
     mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",

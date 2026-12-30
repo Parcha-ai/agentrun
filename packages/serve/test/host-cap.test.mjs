@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { centsDown, centsUp, hostCapOf, moneyOf, raisedWords } from "../dist/host-cap.js";
+import { centsDown, centsUp, hostCapOf, moneyOf, raisedWords, refusalMoney } from "../dist/host-cap.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { runnerLedger } from "../dist/runner/runner-ledger.js";
+import { turnPolicy } from "../dist/runner/turn-limits.js";
 import { agent, follow, scratch, serve } from "./support.mjs";
 
 const raise = (capUsd, host_cap, refused = null) => ({ kind: "raise", body: { capUsd, ...(host_cap ? { host_cap } : {}) }, refused });
@@ -27,6 +29,26 @@ test("the cap and the rate that stand: the newest cap named, the highest rate se
   assert.deepEqual(moneyOf(launch, [raise(10), lower]), { most: 4, rate: 2, host: true, may: 4 });
   assert.deepEqual(moneyOf({ maxCostUsd: 12, limits: { timeUsd: 0, otherUsd: 12, allowances: [], rates: { anthropic: 2, fal: 1.5 } } }, []), { most: 12, rate: 2 }, "limits.rates: spending counts in the cap's dollars");
   assert.deepEqual(moneyOf(undefined, []), { rate: 1 });
+});
+
+test("a second message counts both turns against the raised whole-run cap in the host's dollars", async (t) => {
+  // The first message spent $0.50 here. The raised $3 covers both messages in the host's dollars.
+  const launch = { maxCostUsd: 0.5, hostCap: { usd: 1, rate: 2 } };
+  const commands = [{ kind: "steer", body: { text: "Continue." } }, { ...raise(1.5, { usd: 3, rate: 2 }), takenAt: 1 }];
+  const { most, rate } = moneyOf(launch, commands);
+  assert.deepEqual([most, rate], [3, 2]);
+  const turn = { turnId: "second", baselineSequence: 1, guardUsd: 1000, earlierUsd: 0.5, spentUsd: 0.75, earlierHeldUsd: 0, heldUsd: 0 };
+  const settings = { get: async () => ({ epoch: 2, settled: 0, open: {} }) };
+  const ledger = runnerLedger({ settings, commands: async () => commands }, { runId: "run", epoch: 2 },
+    launch.maxCostUsd, undefined, undefined, async () => turn).over(undefined);
+  await assert.rejects(ledger.admit({ id: "step", name: "search", holdUsd: 0.5, basis: "quote" }), (error) => {
+    assert.equal(error.code, "spend_cap_reached");
+    const { pending, words } = turnPolicy(launch, {}).park(error, 1.5);
+    assert.deepEqual([pending.cap_usd, pending.spent_usd, pending.needs_usd, pending.least_cap_usd], [1.5, 1.25, 0.5, 1.75]);
+    assert.equal(words, "Not sent: this run has spent $2.50 of its $3 cap, and the next step, search, could cost up to $1 (quote). Raise the cap to at least $3.50 to continue.");
+    assert.equal(3.50 / rate, pending.least_cap_usd);
+    return true;
+  });
 });
 
 test("cents: what is spent never counts for less, what is left never for more", () => {
@@ -125,4 +147,172 @@ test("a raise takes it beside a cap or budgets, and a raise sent twice counts on
   assert.deepEqual((await raises(split)).map(({ capUsd, host_cap }) => [capUsd, host_cap]), [[10, { usd: 20, rate: 2 }]]);
   const rated = await start({ limits: { time_usd: 1, other_usd: 5, rates: { anthropic: 2 } } });
   assert.equal((await api("PATCH", `/runs/${rated}`, { limits: { other_usd: 9 }, host_cap: { usd: 20, rate: 2 } })).status, 422);
+});
+
+import { memorySessionStore } from "../../run-adapters/dist/testing.js";
+import { runCap, TOOL_SESSION, parkOf } from "../../run-adapters/dist/kernel/cap/index.js";
+import { unraisedOf } from "../dist/paid-calls.js";
+
+const modelCode = "spend_cap_reached (out of budget): ";
+const paidCode = "spend_cap_reached: ";
+const noSum = "Not sent: the next step doesn't fit what this run may still spend.";
+const hosted = { maxCostUsd: 0.5, hostCap: { usd: 1, rate: 2 } };
+const step = (id, holdUsd) => ({ id, name: "search", holdUsd, basis: "quote" });
+
+async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone = false, held = 0, spent = 0.45, needs = 0.101 } = {}) {
+  const sessions = memorySessionStore();
+  const run = runCap({
+    sessions, capUsd: () => cap, spentUsd: () => spent, heldUsd: () => held,
+    modelOf: () => ({ id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 1024 }),
+    refusalMoney: async () => moneyOf(launch, commands),
+  });
+  const tools = await run.tools(await sessions.open(TOOL_SESSION));
+  if (alone) await tools.admit(step("open", 0.011));
+  if (paid) return tools.admit(step("next", needs)).catch(error => error);
+  const answer = await run.before({ key: "chat", turn: 1, model: "m", inputTokensMax: Math.round(needs * 1e6), outputTokensAsked: 1024 });
+  return { message: answer.refuse, figures: answer.figures, forGood: answer.forGood };
+}
+
+for (const [kind, options, plain, host] of [
+  ["room", { held: 0.011 },
+    modelCode + "Not sent: this run has spent $0.45 and holds $0.01 for steps still running, of its $0.50 cap, and the next step needs at least $0.11. Raise the cap to at least $0.57 to continue.",
+    modelCode + "Not sent: this run has spent $0.90 and holds $0.03 for steps still running, of its $1 cap, and the next step needs at least $0.21. Raise the cap to at least $1.14 to continue."],
+  ["alone", { alone: true },
+    modelCode + "Not sent: this run has spent $0.45 of its $0.50 cap and is holding $0.01 for steps still running; the next step needs at least $0.11, more than the cap leaves even once the steps still running settle. Raise the cap to at least $0.56 to continue.",
+    modelCode + "Not sent: this run has spent $0.90 of its $1 cap and is holding $0.03 for steps still running; the next step needs at least $0.21, more than the cap leaves even once the steps still running settle. Raise the cap to at least $1.12 to continue."],
+  ["paid", { paid: true },
+    paidCode + "Not sent: this run has spent $0.45 of its $0.50 cap, and the next step, search, could cost up to $0.101 (quote). Raise the cap to at least $0.56 to continue.",
+    paidCode + "Not sent: this run has spent $0.90 of its $1 cap, and the next step, search, could cost up to $0.21 (quote). Raise the cap to at least $1.12 to continue."],
+  ["never raised", { paid: true },
+    paidCode + "Not sent: search could cost up to $0.101 (quote), more than this run has left for it. Nothing was sent or charged, and this run's budget will not be raised: go on without search.",
+    paidCode + "Not sent: search could cost up to $0.21 (quote), more than this run has left for it. Nothing was sent or charged, and this run's budget will not be raised: go on without search."],
+]) {
+  const words = error => kind === "never raised" ? unraisedOf(error) : error.message;
+  test(kind + " keeps the plain refusal and every server figure", async () => {
+    const ordinary = await refusal(undefined, [], options);
+    const converted = await refusal(hosted, [], options);
+    assert.equal(words(ordinary), plain);
+    assert.deepEqual(converted.figures, ordinary.figures);
+    assert.deepEqual(parkOf(converted, 0.5).pending, parkOf(ordinary, 0.5).pending);
+  });
+  test(kind + " names host amounts and rounds up", async () => {
+    assert.equal(words(await refusal(hosted, [], options)), host);
+  });
+  test(kind + " with no host sum names no amount or raise", async () => {
+    assert.equal(words(await refusal({ hostCap: { usd: "none", rate: 2 } }, [], options)), (options.paid ? paidCode : modelCode) + noSum);
+  });
+}
+
+for (const [kind, launch, commands, expected] of [
+  ["new host cap and rate", hosted, [raise(1, { usd: 3, rate: 3 })], "Not sent: this run has spent $2.70 of its $3 cap, and the next step needs at least $0.61. Raise the cap to at least $3.33 to continue."],
+  ["lower cap", { hostCap: { usd: 6, rate: 2 } }, [{ kind: "steer", body: { cap_fence: true, max_cost_usd: 1 } }], "Not sent: this run has spent $1.80 of its $2 cap, and the next step needs at least $0.41. Raise the cap to at least $2.22 to continue."],
+  ["raise without a host amount counts the larger cap", hosted, [raise(1)], "Not sent: this run has spent $1.80 of its $2 cap, and the next step needs at least $0.41. Raise the cap to at least $2.22 to continue."],
+  ["raise no higher than the named cap", { hostCap: { usd: 2.22, rate: 2 } }, [raise(1)], noSum],
+  ["no host sum even after a raise", { hostCap: { usd: "none", rate: 2 } }, [raise(1)], noSum],
+  ["fractional cent raise", { hostCap: { usd: 1.3, rate: 1.3 } }, [], "Not sent: this run has spent $1.17 of its $1.30 cap, and the next step needs at least $0.27. Raise the cap to at least $1.45 to continue."],
+]) test(kind, async () => {
+  const error = await refusal(launch, commands, { cap: 1, spent: 0.9, needs: 0.201 });
+  assert.equal(error.figures.leastCapUsd, 1.11);
+  assert.equal(error.message, modelCode + expected);
+});
+
+test("a run in its own process pauses in host dollars and resumes at the named raise", { timeout: 180_000 }, async t => {
+  const faux = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
+  const { api } = await serve(t, { faux, childRuns: {} });
+  assert.equal((await api("POST", "/agents", agent("words"))).status, 201);
+  const { run_id } = (await api("POST", "/agents/words/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05, host_cap: { usd: 0.1, rate: 2 } })).body;
+  await follow(api, run_id, ["input_required"], { deadlineMs: 60000 });
+  const { pending } = (await api("GET", `/runs/${run_id}`)).body;
+  assert.deepEqual([pending.cap_usd, pending.spent_usd, pending.needs_usd, pending.least_cap_usd], [0.05, 0, 0.1024, 0.11]);
+  assert.equal(pending.said, "Not sent: the next step needs at least $0.21, and this run's cap is $0.10. Raise the cap to at least $0.22 to continue.");
+  const usd = Number(/Raise the cap to at least \$([\d.]+)/.exec(pending.said)[1]);
+  const raised = await api("PATCH", `/runs/${run_id}`, { max_cost_usd: usd / 2, host_cap: { usd, rate: 2 } });
+  assert.equal(raised.body.resumed, true);
+  await follow(api, run_id, ["completed"], { deadlineMs: 60000 });
+});
+
+const ask = { key: "chat", turn: 1, model: "m", inputTokensMax: 100_000, outputTokensAsked: 1024 };
+const modelOf = () => ({ id: "m", api: "openai", chargedBy: "provider", price: { input: 1, output: 0 }, outputCeiling: 1024 });
+
+for (const launch of [hosted, { maxCostUsd: 0.5 }]) {
+  test("a failed command read keeps a paid call unsent and its pause intact " + (launch.hostCap ? "with a host cap" : "before the first host cap"), async () => {
+    let reads = 0;
+    const store = { commands: async () => {
+      if (++reads === 1) throw new Error("command history unavailable");
+      return [];
+    } };
+    const sessions = memorySessionStore();
+    const cap = runCap({ sessions, capUsd: () => 0.5, spentUsd: () => 0.45, modelOf, refusalMoney: refusalMoney(launch, store, "run") });
+    const tools = await cap.tools(await sessions.open(TOOL_SESSION));
+    const refused = async id => {
+      const error = await tools.admit(step(id, 0.101)).catch(error => error);
+      assert.equal(error.code, "spend_cap_reached");
+      assert.equal(error.forGood, false);
+      const pause = parkOf(error, 0.5);
+      assert.equal(pause.outcome, "parked");
+      return { error, pause };
+    };
+    const first = await refused("first");
+    assert.equal(first.error.message, paidCode + noSum);
+    assert.equal(unraisedOf(first.error), paidCode + noSum);
+    assert.equal(first.pause.words, noSum);
+    const second = await refused("second");
+    assert.match(second.pause.words, launch.hostCap ? /at least \$1\.12/ : /at least \$0\.56/);
+    assert.deepEqual(first.pause.pending, second.pause.pending);
+    assert.equal(first.pause.pending.least_cap_usd, 0.56);
+    assert.equal(reads, 2);
+    assert.deepEqual(await sessions.read(TOOL_SESSION), [], "no request or booking");
+  });
+}
+
+test("a failed command read at a model refusal leaves the step unsent and the same pause figures", async () => {
+  let reads = 0;
+  const store = { commands: async () => {
+    if (++reads === 1) throw new Error("command history unavailable");
+    return [raise(0.5, hosted.hostCap)];
+  } };
+  const cap = runCap({
+    sessions: memorySessionStore(), modelOf, capUsd: () => 0.5,
+    refusalMoney: refusalMoney({ maxCostUsd: 0.3 }, store, "run"),
+    turnBudget: async () => ({ guardUsd: 1, spentUsd: 0.45, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0,
+      reserve: () => assert.fail("a refused request never reaches reservation") }),
+  });
+  const pause = async turn => {
+    const answer = await cap.before({ ...ask, turn });
+    assert.equal(answer.code, "spend_cap_reached");
+    assert.equal(answer.forGood, false);
+    return parkOf({ ...answer, message: answer.refuse }, 0.5);
+  };
+  const first = await pause(1);
+  assert.equal(first.outcome, "parked");
+  assert.equal(first.words, noSum);
+  const next = await pause(2);
+  assert.match(next.words, /at least \$1\.10/);
+  assert.equal(first.pending.least_cap_usd, 0.55);
+  assert.deepEqual(first.pending, next.pending);
+});
+
+for (const [kind, options, launch] of [
+  ["turn guard", { capUsd: () => undefined, turnBudget: async () => ({ guardUsd: 0.5, spentUsd: 0.45, heldUsd: 0, earlierUsd: 0, earlierHeldUsd: 0 }) }, { hostCap: { usd: "none", rate: 2 } }],
+  ["provider allowance", { capUsd: () => 0.5, allowances: () => [{ provider: "provider", usd: 0.05 }, { provider: "other", usd: 0.45 }] }, hosted],
+]) test(kind + " keeps its limit, finality and figures in host wording", async () => {
+  const judge = view => runCap({ sessions: memorySessionStore(), modelOf, ...options, refusalMoney: async () => moneyOf(view, []) }).before(ask);
+  const plain = await judge(undefined);
+  const converted = await judge(launch);
+  assert.deepEqual([plain.code, plain.limit, plain.forGood], ["spend_cap_reached", "usd", false]);
+  assert.deepEqual([converted.code, converted.limit, converted.forGood], [plain.code, plain.limit, plain.forGood]);
+  assert.deepEqual(converted.figures, plain.figures);
+  if (kind === "provider allowance") assert.equal(plain.figures.allowance.provider, "provider");
+});
+
+test("a final model budget refusal keeps its verdict and omits both sums after a host raise", async () => {
+  const judge = commands => runCap({
+    sessions: memorySessionStore(), modelOf, capUsd: () => 0.5, modelKeyUsd: () => 0.05,
+    refusalMoney: refusalMoney({ maxCostUsd: 0.25 }, { commands: async () => commands }, "run"),
+  }).before(ask);
+  const plain = await judge([raise(0.5)]);
+  assert.equal(plain.refuse, "The run's budget for model requests ($0.05) has $0.05 left, less than one more request on m needs, and raising the run's cap does not add to it.");
+  assert.deepEqual([plain.code, plain.limit, plain.forGood, plain.figures], ["spend_cap_reached", "usd", true, undefined]);
+  const converted = await judge([raise(0.5, hosted.hostCap)]);
+  assert.deepEqual(converted, { ...plain, refuse: "The run's budget for model requests has less left than one more request on m needs, and raising the run's cap does not add to it." });
 });

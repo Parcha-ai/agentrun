@@ -135,8 +135,8 @@ export interface RunAttemptRow {
   readonly attempt: number;
   /** Why the attempt before was cut; null on a turn's first attempt. */
   readonly cause: AttemptCause | null;
-  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); null while it holds the
-   *  run, and when it ended the turn (an answer, a park, the run's end) or died without a word. */
+  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); provisional during a
+   *  shutdown, null when it ended the turn (an answer, a park, the run's end) or died without a word. */
   readonly cut: Exclude<AttemptCause, "crash"> | null;
   readonly runner: string;
   readonly from: RunState;
@@ -155,14 +155,17 @@ export interface HeldClaim {
   readonly leftAt: number | null;
 }
 
-/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
- *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
+/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction. A
+ *  release settles any provisional drain cut. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
 export interface RunAttempts {
   /** The claim at `epoch` lost its lease while its runner was there (runner.ts loseClaim): its cut, and the cause of the
    *  claim that took the run over from it if that one was read as a crash. Unfenced and idempotent: a cut already said, or
    *  a claim with no row, is left as it is. */
   lapsed(runId: string, epoch: number): Promise<void>;
+  /** The claims still working at the end of a drain. Record their cut even if shutdown outlasts the
+   *  runner, correcting a takeover that already read a crash. Each claim's own release or end wins. */
+  drained(claims: readonly Pick<Claim, "runId" | "epoch">[]): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
   /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
@@ -3006,6 +3009,9 @@ export interface Store {
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
    *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
   refusedMessages(runId: string): Promise<Command[]>;
+  /** The untaken messages a stop of run `runId`, asked and not yet ended, will open it again for, by id (run-patch.ts
+   *  opensAfterStop). */
+  opensAfterStop(runId: string): Promise<readonly number[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run

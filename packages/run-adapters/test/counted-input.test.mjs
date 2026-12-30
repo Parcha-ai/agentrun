@@ -1,5 +1,5 @@
 // What a request's input is counted at, for the wrap-up's note and what a run keeps back (BeforeRequest.inputTokensCounted):
-// the bill of the request it grew from and four times what its recorded size grew by, read from the run's records, and
+// the bill of the request it grew from and what its recorded size grew by (a text's twice, a local count's four times), read from the run's records, and
 // never above the bound its bytes give. With nothing to go by there is no figure, and the bound stands.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -38,8 +38,8 @@ test('with nothing answered there is no figure', async () => {
   assert.equal(await countedAt(memorySessionStore(), 1_000), undefined);
 });
 
-test('a later process counts from the records: the bill, four times the growth and 4; no larger is the bill; never above the bound', async () => {
-  assert.equal(await countedAt(await after(), 1_100), 250 + 400 + 4);
+test('a later process counts from the records: the bill, twice the growth of a text and 4, four times that of a local count; no larger is the bill; never above the bound', async () => {
+  assert.equal(await countedAt(await after(), 1_100), 250 + 200 + 4);
   assert.equal(await countedAt(await after(), 1_000), 250);
   assert.equal(await countedAt(await after(), 600), 250);
   assert.equal(await countedAt(await after(), 1_000_000), BOUND);
@@ -50,13 +50,13 @@ test('admission still gets the bound its bytes give: the figure is beside it, ne
   const seen = [];
   const booking = await modelPortFor(await (await after()).open('chat:c'), { key: 'chat:c', beforeRequest: (request) => { seen.push([request.inputTokensMax, request.inputTokensCounted]); return { holdUsd: 1 }; } });
   const ticket = await booking.models.beforeRequest({ model: 'm', inputTokensMax: BOUND, inputSize: { by: 'text', n: 1_100 } });
-  assert.deepEqual(seen, [[BOUND, 654]]);
-  assert.equal(ticket.inputTokensCounted, 654, 'the ticket says it too, for what the host keeps back once the request is admitted');
+  assert.deepEqual(seen, [[BOUND, 454]]);
+  assert.equal(ticket.inputTokensCounted, 454, 'the ticket says it too, for what the host keeps back once the request is admitted');
 });
 
 test('the note is counted by the same figure', async () => {
   const two = await onceMore(await after());
-  assert.equal(two.note(1_100), 654);
+  assert.equal(two.note(1_100), 454);
   assert.equal(two.note(1_000_000), BOUND);
   assert.equal(two.note(1_100, { conversation: 'other' }), undefined);
 });
@@ -68,12 +68,18 @@ test('another kind of size, model, conversation, thread or host, a side request,
   for (const [name, size, extra] of cases) assert.equal(await countedAt(await after(), size, extra), undefined, name);
 });
 
+test('a count its provider gave of the request stands: no figure is taken from an earlier bill', async () => {
+  const two = await onceMore(await after());
+  assert.equal(two.note(1_100, { inputByProvider: true }), undefined);
+  assert.equal((await two.ask(1_100, { inputByProvider: true })).counted, undefined);
+});
+
 test('a request between, of a sub-agent or beside the turn, is no base and takes none away', async () => {
   for (const extra of [{ conversation: 'child', unanswered: true }, { side: true }, { host: 'node' }, { unanswered: true }]) {
     const store = await after();
     const one = await onceMore(store);
     await one.answer((await one.ask(9_000, extra)).ticket, 8_000);
-    assert.equal(await countedAt(store, 1_100), 654, JSON.stringify(extra));
+    assert.equal(await countedAt(store, 1_100), 454, JSON.stringify(extra));
   }
 });
 
@@ -84,11 +90,11 @@ test('a request that got no bill is no base: the last billed one stays', async (
     const store = await after();
     const one = await onceMore(store);
     await end(one, (await one.ask(5_000)).ticket);
-    assert.equal(await countedAt(store, 1_100), 654, name);
+    assert.equal(await countedAt(store, 1_100), 454, name);
   }
 });
 
-test('what a size grew by, counted four times, is no less than the bytes added: text outside ASCII and a picture too', async () => {
+test('four times what a size grew by is no less than the bytes added, so twice is a token for every two: text outside ASCII and a picture too', async () => {
   const policy = { id: 'p', serverInputOverhead: () => 0 };
   const sizeOf = (content) => {
     const body = { messages: [{ role: 'user', content }] };
