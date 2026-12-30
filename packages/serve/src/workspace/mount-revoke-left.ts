@@ -13,7 +13,10 @@
 //
 // A remove that waits (leaveMountRevokeAfter) is a row of its own kind, written as its wait begins, so the wait outlives
 // the runner: a credential an older computer still saves the run's folder under is removed by its claim once that is
-// done, which takes the row away; a runner gone before then leaves the row, asked at the first pass after its time.
+// done, which takes the row away; a runner gone before then leaves the row, asked at the first pass after its time. Two
+// have no such row and go at the run's next mount, at its end or at their ttl: the credential of a lost sandbox whose
+// runner ends between the start of its replacement and that one's mount (both have the claim's epoch), and a claim's own
+// whose runner ends without its signal aborting. A computer left or kept for the next claim has none for its credential.
 import type { SettingRow, Settings } from "../store/index.js";
 import { KEPT_DELETE_MS } from "./computer-kept.js";
 

@@ -314,6 +314,32 @@ test("archil claim: a mount takes the written wait away, and so does a lost clai
   assert.equal(fake.users.size, 0);
 });
 
+test("archil claim: a computer kept over a pause longer than the wait keeps its credential: no waiting remove touches it, before or after the next claim takes it back", async (t) => {
+  const { fake, mount } = await controlOn(t, { existing: [{ identifier: "tok-old", nickname: "agentrun:run-1:2" }] });
+  const settingsRows = new Map();
+  const controller = new AbortController();
+  const parked = await claimOf({ mount, signal: controller.signal, leftAtLoss: () => true, olderMs: 60, settingsRows });
+  await parked.claim.token();
+  parked.claim.mounted();
+  await until(() => fake.users.size === 1 && settingsRows.size === 0, "the earlier claim's credential stayed");
+  controller.abort(new RunnerClosing());
+  parked.claim.release();
+  // Longer than the claim's own timers would wait, then a pass long after every wait's time.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const later = CLOCK + 3_600_000;
+  assert.deepEqual((await janitorAt(settingsRows, fake, later)).failed, []);
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:3"], "the kept computer's credential works on");
+  const next = await claimOf({ mount: { ...mount, epoch: 4 }, olderMs: 60, settingsRows });
+  next.claim.inherit();
+  next.claim.mounted();
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(settingsRows.size, 0, "taking it back leaves no waiting remove");
+  assert.deepEqual((await janitorAt(settingsRows, fake, later)).failed, []);
+  assert.deepEqual(nicknames(fake), ["agentrun:run-1:3"], "and after it was taken back");
+  await next.claim.revoke();
+  assert.equal(fake.users.size, 0, "removed at the run's end");
+});
+
 test("archil claim: Archil refuses the remove at the mount once: the wait's end removes the older credential", async (t) => {
   let refusals = 1;
   const { fake, mount } = await controlOn(t, { existing: [{ identifier: "tok-old", nickname: "agentrun:run-1:2" }], answer: ({ method }) => (method === "DELETE" && refusals-- > 0 ? { status: 500, body: { error: "Archil is down" } } : undefined) });
