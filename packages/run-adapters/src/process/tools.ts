@@ -93,6 +93,9 @@ export interface ToolBridgeOptions {
   /** A call whose result goes to something of the harness's own, not to the model (a code-mode script's call, which the
    *  script reads): held to the per-result bound alone, never a claim on the turn, whose split is the model's calls'. */
   outsideTurn?: (callId: string) => boolean;
+  /** A call's own signal ends that call and nothing else: the drive, and what else runs in it, go on (a sub-agent a person
+   *  stopped). Absent: a nesting call whose signal is aborted halts the drive, its harness having let go of both. */
+  endsAlone?: boolean;
 }
 
 export interface ToolBridge {
@@ -322,7 +325,8 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
     };
     /** A tool that `nests`: asked at the gate as itself, then run with the session's tools as its nested calls, no effect
      *  of its own written. Its error result is its answer; a throw while the drive or the call is aborted (a nested call
-     *  parked, the session let go) halts the drive, as an effect's does, so the harness is never handed a result. Asked
+     *  parked, the session let go) halts the drive, as an effect's does, so the harness is never handed a result. Where a
+     *  call `endsAlone`, one cut by its own signal ends with an error, as a tool that nests nothing does. Asked
      *  as `replayed` when the log holds an effect of an earlier attempt's (a value it fixed, a call nested in it), as a
      *  call whose own start is in the log is: that attempt was let go and may have spent. */
     const runNesting = async (args: unknown, callId: string, signal?: AbortSignal, nested?: true): Promise<ToolResult> => {
@@ -348,7 +352,7 @@ export function toolBridge(ctx: DriveContext, tools: HostTool[], options: ToolBr
       try {
         output = await tool.execute(args, { signal: aborted, progress: () => {}, ctx, stepId: `${toolKey(callId)}#0`, nested: nestedIn(callId, aborted) });
       } catch (err) {
-        if (aborted.aborted) {
+        if (ctx.signal.aborted || (aborted.aborted && !options.endsAlone)) {
           ctx.halt?.(err);
           throw err;
         }

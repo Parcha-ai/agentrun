@@ -724,6 +724,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               ...(options.resultBudget ? { budget: id === undefined ? options.resultBudget : bound } : {}),
               ...(options.crosses ? { crosses: options.crosses } : {}),
               ...(id !== undefined && options.childTurns ? { turnNow: () => options.childTurns!.get(id) } : {}),
+              // One stopped (`stop`) takes no other's work, nor the turn, with it.
+              ...(id !== undefined ? { endsAlone: true } : {}),
               // A `never` tool runs only once the assistant entry that asked for it is in the log.
               beforeNever: ({ callId }) => logged(callId),
             }),

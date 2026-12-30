@@ -22,9 +22,9 @@ const CUT = 'interrupted before they finished';
 
 /** A session's world: `script(who, asked, request)` gives each answer, `who` the work the sub-agent was started with
  *  (`CHILD-a`) and `asked` how many requests of its the model had before this one. */
-async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', search = false, subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
+async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', nests = false, search = false, subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-children-'));
-  const w = { asked: [], own: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
+  const w = { asked: [], own: [], ran: [], paid: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
   const provider = await fakeAnthropic({
     reply: async (request) => {
       if (request.body.tools?.some(({ type }) => type?.startsWith('web_search'))) return await w.searching?.(), { search: { query: 'otters', results: [], text: 'Otters swim.' } };
@@ -36,11 +36,13 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
     },
   });
   t.after(() => provider.close());
-  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay, ...(nests ? { nests } : {}), call: async (args, io) => { w.ran.push(args.q); return { text: await call(args, io) }; } };
+  // What a tool that nests calls.
+  const pay = { name: 'pay', description: 'Pay.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'never', call: async ({ q }) => (w.paid.push(q), { text: 'paid once' }) };
   w.open = async (signal = new AbortController().signal, as = gate) => {
     const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents: { ...subagents, ...w.notes } } : {}), ...(search ? { webSearch: true } : {}), attach: true });
     const writer = await w.store.open('s1');
-    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
+    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup, ...(nests ? [pay] : [])], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
       writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); await w.held?.(); return writer.append(records); } }, signal,
       models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
@@ -263,11 +265,16 @@ for (const whose of ['its own', "a sub-agent's"]) for (const [what, says] of [['
   });
 }
 
-for (const whose of ['its own', "a sub-agent's"]) {
+for (const whose of ['its own', "a sub-agent's", "a sub-agent's script's"]) {
   test(`a turn that ended any other way: ${whose} held call runs once with the next message, as before`, { skip, timeout: 120_000 }, async (t) => {
     let parked;
     const wasParked = new Promise((resolve) => (parked = resolve));
-    const w = await world(t, async (who, k) => (who === MAIN ? (k > 0 ? { text: 'main rests' } : whose === 'its own' ? lookupBy('x') : { tools: [spawn('a')] }) : k > 0 ? { text: 'child done' } : lookupBy('x')), { gate: async () => (parked(), { park: true }) });
+    // The script itself is let run; what it calls (`<its call's id>/pay`) is what waits for a person.
+    const nests = whose.endsWith("script's");
+    const w = await world(t, async (who, k) => (who === MAIN ? (k > 0 ? { text: 'main rests' } : whose === 'its own' ? lookupBy('x') : { tools: [spawn('a')] }) : k > 0 ? { text: 'child done' } : lookupBy('x')), {
+      gate: async ({ callId }) => (nests && !callId.includes('/') ? 'allow' : (parked(), { park: true })),
+      ...(nests ? { nests, replay: 'safe', call: async ({ q }, { nested }) => (await nested.call('pay', { q }, 'pay')).text } : {}),
+    });
     const crash = new AbortController();
     const a = await w.open(crash.signal);
     await a.send('go');
@@ -275,12 +282,15 @@ for (const whose of ['its own', "a sub-agent's"]) {
     crash.abort();
     await a.turnEnd().catch(() => undefined);
     await a.close();
+    const answered = async (words) => journalRecords(foldSession('s1', await w.store.read('s1'))).filter((one) => one.stream.startsWith('claude') && JSON.stringify(one.data).includes(words)).length;
+    if (nests) assert.equal(await answered('waits for a person'), 0, 'let go with the run, it has no answer');
     const b = await w.open(undefined, async () => 'allow');
     await b.settleOpenTurn();
     await b.send('and now?');
     await completed(b);
     await b.close();
-    assert.deepEqual(w.ran, ['x']);
+    assert.deepEqual(nests ? w.paid : w.ran, ['x']);
+    if (nests) assert.equal(await answered('paid once'), 1, 'the script is answered with it');
   });
 }
 
@@ -744,28 +754,31 @@ test('a terminal stops one background agent with a call open and the main conver
 
 const stopOf = (one, id) => one.client.receive({ event: { type: 'control_request', request_id: 'stop', request: { subtype: 'stop_task', task_id: id } } });
 
-test('stopping one sub-agent ends its open call and no other one\'s', { skip, timeout: 60_000 }, async (t) => {
-  const ended = [];
-  const w = await world(t, (who, k) => {
-    if (who !== MAIN) return k === 0 ? lookupBy(who === 'CHILD-a' ? 'a1' : 'b1') : { text: 'done' };
-    return k === 0 ? { tools: ['a', 'b'].map((name) => spawn(name, { run_in_background: true })) } : { text: 'main' };
-  }, { call: async ({ q }, { signal }) => {
-    signal.addEventListener('abort', () => ended.push(q), { once: true });
-    // It ends by its signal alone.
-    if (q === 'a1') await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-    if (q === 'b1') await until(() => ended.length > 0).then(() => new Promise((r) => setTimeout(r, 300)));
-    return 'found';
-  } });
-  const session = await w.open();
-  const one = terminal(session);
-  await session.send('go');
-  await until(() => w.ran.includes('a1') && w.ran.includes('b1'));
-  stopOf(one, w.children().get('a').id);
-  await completed(session);
-  assert.deepEqual(ended, ['a1']);
-  assert.equal(w.bodies.filter((one) => one.who === 'CHILD-b').length, 2, 'the other one has its answer and goes on');
-  assert.deepEqual(one.notices().toSorted(), ['The agent "a" was stopped.', 'The agent "b" has finished.']);
-});
+// A tool that `nests` runs others' calls (tools_call, codemode); its own end is written differently from a plain tool's.
+for (const nests of [false, true]) {
+  test(`stopping one sub-agent ends its open ${nests ? 'script' : 'call'} and no other one's, nor the turn`, { skip, timeout: 60_000 }, async (t) => {
+    const ended = [];
+    const w = await world(t, (who, k) => {
+      if (who !== MAIN) return k === 0 ? lookupBy(who === 'CHILD-a' ? 'a1' : 'b1') : { text: 'done' };
+      return k === 0 ? { tools: ['a', 'b'].map((name) => spawn(name, { run_in_background: true })) } : { text: 'main' };
+    }, { ...(nests ? { nests, replay: 'safe' } : {}), call: async ({ q }, { signal }) => {
+      signal.addEventListener('abort', () => ended.push(q), { once: true });
+      // It ends by its signal alone.
+      if (q === 'a1') await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      if (q === 'b1') await until(() => ended.length > 0).then(() => new Promise((r) => setTimeout(r, 300)));
+      return 'found';
+    } });
+    const session = await w.open();
+    const one = terminal(session);
+    await session.send('go');
+    await until(() => w.ran.includes('a1') && w.ran.includes('b1'));
+    stopOf(one, w.children().get('a').id);
+    await completed(session);
+    assert.deepEqual(ended, ['a1']);
+    assert.equal(w.bodies.filter((one) => one.who === 'CHILD-b').length, 2, 'the other one has its answer and goes on');
+    assert.deepEqual(one.notices().toSorted(), ['The agent "a" was stopped.', 'The agent "b" has finished.']);
+  });
+}
 
 for (const late of [false, true]) {
   test(`a sub-agent stopped while its call waits at the gate holds up no turn, and a yes ${late ? 'that comes then' : 'at a later claim'} runs nothing`, { skip, timeout: 60_000 }, async (t) => {
