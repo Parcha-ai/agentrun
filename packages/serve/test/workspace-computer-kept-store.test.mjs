@@ -79,29 +79,33 @@ test("a stopping runner's kept computer, over the store: ended in its last copy,
     });
   };
 
+  // Runner A's way to the disk: no write of its last copy is ever answered, however late it is asked.
+  let asked;
+  const copying = new Promise((resolve) => (asked = resolve));
+  const silent = new Proxy(disk, { get: (to, name) => (name === "putObject" ? () => (asked(), new Promise(() => {})) : typeof to[name] === "function" ? to[name].bind(to) : to[name]) });
   const stops = new AbortController();
-  const first = await claimed("runner-a", { close: runnerCloseOf(stops.signal) });
+  const first = await claimed("runner-a", { close: runnerCloseOf(stops.signal), workspace: archilWorkspace(silent, ROOT) });
   // A sandbox starts at the run's first tool call that uses it.
   await bookedIn({ call: "toolu_0", pause: async () => {} }, () => first.computer.lazy.make());
   for (const path of FILES) account.plant.file(`/workspace/${path}`, `made up ${path}\n`);
   // Runner A stops, and is ended while no file of its last copy has landed: nothing of it runs after this.
-  const put = disk.putObject;
-  disk.putObject = () => new Promise(() => {});
   stops.abort(new RunnerClosing());
   await first.endCommands();
   void first.finalSync.sync();
+  await copying;
   const kept = await row();
   assert.deepEqual([kept?.id, kept?.taking, kept?.taker], ["c1", undefined, undefined], "kept before the copy");
 
   // Its lease runs out. 6 minutes go by in the middle of runner B's save, past the end the keep had.
   clock.now += LEASE_MS + 1;
   const seen = [];
-  let puts = 0;
+  const put = disk.putObject;
+  const sent = [];
   disk.putObject = async (...args) => {
-    puts += 1;
-    if (puts === 1) seen.push(await row());
-    if (puts === 10) clock.now += 6 * MINUTE;
-    if (puts === FILES.length - 1) {
+    sent.push(args[0]);
+    if (sent.length === 1) seen.push(await row());
+    if (sent.length === 10) clock.now += 6 * MINUTE;
+    if (sent.length === FILES.length - 1) {
       for (let i = 0; i < 500 && (await row()).until === seen[0].until; i++) await new Promise((resolve) => setTimeout(resolve, 10));
       seen.push(await row());
     }
@@ -109,6 +113,7 @@ test("a stopping runner's kept computer, over the store: ended in its last copy,
   };
   const next = await claimed("runner-b", { hadComputer: async () => true });
   assert.equal(next.savedWhole, "c1");
+  assert.deepEqual(sent.filter((key) => key.startsWith(`${ROOT}/`)).sort(), FILES.map((path) => `${ROOT}/${path}`), "every file sent by runner B, once");
   assert.deepEqual(account.calls, [["create", "c1"]], "the same computer, never let go");
   assert.deepEqual(seen.map((one) => [one.id, one.taker.saving, one.taker.by.runner]), [["c1", true, "runner-b"], ["c1", true, "runner-b"]]);
   assert.ok(clock.now > kept.until, "the end the keep had is over");
