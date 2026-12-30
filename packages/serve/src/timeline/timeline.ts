@@ -47,6 +47,8 @@ export type TimelineEvent = ResultFields & {
   tool_use_id: string | null;
   tool_status: "success" | "failed" | null;
   tool_input_preview: string | null;
+  /** The preview is what the agent says of the call (its `description`), not what it ran or read. */
+  tool_input_described?: true;
   tool_result_preview: string | null;
   tool_result_size_bytes: number | null;
   /** Original characters kept for the model and total before AgentRun cut the result. External cuts are unknown. */
@@ -1196,6 +1198,7 @@ function createProjector(options: TimelineOptions) {
     called.push(name);
     scriptCalls.set(script.use, called);
     script.use.tool_input_preview = cut(called.map((tool) => `tools.${tool}`).join(", "), caps.preview);
+    delete script.use.tool_input_described;
     return script.use;
   };
   /** The `tool_use` row of a call, its result not in yet: its summary (as a call at work reads) and preview from `args`, as its rows show them (argsOf), and a `calls`
@@ -1208,8 +1211,12 @@ function createProjector(options: TimelineOptions) {
       return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), input, options.labels),
         tool_name: name, tool_use_id: callId, ...input, ...(options.calls ? { tool_input: input } : {}), ...fields });
     }
-    return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...inputOf(args, raw), ...fields });
+    return make("tool_use", conv, rowId, { summary: runningLabelOf(labelled(name), shown(args), options.labels), tool_name: name, tool_use_id: callId, tool_input_preview: previewOf(name, args), ...(described(name, args) && { tool_input_described: true as const }), ...inputOf(args, raw), ...fields });
   };
+  /** Whether the preview is what the agent says of the command or code beside it. Alone, or on a tool that is another's (a catalog's, or
+   *  a pane's `<server>.<tool>`), a `description` is an argument like any other: a ticket's text. */
+  const described = (name: string, args: Obj): boolean => !withheldArgs.has(args) && !!str(args.description) && !!(str(args.command) ?? str(args.code))
+    && !isCatalogTool(labelled(name)) && !labelled(name).includes(".");
   /** A call's input preview from `args`, as its rows show them (argsOf): "[redacted]" for arguments argsOf withholds whole;
    *  else the value of the first key a preview reads (inputPreview); else, for a catalog tool's call (an MCP server's,
    *  monid's), whose arguments are its own, the arguments as compact JSON, `{}` for none, read as a `calls` read's

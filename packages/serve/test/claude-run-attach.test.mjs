@@ -14,6 +14,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -1065,11 +1066,13 @@ test("the runner's own words reach a client as a notice, live and in the history
 
 test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
   const redact = (text) => text;
-  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: `API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90${CAP_FINAL}` }] } };
   const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
   const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
   const forGood = { ...refusal, message: { ...refusal.message, content: [{ type: "text", text: "API Error: 400 spend_cap_reached: Not sent: the next model request's model has no price here, so the run's cap of $0.53 cannot be kept: the run is out of budget." }] } };
+  const final = { ...forGood, message: { ...forGood.message, content: [{ type: "text", text: `${forGood.message.content[0].text}${CAP_FINAL}` }] } };
+  assert.equal(text(claudeFrameOut({ message: final }, redact, "w")), "The run's cap stopped this request.");
   assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
@@ -1083,6 +1086,15 @@ test("a request refused because the run parked is shown to a Claude terminal as 
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
   assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
+test("a run stopped for good for another reason than its cap is shown to a Claude terminal as stopped, never the cap's doing, live and in the history", () => {
+  const redact = (text) => text;
+  const words = `API Error: 400 refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}`;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const said = "The run stopped before this request was sent.";
+  assert.equal(JSON.parse(claudeFrameOut({ message: refusal }, redact, "w")).message.message.content[0].text, said);
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [refusal], open: false }, redact, "w")).history.map((one) => one.message.content[0].text), [said]);
 });
 
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.

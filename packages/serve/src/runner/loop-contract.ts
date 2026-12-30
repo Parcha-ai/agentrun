@@ -310,7 +310,9 @@ export interface Loop {
    *  and no turn is working, a turn that waits only for the person's answer counted as none. Such a run ends only when
    *  its clients let it go, so a runner that closes never waits for it: it stops it for its shutdown as soon as this is
    *  true, at its close or in its drain, the computer kept for the next claim. False while a turn works, whoever is
-   *  attached: the run is drained as any other. LoopDeps.heldForClients tells each change. Absent: never. */
+   *  attached: the run is drained as any other. True also while the claim only waits for the pause of the run's kept
+   *  computer to end, before any turn of it: the next claim waits for the same computer. LoopDeps.heldForClients tells
+   *  each change. Absent: never. */
   heldForClients?(): boolean;
   /** Where this run's own processes are, the ones its kill ends (run-child-host.ts: the tree under its process, or every
    *  process of its slot's uid while it holds the slot): what its runner sums for the run's memory (memory-pressure.ts
