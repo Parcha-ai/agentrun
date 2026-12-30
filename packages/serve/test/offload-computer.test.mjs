@@ -569,7 +569,9 @@ test("a create whose answer was lost: a list that fails, or never comes whole, i
   const cut = { ok: false, error: { code: "timeout", message: "list read 3 sandboxes, and did not finish within 30 s" } };
   const failed = { ok: false, error: { code: "unreachable", message: "no answer" } };
   const one = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "timeout", message: "no answer" } }), list: async () => lists.shift() } });
-  assert.equal((await (await one.claim()).offload.take(4)).ok, false);
+  const claim = await one.claim();
+  assert.equal((await claim.offload.take(4)).ok, false);
+  assert.equal((await claim.offload.take(4)).ok, false, "refused once the claim's own look is over");
   one.clock.at += OFFLOAD_LAND_MS;
   const open = [];
   for (const answer of [failed, cut, failed, whole, failed, cut, whole]) {
@@ -589,6 +591,7 @@ test("a create whose answer was lost: the first list misses its computer and the
   one.account.provider.list = async (labels) => (hidden ? { ok: true, value: [] } : list(labels));
   const claim = await one.claim();
   assert.equal((await claim.offload.take(4)).ok, false);
+  assert.equal((await claim.offload.take(4)).ok, false, "refused once the claim's own look is over");
   land();
   one.clock.at += OFFLOAD_LAND_MS;
   assert.equal(await lookAt(one), 1);
