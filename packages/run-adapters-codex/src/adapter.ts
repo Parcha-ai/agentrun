@@ -15,8 +15,8 @@ import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
+import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -765,6 +765,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const folded = drive.state();
             if (pendingSubmissions(folded).some((s) => s.id === submissionId) || recoveryNote(folded)?.turn.placed.includes(submissionId)) void run();
           };
+          if (stoppedUnread(drive.state(), submissionId)) return io.onEvent({ type: "message_taken", ids: [submissionId] });
           if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
           const turn = session.phase === "turning" ? session.running : undefined;
           if (!turn) await ready();
@@ -819,6 +820,12 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           session.settled();
           // As settleOpenTurn: no client's turn starts under the carried message's id.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+        },
+        stoppedUnread: (id) => stoppedUnread(drive.state(), id),
+        async stopUnread(ids) {
+          await ready();
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
         },
         turnEnd: session.turnEnd,
         owedTurn() {

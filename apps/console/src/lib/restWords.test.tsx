@@ -18,7 +18,7 @@ const ROWS: [string, object, string, string | null][] = [
   ["it was interrupted, and holds its wake back", { status: "input_required", state: "idle", pending: { kind: "stopped" }, wake_held: true }, "Resting", "This run was interrupted, so it won't wake by itself. Write to it to go on."],
   ["its model login stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan's limit is reached." } }, "Needs you", "The plan's limit is reached."],
   ["its model login stopped it, in no words", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached" } }, "Needs you", "Its model login could not go on."],
-  ["its model key is spent", { status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }, "Needs you", "The key's budget is spent. The next message goes on, with a new model key."],
+  ["its model key is spent", { status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }, "Needs you", "The key's budget is spent. It goes on once a message brings a new model key."],
   ["its lead stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } }, "Resting", "Stopped by its lead. Write to it to go on."],
   ["between its turns", { status: "working", state: "idle" }, "Resting", null],
   ["at work", { status: "working", state: "working" }, "Working", null],

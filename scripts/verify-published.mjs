@@ -154,16 +154,33 @@ async function servedBody(url, what, read, { fetchImpl, wait, now, timeoutMs, bu
   }
 }
 
+// npm lists a version before it serves its tarball, and a package we name by range takes the newest one listed: an install that npm refuses
+// with a 404 for one of the registry's tarballs is made again every UNSERVED_POLL_MS, for UNSERVED_WAIT_MS at most, the installs' own time in it. Any other refusal is final.
+export const UNSERVED_POLL_MS = 15_000;
+export const UNSERVED_WAIT_MS = 5 * 60_000;
+const unservedTarball = (error, registry) => String(error?.stderr ?? '').split('\n').map(line => /\b404\b.* GET (\S+\.tgz)(?:\s|$)/.exec(line)?.[1]).find(url => url?.startsWith(registry));
+
 // The consumer has no lockfile of its own, so an @earendil-works package that another one depends on by range floats to the newest release
 // (pi-coding-agent at 1.1.0 beside a pi-codemode at 1.2.0 that dropped an export it imports). Every such edge is pinned to the version the
 // repository's lockfile holds, with the same overrides the package check's consumer gets, and the installed tree is checked against them.
-export async function installRegistryConsumer(consumer, { requested, root, registry = 'https://registry.npmjs.org/', run = exec }) {
+export async function installRegistryConsumer(consumer, { requested, root, registry = 'https://registry.npmjs.org/', run = exec, wait = sleep, now = Date.now }) {
   const rootLock = npmTree(root);
   const npmMajor = Number((await run('npm', ['--version'])).stdout.trim().split('.')[0]);
   const { overrides, held } = buildOverrides(rootLock, npmMajor);
   await writeFile(join(consumer, 'package.json'), JSON.stringify({ name: 'agentrun-registry-consumer', private: true, type: 'module', overrides }));
   // A caller's silenced npm (`npm run -s` sets npm_config_loglevel=silent) must not hide why the install refused: the flag wins.
-  await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', '--loglevel=error', `--registry=${registry}`, ...requested], { cwd: consumer, timeout: 180_000, maxBuffer: 8 * 1024 * 1024 });
+  const started = now();
+  for (let waited = 0; ; waited += UNSERVED_POLL_MS) {
+    try {
+      await run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--save-exact', '--loglevel=error', `--registry=${registry}`, ...requested], { cwd: consumer, timeout: 180_000, maxBuffer: 8 * 1024 * 1024 });
+      break;
+    } catch (error) {
+      const tarball = unservedTarball(error, registry);
+      if (!tarball || Math.max(waited, now() - started) + UNSERVED_POLL_MS > UNSERVED_WAIT_MS) throw error;
+      console.error(`npm lists ${tarball} and does not serve it yet: the install is made again in ${UNSERVED_POLL_MS / 1000} s.`);
+      await wait(UNSERVED_POLL_MS);
+    }
+  }
   const lock = JSON.parse(await readFile(join(consumer, 'package-lock.json'), 'utf8'));
   const drifted = findDrift(lock.packages, held);
   assert.deepEqual(drifted, [], `The registry consumer holds @earendil-works packages the repository does not hold, or at versions it does not hold: ${drifted.join(', ')}`);
@@ -236,7 +253,7 @@ export async function verifyPublished(root, selected, { allowAbsent = false, fet
         const rootLock = npmTree(root);
         const { together, views } = registryConsumers(plan.packages, rootLock);
         const peers = ['@earendil-works/pi-coding-agent', '@earendil-works/pi-agent-core', '@earendil-works/pi-tui', '@earendil-works/pi-ai', '@earendil-works/pi-durable', '@earendil-works/chord', 'typebox'].map(name => { const version = rootLock[`node_modules/${name}`]?.version; assert.ok(version, `the lockfile holds no ${name}`); return `${name}@${version}`; });
-        const lock = await installRegistryConsumer(consumer, { requested: [...together.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry });
+        const lock = await installRegistryConsumer(consumer, { requested: [...together.map(pkg => `${pkg.name}@${pkg.version}`), ...peers], root, registry: plan.registry, wait, now });
         for (const pkg of together) assert.equal(lock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, 'Installed archive integrity mismatch');
         await writeFile(join(consumer, 'deny-network.mjs'), `import net from 'node:net'; import http from 'node:http'; import https from 'node:https'; import {syncBuiltinESMExports} from 'node:module';
     const deny=()=>{throw new Error('Networking prohibited in registry smoke tests');};
@@ -250,7 +267,7 @@ export async function verifyPublished(root, selected, { allowAbsent = false, fet
         for (const view of views) {
           const viewsConsumer = await mkdtemp(join(tmpdir(), 'agentrun-registry-views-'));
           try {
-            const viewsLock = await installRegistryConsumer(viewsConsumer, { requested: view.requested, root, registry: plan.registry });
+            const viewsLock = await installRegistryConsumer(viewsConsumer, { requested: view.requested, root, registry: plan.registry, wait, now });
             for (const pkg of view.installed) assert.equal(viewsLock.packages[`node_modules/${pkg.name}`].integrity, pkg.integrity, `Installed archive integrity mismatch beside ${view.name}`);
             await writeFile(join(viewsConsumer, 'smoke.mjs'), `import assert from 'node:assert/strict'; const views = await import('${view.name}');
     assert.equal(typeof views.WorkflowGraph, 'function'); assert.equal(typeof views.RunGraphView, 'function');\n`);

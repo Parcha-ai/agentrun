@@ -54,6 +54,9 @@ export default {
     check(posts === 1, `Done posted ${posts} times to the hand-back`);
     await card.waitFor({ state: "detached" });
 
+    // The page shows the run at work between the two: a press then would be held once more when the question comes.
+    await page.locator('label[for="composer"]', { hasText: "Answer the question" }).waitFor();
+
     // The first Enter sends nothing and says so; the second sends them, as the answer to the question now asked.
     const messages = [];
     page.on("request", (r) => { if (r.method() === "POST" && new URL(r.url()).pathname === `${runPath}/messages`) messages.push(r.postDataJSON()); });

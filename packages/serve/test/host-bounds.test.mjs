@@ -162,7 +162,7 @@ test("every host tool's largest result is within the host's result bound, which 
     assert.deepEqual([JSON.parse(all).workers.length, JSON.parse(all).you_may_start.length], [TEAM_STARTS_MAX, TEAM_AGENTS_MAX], "nobody is left out of the list");
     const letters = Array.from({ length: TEAM_MESSAGES_MAX }, (_, i) => `${i}: ${fill.repeat(20_000)}`);
     const files = Array.from({ length: FILE_LIST_CAP }, () => fill.repeat(1_024));
-    const read = readAnswer({ name: long, runId: run.id, words, question: words, letters, files });
+    const read = readAnswer({ name: long, runId: run.id, state: `ended: ${words}`, words, question: words, letters, files });
     const said = JSON.parse(read);
     assert.ok(said.letters.length > 0 && said.letters.at(-1).startsWith(`${TEAM_MESSAGES_MAX - 1}: `), "the newest letters are kept");
     assert.deepEqual([said.letters.length + said.older_letters_left_out, said.files.length + said.files_left_out, typeof said.note], [TEAM_MESSAGES_MAX, FILE_LIST_CAP, "string"], "it says what it leaves out");
@@ -180,7 +180,7 @@ test("every host tool's largest result is within the host's result bound, which 
     assert.ok(!kept.isError, kept.output[0].text);
     keep("team", all, read, kept.output[0].text);
   }
-  assert.deepEqual(JSON.parse(readAnswer({ name: "a", runId: "r", words: "Done.", letters: ["One.", "Two."], files: ["f"] })), { name: "a", run_id: "r", last_words: "Done.", letters: ["One.", "Two."], files: ["f"] }, "what fits is whole, and nothing is said of a cut");
+  assert.deepEqual(JSON.parse(readAnswer({ name: "a", runId: "r", state: "working", words: "Done.", letters: ["One.", "Two."], files: ["f"] })), { name: "a", run_id: "r", state: "working", last_words: "Done.", letters: ["One.", "Two."], files: ["f"] }, "what fits is whole, and nothing is said of a cut");
 
   // web_save: its answers made by its own code from inputs past every cap: a URL at URL_MAX, a path at PATH_MAX_CHARS
   // (and one past it), a redirect to a URL far past URL_MAX, a declared type and a failure's words far past theirs, each in

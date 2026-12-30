@@ -71,6 +71,15 @@ describe("the page of a run that leads a team", () => {
     await press(button("Name the items", asks)!);
     expect(asks.querySelector('[role="alert"]')?.textContent).toBe("Not sent: You may not answer this run.");
   });
+  it("says on a tile, and over the wall for the lead, how a run whose model key is spent goes on", async () => {
+    const spent = (run: Run) => ({ ...run, status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }) as Run;
+    const why = "The key's budget is spent. It goes on once a message brings a new model key.";
+    await page(spent(t.lead), [spent(t.asks)]);
+    const worker = await tile("refund-copy");
+    expect(worker.textContent).toContain("Needs you");
+    expect(worker.textContent).toContain(why);
+    expect(document.querySelector('[aria-label="The lead needs you"]')?.textContent).toContain(why);
+  });
   it("shows no run as a worker by its labels alone, on the wall or on its own page", async () => {
     const forged = { ...t.asks, run_id: "run-forged", labels: { started_by: "lead", worker: "cart-totals" }, team: undefined } as Run;
     const getRun = vi.fn(async (id: string) => (id === "lead" ? t.lead : forged));

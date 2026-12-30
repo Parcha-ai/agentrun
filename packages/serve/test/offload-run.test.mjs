@@ -35,21 +35,24 @@ const put = (dir, files) => {
 };
 
 /** A computer whose disk is `dir`, every program real, its TMPDIR there. */
-function machine(dir) {
+function machine(dir, more) {
   const computer = fakeComputer(dir, { folders: { [dir]: dir, "/work": join(dir, "work") }, exec: ({ argv, cwd = dir }) => {
     const ran = spawnSync(argv[0], argv.slice(1), { cwd, env: { PATH: process.env.PATH, TMPDIR: join(dir, "tmp") }, maxBuffer: 64 * 1024 * 1024 });
     return { exitCode: ran.status, stdout: ran.stdout, stderr: ran.stderr, timedOut: false, truncated: false };
   } });
   mkdirSync(join(dir, "tmp"), { recursive: true });
-  realProcesses(computer, dir);
+  realProcesses(computer, dir, more);
   // A program's output is on its own stream beside its log, as computerd keeps it.
   const read = computer.overrides["process.read"];
   computer.overrides["process.read"] = (params) => read({ ...params, stream: params.stream === "stdout" ? "log" : params.stream });
   return computer;
 }
 
+/** Lets a program's output through only a while after its exit (realProcesses' `late`). */
+const afterExit = { late: (child) => new Promise((resolve) => child.once("exit", () => setTimeout(resolve, 300))) };
+
 /** The run's folder with one repository in it, its own computer and a second one to take. */
-function world(t, files = { "a.txt": "a\n" }) {
+function world(t, files = { "a.txt": "a\n" }, more) {
   const base = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "offload-run-")));
   t.after(() => rmSync(base, { recursive: true, force: true }));
   const root = join(base, "own", "work");
@@ -57,7 +60,7 @@ function world(t, files = { "a.txt": "a\n" }) {
   mkdirSync(root, { recursive: true });
   mkdirSync(far);
   const own = machine(join(base, "own"));
-  const second = machine(far);
+  const second = machine(far, more);
   git(root, "init", "-q", "-b", "main");
   put(root, files);
   git(root, "add", "-A", "-f");
@@ -200,6 +203,32 @@ test("a command past the computer's life is stopped with its log kept; no comput
   assert.match((await one.run({ command: "true" })).text, /only a git repository can be copied/);
 });
 
+test("a program whose exit comes before its last output is read: its end waits for that output, in the answer and in the log", async (t) => {
+  const one = world(t, undefined, afterExit);
+  const said = await one.run({ command: "echo the last words" });
+  assert.match(said.text, /^Exit code 0 after \d+ s\./);
+  assert.match(said.text, /\nthe last words$/);
+  assert.match(readFileSync(join(one.root, "offload/1/log.txt"), "utf8"), /(?:^|\n)the last words\n$/);
+});
+
+test("a command stopped at its limit is read once its end is seen, its last output with it; with no end seen, the answer says that output may be missing", async (t) => {
+  const missing = /The end of its output may be missing: the command was not seen to end within 3 s of its stop\./;
+  const one = world(t, undefined, afterExit);
+  const said = await one.run({ command: "echo the last words; sleep 30" }, { limits: { runMs: 700 } });
+  assert.match(said.text, /^Stopped after \d+ s/);
+  assert.doesNotMatch(said.text, /may be missing/);
+  assert.match(said.text, /the last words$/);
+  assert.match(readFileSync(join(one.root, "offload/1/log.txt"), "utf8"), /(?:^|\n)the last words\n$/);
+
+  const unseen = world(t);
+  const ended = unseen.second.overrides["process.wait"];
+  unseen.second.overrides["process.wait"] = async ({ timeoutMs }) => (await new Promise((resolve) => setTimeout(resolve, timeoutMs)), { running: true, exitCode: null, signal: null });
+  const unsure = await unseen.run({ command: "echo the last words; sleep 30" }, { limits: { runMs: 700, stoppedMs: 3000 } });
+  assert.ok(Number(/^Stopped after (\d+) s/.exec(unsure.text)?.[1]) < 4, "the 3 s of waiting for its end are not the command's");
+  assert.match(unsure.text, missing);
+  assert.equal((await ended({ id: "p1", timeoutMs: 10_000 })).signal, "KILL");
+});
+
 test("the call's arguments: a size of the three, paths inside alone; the names that may hold a secret", () => {
   const words = (args) => offloadAsk({ command: "true", size: 8, ...args });
   assert.deepEqual(words({ folder: "./app/", files: ["out//a"] }), { command: "true", size: 8, folder: "app", files: ["out/a"] });
@@ -265,6 +294,14 @@ test("switched on: the runner does the whole call, its answer cut of held values
   const { tools } = await bindOffload({ env: {}, install: (extension) => installed.push(extension) });
   assert.deepEqual([tools.map((tool) => tool.name), tools[0].replay, installed.length], [["offload"], "unsafe", 1]);
   assert.match(text(await tools[0].execute({ command: "echo by the tool", size: 4 }, { callId: "call-3" })), /by the tool$/);
+  const rows = [];
+  const api = { callId: "call-4", conversationId: 1, commit: async (write) => write({ appendEntry: async (id, entry) => void rows.push([id, entry.kind, entry.data.summary]) }) };
+  assert.match(text(await tools[0].execute({ command: "true", size: 16 }, api, {})), /^Exit code 0/);
+  assert.deepEqual(rows, [
+    [1, "agentrun.phase", "Waiting for a second computer of 16 processors to start…"],
+    [1, "agentrun.phase", "The second computer is there. Copying the repository to it…"],
+    [1, "agentrun.phase", "Waiting for the command on the second computer to end…"],
+  ], "the run says what it waits for");
   const none = await served(t, one, { env: ON, computer: null });
   await none.claim();
   assert.match(text(await none.held.offloadCall({ command: "true", size: 4 }, "call-1")), /no computer with a folder/);

@@ -7,11 +7,12 @@ import { test } from "node:test";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
 import { kindSpec } from "../dist/device-kinds/index.js";
 import { openapiDocument } from "../dist/openapi.js";
-import { askParameters, prepareAsk, questionsOf } from "../dist/questions.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
@@ -20,6 +21,7 @@ const where = { question: "Where are you?", wants: "location" };
 const place = { latitude: 52.52, longitude: 13.4, accuracy_m: 40, at: "2026-12-28T14:03:00Z" };
 
 async function setup(t, options) {
+  await serverStoreOnTarget();
   const server = await serve(t, options);
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const ask = async (...questions) => {
@@ -359,4 +361,37 @@ test("a proposed entry's title and place are covered as a question's words are",
       assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
     }
   }
+});
+
+test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {
+  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm", "live_location"];
+  const read = (...questions) => questionsOf({ questions }, undefined, kinds);
+  const where = { question: "Where are you?", wants: "location", exact: true }, who = { question: "Who?", wants: "contact", fields: ["phone"] };
+  const moving = { ...where, live: true };
+  for (const one of [where, moving, who, free, entry, pay]) {
+    const alone = read(pay, pay, pay, one)[3];
+    assert.deepEqual([alone.wants, alone.live], [one.wants, one.live]);
+    for (const fifth of [{ question: "And the invoice?" }, one]) {
+      const last = read(pay, pay, pay, one, fifth)[3];
+      assert.deepEqual(Object.keys(last).sort(), ["multiSelect", "question"], JSON.stringify(last));
+      assert.ok(last.question.includes(one.question) && last.question.includes(fifth.question));
+    }
+    // Two calls of one round: the fifth question stands alone, and asks for nothing.
+    const round = [...read(pay, pay, pay, pay), ...read(one)];
+    fitQuestions(round);
+    assert.deepEqual([round[3].wants, Object.keys(round[4]).sort()], ["confirm", ["multiSelect", "question"]]);
+  }
+  // Too long to be read whole: in words, on one reading and on Pi's two, and nobody tells the agent that a title is missing.
+  const long = { ...entry, question: "a".repeat(2_001) };
+  for (const args of [{ questions: [long] }, prepareAsk({ questions: [long] }, kinds)]) {
+    assert.deepEqual(Object.keys(questionsOf(args, undefined, kinds)[0]).sort(), ["multiSelect", "question"]);
+    assert.equal(unaskable(args, kinds), undefined);
+  }
+  const covered = questionsOf({ questions: [{ ...entry, question: "Add the dinner with Ada?" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0];
+  assert.deepEqual([covered.question, "wants" in covered, "title" in covered], ["Add the dinner with [covered]?", false, false]);
+  // Signs nobody sees are in no title and no place; what they hid is covered.
+  const [hidden] = read({ ...entry, title: "Lu\u200bnch \u202ewith Ada", place: "Lake\u2066side" });
+  assert.deepEqual([hidden.title, hidden.place], ["Lunch with Ada", "Lakeside"]);
+  assert.ok(unaskable({ questions: [{ ...entry, title: "\u200b\u3164" }] }, kinds));
+  assert.equal("wants" in questionsOf({ questions: [{ ...entry, title: "Lunch with A\u200bda" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0], false);
 });
