@@ -75,7 +75,7 @@ test("only a server token the operator lists names a computer: another token, a 
   assert.deepEqual([secret.status, fields(secret)], [422, ["onepassword_token"]], JSON.stringify(secret.body));
 });
 
-test("a trigger starts no run on such a computer, its host's start of a firing neither; its message reaches one as its host delivers it", async (t) => {
+test("a trigger starts no run on such a computer, its host's start of a firing neither; its message reaches the one run its host was handed it for, as the host delivers it", async (t) => {
   let deliver;
   const answers = [];
   const firing = createServer(async (req, res) => {
@@ -87,7 +87,7 @@ test("a trigger starts no run on such a computer, its host's start of a firing n
   });
   await new Promise((resolve) => firing.listen(0, "127.0.0.1", resolve));
   t.after(() => firing.close());
-  const { host } = await hosted(t, { launchHook: { ...hook, url: `http://127.0.0.1:${firing.address().port}/hook` } });
+  const { host, store } = await hosted(t, { launchHook: { ...hook, url: `http://127.0.0.1:${firing.address().port}/hook` } });
   assert.equal((await host("POST", "/agents", mender())).status, 201);
   const schedule = { kind: "schedule", every_s: 86_400 };
   const target = { kind: "start_run", agent_id: "mender", input };
@@ -105,11 +105,23 @@ test("a trigger starts no run on such a computer, its host's start of a firing n
   assert.deepEqual([refused.status, fields(refused)], [422, ["computer"]], JSON.stringify(refused.body));
   assert.deepEqual((await host("GET", "/runs")).body.runs, []);
 
-  const started = await host("POST", "/agents/mender/runs", { input, computer, max_cost_usd: 1 });
-  assert.equal(started.status, 202, JSON.stringify(started.body));
-  deliver = ({ run_id, input: asked, trigger_id, firing_id }) => host("POST", `/runs/${run_id}/messages`, { content: asked.content, trigger_firing: { trigger_id, firing_id } });
-  const messaged = await fire("messages", { kind: "message_run", run_id: started.body.run_id, input });
-  assert.deepEqual([messaged.status, messaged.body.run_id], [202, started.body.run_id], JSON.stringify(messaged.body));
+  const [run, another] = await Promise.all([1, 2].map(async () => {
+    const started = await host("POST", "/agents/mender/runs", { input, computer, max_cost_usd: 1 });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    return started.body.run_id;
+  }));
+  const messages = async (id) => (await store.commands(id, 0)).length;
+  const before = [await messages(run), await messages(another)];
+  let elsewhere;
+  deliver = async ({ run_id, input: asked, trigger_id, firing_id }) => {
+    const message = { content: asked.content, trigger_firing: { trigger_id, firing_id } };
+    elsewhere = await host("POST", `/runs/${another}/messages`, message);
+    return await host("POST", `/runs/${run_id}/messages`, message);
+  };
+  const messaged = await fire("messages", { kind: "message_run", run_id: run, input });
+  assert.deepEqual([messaged.status, messaged.body.run_id], [202, run], JSON.stringify(messaged.body));
+  assert.deepEqual([elsewhere.status, elsewhere.body.error?.fields?.map((one) => [one.field, one.reason])], [422, [["trigger_firing.firing_id", "not_due"]]], JSON.stringify(elsewhere.body));
+  assert.deepEqual([await messages(run), await messages(another)], [before[0] + 1, before[1]]);
 });
 
 test("a start's computer is a sandbox of a provider that opens one, its id and its folder; each fault is on its field, and nothing starts", async (t) => {
