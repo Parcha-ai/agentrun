@@ -104,3 +104,4 @@ test("release during a remake does not delete the lost computer again and discar
     ["connect", "c2"], ["attach", "c2"], ["close", "c2"], ["delete", "c2"]]);
   assert.deepEqual(await intervals(), [["modal", "c1", 0, false, 0, 0], ["modal", "c2", 10, false, 10, 0]]);
 });
+// Played once more on this commit.

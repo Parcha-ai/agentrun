@@ -484,3 +484,4 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.equal(w.tool.requests(), sent, "it was never sent again");
   });
 }
+// Played once more on this commit.

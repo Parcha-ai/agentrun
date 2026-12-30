@@ -264,3 +264,4 @@ test("a Mode 2 Daytona sandbox with DAYTONA_ARCHIL_EGRESS and AGENTRUN_DAYTONA_S
 test("a Mode 2 E2B sandbox on the real registry takes the same Archil path, built from its saved key", async (t) => {
   await fullArchilPath(t, "e2b");
 });
+// Played once more on this commit.

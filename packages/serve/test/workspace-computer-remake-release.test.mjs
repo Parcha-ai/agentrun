@@ -264,3 +264,4 @@ for (const [row, expected] of Object.entries(snapshots)) {
     assert.deepEqual(events, traces[row]);
   });
 }
+// Played once more on this commit.

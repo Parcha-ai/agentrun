@@ -676,3 +676,4 @@ test("a capacity refusal's log line cuts the provider's saved keys from the prov
   assert.ok(!said[0].includes(KEY), said[0]);
   assert.match(said[0], /team over its sandbox quota /);
 });
+// Played once more on this commit.

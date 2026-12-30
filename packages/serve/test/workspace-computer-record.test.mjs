@@ -504,3 +504,4 @@ for (const [stop, watchFirst] of [["release", false], ["release", true], ["gone"
     assert.deepEqual(one.lines, lines);
   });
 }
+// Played once more on this commit.

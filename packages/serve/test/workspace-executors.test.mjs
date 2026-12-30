@@ -106,3 +106,4 @@ test("an edit with half a replacement, or with two that name one text twice, is 
   }
   assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "one\ntwo\n");
 });
+// Played once more on this commit.

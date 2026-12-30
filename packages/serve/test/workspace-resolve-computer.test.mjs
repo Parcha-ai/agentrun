@@ -658,3 +658,4 @@ test("Archil's image \"dev\" launches its dev configuration (the dev box image, 
   assert.deepEqual(await resolveComputer({ kind: "sandbox", provider: "archil", image: "devel" }, 2, real, refusing), { refused: 'Archil has no sandbox image "devel". It offers the sandbox image dev: pick one for this agent\'s computer in Settings → Computers.' });
   assert.deepEqual(refusing.launched, [], "nothing was launched");
 });
+// Played once more on this commit.

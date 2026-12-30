@@ -60,3 +60,4 @@ test("glob: many *s against a long name answer in one pass, where the regex back
   assert.ok(took < 1000, `three tests took ${Math.round(took)} ms`);
   assert.equal(GLOB_MAX, 256);
 });
+// Played once more on this commit.

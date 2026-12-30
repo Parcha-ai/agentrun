@@ -42,3 +42,4 @@ test("a run in a workspace on a server with a connected GitHub App checks out it
   assert.equal(mintsAsked(own.github, asked).length, 1, "the run in no workspace had the App's token minted");
   assert.ok(site.seen.length > fetched && site.seen.slice(fetched).every((request) => request.authorization !== null), "and fetched with it");
 });
+// Played once more on this commit.

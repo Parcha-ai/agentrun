@@ -97,3 +97,4 @@ test("an image the owner names (AGENTRUN_DOCKER_IMAGE) is pulled, never built", 
   assert.equal(imageOfRun(ran(calls)[0]), named, "the computer runs the named image");
   await answer.release();
 });
+// Played once more on this commit.
