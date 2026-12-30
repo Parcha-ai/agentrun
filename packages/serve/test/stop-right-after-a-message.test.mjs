@@ -305,6 +305,22 @@ for (const name of ["Claude Code", "pi"]) for (const [when, ms, between] of [["a
     assert.equal(once1(await talk.last(), "drop 3"), 1, "it carries the stopped words once");
     assert.equal((await talk.texts("user_message")).filter((text) => text.includes("drop 3")).length, 1, "on the timeline once");
   });
+  if (ms === 0) test(`${name}: a message waits behind a turn, two stops come, and the next message is typed at once: it is one request, and each stands on the record once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    assert.equal(await talk.say("drop 2"), undefined);
+    await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked for drop 2");
+    assert.equal(await talk.say("drop 3"), undefined);
+    await pause(1_500);
+    // All three go out before the first is answered.
+    assert.deepEqual(await Promise.all([talk.stop(), talk.stop(), talk.say("say 4")]), [subject.stopped, subject.stopped, undefined]);
+    await talk.answered("say 4");
+    await talk.rested("say 4");
+    await pause(1_000);
+    assert.deepEqual(await talk.asked(), ["say 1", "drop 2", "say 4"], "one request, and none for the stopped message");
+    assert.equal(once1(await talk.last(), "drop 3"), 1, "it carries the stopped words once");
+    const said = await talk.texts("user_message");
+    assert.deepEqual(["drop 3", "say 4"].map((words) => said.filter((text) => text.includes(words)).length), [1, 1], "each on the timeline once");
+  });
   if (ms === 0) test(`${name}: one stop with a message waiting behind the turn: the message is the next turn, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
     assert.equal(await talk.say("drop 2"), undefined);
