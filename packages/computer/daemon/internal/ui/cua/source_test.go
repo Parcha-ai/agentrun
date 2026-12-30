@@ -493,6 +493,42 @@ func TestAFieldWithNoNameIsNotTheOneItReplaced(t *testing.T) {
 	}
 }
 
+// The name is kept for a set that was applied, and only while the field shows it: not once somebody typed another value.
+func TestAFieldsOwnNameIsKeptOnlyWhileItIsItsValue(t *testing.T) {
+	for name, applied := range map[string]bool{"another value came between": true, "the set was not applied": false} {
+		r := newRig(t)
+		ref := r.ref("Formula Bar")
+		show := func(label, value string) {
+			r.fake.locked(func() {
+				field := r.fake.trees[1001].elements[2]
+				field["label"], field["value"] = label, value
+			})
+		}
+		r.fake.locked(func() {
+			r.fake.hook = func(f *fake, tool string, args obj) obj {
+				if tool != "set_value" {
+					return nil
+				}
+				f.trees[1001].elements[2]["value"] = args["value"]
+				if !applied {
+					return failed("write_not_applied", "mismatch", "the value is another")
+				}
+				return nil
+			}
+		})
+		result := r.on(`{"set":"` + ref + `","value":"Formula Bar"}`)
+		if len(result.Steps) != 1 || result.Steps[0].Verified != applied {
+			t.Fatalf("%s: %s", name, asJSON(result))
+		}
+		if applied {
+			show("Formula Bar", "other")
+			r.observe(`{"target":{"window":"1001"},"full":true}`)
+		}
+		show("Formula Bar", "Formula Bar")
+		stepRefused(t, r.on(`{"set":"`+ref+`","value":"x"}`), ui.KindStale, "gone")
+	}
+}
+
 func TestAnImage(t *testing.T) {
 	r := newRig(t)
 	seen := r.observe(`{"image":{"maxEdge":1000}}`)

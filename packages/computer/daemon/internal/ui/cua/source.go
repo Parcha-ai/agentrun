@@ -56,7 +56,7 @@ type Source struct {
 	apps    map[string]bool
 	twins   map[string]int
 	// seen is each window's identities in its last reading; ownName the one a set here gave its own name as its value,
-	// for as long as each reading has it.
+	// for as long as each reading shows it with that value.
 	seen     map[string]map[string]bool
 	ownName  map[string]string
 	readings int

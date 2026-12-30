@@ -254,14 +254,14 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 	// Each element's identity, and how often each is there. A label that is also the value is the name all the same in
 	// the one field a set here gave its own name, where the reading before had none with no name in that place.
 	count := map[string]int{}
-	before, now := s.seen[windowID], map[string]bool{}
+	before, now, kept := s.seen[windowID], map[string]bool{}, false
 	var identify func(nodes []*branch, parent string)
 	identify = func(nodes []*branch, parent string) {
 		for _, n := range nodes {
 			n.identity = identity(n.row, parent, name(n.row))
 			if n.row.Value != nil && n.row.Label == *n.row.Value {
 				if labelled := identity(n.row, parent, n.row.Label); labelled == s.ownName[windowID] && !before[n.identity] {
-					n.identity = labelled
+					n.identity, kept = labelled, true
 				}
 			}
 			now[n.identity] = true
@@ -271,7 +271,7 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 	}
 	identify(top, "")
 	s.seen[windowID] = now
-	if !now[s.ownName[windowID]] {
+	if !kept {
 		delete(s.ownName, windowID)
 	}
 

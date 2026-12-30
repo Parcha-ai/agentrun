@@ -287,7 +287,7 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 	if err != nil {
 		return ui.Run{}, err
 	}
-	if step.Value == target.label {
+	if step.Value == target.label && !done.notApplied {
 		s.ownName[window] = target.identity
 	}
 	// A password is never read back, so its set is never verified.
