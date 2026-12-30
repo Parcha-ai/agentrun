@@ -12,7 +12,8 @@
 // A message the session refuses because the run has ended (REFUSED_OVER) is not told to the TUI as refused: Codex would
 // keep it as unconfirmed, never send it, and hold back what is queued behind it. Its request stays open, and the words go
 // to the run as its next message (`post`), once, under the id Codex gave them, when the session's connection has closed,
-// or after KEPT_MS where it has not (a stopped run that holds its computer ends only once that is released).
+// or after KEPT_MS where it has not (a stopped run that holds its computer ends only once that is released), or where the
+// run still reads as at work once it has.
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -219,8 +220,9 @@ function shownQuestion({ method, params, result }) {
  *  is settled; undefined when it has it, or the TUI was told. `stays()`: whether a message of the TUI's was refused for
  *  the run's end and no session came since: the TUI then stays at a stopped run too. Such a message is posted with
  *  `takes` `{ next: true }`, never to be the answer to what the run asks by then: refused for that, its why is `moved`.
- *  `ending` is the why of one that a run still ending takes in no way yet: with the connection open it stays kept, those
- *  behind it too, and goes again after `roundWait(n)`, each round under a key of its own.
+ *  `ending` is the why of one that a run still ending takes in no way yet: with the connection open, or closed and the run
+ *  still read as at work, it stays kept, those behind it too, and goes again after `roundWait(n)`, each round under a key
+ *  of its own.
  *  `say(message)`: a plain line in the conversation on screen, false when there is none to write it to now.
  *  `link(local, remote)` joins the TUI's socket to the server's, past the handshake the caller sent: `dropped()` once the
  *  server's side has closed, `gone()` once the TUI's has. */
@@ -271,19 +273,26 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
     };
     // Counted from 0 again by a message the run took: its session is on its way.
     let n = 0;
+    // The connection has closed, and the run last read as at work with no session: it may still be ending, for long.
+    let lost = false;
+    /** Whether the run's end may still wait: a message then waits in it, in rounds. */
+    const mayEnd = () => !held || lost;
     const redial = async (end) => {
       if (end && !(await end)) return;
       for (; ; n++) {
         await sleep(redialMs(n, random), undefined, { signal: stop.signal });
         const found = await dialSession(stop.signal);
         if (stop.signal.aborted || found === "over") return;
+        lost = found === "away";
+        // Its wait may have run out before this read.
+        if (lost && kept.length && !flushing) keptTimer ??= setTimeout(goKept, 0).unref();
         // Messages refused for the run's end were meant for the run as it had ended: never the answer to a question it asks
         // by now.
         if (kept.length && typeof found === "object" && !found.takes?.ended) giveBack(`Not sent: ${found.words}`), settleKept();
         else if ((kept.length || flushing) && found !== "away") {
           let moved = await flush();
-          // Kept by a round the connection closed in: its last one is now.
-          if (kept.length && !stop.signal.aborted) moved = await flush();
+          // Kept by a round under way as the run was read: its last one is now.
+          if (kept.length && !stop.signal.aborted) moved = (await flush()) || moved;
           if (moved && found !== "up") continue;
         }
         // A message on its way is settled first: one Codex never saw answered is one it queues to send again, to the session.
@@ -322,7 +331,7 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
         // Its turn is past any question shown before it.
         shown = undefined;
         n = 0;
-        for (const message of taken(request, open && !held)) tell(message);
+        for (const message of taken(request, open && mayEnd())) tell(message);
         return { took: true };
       });
       posting = settled;
@@ -338,7 +347,10 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
     // Some were handed on with the connection open: the run's end waits, so the next goes at once.
     let endWaits = false;
     // Once the connection has closed, the run is read first (redial).
-    const goKept = () => void (held || flush().catch(() => {}));
+    const goKept = () => {
+      if (!mayEnd()) return void (keptTimer = undefined);
+      flush().catch(() => {});
+    };
     const keep = (request, text) => {
       stays = true;
       if (!leftKept) typed = new Promise((resolve) => (leftKept = resolve));
@@ -366,14 +378,14 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
         const { request, text, rounds = 0 } = one;
         const own = request.params.clientUserMessageId;
         const key = one.key ?? (sent?.text === text && sent.at === undefined ? sent.key : typeof own === "string" && KEY.test(own) ? own : randomUUID());
-        const open = !held;
+        const open = mayEnd();
         last = await hand(request, text, { next: true }, rounds ? `${key}-${rounds + 1}` : key, open);
         if (last.ending) kept.unshift({ request, text, key, rounds: rounds + 1 });
         moved ||= !last.why && (last.took || last.moved || last.ending) === true;
         ending ||= open && last.took === true;
       }
       if (ending) endWaits = true;
-      if (ending && !held && !final && !stop.signal.aborted) note("Started", SAY_ENDING);
+      if (ending && mayEnd() && !final && !stop.signal.aborted) note("Started", SAY_ENDING);
       if (last.ending && !stop.signal.aborted) {
         keptTimer = setTimeout(goKept, roundWait(kept[0].rounds)).unref();
         return moved;

@@ -135,14 +135,14 @@ app-server.
   refused: its request stays open, and once the connection has closed its words go to the run as its next message
   (`POST /runs/{run_id}/messages`), once, under Codex's own id for them (`clientUserMessageId`, the `Idempotency-Key`).
   The terminal stays open for it at a stopped run too. Where the connection is still up 8 seconds after the refusal (a
-  long last save, or a computer its owner holds), the words go then, once, and the terminal says that they are in and
-  go on after the end. Several go each once, in the order typed. Each says how it may be taken (`expect_mode`):
-  `follow_up`, then `steer` where the run is at work by then. A run that waits for an answer by then refuses both, and
-  the message goes back into Codex's box, never sent as the answer. A run still ending takes no steer, so there a
-  message behind another waits: it is sent again in rounds while the connection is up (after 5 seconds, 20, then each
-  minute), each under a key of its own, and a last time once it has closed. One the run does not take goes back into
-  the box with the server's sentence. Those behind it go back too, and none is tried again by itself. Codex sends what
-  it queued itself once it is back on the run.
+  long last save, or a computer its owner holds), or has dropped while the run still reads as at work, the words go
+  then, once, and the terminal says that they are in and go on after the end. Several go each once, in the order typed.
+  Each says how it may be taken (`expect_mode`): `follow_up`, then `steer` where the run is at work by then. A run that
+  waits for an answer by then refuses both, and the message goes back into Codex's box, never sent as the answer. A run
+  still ending takes no steer, so there a message behind another waits: it is sent again in rounds (after 5 seconds,
+  20, then each minute), each under a key of its own, and a last time once the run reads as ended or its session is
+  back. One the run does not take goes back into the box with the server's sentence. Those behind it go back too, and
+  none is tried again by itself. Codex sends what it queued itself once it is back on the run.
 
 ## Carry-over from the pane path (later steps, same shape)
 

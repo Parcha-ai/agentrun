@@ -689,12 +689,13 @@ test("whichever answer is lost, a message meant for a run that had ended is writ
 });
 
 /** Messages `a`, `b` and `c` refused on a run whose end waits, the connection up: `state.closing` until it has ended, `state.reads`
- *  what it reads as from then on, `state.up` whether its session is. `lost`: posting's. */
-function stillEnding({ lost, roundWait = () => 60 } = {}) {
+ *  what it reads as from then on, `state.up` whether its session is. `lost`: posting's. `found`:
+ *  what the run is found as with the connection closed. */
+function stillEnding({ lost, roundWait = () => 60, found = { words: SAY_DONE, takes: { ended: "stopped" } } } = {}) {
   const state = { closing: true, up: false };
   const run = ruled((written) => (written.length ? (state.reads ?? "steer") : "follow_up"), { closing: () => state.closing });
   const { posts, post } = posting(run, lost);
-  const one = terminal({ keptMs: 20, roundWait, dialSession: async () => (state.up ? "up" : { words: SAY_DONE, takes: { ended: "stopped" } }), atEnd: async () => true, post });
+  const one = terminal({ keptMs: 20, roundWait, dialSession: async () => (state.up ? "up" : found), atEnd: async () => true, post });
   for (const id of ["a", "b", "c"]) one.type(id, id), one.refuse(id);
   return { ...one, state, run, posts, of: (id) => posts.filter(({ content }) => content === id) };
 }
@@ -733,6 +734,25 @@ test("a run still ending by the last round, once its connection closed: the mess
   await settled(() => answer("c"));
   assert.deepEqual(["b", "c"].map((id) => answer(id).error.message), [STILL_ENDING, BEHIND]);
   assert.deepEqual([run.written.length, of("b").length], [1, 4]);
+  link.gone();
+});
+
+for (const [name, then, said] of [
+  ["it is back, and the message that waited goes once", { up: true }, undefined],
+  ["it asks a question, and the message that waited goes back into its box", { reads: "answer" }, NO_ANSWER],
+]) test(`a run still ending, its connection lost and its read still at work: the rounds go on; then ${name}`, async () => {
+  const { state, run, posts, of, answer, link } = stillEnding({ found: "away" });
+  await settled(() => of("b").length >= 2);
+  link.dropped();
+  const { length } = of("b");
+  await settled(() => of("b").length >= length + 4);
+  assert.ok(of("b").length >= length + 4, "rounds with the connection closed");
+  assert.deepEqual([run.written, answer("b")], [[["a", "follow_up"]], undefined]);
+  Object.assign(state, { closing: false, ...then });
+  await settled(() => answer("c"));
+  assert.equal(answer("b").error?.message, said);
+  assert.deepEqual(run.written.map(([content]) => content), said ? ["a"] : ["a", "b", "c"]);
+  assert.ok(posts.every(({ expect_mode }) => expect_mode));
   link.gone();
 });
 
@@ -806,6 +826,16 @@ test("a stopped run whose end waits (its computer held): the message goes with t
   assert.ok(answer("words0")?.result?.turn.id);
   assert.equal(notices[0], ENDING);
   assert.equal(got.find((message) => message.method === "turn/completed")?.params.turn.id, answer("words0").result.turn.id, "no turn shown at work");
+  assert.deepEqual(seen.turns, ["mine-0"], "nothing twice after the reconnect");
+});
+
+test("the connection lost while the run still ends, which reads as at work with no session: the message goes all the same, once, and does not wait for the end", { timeout: 90_000 }, async (t) => {
+  const { out, seen, answer, notices } = await attach(t, "over-lost", { sends: RUN_OVER, dropAfterMs: 1_000, drop: "lost", awayMs: 25_000, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
+  assert.equal(out.code, 0, out.err);
+  assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on", expect_mode: "follow_up" }]);
+  assert.ok(seen.postedAt[0] - seen.droppedAt < 15_000, `${seen.postedAt[0] - seen.droppedAt} ms after the connection was lost`);
+  assert.ok(answer("words0")?.result?.turn.id);
+  assert.deepEqual(notices.slice(0, 2), [SAY_AWAY, ENDING]);
   assert.deepEqual(seen.turns, ["mine-0"], "nothing twice after the reconnect");
 });
 
