@@ -1347,3 +1347,23 @@ test("sums that never answer hold a sync 3 seconds, then every file due is read:
 	assert.equal(sink.puts.get(path), 2);
 	sameFiles(sink, files);
 });
+
+test("a file that grows after its folder was listed is put as the copy holds it, and the next sync brings it whole, though it rests by then", async () => {
+	const files = new Map([["new/a.log", Buffer.from("one\n")], ["new/b.txt", Buffer.from("b\n")]]);
+	const { client, seen } = pulling(files);
+	const listed = seen.entries.splice(0);
+	const sink = keeping();
+	const sync = new FolderSync(client, sink);
+	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
+	// Listed at its first size; its copy begins one write later, and one more comes while the copy is made.
+	seen.entries.push(...listed);
+	files.set("new/a.log", Buffer.from("one\ntwo\n"));
+	assert.equal((await sync.sync()).ok, true);
+	assert.equal(sink.kept.get("new/a.log").toString(), "one\ntwo\n");
+	files.set("new/a.log", Buffer.from("one\ntwo\nthree\n"));
+	const at = seen.entries.findIndex((entry) => entry.path.endsWith("a.log"));
+	seen.entries[at] = { ...seen.entries[at], size: 14, mtimeMs: 2 };
+	assert.equal((await sync.sync()).ok, true);
+	sameFiles(sink, files);
+	assert.deepEqual([...sink.puts], [["new/a.log", 2], ["new/b.txt", 1]]);
+});
