@@ -2709,9 +2709,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
   const pinnedOf = runRevisionSelector(agents.revision);
   const startDeps: StartDeps = {
-    heldNetwork: (kind, provider) => {
+    heldNetwork: (kind, provider, rule) => {
       const entry = claimRegistry().PROVIDERS.find(one => one.id === provider);
-      const policy = networkPolicy(kind, entry, boxAllow, explicitNetwork);
+      const policy = networkPolicy(kind, entry, rule.boxAllow, rule.boxAllowSet === true);
       if (policy.mode === "unknown") return undefined;
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
@@ -5535,6 +5535,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         throw new Error("Incomplete held computer usage binding.");
       }
       return { hostScope: launch.hostScope, digest: launch.heldUsageDigest };
+    },
+    startedWith: async (runId) => {
+      const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
+        (error: unknown) => error instanceof StoreLaunchMissing ? undefined : Promise.reject(error));
+      return launch?.boxAllow === undefined ? undefined : { boxAllow: launch.boxAllow, set: launch.boxAllowSet === true };
     },
     launchNetwork: async (runId) => {
       const launch = await store.runs.launch(runId).then(row => readLaunchBody(row.body),
