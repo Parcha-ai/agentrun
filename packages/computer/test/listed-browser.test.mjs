@@ -264,6 +264,8 @@ test("a browser starts behind its gate and is driven through the relay; the secr
 	const { line, lines, stop, ended } = await browser(where, { window: { width: 390, height: 844 } });
 	assert.equal(line.ready, true, JSON.stringify(line));
 	const profile = join(where.dir, "page", "profile");
+	assert.deepEqual(json(profile, "size.json"), { windowId: 7, width: 390, height: 844, front: "page-2" }, "sized before it was ready, by a new tab");
+	assert.deepEqual(json(profile, "pages.json"), ["page-2"], "the first tab, with Chrome's own bar on it, is closed");
 
 	const client = new WebSocket(`ws://${LOOPBACK}:${line.port}${RELAY_PATH}`, { headers: { [RELAY_HEADER]: SECRET, "x-vendor-token": "vendor" } });
 	const reply = await new Promise((done, failed) => {
@@ -336,6 +338,7 @@ test("a browser that can't start says why in one line and leaves nothing running
 	};
 	assert.match(await failed({ chrome: chrome("FAKE_CHROME_MODE=sandbox") }), /could not start its sandbox.*Chrome said:\n.*No usable sandbox/s);
 	assert.match(await failed({ chrome: chrome("FAKE_CHROME_MODE=hang"), readyMs: 1_500 }), /did not answer in time/);
+	assert.match(await failed({ chrome: chrome("FAKE_CHROME_MODE=no-size") }), /^Chrome could not make its page 1280x800 pixels \(Browser\.setContentsSize: Active contents not found\)/);
 	assert.match(await failed({ chrome: join(scratch, "no-such-chrome") }), /Chrome could not be started/);
 	const taken = createServer();
 	await new Promise((done) => taken.listen(0, LOOPBACK, done));

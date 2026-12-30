@@ -12,7 +12,7 @@ export interface ListedBrowserConfig {
 	secret: string;
 	/** When it ends, an ISO time within a day. */
 	deadline: string;
-	/** The window Chrome opens with, in pixels. */
+	/** The page's size, in pixels: Chrome's window is higher, by its own bar (gate.ts sizePage). */
 	window: { width: number; height: number };
 }
 
