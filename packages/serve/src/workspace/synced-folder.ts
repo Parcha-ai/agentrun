@@ -586,6 +586,39 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
   return made;
 }
 
+/** The syncs (`sync`, syncOf's) of a kept computer's folder whose first save (`first`: the folder pulled whole, `held` set)
+ *  is made while the turn goes on in the computer: the turn needs nothing of the store. Until it is made, a call that asks
+ *  for its sync is answered at once, and its files are saved with the rest right after; what the run says of files that may
+ *  be missing holds until then (runner/final-sync.ts). A sync no call asked (the final one, a copy) waits for it. `save`:
+ *  made now; a call's sync, or the final one, makes one that failed again. */
+export function savedBeside(sync: FolderSyncs, held: HeldFolder, first: () => Promise<void>): { sync: FolderSyncs; save: () => Promise<void> } {
+  let saving: Promise<Result<void>> | undefined;
+  let asked: SyncAsked | undefined;
+  /** The first save, and what calls changed while it was made. */
+  const save = (): Promise<Result<void>> =>
+    (saving ??= (async (): Promise<Result<void>> => {
+      try {
+        await first();
+      } catch (error) {
+        return fail((error as { code?: unknown } | null)?.code === "gone" ? "gone" : "refused", message(error));
+      }
+      return asked === undefined ? ok(undefined) : sync(asked);
+    })().finally(() => void (saving = undefined)));
+  return {
+    save: async () => void (await save()),
+    sync: async (by, how) => {
+      if (held.folder !== undefined) return sync(by, how);
+      if (by !== undefined) {
+        asked = by;
+        void save();
+        return ok(undefined);
+      }
+      const saved = await save();
+      return held.folder === undefined ? saved : sync(by, how);
+    },
+  };
+}
+
 /** A synced folder's syncs (`sync`, syncOf's) with its final one (`final`, made once, before the release: the run's end
  *  or park, runner/final-sync.ts). Once the final one is made, any sync asked before it answers fails at once instead of
  *  waiting behind it in the queue: its hook returns at its deadline, so a sync asked after that is asked behind one left

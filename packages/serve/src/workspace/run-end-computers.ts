@@ -66,7 +66,7 @@ import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import type { ComputerDeps } from "./computer-deps.js";
 import { cleanupProviderOptions, keptMountRevoke, sweepKeptComputers } from "./computer-janitor.js";
-import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, keptForRaise, type KeptHolder, type KeptMountRevoke, readKept } from "./computer-kept.js";
+import { capKeepKeyOf, endingKept, finishedKept, forgetEnded, type Kept, type KeptHolder, type KeptMountRevoke, keptPastEnd, keptUnsaved, readKept, unsavedKeepKeyOf, unsavedKeepOver } from "./computer-kept.js";
 import { apartFromOffload, letGoLeft } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
 import type { ComputerSetting } from "./resolve-computer.js";
@@ -313,13 +313,21 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
-  /** The run's kept computer a stop at its cap leaves for the raise (keptForRaise), its time still ahead. A read that
+  /** The end of `kept`, once it is gone, where an end of the run kept it for files its last save left: said on the log, its
+   *  note removed. */
+  const unsavedGone = async (runId: string, kept: Kept): Promise<void> => {
+    const agentId = (await store.runs.get(runId))?.agentId;
+    if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
+    log(unsavedKeepOver(runId, kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
+    await store.settings.remove(unsavedKeepKeyOf(agentId, runId));
+  };
+  /** The run's kept computer its end leaves for its next message (keptPastEnd), its time still ahead. A read that
    *  fails leaves nothing: the end goes on as at any stop. */
   const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | undefined> => {
     try {
       const kept = await readKept(store.settings, runId);
       if (!kept || kept.ending || kept.ended || kept.taking !== undefined || kept.epoch > epoch) return undefined;
-      if (!(await keptForRaise(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
+      if (!(await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept))) return undefined;
       const leftMs = kept.until - (await store.sealedKeys.clock());
       return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
     } catch {
@@ -335,15 +343,16 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(self ? { self } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
     for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
   };
-  /** A cancel or a purge of a stopped run is written with no runner to end it (store cancelStopped, runs.purge), so the
-   *  run is read until the keep's time, and either ends its computer at once. A follow-up ends the watch: the run is a
-   *  claim's again. A row gone leaves it to the janitor, as a process gone does: no end can tell whose it was. */
+  /** A cancel, a purge or a delete of a run that is over is written with no runner to end it (store cancelStopped,
+   *  runs.purge), so the run is read until the keep's time, and each ends its computer at once. A follow-up ends the
+   *  watch: the run is a claim's again. */
   const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
     const last = Date.now() + leftMs;
     const look = async (): Promise<void> => {
       const read = await store.runs.get(claim.runId).then((run) => ({ run }), () => undefined);
       if (!read) return next();
-      if (read.run?.state !== "stopped" || read.run.startedAt !== claim.startedAt) return;
+      if (!read.run) return void (await endPurged(claim.runId));
+      if ((read.run.state !== "stopped" && read.run.state !== "ended") || read.run.startedAt !== claim.startedAt) return;
       if (read.run.purgedAt != null) await endPurged(claim.runId);
       else if (read.run.outcome === "cancelled") await end(claim);
       else next();
@@ -429,6 +438,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       if (finished || !kept) return;
       finished = true;
       await finishedKept(store.settings, runId, kept, revoked);
+      await unsavedGone(runId, kept).catch(() => undefined);
     };
     const endAccount = async (account: EndAccount) => {
       // Box ids are local to an account. Deleting a namesake in the new region cannot
