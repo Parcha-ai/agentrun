@@ -245,6 +245,11 @@ export type ToolHost = {
   /** The operator's limits on the run's browser sends, as its launch keeps them (RunLaunch.browserSends,
    *  browser-sends.ts). Absent: the browser's sends are counted, never refused. */
   browserSends?: BrowserSendLimits;
+  /** The hosts the run's browser is held to, as its launch keeps them (RunLaunch.browserOnly). With it, the browser tool
+   *  opens the listed browser of `planeBrowsers.only`, or none (listed-browser.ts). */
+  browserOnly?: readonly string[];
+  /** The run's harness, by id: whether a listed browser's pictures may go to it (listed-browser.ts listedPictures). */
+  harness?: string;
 };
 /** A fake mail account's servers, on loopback (email/email-faux.ts), and the kind of server it plays: what email_file's
  *  description says, which a loopback account saved as `other` would otherwise read as folders. */
@@ -636,7 +641,7 @@ const browserTool: ToolEntry = {
   // grant costs nothing.
   byDefault: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }, { LISTED_BROWSER, listedPictures, noListedBrowser, ownBrowserRefusal }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -645,13 +650,18 @@ const browserTool: ToolEntry = {
       import("./browser-person.js"),
       import("./browser-computer.js"),
       import("@parcha/pi-browser/driver/cdp"),
+      import("./listed-browser.js"),
     ]);
+    // A run whose browser is held to a list of hosts: that browser, opened by the runner (host.planeBrowsers.only), or a
+    // refusal of every call. Nothing below opens another for it: not its agent's own, not the plane's vendor, not one made
+    // on this process's keys.
+    const only = host.browserOnly;
     // The agent's computer, where it is a browser, wins over the plane's pick: the run's sessions are that provider's,
     // opened through the claim, with no saved sign-in or plane check of their own.
     const computer = host.browserComputer;
     const planeVendor: string = planeOf(host.env).browser ?? DEFAULT_BROWSER_VENDOR;
-    const vendor = computer?.provider ?? planeVendor;
-    const planeRefused = !computer && isUnavailable(planeVendor as Resolution) ? new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${whyUnavailable(planeVendor)}.`)) : undefined;
+    const vendor = only ? LISTED_BROWSER : (computer?.provider ?? planeVendor);
+    const planeRefused = only ? (computer ? ownBrowserRefusal() : host.planeBrowsers?.only ? undefined : noListedBrowser()) : !computer && isUnavailable(planeVendor as Resolution) ? new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: ${whyUnavailable(planeVendor)}.`)) : undefined;
     // The run's saved sign-in: on the runner (one process, many claims) read from the store under this run's own claim
     // (sign-ins-store.ts runSignIn), never from the process; on the old per-run process, over its own secrets' pipe.
     // An agent with none saved has its first made at the vendor now, over this run's own claim keys (the runner's for the
@@ -661,11 +671,12 @@ const browserTool: ToolEntry = {
     const vendorFetch = async () => (host.env[FAUX_ENV] ? fauxFetch(host.env, FAUX_VENDOR_API_ENV) : fetch);
     // A run's own process holds no seal key: its runner opens the run's sign-in under the claim (held.ts runSignIn).
     const atRunner = held();
-    const handed = computer ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: host.planeBrowsers?.vendors ?? vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
+    // A listed browser keeps no saved sign-in.
+    const handed = computer || only ? undefined : host.claim ? (planeRefused || !host.store ? undefined : host.sealKey ? await runSignIn(host.store, host.sealKey, host.claim, vendor, { vendors: host.planeBrowsers?.vendors ?? vendorsOver(() => host.env, vendorFetch), log: runLog }) : await atRunner?.runSignIn(vendor)) : handedSignIn();
     const kept = !planeRefused && handed?.provider === vendor ? handed : undefined;
     // Tests only (--faux): the faux browser's computer provider and driver stand in for the plane vendor's and the raw-CDP
     // driver. The agent's browser computer is still the claim's, so a test hands the claim a faux provider of its own.
-    const faux = !computer && host.env[FAUX_ENV] ? host.env[FAUX_BROWSER_ENV] : undefined;
+    const faux = !computer && !only && host.env[FAUX_ENV] ? host.env[FAUX_BROWSER_ENV] : undefined;
     const stand = faux ? ((await import(pathToFileURL(faux).href)) as { default: (env: NodeJS.ProcessEnv, vendor: string, signIn?: typeof kept) => { computer: unknown; driver: unknown } }).default(host.planeBrowsers?.vendorEnv?.() ?? host.env, vendor, kept) : undefined;
     // The session's browser: the claim's (the agent's computer), else the plane's vendor, opened by the runner on the keys
     // it holds for the claim (host.planeBrowsers: the run holds none), under the run's labels. One that cannot be made
@@ -870,7 +881,7 @@ const browserTool: ToolEntry = {
     });
     const browser = createBrowserExtension({ provider, decisions: {
       guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
-    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
+    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter, ...(only ? { pictures: listedPictures(host.harness) } : {}) });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -878,7 +889,11 @@ const browserTool: ToolEntry = {
     host.install(extension);
     host.onConversation(async (tx, conversationId) => {
       // The profile is the host's choice, never the model's: the agent's one sign-in, when the run was handed it.
-      const policy = kept ? { ...DEFAULT_BROWSER_POLICY, profile: { name: SIGN_IN_KEY, save: kept.save } } : DEFAULT_BROWSER_POLICY;
+      const policy = {
+        ...DEFAULT_BROWSER_POLICY,
+        ...(kept ? { profile: { name: SIGN_IN_KEY, save: kept.save } } : {}),
+        ...(only ? { navigation: { allow: [...only] } } : {}),
+      };
       Object.assign(await tx.doc(browser.docs.Config, conversationId as never), { label: "run", run: host.where.ref.id, policy });
     });
     host.beforeResume(async (harness) => {

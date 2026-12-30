@@ -32,6 +32,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   vendorWindow: true,
   // Its proxy forwards with the fetch it is handed: a model the route translates onto its wire runs on it.
   forwardsRoute: true,
+  // The CLI opens a tool's picture to make it smaller, and only one over a size of its own: 1280x720 goes to the model
+  // unread, broken pixels and all (images.test.mjs, on the pinned CLI).
+  passesPictures: true,
   // Anthropic's ids hold no dot; OpenRouter names the same models with dots (anthropic/claude-sonnet-5.5).
   normalizeModel: (model: { provider: string; modelId: string }) => (model.provider === "anthropic" ? { ...model, modelId: model.modelId.replaceAll(".", "-") } : model),
   // Its own sub-agents (the adapter's `subagents`): TaskStop stops one, and its settings hold how many work at once and how

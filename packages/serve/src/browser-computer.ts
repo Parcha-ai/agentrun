@@ -115,6 +115,10 @@ async function claimSaver(key: string, tag: string, owner: string, signal: Abort
   }
 }
 
+/** Whether `asked` is the list `only`, in any order. */
+const sameList = (asked: readonly string[] | undefined, only: readonly string[]): boolean =>
+  asked !== undefined && asked.length === only.length && [...asked].sort().every((host, at) => host === [...only].sort()[at]);
+
 /** pi-browser's provider over `computer`, a browser computer the claim or the plane opened. */
 export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserComputerOptions = {}): BrowserProvider {
   const features = computer.features;
@@ -127,6 +131,8 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
     // What a session is created with that its record may say: Verified where the provider offers stealth; no proxy,
     // place, region or context by id (serve's policy asks none).
     settings: { proxies: false, verified: features.stealth === true, geolocation: false, region: false, context: false },
+    // Its provider holds each session to the list the claim opened it with (create, below, takes no other).
+    ...(computer.only ? { navigationAllow: true } : {}),
   };
 
   const status = async (ref: LeaseRef, signal?: AbortSignal): Promise<ResourceStatus> => ((await statused(computer.running(ref.id, signal))) ? "running" : "gone");
@@ -147,6 +153,9 @@ export function claimBrowserProvider(computer: ClaimBrowser, options: BrowserCom
 
     async create(spec: SessionSpec, signal: AbortSignal) {
       signal?.throwIfAborted();
+      if (computer.only && !sameList(spec.navigation?.allow, computer.only)) {
+        throw new BrowserFailureError(browserFailure("refused", "browser navigation: this run's browser is held to the hosts its run lists, and was asked for another list. No session was started."));
+      }
       const profile = spec.profile;
       if (profile && (!options.signIn || profile.name !== options.signIn.name || !features.profiles)) {
         throw new BrowserFailureError(browserFailure("refused", `browser profile: this run has no saved sign-in named "${profile.name}" to open. No session was started.`));
@@ -301,10 +310,14 @@ export function planeBrowser(provider: ComputerProvider, run: BrowserRun | undef
   return planeClaim(provider, run).browser;
 }
 
-function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, recovery?: BrowserRecovery) {
+/** `only`: the hosts its sessions are held to, asked of a provider that holds them to a list; without one, an open network,
+ *  which a provider of lists alone refuses at its create. Neither is ever made in the other's place. */
+function planeClaim(provider: ComputerProvider, run: BrowserRun | undefined, recovery?: BrowserRecovery, only?: readonly string[]) {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
-  const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: "open" as const, labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
-  return claimBrowser(provider, spec, run?.server, undefined, recovery);
+  if (only && !provider.capabilities().network.includes("allow")) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider does not hold a browser to a list of hosts.`));
+  const spec = { image: BROWSER_IMAGE, lifetimeMs: provider.capabilities().maxLifetimeMs, network: only ? { allow: [...only] } : ("open" as const), labels: run ? runLabels(run.runId, run.epoch, run.server, run.startedAt) : {} };
+  const { browser, release } = claimBrowser(provider, spec, run?.server, undefined, recovery);
+  return { browser: only ? { ...browser, only: [...only] } : browser, release };
 }
 
 /** The plane's browser for a run's claim (planeBrowser), over `provider`, the plane's vendor: with `sweep` (the default,
@@ -321,11 +334,11 @@ export async function openPlaneBrowser(
 }
 
 /** The runner keeps the release handle and hands only the browser to the child. */
-export async function openPlaneClaim(provider: ComputerProvider, run: BrowserRun | undefined, options: Parameters<typeof releaseOlderBrowsers>[2] & { store?: Partial<Pick<Store, "readJournal">> } = {}) {
+export async function openPlaneClaim(provider: ComputerProvider, run: BrowserRun | undefined, options: Parameters<typeof releaseOlderBrowsers>[2] & { store?: Partial<Pick<Store, "readJournal">>; only?: readonly string[] } = {}) {
   if (!isBrowserProvider(provider)) throw new BrowserFailureError(browserFailure("browser_unavailable", `The browser does not run here: the ${provider.id} provider gives no browser.`));
   const swept = run ? await releaseOlderBrowsers(provider, run, options) : undefined;
   const savedUsage = run && await savedBrowserUsage(options.store, run, provider);
-  return planeClaim(provider, run, { sweptOlder: swept, savedUsage });
+  return planeClaim(provider, run, { sweptOlder: swept, savedUsage }, options.only);
 }
 
 /** What the run's browser holds as its claim lets the run go, from pi-browser's open-session inventory once its releases

@@ -52,6 +52,11 @@ export const BROWSER_PRICES: Readonly<Record<string, { usdPerHour: number; minim
 /** The free price of a computer provider whose descriptor says it bills nothing, never by its id. */
 const unmeteredPrice = (provider: string): { usdPerHour: number; minimumS: number } | undefined =>
   PROVIDERS.some((entry) => entry.id === provider && !entry.metered) ? { usdPerHour: 0, minimumS: 0 } : undefined;
+/** The list price a browser provider's own descriptor names, by the second: one whose browsers are all of one size. */
+const describedPrice = (provider: string): { usdPerHour: number; minimumS: number } | undefined => {
+  const entry = PROVIDERS.find((one) => one.id === provider && one.capabilities.some(({ kind }) => kind === "browser"));
+  return entry?.usdPerHour === undefined ? undefined : { usdPerHour: entry.usdPerHour, minimumS: 0 };
+};
 /** An operator's price for a provider, in USD an hour: this prefix and the provider's name in capitals
  *  (AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE, _KERNEL, _CDP). */
 export const BROWSER_PRICE_ENV = "AGENTRUN_BROWSER_USD_PER_HOUR_";
@@ -67,7 +72,7 @@ export const priceEnvOf = (provider: string) => `${BROWSER_PRICE_ENV}${provider.
 /** `provider`'s session price: the operator's (a non-negative decimal), else the list's; `usdPerHour` null when neither
  *  names one or the operator's cannot be read, which is no price, never $0. */
 export function browserPrice(provider: string, env: NodeJS.ProcessEnv): { usdPerHour: number | null; minimumS: number } {
-  const listed = Object.hasOwn(BROWSER_PRICES, provider) ? BROWSER_PRICES[provider] : unmeteredPrice(provider);
+  const listed = Object.hasOwn(BROWSER_PRICES, provider) ? BROWSER_PRICES[provider] : (unmeteredPrice(provider) ?? describedPrice(provider));
   const text = env[priceEnvOf(provider)]?.trim();
   const given = text ? (/^(\d+(\.\d*)?|\.\d+)$/.test(text) ? Number(text) : NaN) : undefined;
   return { usdPerHour: given === undefined ? (listed?.usdPerHour ?? null) : Number.isFinite(given) ? given : null, minimumS: listed?.minimumS ?? 0 };

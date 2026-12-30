@@ -141,7 +141,7 @@ test("an owner's replay of runs whose computers had open egress runs without it,
   const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
   for (const id of held) {
     const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
-    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open", box_allow: ["source.example"], box_allow_set: true }), id);
+    await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open", box_allow: ["source.example"], box_allow_set: true, browser_only: ["source.example"] }), id);
   }
   await db.close();
   await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "hold", reason: "checked on 5 of the agent's inputs: held",
@@ -155,6 +155,7 @@ test("an owner's replay of runs whose computers had open egress runs without it,
     assert.equal(launch.replay?.of !== undefined, true, JSON.stringify(launch));
     assert.equal("egress" in launch, false, `an owner's replay takes no open egress: ${JSON.stringify(launch)}`);
     assert.deepEqual([launch.box_allow, launch.box_allow_set], [["source.example"], true], "its run's own list");
+    assert.deepEqual(launch.browser_only, ["source.example"], "and the hosts its run's browser was held to");
   }
 });
 

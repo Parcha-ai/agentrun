@@ -848,6 +848,10 @@ export interface AdapterFacts {
    *  only that fetch reaches (one the host's route translates onto its wire: an Ollama model on Messages or Responses) is
    *  its to run. Absent: the host offers it no such model, names none as its default, and refuses one a run names. */
   readonly forwardsRoute?: true;
+  /** A picture a host tool answers with, of up to 1280x720 pixels and 2 MB, reaches its model as it was given: nothing of
+   *  the harness decodes it. So the host may hand it a picture from a source it does not trust. Absent: not known, and it
+   *  is handed none of those. */
+  readonly passesPictures?: true;
   /** Whether `error`, the words a turn of it failed in (a host may name the harness before them), are its own refusal of an input too long for the context window
    *  it allows the run's model, before any request is sent: the host ends such a run at a limit of its own, never at
    *  its harness's error. Absent: no failure of it is read as one. */
