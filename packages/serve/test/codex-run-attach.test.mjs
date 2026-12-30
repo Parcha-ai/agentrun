@@ -1238,6 +1238,57 @@ test("the pinned Codex: a run started with no input, its TUI's turn through the 
   assert.ok(JSON.stringify(rows).includes("from the tui"), "the TUI's turn on the run's timeline");
 });
 
+test("the pinned Codex: a run's question reads as one, its turn told as completed live, and read back before its answer", { timeout: 240_000, skip: noCodex }, async (t) => {
+  const args = { questions: [{ question: "Which colour?", options: [{ label: "Blue" }, { label: "Green" }] }, { question: "Which size?" }] };
+  const call = { type: "function_call", id: "fc_1", call_id: "call_1", name: "ask_person", arguments: JSON.stringify(args), status: "completed" };
+  const asks = [
+    { type: "response.created", response: { id: "resp_ask", object: "response", status: "in_progress" } },
+    { type: "response.output_item.done", output_index: 0, item: call },
+    { type: "response.completed", response: { id: "resp_ask", object: "response", status: "completed", output: [call], usage: USAGE } },
+  ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
+  let requests = 0;
+  const gw = createServer(async (req, res) => {
+    if (stranger(req, res, { own: (path) => path.startsWith("/v1/") })) return;
+    for await (const _ of req);
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(++requests === 1 ? asks : said(requests));
+  });
+  await new Promise((resolve) => gw.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => gw.close(resolve)));
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: GATEWAY_KEY, AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
+  const { api, url, token } = await serve(t, { faux: undefined });
+  assert.equal((await api("POST", "/agents", agent("coder", { harness: "codex", tools: ["ask_person"] }))).status, 201);
+  const run = await api("POST", "/agents/coder/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const tui = await attachWhenUp(t, url, token, id);
+  await tui.ask("initialize", { clientInfo: { name: "codex-tui", version: "0" } });
+  const { thread } = (await tui.ask("thread/resume", { threadId: "any" })).result;
+  await tui.ask("turn/start", { threadId: thread.id, clientUserMessageId: "tui-1", input: [{ type: "text", text: "paint it" }] });
+  await until(() => completed(tui) >= 1, "the TUI hears its turn end", 120_000);
+  assert.equal(tui.got.find((m) => m.method === "turn/completed").params.turn.status, "completed");
+  const words = "1. Which colour? [Blue, Green]\n\n2. Which size?";
+  assert.ok(!JSON.stringify(tui.got.filter((m) => m.method?.startsWith("item/") && m.params.item?.type === "agentMessage")).includes("Which colour?"), "not said a second time live");
+  // Parked on its question, the run closes the terminal's socket itself.
+  await until(async () => (await api("GET", `/runs/${id}`)).body.status === "input_required", "the run waits on its question", 60_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "blue, small" })).status, 202);
+  const later = await attachWhenUp(t, url, token, id);
+  await later.ask("initialize", { clientInfo: { name: "codex-tui", version: "0" } });
+  let turns;
+  await until(async () => {
+    turns = (await later.ask("thread/resume", { threadId: thread.id })).result?.thread?.turns;
+    return turns?.length === 2 && turns[1].status === "completed";
+  }, "the answer's turn read back", 120_000);
+  assert.equal(turns[0].status, "completed");
+  const read = turns.flatMap((turn) => turn.items.map((item) => item.text ?? item.content?.[0]?.text ?? item.type));
+  assert.deepEqual(read, ["paint it", words, "blue, small", "Codex answered."]);
+  for (const itemsView of ["summary", "full"]) {
+    const listed = (await later.ask("thread/turns/list", { threadId: thread.id, itemsView, sortDirection: "asc" })).result.data;
+    assert.deepEqual(listed.map((turn) => turn.status), ["completed", "completed"], itemsView);
+    assert.ok(listed[0].items.some((item) => item.text === words), itemsView);
+  }
+  await later.close();
+});
+
 // The person's own terminal: `agentrun codex --run` (the CLI, with its -C /workspace) and the pinned Codex TUI it runs, in
 // tmux, on the run's front through the attach route. Needs tmux beside the pinned Codex.
 let tmuxHere = false;

@@ -32,6 +32,7 @@ import { servedSkills } from "./learn/workflow-draft.js";
 import { runKeyOf } from "./key-refusal.js";
 import type { SkillCheck, SkillFiles } from "./skills.js";
 import { planeOf } from "./tool-plane.js";
+import { askedWords } from "./questions.js";
 import { NATIVE_SEARCH_ALLOWANCE_TOKENS } from "./cap.js";
 import { serveFile } from "./serve-file.js";
 
@@ -789,7 +790,7 @@ export async function codexOf(env: NodeJS.ProcessEnv, needs: AdapterNeeds, load:
   return codex.codexAdapter({ codeModeHostJail: needs.codeModeHostJail, model: provider.modelId, provider: { origin: provider.origin, credential: provider.credential, ...(plan ? { plan } : {}), ...(provider.refused ? { refused: provider.refused } : {}), ...(provider.planRefused ? { planRefused: provider.planRefused } : {}), ...(provider.egress ? { egress: provider.egress } : {}), ...(needs.payer !== undefined ? { payer: needs.payer } : {}), ...(provider.headers ? { headers: provider.headers } : {}), ...(provider.gateway ? { gateway: provider.gateway } : {}) }, price: plan ? () => null : priceOf({ ...needs, model: provider.priceModel }), log: harnessLog(codexFacts.id, env, writeHarnessLine, needs.redact), ...routedLimits(provider, needs), ...(provider.fetch ? { fetch: provider.fetch, ...(provider.priceModel.provider === OLLAMA_PROVIDER ? { streamIdleMs: codex.LOCAL_STREAM_IDLE_MS } : {}) } : nativeOptions(codexFacts, env).webSearch === "live" ? { webSearch: "live" as const } : {}), ...(needs.confine ? { confine: needs.confine } : {}), ...(needs.subagents ? { subagents: { maxThreads: needs.subagents.maxThreads } } : {}), ...(needs.skills?.length ? { skills: needs.skills } : {}), ...(standIn ? { standIn: { command: standIn.command, ...(standIn.args ? { args: standIn.args } : {}), ...(standIn.env ? { env: standIn.env } : {}) }, ...(standIn.idleMs ? { idleMs: standIn.idleMs } : {}) } : binary ? { binary } : {}), ...(stateSeed ? { stateSeed } : heldSeed ? { stateSeed: heldSeed } : {}),
     // Clients on the run's own session (docs/codex-attach.md): every Codex session takes the Codex TUI through its front
     // (runner/codex-run-front.ts). A test's stand-in may shorten the hold.
-    attach: standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {} });
+    attach: { asked: askedWords, ...(standIn?.attachGraceMs ? { graceMs: standIn.attachGraceMs } : {}) } });
 }
 
 /** What an API-only server says of OpenCode where its operator did not name it (AGENTRUN_SERVE_HARNESSES). Named, it still
