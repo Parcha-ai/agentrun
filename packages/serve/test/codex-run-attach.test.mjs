@@ -2461,3 +2461,19 @@ test("a runner closing on a codex run in its own process with a TUI attached, a 
   assert.equal(askedWith(gw, "and now"), 1);
   assert.equal(gw.seen.length, 3);
 });
+
+test("a joined terminal can interrupt the run while its bash command is on screen", async (t) => {
+  const stops = [];
+  const { hub, ws, replies } = await screenedFront(t, { door: { submit: async () => {}, interrupt: async () => void stops.push("stopped") } });
+  ws.send(JSON.stringify({ id: 1, method: "thread/resume", params: {} }));
+  await until(() => replies.some((raw) => JSON.parse(raw).id === 1), "resumed");
+  const threadId = "th-1", turnId = "turn-1";
+  hub.notify({ method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } } });
+  const item = { type: "dynamicToolCall", id: "call", tool: "bash", arguments: { command: "sleep 5" }, status: "inProgress", success: null, contentItems: null };
+  hub.notify({ method: "item/started", params: { threadId, turnId, item } });
+  await until(() => replies.some((raw) => JSON.parse(raw).method === "item/started"), "command started");
+  ws.send(JSON.stringify({ id: 2, method: "turn/interrupt", params: { threadId, turnId } }));
+  await until(() => replies.some((raw) => JSON.parse(raw).id === 2), "stop answered");
+  assert.deepEqual(stops, ["stopped"]);
+  assert.deepEqual(replies.map((raw) => JSON.parse(raw)).find((m) => m.id === 2).result, {});
+});
