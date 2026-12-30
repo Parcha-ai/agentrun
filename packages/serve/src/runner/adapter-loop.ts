@@ -3636,8 +3636,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // the intent: a stop's end seals the journal, and a sealed journal takes no intent.
         const ofStoppedTurn = async (call: PreIntentCall): Promise<Exclude<PreIntentAnswer, "allow"> | undefined> => {
           if (!(await stoppedCall(call))) return undefined;
-          if ((await askStands(call.callId)) && (await withdrawnByStop(call)) === "park") return { park: true };
-          return { deny: STOPPED_WHILE_WAITING };
+          const asked = (await standingAsk(call.callId))?.tool;
+          if (asked === undefined) return { deny: STOPPED_WHILE_WAITING };
+          const answer = await withdrawnByStop(call, asked);
+          if (answer === "park") return { park: true };
+          return { deny: answer.decision === "deny" ? deniedText(asked, answer.note) : STOPPED_WHILE_WAITING };
         };
         const nestedGate: typeof gateOf = async (call, hookContext) => {
           if (call.nested !== true) return (await ofStoppedTurn(call)) ?? gateOf(call, hookContext);
