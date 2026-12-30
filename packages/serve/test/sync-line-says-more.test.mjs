@@ -160,7 +160,7 @@ test("a save that takes long sends one ping beside its reads and says how long i
   assert.deepEqual([short.signals.length, short.fields.ping_ms], [0, undefined], "one well under that sends none");
 });
 
-test("a ping that never answers, is refused or throws makes no save longer or fail: ping_ms=none, and it is given up as the save ends", async () => {
+test("a ping that never answers, is refused or throws makes no save longer or fail: ping_ms=none or refused, and it is given up as the save ends", async () => {
   const pings = {
     silent: (signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ok: false, error: { code: "aborted", message: "aborted" } }))),
     refused: async () => ({ ok: false, error: { code: "gone", message: "the connection closed" } }),
@@ -168,9 +168,34 @@ test("a ping that never answers, is refused or throws makes no save longer or fa
   };
   const all = await Promise.all(Object.entries(pings).map(async ([how, ping]) => [how, await slow(PING_AFTER_MS + 300, ping)]));
   for (const [how, { fields, took, signals }] of all) {
-    assert.equal(fields.ping_ms, "none", how);
+    assert.equal(fields.ping_ms, how === "silent" ? "none" : "refused", how);
     assert.equal(fields.failed, undefined, how);
     assert.ok(took < PING_AFTER_MS + 2_000, `${how}: the save took ${took} ms`);
     assert.equal(signals[0].aborted, true, `${how}: no ping outlives its save`);
+  }
+});
+
+test("a save that ends, or is cut, while its ping is out leaves nothing over: an answer that comes later writes no line and changes none", async () => {
+  for (const cut of [false, true]) {
+    let out;
+    const save = await saves({
+      async call(method, _params, options) {
+        if (method === "ping") {
+          out = options.signal;
+          await new Promise((given) => out.addEventListener("abort", given, { once: true }));
+          await pause(300);
+          return { ok: true, value: {} };
+        }
+        await pause(PING_AFTER_MS + 300);
+        return cut ? { ok: false, error: { code: "internal", message: "cut" } } : { ok: true, value: { data: Buffer.alloc(4).toString("base64"), eof: true, size: 4 } };
+      },
+    });
+    save.list({ "s.txt": 4 });
+    assert.equal((await save.sync()).ok, !cut);
+    const lines = save.lines();
+    assert.deepEqual([lines[0].ping_ms, out.aborted], ["none", true], `cut ${cut}`);
+    const asked = save.calls.length;
+    await pause(600);
+    assert.deepEqual([save.lines(), save.calls.length], [lines, asked], `cut ${cut}: nothing came after it`);
   }
 });

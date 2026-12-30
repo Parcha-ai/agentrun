@@ -2,6 +2,7 @@
 // numbers, codes and kinds from the fixed list below, never an error's words, a path, an address or a key.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { type ComputerClient, readFromCopy } from "@parcha/agentrun-computer";
+import { outsideCall } from "../paid-calls.js";
 import { type StepFields, stepNow } from "../step-marks.js";
 
 /** How a try broke off, by the first of these its error's words match, at most five causes deep; else `other`. */
@@ -58,7 +59,7 @@ export class SyncTally {
   readonly #came = { copy: false, line: false, chunk: false };
   #client: ComputerClient | undefined;
   readonly #over = new AbortController();
-  #pingMs: number | "none" | undefined;
+  #pingMs: number | "none" | "refused" | undefined;
 
   /** A try of the store call `call` begins. */
   asked(call: string): void {
@@ -130,15 +131,20 @@ export class SyncTally {
     this.#came[how] = true;
   }
   /** Asks the sync's computer one ping, beside the sync and never waited for: past PING_MS, or once the sync is over
-   *  (end), it is given up. Nothing it answers changes the sync. */
+   *  (end), it is given up. Nothing it answers changes the sync, and it is no part of the tool call the sync is made in:
+   *  nobody reads its answer, so a computer it finds lost is told to the call that finds it next. */
   ping(): void {
     const client = this.#client;
     if (client === undefined || this.#pingMs !== undefined || this.#over.signal.aborted) return;
     this.#pingMs = "none";
     const at = stepNow();
-    void (async () => client.call("ping", {}, { signal: AbortSignal.any([this.#over.signal, AbortSignal.timeout(PING_MS)]) }))().then(
-      (answer) => void (answer.ok && (this.#pingMs = Math.round(stepNow() - at))),
-      () => undefined,
+    const signal = AbortSignal.any([this.#over.signal, AbortSignal.timeout(PING_MS)]);
+    const heard = (ok: boolean): void => {
+      if (!signal.aborted) this.#pingMs = ok ? Math.round(stepNow() - at) : "refused";
+    };
+    void outsideCall(async () => client.call("ping", {}, { signal })).then(
+      (answer) => heard(answer.ok),
+      () => heard(false),
     );
   }
   /** The sync is over: a ping still out is given up, so none outlives it. */
@@ -153,7 +159,7 @@ export class SyncTally {
    *  come over the line and are told only where no tar did.
    *  `requests`, how many the computer was sent, a downloaded copy as one, and `slowest_ms`, the longest one was waited
    *  for, where files were read or a ping was sent. `ping_ms`, where the sync ran past PING_AFTER_MS: how long one ping
-   *  took then, or `none` where it had no answer.
+   *  took then, `refused` where it was answered with an error, or `none` where it had no answer.
    *  `broke`, `broke_why` (their codes) and `broke_at` (each as seconds into the sync / seconds since a store call was
    *  last answered / which try / its kind) where a try broke off, with `broke_after`, the store calls answered before each.
    *  `store_calls`, the store calls answered, and `store_ms`, the time at least one try of one was out, where any was sent. Where large files were to be checked (checks-apart.ts): `checks`, how many files

@@ -205,6 +205,8 @@ let paidSeq = 0;
 /** Whether the current work runs inside a call's ledger (bookedIn): a host tool call of the run's, or a workflow call
  *  node's tool. A lost sandbox is started again only for one (computer-for-claim.ts lostAware), never for the run's end. */
 export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
+/** `work` as no part of the tool call it is started in: it books nothing on it, and what it hears tells that call nothing. */
+export const outsideCall = <T>(work: () => T): T => ledgers.exit(work);
 
 /** `work`, a step of a tool call whose answer is read only until `unread` aborts: the call was answered without it. */
 export const readUntil = <T>(unread: AbortSignal, work: () => T): T => {
