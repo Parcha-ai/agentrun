@@ -108,7 +108,7 @@ session, the conversation is the run's `history` frame. With none, `agentrun pi`
 (`GET /v2/runs/{run_id}/timeline`, which wakes nothing and starts no turn): the person's messages, the model's answers
 and one line per tool call, from its newest 500 rows, with a line when older ones are left out. It is cut of control
 characters as a frame is, and the history that comes once the question is answered replaces it. The question waits for
-either one read's limit (5 s) at most; a timeline that can't be read by then leaves the question with a line saying so.
+the history or the timeline for one read's limit (5 s) at most; a timeline that can't be read by then leaves the question with a line saying so.
 A terminal already open when the question comes keeps its screen.
 
 ## The up arrow
