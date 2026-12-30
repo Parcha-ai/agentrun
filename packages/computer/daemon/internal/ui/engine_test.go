@@ -584,26 +584,56 @@ func TestRuleNothingSilent(t *testing.T) {
 	wantKind(t, err, rpc.KindAborted, "cancelled")
 }
 
+// held is a fake whose steps wait until the test lets them go, holding no lock of the fake's.
+type held struct {
+	*fake
+	entered chan string
+	release chan struct{}
+}
+
+func (h held) Run(_ context.Context, step Step, _ StepContext) (Run, error) {
+	h.entered <- step.Chord
+	<-h.release
+	return Run{Route: RouteBackground}, nil
+}
+
+func (f *fake) lookCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.looks
+}
+
 func TestRuleOneAtATime(t *testing.T) {
-	f := book()
-	var order []string
-	f.run = func(_ *fake, step Step, _ StepContext) (Run, error) {
-		order = append(order, step.Chord)
-		return Run{Route: RouteBackground}, nil
-	}
-	e := New(f, Options{Quiet: 2 * time.Millisecond})
-	var group sync.WaitGroup
-	for _, key := range []string{"a", "b", "c"} {
-		group.Add(1)
+	h := held{fake: book(), entered: make(chan string, 8), release: make(chan struct{})}
+	e := engine(h)
+	done := make(chan error, 2)
+	start := func(steps string) {
 		go func() {
-			defer group.Done()
-			if _, err := e.Act(context.Background(), json.RawMessage(`{"steps":[{"key":"`+key+`"},{"key":"`+key+`"},{"key":"`+key+`"}]}`)); err != nil {
-				t.Error(err)
-			}
+			_, err := e.Act(context.Background(), json.RawMessage(`{"steps":[`+steps+`]}`))
+			done <- err
 		}()
 	}
-	group.Wait()
-	if len(order) != 9 || !reflect.DeepEqual(order, []string{order[0], order[0], order[0], order[3], order[3], order[3], order[6], order[6], order[6]}) {
+	start(`{"key":"a"},{"key":"b"}`)
+	order := []string{<-h.entered}
+	looked := h.lookCount()
+	start(`{"key":"c"}`)
+	// Long enough for the second act to have looked, had it not waited its turn.
+	select {
+	case key := <-h.entered:
+		t.Fatalf("the second act ran %q while the first was in a step", key)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if got := h.lookCount(); got != looked {
+		t.Fatalf("the second act looked at the window %d times while the first was in a step", got-looked)
+	}
+	close(h.release)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	order = append(order, <-h.entered, <-h.entered)
+	if !reflect.DeepEqual(order, []string{"a", "b", "c"}) {
 		t.Fatalf("one act's steps interleaved with another's: %v", order)
 	}
 }
