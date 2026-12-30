@@ -64,7 +64,7 @@ async function sizePage(url: string, { width, height }: GateSettings["window"]):
 	}
 }
 
-export async function openGate({ only, secret, window }: GateSettings, dir: string, relay: { host: string; port: number }, devtoolsPort: number, say: (line: GateLine) => void): Promise<void> {
+export async function openGate({ only, secret, window: size }: GateSettings, dir: string, relay: { host: string; port: number }, devtoolsPort: number, say: (line: GateLine) => void): Promise<void> {
 	const egress = await startBrowserEgress({
 		socketPath: join(dir, "egress.sock"),
 		logPath: join(dir, "egress.log"),
@@ -79,7 +79,7 @@ export async function openGate({ only, secret, window }: GateSettings, dir: stri
 	for (;;) {
 		const found = await answeringPath(devtoolsPort);
 		// The page has its size before the relay knows the path, so before any client can open another.
-		if (found !== null && /^\/devtools\/browser\/[A-Za-z0-9-]{1,64}$/.test(found) && (await sizePage(`ws://127.0.0.1:${devtoolsPort}${found}`, window))) { // key-gate: loopback-rule the sandbox's Chrome listens on its loopback alone
+		if (found !== null && /^\/devtools\/browser\/[A-Za-z0-9-]{1,64}$/.test(found) && (await sizePage(`ws://127.0.0.1:${devtoolsPort}${found}`, size))) { // key-gate: loopback-rule the sandbox's Chrome listens on its loopback alone
 			path = found;
 			return say({ ready: true });
 		}
