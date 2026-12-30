@@ -306,8 +306,6 @@ export function createPersonWait(live: {
       endWait(mine);
       return parkingOnAsk();
     }
-    // No park, so no socket closes: a session with clients tells them the question.
-    if (!mine.sent) (theSession as QuestionSession).questionHeld?.();
     // The wait's start, once, in the journal, with the row's waiting summary (the server tells run.needs_input by it).
     if (wait.since === undefined && !mine.sent) {
       const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => holdsQuestion(data, callId)), { run: { summary: ASK_PERSON_WAITING } });
@@ -315,6 +313,9 @@ export function createPersonWait(live: {
       await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId, inClaim: true, at: since } }), live.context);
       await shown;
     }
+    // No park, so no socket closes: a session with clients tells them the question. After the wait's start, so a client's
+    // read of the run finds it.
+    if (!mine.sent) (theSession as QuestionSession).questionHeld?.();
     const next = new Promise<TurnEnd | "lapsed">((resolve, reject) => {
       let done = false;
       let lapsed = false;

@@ -223,6 +223,10 @@ export interface ClaudeAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
   /** The run's background commands alive now: each list replaces the last for every client (attach.ts background). */
   background(tasks: readonly { task_id: string; description: string }[]): void;
+  /** The host is about to stop the running turn at its question to the person (ClaudeAttachHub.cutAtQuestion). */
+  cutAtQuestion(): Promise<void>;
+  /** The host holds the session on that question: clients are told it (ClaudeAttachHub.questionHeld). */
+  questionHeld(): void;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -841,7 +845,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.rested !== true; },
         get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.rested === true; },
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), cutAtQuestion: async () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();

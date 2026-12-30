@@ -1055,7 +1055,12 @@ for (const [where, more, names] of [["in the runner", {}, true], ["in a run's ow
     t.after(() => fake.close());
     const log = join(await scratch(t), "browser.jsonl");
     withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-    const { api, url, token, store } = await serve(t, { faux: undefined, fauxBrowser: FAUX_BROWSER, ...more });
+    // The fake browser is read only beside the fake model's switch: the runner has both, or, for a run's own process,
+    // that process alone (faux-browser-in-run.mjs). The model is the stand-in API either way.
+    const envWith = more.childRuns
+      ? { NODE_OPTIONS: `--import=${new URL("./fixtures/faux-browser-in-run.mjs", import.meta.url).href}` }
+      : { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER };
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more, envWith });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["browser", "ask_person"] }))).status, 201);
     const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
     assert.equal(run.status, 202, JSON.stringify(run.body));
