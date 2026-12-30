@@ -185,11 +185,12 @@ class T(unittest.TestCase):
                 if read: self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); self.assertIn(w.last, str(w.runs))
                 else: self.unread(w); self.assertEqual(w.runs, []); self.assertIn("nothing was pushed since", w.told[0])
         w = self.world(); w.edits = [note((1, "other", line(w.last)), (5, "other", line(w.last)))]; self.assertEqual([d for d, _ in R.wordings(w.gh, REPO, 3, [str(GR)])], ["2026-01-01T00:00:00Z"])
+        w.edits = [note((1, "other", line(w.last)), (5, "other", "-" + line(w.last) + "\n+" + line(w.head)))]; self.assertEqual(R.last_read(R.wordings(w.gh, REPO, 3, [str(GR)]), w.head, lambda s: True), (w.last, "2026-01-01T00:00:00Z"))  # an edit that shows both: each keeps its own day
 
     def test_score(self):
         """What is still open weighs as it did when it was new; a grade nobody can read weighs as a P1."""
         old = lambda *g: [{"grade": x} for x in g]; new = lambda *g: [{"priority": x} for x in g]
-        for f, left, want in (((), (), 5), (("P2",), (), 4), (("P1",), (), 2), (("P0",), (), 1), ((), ("P0",), 1), ((), ("P1",), 2), ((), ("unknown",), 2), ((), ("P2",), 3), (("P2",), ("P2",), 3), (("P2",), ("P2", "P0"), 1)):
+        for f, left, want in (((), (), 5), (("P2",), (), 4), (("P1",), (), 2), (("P0",), (), 1), ((), ("P0",), 1), ((), ("P1",), 2), ((), ("unknown",), 2), ((), ("P3",), 3), ((), ("P2",), 3), (("P2",), ("P2",), 3), (("P2",), ("P2", "P0"), 1)):
             with self.subTest(new=f, old=left): self.assertEqual(R.score(new(*f), old(*left)), want)
 
     def test_too_long(self):

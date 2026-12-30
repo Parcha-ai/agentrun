@@ -278,7 +278,7 @@ def checked(a, open_, files, since=lambda o: {}, names=(), words=()):
 def score(findings, left):
     """Counted here from what is open, never read from the answer: 5 is nothing open, 1 a P0, new or old."""
     if not findings and not left: return 5
-    p = {f["priority"] for f in findings} | {o["grade"] if o["grade"] in ("P0", "P1", "P2") else "P1" for o in left}
+    p = {f["priority"] for f in findings} | {o["grade"] if o["grade"] in ("P0", "P1", "P2") else "P2" if re.fullmatch(r"P\d", o["grade"]) else "P1" for o in left}
     return 1 if "P0" in p else 2 if "P1" in p else 3 if left else 4
 
 
@@ -392,7 +392,7 @@ def wordings(gh, repo, n, readers):
         for e in sorted((c.get("userContentEdits") or {}).get("nodes") or [], key=lambda e: e["editedAt"]):
             if (e["editor"] or {}).get("login") != a["login"]: continue  # somebody else's words in its comment
             now = last_read([(e["editedAt"], e["diff"])], "", lambda s: True)[0]
-            if now and now not in seen: seen.add(now); out.append((e["editedAt"], e["diff"]))
+            if now and now not in seen: seen.add(now); out.append((e["editedAt"], f"Last reviewed commit: /commit/{now}"))  # that one alone: an edit can show the words it replaced, too
     return out
 
 
