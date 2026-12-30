@@ -1986,7 +1986,7 @@ shares: frames come as the page changes. `GET /v2/computers` says per kind wheth
   records with no viewer open, and it never holds up the live view or the agent: a frame that comes while the encoder is
   still busy replaces the one waiting.
 - **Where it goes.** `recordings/<computer>.mp4` in the run's folder on the machine that runs it
-  (`<data>/disk/agents/<agent>/runs/<run>/recordings`, beside the run's `work/` folder, never in it, so the agent can't
+  (`<data>/recordings/<agent>/<run>`, in no agent's folder, so the agent can't
   read or change it). It is kept with the run's files. A phone whose frames change from PNG to JPEG, and a resumed run,
   go on in `<computer>-2.mp4` and so on.
 - **Reading it.** The run read (`GET /v2/runs/{run_id}`) lists them in `recordings`: each one's `path`, `computer`,

@@ -445,8 +445,12 @@ export class SlotHold {
 // ---------------------------------------------------------------------------------------------------------------------
 // The folders of a run, by the slot that runs it.
 
-/** The run's own top folders: its folder (work and recordings beneath it) and its scratch folder. */
+/** The run's own top folders: its folder (work beneath it) and its scratch folder. */
 export const runTops = (data: string, agentId: string, runId: string): string[] => [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId)];
+
+/** What the server's user holds of a run before its process starts: its top folders and its recordings, which the runner
+ *  writes and no slot is ever given. */
+const runHeld = (data: string, agentId: string, runId: string): string[] => [...runTops(data, agentId, runId), recordingsFolder(data, agentId, runId)];
 
 /** The parents a run's process crosses to reach its own folders, each traverse-only (0711) for it. */
 const runParents = (data: string, agentId: string, runId: string): string[] => {
@@ -456,12 +460,12 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
 };
 
 /** Before the run's process starts on `slot`: its parents traverse-only, the folders its process opens first made (its
- *  folder, its recordings and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
+ *  folder and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
  *  slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier claim's slot left,
  *  and what the server's user placed at this claim, is the slot's with the rest. */
 async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
   const tops = runTops(data, agentId, runId);
-  const folders = [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
+  const folders = [...tops, runFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
   await refuseLinkedFolders(data, ...folders);
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });
@@ -2818,7 +2822,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         }
         // Asked before a slot is taken too: its folders' take back and the scratch's layout both work under these.
         // Under uid isolation the run's two top folders, else the scratch's (openRunWorkspace asks for the run's own).
-        const linkable = isolation.kind === "uid" ? runTops(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
+        const linkable = isolation.kind === "uid" ? runHeld(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
         await refuseLinkedFolders(deps.data, ...linkable).catch((error: unknown) => {
           ready();
           throw error;
@@ -2976,7 +2980,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
           at = stepNow();
-          if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
+          if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, runHeld(deps.data, runRow.agentId, claim.runId));
           const harnessFolder = await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
           if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return settled({ state: "interrupted" });
