@@ -287,6 +287,7 @@ test("an entry's hour without an offset is served as it was written, for the per
 
 test("the tool tells the agent never to say more than the calendars do", () => {
   assert.match(askPersonWith(["free_times"]).parameters.properties.questions.items.properties.wants.description, /others may not have been looked at\. So say "by your calendar you're free", never "you're free"\./);
+  assert.match(askPersonWith(["calendar_entry"]).parameters.properties.questions.items.properties.wants.description, /named the day without its date, like tomorrow or Friday, put the weekday and the date into your question/);
 });
 
 test("the served document names every kind a run can hold, whichever is on now", () => {
