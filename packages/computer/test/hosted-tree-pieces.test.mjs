@@ -288,6 +288,30 @@ test("a piece whose call lost its answer is asked for again, twice at most, and 
 	}
 });
 
+test("a sync stopped in the pause before a piece is asked for again asks for nothing more and leaves no piece", async (t) => {
+	for (const k of [1, 3]) {
+		const files = many();
+		const { fake, m, connection } = await world(t, files);
+		const exec = fake.host.exec.bind(fake.host);
+		const stop = new AbortController();
+		let after = 0;
+		fake.host.exec = async (id, argv, ctx) => {
+			const kind = /# agentrun-computer: (tree-pieces|tree-next)/.exec(argv.join("\n"))?.[1];
+			if (kind === undefined) return exec(id, argv, ctx);
+			if (stop.signal.aborted) after++;
+			const proc = await exec(id, argv, ctx);
+			if (k !== (kind === "tree-pieces" ? 1 : Number(argv.at(-1)))) return proc;
+			setTimeout(() => stop.abort(), 20);
+			throw new Error("socket hang up");
+		};
+		const { sync } = await folder(connection, files);
+		assert.equal((await sync.sync({ signal: stop.signal })).ok, false);
+		await new Promise((done) => setTimeout(done, 700));
+		assert.equal(after, 0, `piece ${k}`);
+		assert.deepEqual(await left(m), [], `piece ${k}`);
+	}
+});
+
 test("a copy anew counts each file's bytes once against what a sync reads", async (t) => {
 	const files = many();
 	const { connection } = await world(t, files, { treePieces: (n) => (n < 3 ? { failsAt: n + 1 } : "ok") });
