@@ -4665,7 +4665,11 @@ class SqliteStore implements Store, LeaseStore {
       if (slot) await reserveReceipt(tx, slot, this.#now);
       if (neverReopens(kind, body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
       // A person who stops the run no longer shares their place with it (live-place.ts), however long its runner takes to end it.
-      if (kind === "stop" || kind === "cancel") await tx.run(...endsLive(runId, "stop"));
+      // After the run's row (live-place-keys.ts), which the command itself writes only at the commit (commands_list_moved).
+      if (kind === "stop" || kind === "cancel") {
+        await tx.dialect.lockRow(tx, "runs", "id", runId);
+        await tx.run(...endsLive(runId, "stop"));
+      }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their

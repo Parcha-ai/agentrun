@@ -65,9 +65,10 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
     const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
+    const reopened = await tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, failedAt)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
     // A place shared in the turn before is not shared in this one, whatever ended that turn.
     await tx.run(...endsLive(runId, "other"));
-    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, failedAt)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
+    return reopened;
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;
