@@ -232,6 +232,7 @@ const NOT_FOR_RUN = {
   AGENTRUN_MESSAGE_FILES: "the server's switch for files on a message (runner/presence.ts MESSAGE_FILES_ENV), read by the server's start alone: a runner delivers the files a message's row names, whatever it says",
   AGENTRUN_DEVICE_ANSWERS: "the server's switch for what a question may ask of a person's device (device-answers.ts), read by the server's start alone: a run reads the kinds kept with its launch, never its environment",
   AGENTRUN_LIVE_LOCATION: "the server's switch for a place a person shares while an agent works (device-answers.ts), read by the server's start alone: a run reads it among the kinds kept with its launch, never its environment",
+  AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "whether an agent's deletion takes its folder off its workspace's disk (archil-routes.ts removeAgentFolder), read by the server's purge alone: a run's process deletes no agent",
   AGENTRUN_UPLOAD_RETENTION: "how long the server keeps uploaded files no run names (uploads-archil.ts), read by its sweep alone: a run's process removes none",
   AGENTRUN_LIVE_STALL_MS: "the server's liveness bound (server.ts liveStallMsOf): a run's process answers no health check",
   AGENTRUN_STORE_POOL_SIZE: "the store's own: run-env.ts runEnv keeps every AGENTRUN_STORE_* to the runner (RUNNER_ONLY) before childEnv",

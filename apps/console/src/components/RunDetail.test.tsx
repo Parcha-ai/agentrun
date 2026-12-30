@@ -20,8 +20,14 @@ describe("RunDetail, a run waiting on a question", () => {
     expect(f.page.rows.some((r) => r.kind === "waiting")).toBe(true);
     const shown = page(f.run, f.page.rows);
     expect(times(shown, question)).toBe(1);
-    expect(shown).toContain("Input required");
+    expect(shown).toContain("Needs you");
     expect(shown).toContain("Asked you the question above.");
+  });
+
+  it("asks before its timeline is read, and never says meanwhile that it was stopped", () => {
+    const shown = page({ ...f.run, pending: { kind: "question", question, asked_at: "2026-11-04T20:08:05.127Z" } }, []);
+    expect(times(shown, question)).toBe(1);
+    expect(shown).not.toContain("stopped");
   });
 
   it("shows every question of one answer in the banner, not the last alone", () => {
@@ -191,4 +197,25 @@ it("shows CLI evidence limits and keeps follow-ups in the source session", () =>
   expect(shown).toContain("Reuse not verified");
   expect(shown).toContain("Original CLI");
   expect(shown).not.toContain("Steer the run");
+});
+
+// What a run says when nobody stopped it and it cannot go on by itself.
+describe("RunDetail, a run that needs somebody", () => {
+  const stopped = runFixture("run.input_required.idle.1");
+  it.each([
+    ["its model key is spent", { pending: { kind: "model_key_spent", said: "The key has no budget left.", at: "2026-11-04T20:08:05Z" } }, "The key has no budget left. The next message goes on, with a new model key."],
+    ["its model login reached its plan's limit", { pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan is used up." } }, "The plan is used up."],
+    ["its turn broke off", { pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } }, "The model stopped answering."],
+  ])("says why, and not that it was stopped: %s", (_, over, why) => {
+    const shown = page({ ...stopped.run, ...over } as Run, stopped.page.rows);
+    expect(shown).toContain("Needs you");
+    expect(shown).toContain(why);
+    expect(shown).not.toMatch(/Resting|was stopped|Stopped by/);
+  });
+  it("says why it failed in its head, over a tab that doesn't", () => {
+    const run = { ...stopped.run, status: "failed", state: "idle", pending: null, error: { code: "run_failed", message: "The step has no output.", retryable: false } } as Run;
+    const html = renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: [], files: [], actions: {}, graphView: "the graph" } as never));
+    expect(html).toContain("the graph");
+    expect(times(html.replace(/<[^>]+>/g, " "), "The step has no output.")).toBe(1);
+  });
 });

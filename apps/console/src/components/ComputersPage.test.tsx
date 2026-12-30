@@ -626,12 +626,12 @@ describe("Settings → Computers: Running now", () => {
     // A taken-over phone of a run waiting on its person; a provider the page has no name for is said by its id.
     expect(rows[0]!.textContent).toContain("Check me in");
     expect(rows[0]!.textContent).toContain("trip-prep · Phone · phone-harness");
-    expect(chipsOf(rows[0]!)).toEqual(["Input required", "You drive"]);
+    expect(chipsOf(rows[0]!)).toEqual(["Needs you", "You drive"]);
     // A working desktop: the provider by the name Settings → Computers lists it under.
     expect(rows[1]!.textContent).toContain("fare-watch · Desktop · E2B");
     expect(chipsOf(rows[1]!)).toEqual(["Working"]);
     // A stopped run is Stopped, as the run lists say it, never "waiting".
-    expect(chipsOf(rows[2]!)).toEqual(["Stopped"]);
+    expect(chipsOf(rows[2]!)).toEqual(["Resting"]);
     // One status a row: a queued desktop says it once.
     expect(chipsOf(rows[3]!)).toHaveLength(1);
     expect(rows[4]!.textContent).toContain("lab · Sandbox · Docker");

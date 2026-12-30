@@ -149,14 +149,14 @@ export const auditsOffWords = (tool: string): string => `audits off: ${toolWord(
 export const INPUT_TRIGGERS: readonly string[] = ["schedule", "webhook"];
 
 /** Whether a served run's launch can be audited: its whole context is its recorded input, which its shadow is given, and it
- *  was handed no files. One started over the API (no trigger, no origin of its first message), or one a schedule or a
+ *  was handed no files, its own or an earlier run's. One started over the API (no trigger, no origin of its first message), or one a schedule or a
  *  webhook started (INPUT_TRIGGERS, by the origin its launch reads back naming that trigger: run-launch.ts
  *  keepInputOrigin, the label every trigger context keys off), never a webhook conversation's (its later events reach the
  *  run as messages: attrs.conversation). Its shadow carries no trigger and no origin (runner/audit.ts startAudit): it is
  *  no run of the trigger and never answers through it. Any other trigger's context is never rebuilt for a shadow (a GitHub
  *  event's checkout, the email thread its tools read alone): its served run is not auditable (metrics.not_auditable). */
-export function auditableLaunch(launch: Pick<RunLaunch, "trigger" | "inputOrigin" | "files">): boolean {
-  if (launch.files?.length) return false;
+export function auditableLaunch(launch: Pick<RunLaunch, "trigger" | "inputOrigin" | "files" | "filesFromRun">): boolean {
+  if (launch.files?.length || launch.filesFromRun) return false;
   if (!launch.trigger) return !launch.inputOrigin;
   const origin = launch.inputOrigin;
   return origin?.kind === "trigger" && origin.trigger_id === launch.trigger.id && INPUT_TRIGGERS.includes(origin.source) && launch.trigger.attrs?.conversation === undefined;

@@ -11,7 +11,8 @@
 //   agentrun-<server id>-i-<agent id> (diskNameOf), idempotent by that name. The plan's disk limit refuses the run in words.
 //   One it has is read at Archil at every claim (one GET), as a launch's is: a disk Archil no longer has, or one in
 //   another region, refuses the run in words naming the disk, the region and the way out, before any call on the disk.
-import { agentDiskOf, agentDiskRow, agentsOnDisk, ArchilClaimRefused, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storePendingDisk } from "../archil-settings.js";
+import { agentDiskOf, agentDiskRow, agentsOnDisk, ArchilClaimRefused, diskNameOf, keepRunDisk, launchDiskHolder, runDiskKept, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storePendingDisk, workspaceOfDisk } from "../archil-settings.js";
+import { workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace-disk.js";
 import type { Agents, Claim, Runs, Settings } from "../store/index.js";
 import type { LaunchDisk } from "../run-launch.js";
 import { ArchilDiskError, type ArchilDiskInfo, ArchilDiskLimit, availableDisk, ensureDisk, getDisk } from "./archil-disks.js";
@@ -88,6 +89,9 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
       if (hold === "shared") throw new ArchilClaimRefused(sharedLaunchDiskWords(launch.diskId));
       if (hold === "theirs") throw new ArchilClaimRefused(noDiskWords(launch.diskId, region));
     }
+    // A workspace's own disk that DELETE /v2/workspace/disk has marked is mounted by no run.
+    const owner = await workspaceOfDisk(options.store, launch.diskId);
+    if (owner !== undefined && (await workspaceDiskOf(options.store, owner, options.defaultRegion ?? region))?.removing) throw new ArchilClaimRefused(workspaceDiskDeletingWords(launch.diskId));
     return { diskId: launch.diskId, kind: launch.kind, ...pin };
   }
   const stored = await agentDiskOf(options.store, options.agentId, options.defaultRegion, placement);

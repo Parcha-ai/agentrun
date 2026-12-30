@@ -473,6 +473,14 @@ function unheardNotes(state: SessionState): string[] {
   return entries.slice(since + 1).flatMap((entry) => (entry?.type === "message" && entry.role === "user" && entry.synthetic === HOST_NOTE ? [entry.text] : []));
 }
 
+/** The most bytes (UTF-8) of one prompt our notes fill together: Grok shows its model only the ends of one of 100,000. */
+const PROMPT_BYTES = 95_000;
+/** Of those, what the note of a fresh session takes while a turn is still open, whose recovery note goes beside it. */
+const NOTE_BESIDE_BYTES = 50_000;
+/** What is left of PROMPT_BYTES beside `before`, never less than a note needs to say what happened: beside more than that
+ *  leaves, the prompt passes PROMPT_BYTES. */
+const roomBeside = (before: readonly string[]): number => Math.max(10_000, PROMPT_BYTES - before.reduce((sum, block) => sum + Buffer.byteLength(block), 0));
+
 /** The messages placed so far, oldest first, whole: the first, whoever started the session with it, and each later one the
  *  person wrote. One the host or somebody else wrote (its `origin`, but for the person's own trigger, `owner`) is never
  *  among them, nor one taken back before its agent had it, whose words the next one carries (`unsent`). */
@@ -1458,7 +1466,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         const opened = await ask("session/new", () => live.connection.agent.request("session/new", { cwd: root, mcpServers: [server], ...(systemPrompt ? { systemPrompt } : {}) }));
         rt.sessionId = opened.sessionId;
         // `prompted`: its instructions go in its first prompt, so a load checks they reached its history.
-        const context = contextNote(ctx.state(), options.crosses);
+        const context = contextNote(ctx.state(), options.crosses, openTurn(ctx.state()) ? NOTE_BESIDE_BYTES : undefined);
         journal.append(SESSION_STREAM, { sessionId: opened.sessionId, ...(context ? { note: "owed" } : {}), ...(instructions && !systemPrompt ? { prompted: true } : {}), ...(options.withdrawable ? { withdrawable: [...options.withdrawable] } : {}) });
         mirrorInto(rt, journal);
         await journal.flush();
@@ -1729,7 +1737,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     try {
       // A turn a crash cut off: the kernel's note (quoting the turn's prompts, which a new agent session never saw), as a
       // user message, with the pending messages it carries.
-      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, ownTools: recipe.ownTools !== "refused", ...(options.crosses ? { crosses: options.crosses } : {}) });
+      const note = reaskLimit ? undefined : recoveryNote(ctx.state(), { prompts: true, maxBytes: roomBeside([...rt.firstBlocks, ...refusedLines, ...permissionLines]), ownTools: recipe.ownTools !== "refused", ...(options.crosses ? { crosses: options.crosses } : {}) });
       if (note) {
         const text = [
           note.text,

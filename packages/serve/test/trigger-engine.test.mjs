@@ -1018,7 +1018,10 @@ test("a firing in the hand of a server that went down is another's once its hold
   const at = Date.parse("2026-06-01T00:00:00Z");
   for (const kind of ["drive", "room"]) await store.triggers.hold(made.id, { key, holder: "a-server-gone", kind }, { now: at, until: at + 60_000 });
   await triggers.receive(made.id, "evt-1", "{}");
-  await until(() => clock.timer !== null, "the timer armed for the firing still due");
+  // receive answers while its drive is still at work. The timer reads 00:00:05 only once that drive has met the other
+  // server's hold and ended. A tick that comes sooner passes the firing over, and the next look is then armed past where
+  // the clock stands, which nothing moves again.
+  await until(() => clock.timer?.at === Date.parse("2026-06-01T00:00:05Z"), "the drive that met the other server's hold to end, and the timer armed to look again");
   assert.deepEqual([starts, (await store.triggers.firing(made.id, key)).status], [[], "due"]);
   await armed(clock, "2026-06-01T00:01:01Z");
   clock.to("2026-06-01T00:01:01Z");
