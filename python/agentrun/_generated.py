@@ -4391,6 +4391,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
     wake: RunSummaryWake
     wake_missed: RunSummaryWakeMissed
+    wake_held: Literal[True]
     team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -8457,6 +8458,7 @@ class Run(_RunRequired, total=False):
     takes_wakes: Literal[True]
     wake: RunWake
     wake_missed: RunWakeMissed
+    wake_held: Literal[True]
     team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -14633,6 +14635,7 @@ class _CreateTriggerResponseRequired(TypedDict):
 
 
 class CreateTriggerResponse(_CreateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: CreateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15079,6 +15082,7 @@ class _GetTriggerResponseRequired(TypedDict):
 
 
 class GetTriggerResponse(_GetTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: GetTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15463,6 +15467,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
 
 
 class ListTriggersResponseTriggersItem(_ListTriggersResponseTriggersItemRequired, total=False):
+    wake_held: Literal[True]
     last_check: ListTriggersResponseTriggersItemLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -16141,6 +16146,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
 
 
 class UpdateTriggerResponse(_UpdateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: UpdateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
