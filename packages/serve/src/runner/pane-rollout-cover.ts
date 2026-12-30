@@ -14,8 +14,9 @@ export const HOLD_MS = 10_000;
 export type Open = Readonly<Record<string, number>>;
 
 export type RolloutCover = {
-  /** What is written of `text`, whole lines of the file at `path` read from byte `from`: its first `bytes`, covered. */
-  take(path: string, from: number, text: string, last: boolean): { text: string; bytes: number; open?: Open };
+  /** What is written of `text`, whole lines of the file at `path` read from byte `from`: its first `bytes`, covered.
+   *  `written` is told once they are: until then the same bytes are covered the same again. */
+  take(path: string, from: number, text: string, last: boolean): { text: string; bytes: number; open?: Open; written?(): void };
   /** The file at `path` as earlier claims wrote it, and what their pieces said was open, in their order. */
   seed(path: string, text: string, pieces: readonly { readonly text: string; readonly open?: unknown }[]): void;
 };
@@ -44,13 +45,12 @@ export function rolloutCover(values: () => readonly string[], now: () => number 
       const held = values().filter((value) => value.length >= MIN_SECRET);
       if (!held.length) return { text, bytes: Buffer.byteLength(text) };
       const told = toldOf(path);
-      // A file restored with a value's beginning covered: read on from each value it can have been.
+      // A file restored with a value's beginning covered: each that speaks reads on from the value it can have been.
       let said = told.said;
-      if (Object.keys(told.open).length) {
+      for (const [of, count] of Object.entries(told.open)) {
         for (const value of held) {
-          const ends = Object.fromEntries(Object.entries(told.open).flatMap(([of, count]) => (count < value.length ? [[of, value.slice(0, count)]] : [])));
-          const before = withEnds(told.said, ends);
-          if (before === told.said || coveredLines([before, text], [value], true)[1] === text) continue;
+          const before = count < value.length ? withEnds(said, { [of]: value.slice(0, count) }) : said;
+          if (before === said || coveredLines([before, text], [value], true)[1] === coveredLines([said, text], [value], true)[1]) continue;
           said = before;
           break;
         }
@@ -69,9 +69,11 @@ export function rolloutCover(values: () => readonly string[], now: () => number 
       const covered = coveredLines([said, taken], held, true)[1]!;
       const spoke = speakersIn(taken);
       const open = Object.fromEntries(begunIn(said, taken, held).flatMap(({ of, count }) => (count >= MIN_SECRET && spoke.has(of) ? [[of, count]] : [])));
-      for (const of of spoke.keys()) delete told.open[of];
-      told.said = saidLines(said + taken, lettersOf(held));
-      return { text: covered, bytes: Buffer.byteLength(taken), ...(Object.keys(open).length ? { open } : {}) };
+      const written = () => {
+        for (const of of spoke.keys()) delete told.open[of];
+        told.said = saidLines(said + taken, lettersOf(held));
+      };
+      return { text: covered, bytes: Buffer.byteLength(taken), ...(Object.keys(open).length ? { open } : {}), written };
     },
   };
 }

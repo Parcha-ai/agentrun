@@ -31,13 +31,19 @@ async function claimOver(t, entries, values = [VALUE]) {
   mkdirSync(dirname(file), { recursive: true });
   const redact = heldRedactorOf([], []);
   redact.carry("p1", values);
+  const fails = { next: false };
   const put = async (path, text, open) => {
+    if (fails.next) {
+      fails.next = false;
+      throw new Error("not written");
+    }
     const written = [{ kind: ROLLOUT, data: { path, text, ...(open ? { open } : {}) } }];
     const carried = redact.carried("p1");
     entries.push(...(carried ? cutCarriedWrites(written, carried) : written));
   };
   return {
     clock,
+    fails,
     write: (text) => appendFileSync(file, text),
     mirror: (drain = false, last = drain) => mirrorThreads(home, sizes, put, { cover, drain, last }),
     restored: () => readFileSync(file, "utf8"),
@@ -142,3 +148,32 @@ for (const [cli, thought] of Object.entries(thinks)) {
     assert.equal(stored(entries.slice(at)), claude("And on."));
   });
 }
+
+test("a piece whose write failed is covered the same when it is written again", async (t) => {
+  const entries = [];
+  const before = await claimOver(t, entries);
+  before.write(claude(`It begins ${VALUE.slice(0, 20)}`));
+  await before.mirror(true);
+  const after = await claimOver(t, entries);
+  after.write(claude(`${VALUE.slice(20)} and ends.`));
+  after.fails.next = true;
+  await assert.rejects(after.mirror(true), /not written/);
+  await after.mirror(true);
+  assert.equal(said(stored(entries)).at(-1), "[redacted] and ends.");
+});
+
+test("after a restart what is said and what is thought each go on from a value of their own", async (t) => {
+  const other = "copper-violin-harbor-335";
+  const thinking = (text) => line({ type: "assistant", uuid: "t", message: { role: "assistant", content: [{ type: "thinking", thinking: text }] } });
+  for (const values of [[VALUE, other], [other, VALUE]]) {
+    const entries = [];
+    const before = await claimOver(t, entries, values);
+    before.write(claude(`Say ${VALUE.slice(0, 20)}`) + thinking(`Think ${other.slice(0, 20)}`));
+    await before.mirror(true);
+    const at = entries.length;
+    const after = await claimOver(t, entries, values);
+    after.write(claude(`${VALUE.slice(20)} said`) + thinking(`${other.slice(20)} thought`));
+    await after.mirror(true);
+    assert.equal(stored(entries.slice(at)), claude("[redacted] said") + thinking("[redacted] thought"));
+  }
+});

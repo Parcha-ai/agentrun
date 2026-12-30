@@ -1519,10 +1519,11 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
       }
       if (end === 0) break;
       const text = grown.subarray(0, end).toString("utf8");
-      const taken = opts.cover?.take(path, from, text, opts.last ?? opts.drain ?? false) ?? { text, bytes: end };
+      const taken = opts.cover?.take(path, from, text, opts.last ?? opts.drain ?? false) ?? { text, bytes: end, open: undefined, written: undefined };
       if (!taken.bytes) break;
       await put(path, taken.text, taken.open);
       sizes.set(path, from + taken.bytes);
+      taken.written?.();
       if (taken.bytes < end) break;
       if (!opts.drain || grown.length < MIRROR_READ_MAX) break;
     }
