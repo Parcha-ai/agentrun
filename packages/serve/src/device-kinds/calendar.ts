@@ -1,5 +1,5 @@
 // Out of the person's calendar and into it: when they are free, never what is in it; and an entry they put in themselves.
-import { type DeviceKindSpec, isTime, unknownField } from "./kind.js";
+import { type DeviceKindSpec, invisible, isTime, unknownField } from "./kind.js";
 
 type Json = Record<string, unknown>;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -72,8 +72,12 @@ export const free_times: DeviceKindSpec<FreeAsks> = {
 
 export type EntryAsks = { title?: string; start?: string; end?: string; place?: string; all_day?: true };
 const MOST = 200;
-/** It stands on the person's card as one line and reads as it is written. */
-const oneLine = (value: unknown): value is string => typeof value === "string" && value.trim() !== "" && value.length <= MOST && !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(value);
+/** It stands on the person's card as one line, without the signs nobody sees, as the question's words do. Undefined: it is no such line. */
+const oneLine = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)) return undefined;
+  const line = value.replace(invisible, "");
+  return line.trim() !== "" && line.length <= MOST ? line : undefined;
+};
 
 export const calendar_entry: DeviceKindSpec<EntryAsks> = {
   tool: "calendar_entry proposes one entry for their calendar: set title, start and end, and place if there is one. They see it, may change it, and add it themselves; you learn that it was added, not what they changed. "
@@ -92,10 +96,12 @@ export const calendar_entry: DeviceKindSpec<EntryAsks> = {
     read: ({ title, start, end, place, all_day }, redact) => {
       const good = all_day === true ? isDay(start) && isDay(end) && start <= end : isTime(start) && isTime(end) && Date.parse(start) <= Date.parse(end);
       // As with a choice's label: a covered title would be another entry, so there is none to add; a covered place is left out.
-      const whole = (value: unknown): value is string => oneLine(value) && redact(value) === value;
-      return good && whole(title) ? { title, start: start as string, end: end as string, ...(whole(place) && { place }), ...(all_day === true && { all_day }) } : undefined;
+      const whole = (value: unknown) => { const line = oneLine(value); return line !== undefined && redact(line) === line ? line : undefined; };
+      const name = whole(title), where = whole(place);
+      return good && name !== undefined ? { title: name, start: start as string, end: end as string, ...(where !== undefined && { place: where }), ...(all_day === true && { all_day }) } : undefined;
     },
   },
+  whole: true,
   mark: "added",
   given: {
     type: "object", additionalProperties: false, required: ["added"], properties: { added: { const: true } },

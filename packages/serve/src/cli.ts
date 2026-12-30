@@ -2,7 +2,8 @@
 // agentrun-serve: the Agentrun v2 API on this machine, over the agent store in a data directory.
 // First: the secrets the launcher hands over, read and its pipe closed before anything else runs (secrets.ts). It loads
 // nothing but node:fs and node:os.
-import { secret } from "./secrets.js";
+import { handedSecret, secret } from "./secrets.js";
+import { holdOpenRouterData } from "./openrouter-data.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 // Then, before anything loads node:sqlite, the filter for its ExperimentalWarning (quiet-sqlite-warning.ts).
 import "./quiet-sqlite-warning.js";
@@ -44,6 +45,14 @@ surviveClosedPipes();
 // Every outbound call through the proxy HTTPS_PROXY or HTTP_PROXY names, NO_PROXY's hosts and loopback direct
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
+// Held before any command sends a request (openrouter-data.ts). A word AGENTRUN_OPENROUTER_DATA does not take stops the
+// start, the server's included.
+try {
+	holdOpenRouterData(process.env, handedSecret);
+} catch (error) {
+	console.error(`agentrun-serve: ${(error as Error).message}`);
+	process.exit(2);
+}
 
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-parallel MODULE] [--faux-openrouter MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
