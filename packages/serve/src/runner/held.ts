@@ -211,6 +211,8 @@ export interface Held {
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. `ownKey` as attachMessage's. */
   codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean): Promise<void>;
+  /** A client's stop of its message that waits (Store.stopWaiting, on the claim's own run). */
+  codexAttachStop(id: string): Promise<boolean>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
    *  attachCheck), as the person the server named at its attach (`caller`, with its proof: the runner checks it): the
    *  text to run and record, cut once. Nothing is written. */

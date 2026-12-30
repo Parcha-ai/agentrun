@@ -1800,6 +1800,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachStop: (id) => store.stopWaiting(claim, id),
     codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),

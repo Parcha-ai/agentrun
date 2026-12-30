@@ -4970,6 +4970,18 @@ class SqliteStore implements Store, LeaseStore {
     wakeCommands(this.where, { runId: claim.runId, what: "answered" });
   }
 
+  async stopWaiting(claim: Claim, messageId: string): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      // The run row first, as every write that takes one of its messages holds it: the stop or the take wins, never both.
+      await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
+      await underClaim(tx, claim, this.#now);
+      const waits = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", claim.runId);
+      const one = waits.map(({ id, body }) => ({ id, said: JSON.parse(body) as { message_id?: unknown } | null })).find(({ said }) => said?.message_id === messageId);
+      if (!one) return false;
+      return (await tx.runCounted("UPDATE commands SET body = ? WHERE id = ? AND run_id = ? AND taken_at IS NULL AND refused IS NULL", json({ ...one.said, stopped: true }), one.id, claim.runId)) === 1;
+    });
+  }
+
   async retry(claim: Claim, commandId: number): Promise<number> {
     const counted = await this.#db.transaction(async (tx) => {
       await underClaim(tx, claim, this.#now);

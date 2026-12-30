@@ -154,6 +154,8 @@ export function createTurnMessages(live: {
   /** Stops the turn that begins with a client's message, where the client's stop of it came first. What it returns is
    *  called once the message is on the record (adapter-loop.ts). */
   stopIfStopped(id: string | undefined): (() => Promise<void>) | undefined;
+  /** Whether a client's stop is kept for its message of this id, whose turn has not begun. */
+  stopKept(id: string): boolean;
   /** The model has the client's message of this id: a stop from now on is its turn's, no longer the message's. */
   begun(id: string): void;
   /** Writes down that a client stopped the turn, after the messages it stopped with it. */
@@ -262,7 +264,7 @@ export function createTurnMessages(live: {
     const inTurn = [steerId, ...unreadSteers()];
     // The recovery sends all that is unread: one behind this that its person stopped is withdrawn first, and on the
     // record after this one, as they were sent.
-    const behind = leftUnread() ? unreadSteers().filter((id) => live.specNow?.attached?.stopped?.(id)) : [];
+    const behind = leftUnread() ? unreadSteers().filter((id) => live.stopKept(id)) : [];
     if (behind.length > 0) await theSession.stopUnread?.(behind);
     if (leftUnread()) await theSession.recover();
     const end = await Promise.race([steer.recorded.then(() => undefined), theSession.turnEnd()]);

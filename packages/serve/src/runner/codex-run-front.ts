@@ -73,6 +73,8 @@ export interface AttachableSession {
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   interrupt(named?: boolean): Promise<boolean | void>;
+  /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
+  stopWaiting?(id: string): Promise<boolean>;
   stopTask?(id: string): Promise<void>;
   files?(query: string): Promise<FileSuggestions>;
   diff?(): Promise<Record<string, unknown> | undefined>;
@@ -178,6 +180,8 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
+  /** How long a client's stop of its waiting message is unanswered at most (STOP_ANSWER_MS). */
+  readonly stopWaitMs?: number;
   /** Whether a background command still runs (the loop's look, no look of its own): the run then holds `backgroundMs` past
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
@@ -296,10 +300,29 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   let stopping = 0;
   /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
    *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
-   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. A stop of a message is
+   *  answered once it is on the message's row, or once the message was taken or refused. Where that fails
+   *  the client is told to stop it again, and its next stop is this message's: the stop stays kept in this runner, and a
+   *  write whose answer was lost may stand. One still open after `stopWaitMs` is answered as done: it is kept here and
+   *  written once it can be, and an error reads as not stopped. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (!named && (turning === false || stopping > 0) && unbegun.stopNext()) return true;
+    const kept = !named && (turning === false || stopping > 0) ? unbegun.stopNext() : undefined;
+    if (kept) {
+      // Where no row of it waits any more, this runner took it, and stops its turn as that begins: only this runner's own
+      // loss in between lets it run.
+      const holds = async (): Promise<void> => {
+        if ((await kept.sent) && !kept.used()) await given.stopWaiting?.(kept.id);
+      };
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_ANSWER_MS)));
+      const held = holds().then(() => true as const, (error: unknown) => kept.used() || { cause: error });
+      const told = await Promise.race([held, late]);
+      clearTimeout(timer);
+      if (told === true) return true;
+      kept.untold();
+      throw new Error(STOP_NOT_KEPT, told || {});
+    }
     stopping += 1;
     try {
       await opts.pressed?.();
@@ -1267,6 +1290,11 @@ async function refusalForClient(error: unknown): Promise<boolean> {
 /** What a client is told of a stop of the run's turn that failed (the session's, whose failure may name the runner's
  *  insides: an address, a socket): STOP_FAILED, the failure its cause, never sent. */
 export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it again";
+/** What a client is told of a stop of its waiting message that could not be written on it. */
+export const STOP_NOT_KEPT = "agentrun: the message may not be stopped yet: stop it again";
+/** How long a client's stop of its waiting message is unanswered: the message's check may still be out, and what the client
+ *  sends next waits for the answer. */
+const STOP_ANSWER_MS = 10_000;
 async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();

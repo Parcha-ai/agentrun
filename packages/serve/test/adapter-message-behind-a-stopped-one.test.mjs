@@ -1,0 +1,82 @@
+// A message that comes while the turn of a stopped one is still ending: it waits for that end, and is a turn of its own,
+// for the next turn is the one that carries the stopped words. The session is a scripted stand-in, whose stop the test ends,
+// over the real loop, runner and store.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { sendCommand } = await import("../dist/runner/commands.js");
+const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
+const STOPPED = "11111111-1111-4111-8111-111111111111";
+const NEXT = "22222222-2222-4222-8222-222222222222";
+
+test("a message that comes while a stopped message's turn is still ending joins no turn: it is the next one", { timeout: 60_000 }, async (t) => {
+  const opened = await stores({ runners: 1 });
+  const seen = [];
+  const turns = [];
+  let here = true;
+  let stopping;
+  const adapter = {
+    id: "stand-in-cli",
+    check: () => [],
+    async open(_spec, io) {
+      let state = "new";
+      return {
+        get state() { return state; },
+        async send(text) {
+          await io.writer.append([{ kind: "stand-in.sent", data: null }]);
+          state = "running";
+          let end;
+          turns.push(new Promise((resolve) => (end = resolve)));
+          turns.at(-1).end = (status) => {
+            state = "idle";
+            io.onEvent({ type: "turn_end", status });
+            end({ status });
+          };
+          seen.push(`turn ${text}`);
+        },
+        async steer(text) { seen.push(`joined ${text}`); },
+        async recover() {},
+        async settleOpenTurn() {},
+        turnEnd: () => turns.at(-1),
+        interrupt: () => new Promise((resolve) => {
+          seen.push("stop");
+          stopping = () => (turns.at(-1).end("interrupted"), resolve());
+        }),
+        async close() {},
+      };
+    },
+  };
+  const kept = new Set([STOPPED]);
+  await queue(opened.server, "run-1");
+  const createLoop = createAdapterLoop(() => ({
+    adapter, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} }, record: "loop", input: "Go.", agentId: "agent-1",
+    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    attached: { held: () => here, used() {}, idle: () => false, stopped: (id) => kept.has(id), begun: (id) => kept.delete(id) },
+  }));
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-0", ...TIMING });
+  t.after(async () => {
+    here = false;
+    await runner.close().catch(() => {});
+    await release(opened);
+  });
+  const say = (text, id) => sendCommand(opened.server, "run-1", { kind: "steer", body: { text, message_id: id } });
+  const handed = (id) => until(async () => (await opened.server.commands("run-1", 0)).some(({ body }) => body?.message_id === id), "the message's row", 10_000);
+
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  await say("drop 2", STOPPED);
+  await handed(STOPPED);
+  turns[0].end("completed");
+  await until(() => stopping, "the stopped message's turn is told to stop", 20_000);
+  await say("say 3", NEXT);
+  await handed(NEXT);
+  // Many times the runner's own look for its messages (commandPollMs).
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go.", "turn drop 2", "stop"], "it waits for the stopped turn's end");
+  stopping();
+  await until(() => seen.length === 4, "the next turn", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "turn drop 2", "stop", "turn say 3"]);
+  turns.at(-1).end("completed");
+});
