@@ -1,7 +1,7 @@
 // Where a person is while the agent works (livelocation/1): begun by their answer, the newest point alone kept, read by the
 // run that asked, over when the agent is done or somebody else writes. Off, none of it is there. Every place here is the Brandenburg Gate's or beside it.
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -28,7 +28,7 @@ import { CommandRaced, openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
 import { agent, answered, asOwner, call, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import * as stored from "./timeline-lib-support.mjs";
 
 const faux = new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname;
@@ -961,20 +961,128 @@ test("a runner still told so, beside a server that has it off: the question reac
 
 test("a server that does not offer it looks each minute for good: a place shared through another one after a look that found none goes too", async (t) => {
   const { store } = await serve(t, { ...ON, runner: false });
+  let foundNone = 0;
+  const all = async (of) => {
+    const rows = await store.settings.all(of);
+    if (rows.length === 0) foundNone += 1;
+    return rows;
+  };
+  const settings = { all, get: (key) => store.settings.get(key), removeIf: (...args) => store.settings.removeIf(...args) };
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const stop = startLiveSweep(store, false);
-  // Longer than a look at a store with nothing in it takes.
-  const looked = () => new Promise((resolve) => setTimeout(resolve, 500));
-  await looked();
-  for (const run of ["run-beside", "run-later"]) {
+  const stop = startLiveSweep({ settings, runs: store.runs }, false);
+  for (const [n, run] of ["run-beside", "run-later"].entries()) {
+    await until(() => foundNone === n + 1);
     await begin(store, run, "token:a", { ...gate(), live: true }, Date.now());
-    for (let look = 0; look < 2; look += 1) {
-      t.mock.timers.tick(60_000);
-      await looked();
-    }
-    assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), [], run);
+    t.mock.timers.tick(60_000);
+    await until(async () => !(await store.settings.get(liveKey(run))));
+    t.mock.timers.tick(60_000);
   }
   await stop();
+});
+
+/** Server A, which offers it, and B beside it on the same store, which does not, both up at once: on Postgres as servers that
+ *  share a store open it, on SQLite, where one server has the file, B by another process's way in. `look`: B's look of each
+ *  minute, now. */
+async function besideOff(t) {
+  const beside = (options, b) => openStore({ ...options, ...(onPostgres ? { shared: true } : b ? { role: "runner" } : {}) });
+  const a = await setup(t, { ...READS, openStore: (options) => beside(options) });
+  // A server holds its data folder alone: B has one of its own, with A's keys, and on SQLite A's store by a link.
+  const data = await mkdtemp(join(tmpdir(), "live-place-b-"));
+  await cp(a.data, data, { recursive: true, filter: (from) => !/(store\.sqlite|server\.lock)[^/]*$/.test(from) });
+  if (!onPostgres) await symlink(join(a.data, "store.sqlite"), join(data, "store.sqlite"));
+  const looks = [];
+  const { setInterval } = globalThis;
+  globalThis.setInterval = (run, ms, ...rest) => {
+    if (ms === 60_000 && /sweep/.test(run.name)) looks.push(run);
+    return setInterval(run, ms, ...rest);
+  };
+  const b = await serve(t, { ...ON, liveLocation: undefined, data, runner: false, openStore: (options) => beside(options, true) }).finally(() => (globalThis.setInterval = setInterval));
+  assert.equal(looks.length, 1);
+  // A checkout's own version may be older than what a server asks of a runner apart, as A's is to B.
+  for (const { seenAt: _, ...row } of await a.store.runners.list()) await a.store.runners.put({ ...row, version: "1.0.0" });
+  const at = (server) => (run) => {
+    const path = `/runs/${run.id}`;
+    return { view: async () => (await server.api("GET", path)).body, put: (more) => server.api("PUT", `${path}/location`, gate(more)), send: (body) => server.api("POST", `${path}/messages`, body) };
+  };
+  return { ...a, b, atB: at(b), look: () => looks[0]() };
+}
+
+test("two servers at once, one with it off: that one's look ends what the other began, and the agent reads none", { timeout: 120_000 }, async (t) => {
+  const { start, look, store, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  await run.works();
+  look();
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "Not shared.");
+  assert.deepEqual([await run.kept(), await store.settings.get(liveOverKey(run.id))], [undefined, "other"]);
+});
+
+test("two servers at once, one with it off: an answer there that shares is refused and the question stands, and its one place shares nothing at the other", { timeout: 120_000 }, async (t) => {
+  const { start, atB, store, api } = await besideOff(t);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  const { pending } = await run.view();
+  assert.equal(pending.questions[0].live, true);
+  assert.deepEqual((await atB(run).view()).pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const send = (given) => atB(run).send({ answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  refused(await send({ ...gate(), live: true }), "answers[0].given", "not_allowed");
+  assert.deepEqual((await run.view()).pending, pending);
+  await nothing(store, run);
+  await answered(send(gate()), 202);
+  await run.works();
+  assert.equal((await run.put({ at: at(10) })).status, 404);
+  await nothing(store, run);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("two servers at once, one with it off: a point in the moment of that one's look is not kept once it has looked again", { timeout: 240_000 }, async (t) => {
+  const { start, look, store, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  const { by } = await run.kept();
+  const said = { on: 0, over: 0 };
+  for (let round = 0; round < 30; round += 1) {
+    await begin(store, run.id, by, { ...gate({ at: at(round * 10) }), live: true }, Date.now());
+    // The look a little later each time, so that it comes before the point is written, as it is and after.
+    const [answer] = await Promise.all([run.put({ latitude: 52.51, at: at(round * 10 + 5) }), new Promise((resolve) => setTimeout(resolve, 3 * round)).then(look)]);
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    said[answer.body.sharing] += 1;
+    look();
+    // Asked for well within the minute after which it looks by itself.
+    await until(async () => !(await run.kept()), 20_000);
+    assert.equal(await store.settings.get(liveOverKey(run.id)), "other");
+  }
+  t.diagnostic(`of ${said.on + said.over} points in the moment of a look ${said.on} were on and ${said.over} over`);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("two servers at once, one with it off: once that one is gone a new question begins it anew, and it is kept", { timeout: 120_000 }, async (t) => {
+  const { start, look, b, api } = await besideOff(t);
+  const run = await start(live);
+  await run.share();
+  look();
+  await until(async () => !(await run.kept()));
+  await b.stop();
+  await run.works();
+  await run.step("ask live");
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(60_000) }));
+  // Its look would still run here if its stop had left it.
+  look();
+  await run.works();
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "Just now.");
 });
 
 test("a question asked while it was on, answered at a server on the same store that has it off, is one for a single place", { timeout: 120_000 }, async (t) => {
