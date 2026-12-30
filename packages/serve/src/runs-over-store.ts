@@ -1986,8 +1986,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
   // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
-  // copies of its project beside its folder, which no computer is to be given.
-  const oneFolder = revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (oneFileSystem ?? deps.oneFileSystem === true);
+  // copies of its project beside its folder, which no computer is to be given. A trigger's run whose words came from outside
+  // (MessageOrigin's `owner` false) keeps to its own folder too.
+  const wordsFromOutside = from?.kind === "trigger" && !from.owner;
+  const oneFolder = revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (oneFileSystem ?? (deps.oneFileSystem === true && !wordsFromOutside));
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),

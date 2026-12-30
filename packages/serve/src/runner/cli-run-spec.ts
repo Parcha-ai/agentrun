@@ -1096,7 +1096,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const payer = codexPayerOf(launch);
   // The folder the run's agent and its sub-agents are told by name, where a computer's shell has a home of its own.
   const toldFolder = tools.places?.cwd ?? (tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined);
-  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth, ...(toldFolder !== undefined ? { startNote: subagentFolderNote(toldFolder, scratch, tools.places) } : {}), ...(computer.replaced ? { resumeNote: computerReplacedNote(computer.replaced) } : {}) } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...serverOf, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
+  const built = await entry.adapter(env, { codeModeHostJail, zone, ...(payer !== undefined ? { payer } : {}), ...(children?.enabled ? { subagents: { maxThreads: children.maxThreads, maxDepth: children.maxDepth, ...(toldFolder !== undefined ? { startNote: subagentFolderNote(toldFolder, scratch, tools.places) } : {}), ...(computer.replaced ? { resumeNote: computerReplacedNote(computer.replaced, tools.places) } : {}) } } : {}), redact: (text: string) => run.redact(cut(text)), model: chosen.model, models: chosen.models, unpriced: chosen.unpriced, ...(heldRefusal !== undefined ? { heldRefusal } : {}), ...(confine ? { confine } : {}), ...(native.length ? { skills: native } : {}), ...(skillArgs ? { skillArgs } : {}), ...(now ? { now: () => now } : {}), ...fromLook, ...serverOf, ...(seam ? { codexStateSeed: () => seam.codexStateSeed() } : {}) });
   mark("spec.adapter", adapterAt);
   // The harness's own session options, its private directory and its working directory (SessionIO's dir and cwd, which
   // every CLI adapter reads), set on its open here, so the loop lends the session nothing of its own. A turn that ends on
@@ -1571,7 +1571,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A run on its host's model login holds the login's token in this process: no script of the model's runs in it.
     ...(launch.modelAccess ? { jailedOnly: true as const } : {}),
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
-    ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
+    ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced, tools.places) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it

@@ -3,6 +3,7 @@
 // inside it, at the place the server keeps any run's. The answer is the start's, kept for the run's life. A copied
 // computer holds the run's folder alone, so nothing changes there; nor does anything with the switch off.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,12 +13,13 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { environmentLine, subagentFolderNote } from "../dist/environment.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { agentFolder, runFolder } from "../dist/workspace/paths.js";
-import { mountedKey, mountsOf, placed, placesOf } from "../dist/workspace/run-places.js";
+import { mountedKey, mountsOf, placed, placesEnv, placesOf } from "../dist/workspace/run-places.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { answerText } from "../dist/workspace/executors.js";
 import { runHands } from "../dist/workspace/run-tools.js";
 import { runnerGate, verdictOf } from "./gate-support.mjs";
 import { agent, serve, whenFree, withEnv } from "./support.mjs";
+import { firings } from "./trigger-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 
@@ -81,6 +83,20 @@ test("two runs of one agent start in its folder, each with a folder of its own: 
   assert.ok(existsSync(join(agentFolder(data, "helper"), "notes.md")), "and what the agent keeps");
 });
 
+test("git called in a run's folder takes no repository lying above it; in a folder of the agent's it finds the agent's own", async () => {
+  const data = dataDir();
+  const { sh, mount } = await handsOf(data, "r1");
+  // The fake computer runs on this machine, so its names are told as this machine's.
+  const here = (names) => names.replaceAll("/workspace", mount.path);
+  const ceiling = (await sh("printf %s \"$GIT_CEILING_DIRECTORIES\"")).trim();
+  assert.equal(ceiling, "/workspace/runs/r1:/workspace/runs");
+  await sh("git init -q . && mkdir -p src");
+  const top = (folder) => sh(`cd ${folder} && GIT_CEILING_DIRECTORIES='${here(ceiling)}' git rev-parse --show-toplevel 2>&1; true`);
+  assert.match(await top("runs/r1/work"), /not a git repository/);
+  assert.equal((await top("src")).trim(), mount.path);
+  assert.equal(placesEnv(placesOf("helper", "r1", "workspace")).GIT_CEILING_DIRECTORIES, ["/runs/r1", "/runs", "", null].map((below) => (below === null ? "/workspace" : below === "" ? "/workspace/agents" : `/workspace/${mountedKey("helper", "agent")}${below}`)).join(":"));
+});
+
 test("the file tools write in the agent's folder and in the run's, refuse a path outside what is mounted, and keep the run's skills from being changed", async () => {
   const data = dataDir();
   const run = await handsOf(data, "r1");
@@ -109,6 +125,21 @@ test("a copied computer has no such places: the run starts in its own folder, as
   assert.equal(run.places, undefined);
   assert.equal(answerText(await run.executors.bash({ command: "echo \"$TMPDIR [$AGENTRUN_RUN_FOLDER]\"" }, {})), "/workspace/.agentrun/tmp []\n");
 });
+
+for (const how of ["with no computer", "on a copied computer"]) {
+  test(`a run on its agent's one folder ${how} works in its own folder: a file's whole path on this machine is that file`, async () => {
+    const data = dataDir();
+    const opened = await openRunWorkspace({ mode: 1, agentId: "helper", runId: "r1", data, log: () => {}, mounts: "agent" });
+    const own = runFolder(data, "helper", "r1");
+    const copied = how === "with no computer" ? undefined : { kind: "sandbox", computer: realProcesses(fakeComputer(own, { readBack: { kind: "bind", path: agentFolder(data, "helper") } }), own), check: { readBackOf, sync: true } };
+    const run = await runHands(opened.workspace, copied, { mode: 1, context: ctx, places: opened.places });
+    assert.equal(run.cwd, copied ? "/workspace" : own);
+    await run.executors.write({ path: join(own, "report.md"), content: "whole" }, {});
+    assert.equal(readFileSync(join(own, "report.md"), "utf8"), "whole");
+    assert.equal(answerText(await run.executors.read({ path: "report.md" }, {})), "whole");
+    assert.deepEqual(readdirSync(own).filter((name) => !name.startsWith(".")), ["report.md"], "nothing at a path of the agent's folder inside the run's");
+  });
+}
 
 test("a save under the run's inputs is refused by each of its names; a folder called inputs elsewhere is the agent's to write", async () => {
   const places = placesOf("helper", "r1", "workspace");
@@ -139,7 +170,7 @@ test("the launch keeps the start's answer, and only a true one reads as on", () 
 
 for (const on of [undefined, "1"]) {
   test(`a run started with the switch ${on ? "on works on its agent's one folder" : "off keeps to its own folder"}, whatever the runner is set to`, { timeout: 60_000 }, async (t) => {
-    withEnv(t, { AGENTRUN_ONE_FILE_SYSTEM: on, AGENTRUN_TOOL_ADMISSION_V1: "1" });
+    withEnv(t, { AGENTRUN_ONE_FILE_SYSTEM: on, AGENTRUN_TOOL_ADMISSION_V1: "1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
     const { api, store } = await serve(t, { runner: false });
     assert.equal((await whenFree(() => api("POST", "/agents", agent("helper")))).status, 201);
     const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" } });
@@ -151,6 +182,15 @@ for (const on of [undefined, "1"]) {
       const hosted = await api("POST", "/agents/helper/runs", { input: { content: "hi" }, host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" } });
       assert.equal(hosted.status, 202, JSON.stringify(hosted.body));
       assert.equal((await store.runs.launch(hosted.body.run_id)).body.one_file_system, undefined);
+      // A trigger's run whose words are its owner's works on the one folder; one whose words come from outside keeps to its own.
+      for (const [source, one] of [[{ kind: "schedule", every_s: 86_400 }, true], [{ kind: "webhook" }, undefined]]) {
+        const made = await api("POST", "/triggers", { source, target: { kind: "start_run", agent_id: "helper", input: { content: "hi" }, max_cost_usd: 0.5 } });
+        assert.equal(made.status, 201, JSON.stringify(made.body));
+        await api("POST", `/triggers/${made.body.id}/fire`, undefined, { "idempotency-key": "now" });
+        const [fired] = await firings(api, made.body.id, 1);
+        assert.equal(fired.status, "started", JSON.stringify(fired));
+        assert.equal((await store.runs.launch(fired.run_id)).body.one_file_system, one, source.kind);
+      }
     }
   });
 }

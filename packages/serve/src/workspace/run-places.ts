@@ -29,6 +29,16 @@ export function placesOf(agentId: string, runId: string, mounts: Mounts): RunPla
 /** The variable that names `run` to the agent's commands. */
 export const RUN_FOLDER_ENV = "AGENTRUN_RUN_FOLDER";
 
+/** What such a run's commands are started with: its own folder's name, and the folders git takes no repository from when
+ *  it is called below them: those between the agent's folder and the run's, and those above the agent's. A git called in
+ *  the run's folder finds none above it; one called in a folder of the agent's still finds the agent's own. */
+export const placesEnv = ({ root, cwd, run }: RunPlaces): Readonly<Record<string, string>> => {
+  const above: string[] = [];
+  for (let at = posix.dirname(run); at !== cwd; at = posix.dirname(at)) above.push(at);
+  for (let at = cwd; at !== root;) above.push((at = posix.dirname(at)));
+  return { [RUN_FOLDER_ENV]: run, GIT_CEILING_DIRECTORIES: above.join(":") };
+};
+
 /** `given` as the absolute path in the computer it names: relative to `cwd`, one under a name of `aliases` (a CLI's own
  *  working directory) as under `cwd`. Undefined outside `root`. */
 export function placed(given: string, { root, cwd }: RunPlaces, aliases: readonly string[] = []): string | undefined {

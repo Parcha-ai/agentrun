@@ -59,6 +59,7 @@
 // computer that stopped answering waits out the end's cut, during which the claim can be lost too): a later claim of a lost one may already hold the folder (Mode 1's, bound into its new sandbox; Mode 2's
 // key on the disk) and write its TMPDIR and bash's outputs at the same paths, and that claim's own end sweeps what both
 // left. Not said, said wrong or a throw is not swept.
+import { join, relative } from "node:path";
 import type { Context } from "@earendil-works/chord/context";
 import type { HostTool } from "@parcha/agentrun-kernel";
 import { type CapabilityKind, COMPUTER_OP_TOOL, COMPUTER_TOOLS, createRegistry, endBackground, HANDOFF_TOOL, type Registry, unsavedScreenshot, WASM_RUN_TOOL, withoutOps } from "@parcha/agentrun-kernel/kernel";
@@ -78,7 +79,7 @@ import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { narrowing } from "./local.js";
 import { machineDisk, type MachineFolders, ownCommands } from "./machine-disk.js";
-import { RUN_FOLDER_ENV, type RunPlaces } from "./run-places.js";
+import { placesEnv, type RunPlaces } from "./run-places.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
@@ -511,7 +512,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
   const spec = options.mode === 1 ? await workspace.mountSpec() : undefined;
-  const here = spec?.kind === "bind" ? spec.path : undefined;
+  const bound = spec?.kind === "bind" ? spec.path : undefined;
   // The folder is mounted by what the computer is (mountedIn); the computer as its agent may use it: one with exec off
   // has no group that runs a program, so the run has no shell at all (no bash family, not even Archil's exec) and no
   // background processes, mounted or not.
@@ -520,6 +521,10 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const cut = claimCut(claimed, options.signal);
   const computer = agentsOwn(cut.computer);
   const mounted = mountedIn(cut.computer);
+  // A run on its agent's one folder starts in that one, its own files apart from it.
+  const places = placesIn(options.places, mounted);
+  // What this folder is on this machine: what the computer binds, or, where none binds its agent's folder, the run's own in it.
+  const here = bound !== undefined && options.places && !places ? join(bound, relative(options.places.root, options.places.run)) : bound;
   // A computer held with no agent, of any kind (and a sandbox that holds no run's folder, which only such a one is): the
   // run gets no shell, and nothing of the run's (its scratch folder) is written in its folder.
   const folderless = options.agentless === true || (cut.computer?.kind === "sandbox" && mounted === undefined);
@@ -533,8 +538,6 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   const attached = lazy ? lazy.made : mounted === undefined ? workspace : await workspace.attach(askedBy(mounted.computer, "hands"), mounted.check);
   if (mounted !== undefined && !lazy) options.mark?.("computer.attach", at);
   // The folder's name: /workspace in a computer (and on Archil's exec, which has no path of this machine), its own path here.
-  // A run on its agent's one folder starts in that one, its own files apart from it.
-  const places = placesIn(options.places, mounted);
   const cwd = places?.cwd ?? (mounted === undefined && here !== undefined ? here : COMPUTER_ROOT);
   const names = [cwd, ...(here !== undefined && here !== cwd ? [here] : []), ...(options.aliases ?? [])];
   const maxExecS = mounted === undefined && options.mode === 2 ? ARCHIL_MAX_EXEC_S : MAX_EXEC_S;
@@ -544,7 +547,7 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
     options.mark?.(mounted === undefined ? "workspace.scratch" : "computer.scratch", at);
   }
   // Under a bash policy (an agent's tool_settings.bash.policy), what the policy adds: git's config locked down.
-  const env = { ...shellEnv({ tmpdir: `${places?.run ?? cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...(places ? { [RUN_FOLDER_ENV]: places.run } : {}), ...policyEnv(options.bashPolicy) };
+  const env = { ...shellEnv({ tmpdir: `${places?.run ?? cwd}/${TMP_DIR}`, ...(mounted === undefined ? { home: cwd } : {}) }), ...(places ? placesEnv(places) : {}), ...policyEnv(options.bashPolicy) };
   // The folder's other names, on a computer that mounts it: a shell command that takes one in full finds the folder there,
   // as a file tool given one does.
   const link = mounted === undefined ? "" : (options.aliases ?? []).map((alias) => linkScript(alias, cwd)).join("");

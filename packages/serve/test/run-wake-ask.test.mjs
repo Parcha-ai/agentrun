@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ASK_WITH_WAKE } from "../dist/wake-names.js";
-import { wakeRegistration } from "../dist/wake-tool.js";
+import { bindWake, wakeRegistration } from "../dist/wake-tool.js";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -84,6 +84,15 @@ for (const harness of HARNESSES) {
     await ended(api, run, 2);
   });
 }
+
+test("the wake tool says what stays while the run sleeps: its folder, or on a run that sees its whole workspace its files, which other runs may change", async () => {
+  const told = async (places) => (await bindWake({ env: { AGENTRUN_RUN_WAKES: "1" }, install() {}, ...(places ? { places } : {}) })).tools[0].description;
+  const [own, whole] = [await told(), await told({ root: "/w", cwd: "/w/agents/asker", run: "/w/runs/run-1" })];
+  assert.equal(own, wakeRegistration().description);
+  const [folder, files] = ["Your folder stays as you leave it; what you installed outside it or left running may be gone.", "Your files stay; other runs may have changed some meanwhile. What you installed outside the workspace or left running may be gone."];
+  assert.ok(own.includes(folder), own);
+  assert.equal(whole, own.replace(folder, files));
+});
 
 test("a run woken by its only wake has none standing: its next question holds it", { timeout: 180_000 }, async (t) => {
   const { api, on } = await server(t);
