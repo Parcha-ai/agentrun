@@ -6829,6 +6829,8 @@ the same with the switch on or off: for a wrong, used or expired code, and after
 them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
 the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
+itself in the store, its name included, also for ones removed earlier.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and

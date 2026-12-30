@@ -2426,7 +2426,8 @@ export interface OwnedComputers {
   seen(id: string, hello: Readonly<Record<string, unknown>>): Promise<void>;
   /** Removes `owner`'s computer: its token dials no more. False when it is not theirs, unknown or removed already. */
   revoke(id: string, owner: DeviceOwner): Promise<boolean>;
-  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. */
+  /** Removes every computer of `owner`'s, and a code of theirs not used yet: the ones it removed. Of these and of any
+   *  removed before, the row keeps whose it was (their runs ask) and nothing the computer said of itself. */
   withdraw(owner: DeviceOwner): Promise<{ readonly id: string; readonly name: string }[]>;
 }
 
