@@ -302,4 +302,8 @@ test("a run that waits and has no answer refuses as before: at its approval and 
   await assert.rejects(message(asked.server, await asked.moment(), "x", { answers: false }), { message: WAITS_ON_A_PERSON });
   const capped = await parked({ capped: true });
   await assert.rejects(message(capped.server, await capped.moment(), "x", { answers: false }), { message: WAITS_ON_A_PERSON });
+  // A message written before the cap refused the turn still counts, so the run reads working, and it waits all the same.
+  const counted = await parked({ refusedTurn: true });
+  await sendCommand(counted.server, "run-1", { kind: "steer", body: { text: "x" } });
+  assert.deepEqual(await counted.doors(), { status: "working", listed: "waits", trigger: WAITS_ON_A_PERSON, team: WAITS_ON_A_PERSON, waiting: null });
 });

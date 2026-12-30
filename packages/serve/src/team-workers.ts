@@ -89,7 +89,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
   const moment = await momentOverStore(store as Store, run.id);
   if (moment?.awaitingAnswer) return { state: "asks", open: true };
   // At work with no runner on it too: an answered run its runner has still to take waits for nobody.
-  const atWork = (run.state === "running" && run.runner !== null) || moment?.working === true;
+  const atWork = (run.state === "running" && run.runner !== null) || (moment?.working === true && !moment.waitsOnPerson);
   return { state: atWork ? "working" : "waits", open: true };
 }
 
