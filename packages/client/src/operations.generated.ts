@@ -1577,7 +1577,7 @@ export type RunFileList = {
   truncated: boolean;
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
-    message: string;
+    message?: string;
     at: string | null;
   };
 };

@@ -80366,7 +80366,7 @@
           "complete": {
             "type": "boolean",
             "description": "False while the backend still syncs the run's files.",
-            "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back."
+            "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait."
           },
           "truncated": {
             "type": "boolean",
@@ -80377,7 +80377,6 @@
             "additionalProperties": false,
             "required": [
               "reason",
-              "message",
               "at"
             ],
             "properties": {
@@ -80402,7 +80401,7 @@
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
               }
             },
-            "description": "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed.",
+            "description": "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed. With `cut`, its `message` is cut as the names are, and absent where the list has no `name`.",
             "x-agentrun-serve": "foldersync/2"
           }
         }

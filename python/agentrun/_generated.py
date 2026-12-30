@@ -11127,10 +11127,13 @@ class RunFile(_RunFileRequired, total=False):
     name: str
 
 
-class RunFileListFolderSyncFailed(TypedDict):
+class _RunFileListFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
-    message: str
     at: str | None
+
+
+class RunFileListFolderSyncFailed(_RunFileListFolderSyncFailedRequired, total=False):
+    message: str
 
 
 GetRunResponse: TypeAlias = "Run"
