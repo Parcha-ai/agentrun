@@ -1964,9 +1964,9 @@ class SqliteStore implements Store, LeaseStore {
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
       roomTaken: (triggerId, clockNow) => roomTakenOf(db, triggerId, clockNow),
-      held: async (triggerId, clockNow) =>
+      held: async (triggerId, clockNow, except) =>
         (await db.get<{ key: string }>(
-          `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow,
+          `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}${except === undefined ? "" : " AND f.key <> ?"} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow, ...(except === undefined ? [] : [except]),
         ))?.key,
       hold: (triggerId, { key, holder, kind }, { now: clockNow, until }) =>
         db.transaction(async (tx) => {

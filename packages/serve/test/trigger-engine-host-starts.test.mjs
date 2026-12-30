@@ -178,6 +178,46 @@ test("without max_active_runs, a host start for a firing waiting on its retry is
   assert.deepEqual([(await store.triggers.firing(made.id, a)).status, (await store.triggers.firing(made.id, b)).status], ["started", "due"]);
 });
 
+// The host starts the run as it answers: the hook's 2xx is written between the start's read of its firing, still due, and
+// its room check, which then finds that firing held for its host.
+for (const [room, cap] of [["without max_active_runs", {}], ["with max_active_runs 1", { max_active_runs: 1 }]]) for (const beside of [false, true]) {
+  test(`${room}, a host start checked as its own hook's 2xx is written is ${beside ? "refused while another firing its host took holds the room" : "taken, and a second start of it answers that run"}`, async (t) => {
+    const host = await heldHost(t);
+    const opened = await shared(t, "2026-06-01T00:00:00Z");
+    const { triggers: kept } = opened.store;
+    const at = { id: undefined, key: undefined, played: false };
+    const store = through(opened.store, { triggers: { hold: async (write, id, { key, kind }) => {
+      if (kind === "start" && key === at.key && !at.played) {
+        at.played = true;
+        if (beside) assert.ok(await kept.settle(id, "fir-other", { status: "sent", startBy: opened.clocks.current.now() + 600_000 }));
+        host.open[0].writeHead(200).end();
+        await until(async () => (await kept.firing(id, key)).status === "sent", "the hook's 2xx is written");
+      }
+      return write();
+    } } });
+    const runOf = async () => ((await opened.store.runs.get("run-a")) ? { run_id: "run-a" } : null);
+    const { triggers } = await engine(t, { store, runOf, launchHook: host.launchHook }, { on: opened });
+    const made = await triggers.create({ ...hookBody, ...cap });
+    // Recorded first, so the firing whose run starts is the newest its host took.
+    if (beside) await kept.record(made.id, [{ key: "fir-other", by: "webhook", nominalAt: opened.clocks.current.now(), status: "due" }]);
+    await triggers.receive(made.id, "evt-a", "{}");
+    at.id = made.id;
+    at.key = firingKey("webhook", made.id, "evt-a");
+    await until(() => host.open.length === 1, "the host has the POST, and holds its answer");
+    const start = () => triggers.handedStart({ trigger_id: at.id, firing_id: at.key }, "a", hostRun(opened.store, at.key, "run-a"));
+    if (beside) {
+      await assert.rejects(start(), notDue(cap.max_active_runs ? /max_active_runs 1/ : /The last firing, fir-other, was handed/));
+      assert.equal(await opened.store.runs.get("run-a"), undefined, "no run for the refused start");
+    } else {
+      assert.deepEqual(await start(), { run_id: "run-a", replayed: false });
+      assert.deepEqual(await start(), { run_id: "run-a", replayed: true });
+      assert.equal((await kept.firing(at.id, at.key)).status, "started");
+      assert.equal((await kept.roomTaken(at.id, opened.clocks.current.now())).length, 1, "one run");
+    }
+    assert.ok(at.played, "the moment was played");
+  });
+}
+
 test("two host starts at once for two firings waiting on their retries, with max_active_runs 1: one starts and the other is refused not_due naming the cap, whichever the server checks first", async (t) => {
   const host = await heldHost(t);
   const { store, triggers } = await engine(t, { launchHook: host.launchHook });
