@@ -210,7 +210,9 @@ test("a phone can say that not every calendar was looked at, and no more than th
   // The other answer says nothing of it, and that is not that all were looked at.
   assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
   assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }]);
-  assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 409);
+  const kept = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([kept.status, kept.body.error.details.reason], [409, "free_times"]);
+  assert.match(kept.body.error.message, /was given when a person is free/);
 });
 
 test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {

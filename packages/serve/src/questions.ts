@@ -160,6 +160,11 @@ export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
     const read = questionsOf({ questions: [item] }, undefined, kinds, true);
     return unaskable({ questions: [item] }, kinds) ? read.map(q => ({ ...q, wants: (item as Fields).wants as DeviceKind })) : read;
   });
+  // What the server adds for the person's device is no argument of the agent's.
+  for (const q of questions) {
+    const asks = q.wants && kindSpec(q.wants).asks;
+    for (const field of asks ? Object.keys(asks.served) : []) if (!(field in asks!.tool)) delete q[field as keyof Question];
+  }
   for (const q of questions) for (const option of q.options ?? []) {
     // An empty field is the schema-valid spelling of an omitted value. Execute records the omission.
     for (const key of option.left_out ?? []) option[key] = "";
