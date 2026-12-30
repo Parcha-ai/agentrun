@@ -7872,7 +7872,8 @@ question then carries `live: true`, and only an answer whose `given` has `live: 
 one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
 `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
-answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
+answer's own place was, and one sooner than 5 seconds after the last, or while the server still takes one, is `429` with
+`Retry-After`. `DELETE` is never refused for that. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
 earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
 sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
