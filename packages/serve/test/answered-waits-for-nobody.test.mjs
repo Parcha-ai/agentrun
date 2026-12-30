@@ -63,7 +63,7 @@ async function workerWaiting(t, task, { env = {}, faux = FAUX_TEAM, cap = 5, wai
   };
   const call = async (args) => {
     const row = await server.store.runs.get(lead);
-    const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey }, { runId: lead, agentId: row.agentId, labels: row.labels, maxCostUsd: 100 }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
+    const answer = await teamCall({ store: server.store, env: process.env, data: options.data, sealKey }, { runId: lead, agentId: row.agentId, labels: row.labels, money: { most: 100, rate: 1 } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
     const text = answer.output.map((part) => part.text).join("");
     assert.ok(!answer.isError, text);
     return JSON.parse(text);
