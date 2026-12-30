@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-kernel
 kind: fix
 ---
-A host budget note no longer makes the next Messages or Responses request count previously billed input again. This can let a step with a large tool result fit under the spend cap.
+After a host budget note, the next Messages or Responses request can reuse the earlier bill for large tool results while allowing for reasoning that returns to context. A resumed run ignores bills whose records cannot rule out a note.
