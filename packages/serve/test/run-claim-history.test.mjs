@@ -1,5 +1,6 @@
-// An ended or stopped run's read says which runners held it (`claim_history`): each claim's runner, epoch and start, and
-// the end of a claim only for the one whose own commit ended or stopped the run; every other end is null. Each row runs on
+// A run read with `claims=whole` says which runners held an ended or stopped run (`claim_history`): each claim's runner,
+// epoch and start, and the end of a claim only for the one whose own commit ended or stopped the run; every other end is
+// null. Any other read is as it was. Each row runs on
 // the store under test (store-target.mjs), which the server and the test both open.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -47,8 +48,8 @@ async function fixture(t) {
   const { api, store } = server;
   await store.agents.create({ id: "agent-1", name: "First" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Go." }, title: "Held", place: { mode: "runner" } } });
-  const read = async () => {
-    const reply = await api("GET", "/runs/run-1");
+  const read = async (query = "?claims=whole") => {
+    const reply = await api("GET", `/runs/run-1${query}`);
     assert.equal(reply.status, 200, JSON.stringify(reply.body).slice(0, 300));
     return reply.body;
   };
@@ -124,7 +125,7 @@ for (const [how, patch, status] of [["ends", { state: "ended" }, "completed"], [
     } });
     const held = await store.claim("run-1", "runner-a", { leaseMs: LEASE });
     const ran = endAfterNextRead(t, served, () => store.runs.update(held, { ...patch, summary: "Done." }));
-    const reply = await api("GET", "/runs/run-1");
+    const reply = await api("GET", "/runs/run-1?claims=whole");
     ran();
     assert.equal(reply.status, 200, JSON.stringify(reply.body));
     assert.ok(reply.body.turn_budget, "the read with a turn budget");
@@ -170,6 +171,22 @@ test("a stopped run says its claim, and keeps that end when cancelled long after
   const run = await read();
   if (!onPostgres) assert.equal(run.ended_at, iso(3_601_000), "the run's end moved to the cancel");
   assert.deepEqual(run.claim_history, stopped.claim_history);
+});
+
+test("only a read that asks for the claims has them: any other answer is as it was, before and after one that asked", async (t) => {
+  const { server, served, read, claim, end } = await fixture(t);
+  await end(await claim("runner-a"));
+  const held = t.mock.method(served.runAttempts, "held");
+  const plain = await read("");
+  assert.equal("claim_history" in plain, false);
+  assert.equal(held.mock.callCount(), 0, "no read for them");
+  const { claim_history, ...rest } = await read();
+  assert.equal(claim_history.length, 1);
+  assert.deepEqual(rest, plain);
+  assert.deepEqual(await read(""), plain);
+  assert.equal("claim_history" in (await server.api("GET", "/runs")).body.runs[0], false);
+  const wrong = await server.api("GET", "/runs/run-1?claims=some");
+  assert.deepEqual([wrong.status, wrong.body.error.message], [400, "claims is whole, or absent"]);
 });
 
 test("an ended run whose claims kept no row has no claim_history", async (t) => {

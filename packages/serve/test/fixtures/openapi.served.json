@@ -299,6 +299,7 @@
       "changed": [
         "PUT /agents/{agent_id}/definition",
         "GET /runs/{run_id}/timeline",
+        "GET /runs/{run_id}",
         "GET /agents",
         "GET /agents/{agent_id}/runs",
         "GET /agents/{agent_id}",
@@ -310,7 +311,6 @@
         "POST /runs/{run_id}/messages",
         "POST /agents/{agent_id}/runs",
         "POST /agents",
-        "GET /runs/{run_id}",
         "GET /usage"
       ],
       "fields": [
@@ -1739,7 +1739,22 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
+        "parameters": [
+          {
+            "name": "claims",
+            "in": "query",
+            "required": false,
+            "description": "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "whole"
+              ]
+            }
+          }
+        ],
         "x-agentrun-serve-changed": {
+          "claims": "claimhistory/1",
           "responses": "purge/1"
         },
         "x-agentrun-audience": "customer"
@@ -75215,7 +75230,7 @@
                 }
               }
             },
-            "description": "On the run read (GET /v2/runs/{run_id}), never a list's, once the run has ended or was stopped: each claim that held it, oldest first. Absent while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+            "description": "On a run read that asks for it (GET /v2/runs/{run_id}?claims=whole), once the run has ended or was stopped: each claim that held it, oldest first. Absent on every other read and on a list, while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
             "x-agentrun-serve": "claimhistory/1"
           },
           "place": {

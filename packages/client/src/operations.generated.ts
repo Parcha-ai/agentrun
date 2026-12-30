@@ -7307,6 +7307,9 @@ export interface ListRunFilesParams {
 export type ListRunFilesResponse = RunFileList;
 
 /** One run (GET /runs/{run_id}). */
+export interface GetRunParams {
+  claims?: "whole";
+}
 export type GetRunResponse = Run;
 
 /** Watch the run's browser live and take it over: its viewer link, for the owner (GET /runs/{run_id}/browser). */
@@ -10636,7 +10639,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":["claims"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunBrowser: {"method":"GET","path":"/runs/{run_id}/browser","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunComputer: {"method":"GET","path":"/runs/{run_id}/computer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   gradeRun: {"method":"PUT","path":"/runs/{run_id}/grade","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11106,7 +11109,7 @@ export function resources(call: Call) {
       /** The files the run wrote (GET /runs/{run_id}/files). */
       files: (runId: string, params?: ListRunFilesParams, options?: RequestOptions): Promise<ListRunFilesResponse> => call("listRunFiles", [runId], undefined, params, options),
       /** One run (GET /runs/{run_id}). */
-      get: (runId: string, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, undefined, options),
+      get: (runId: string, params?: GetRunParams, options?: RequestOptions): Promise<GetRunResponse> => call("getRun", [runId], undefined, params, options),
       /** Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade). */
       gradeRun: (runId: string, body: GradeRunBody, options?: RequestOptions): Promise<GradeRunResponse> => call("gradeRun", [runId], body, undefined, options),
       /** A workflow run's graph, live (GET /runs/{run_id}/graph). */

@@ -4486,7 +4486,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "claims",
+        "type": "string",
+        "enum": [
+          "whole"
+        ],
+        "required": false,
+        "description": "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
