@@ -97,6 +97,22 @@ const KEY_ONLY: [string, object, string, string | null, string | null][] = [
   ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled.", null],
 ];
 
+// An archived run takes no message until it is unarchived, so its sentence asks nobody to write to it.
+describe("what an archived run says", () => {
+  it.each([
+    ["it was stopped", stoppedAt(), "It was stopped."],
+    ["its lead stopped it", stoppedAt({ pending: { kind: "stopped", by_team: true } }), "Stopped by its lead."],
+    ["it was interrupted, and holds its wake back", stoppedAt({ wake_held: true }), "This run was interrupted, so it won't wake by itself."],
+    ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, null],
+    ["its model key is spent", { status: "input_required", state: "idle", on_model_key_spent: "wait", pending: SPENT }, "The key's budget is spent."],
+    ["it was cancelled", { status: "cancelled", state: "idle" }, "It was cancelled."],
+  ])("%s", (_, over, why) => {
+    const words = (archived_at: string | null) => stateWords(run({ pending: null, error: null, review: null, wake: null, ...over, archived_at }));
+    expect(words("2026-11-19T09:00:00Z")).toBe(why);
+    if (!("status" in over && over.status === "cancelled")) expect(words(null)).toMatch(/Write to it|A message wakes it|once a message brings/);
+  });
+});
+
 describe("how a run that spends only its caller's model keys stands", () => {
   it.each(KEY_ONLY)("%s", (_, over, word, why, inPlaceOfBox) => {
     const one = run({ pending: null, error: null, review: null, wake: null, on_model_key_spent: "wait", ...over });
