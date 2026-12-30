@@ -1732,7 +1732,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
     backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
-    ...keepAfterEndOf(computer, launch, holds),
+    ...keepAfterEndOf(computer, launch, holds, computerKeptWords),
   };
 }
 

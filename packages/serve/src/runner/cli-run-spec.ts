@@ -1606,7 +1606,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
     backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
-    ...keepAfterEndOf(computer, launch, holds),
+    ...keepAfterEndOf(computer, launch, holds, computerKeptWords),
   };
 }
 

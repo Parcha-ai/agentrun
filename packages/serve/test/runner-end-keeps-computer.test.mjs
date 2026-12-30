@@ -132,7 +132,7 @@ async function started(t, script, { keep = 5 } = {}) {
     if (schema) await dropSchema(schema);
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash", "bash_background"], computer: { kind: "sandbox", provider: "docker", ...(keep ? { keep_minutes: keep } : {}) } } });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash", "bash_background", "ask_person"], computer: { kind: "sandbox", provider: "docker", ...(keep ? { keep_minutes: keep } : {}) } } });
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
@@ -209,6 +209,21 @@ test("after a person's stop, a message goes on on the same computer, the stopped
   assert.deepEqual(creates(one.vendor), ["c1"], "the same computer");
   assert.match(lastResults(one.requests), /left-here/);
   assert.ok(await one.stillRunning());
+});
+
+test("a person's stop of a run that waits on a question keeps its computer for the next message", { timeout: 120_000 }, async (t) => {
+  const one = await started(t, [WRITE, { call: "ask_person", args: { question: "Which tab?" } }, LOOK, { say: "again" }]);
+  await one.rests("parked");
+  await one.server.command(RUN, { kind: "stop" });
+  await until(async () => (await one.server.runs.get(RUN)).state === "stopped" && (await one.server.runs.get(RUN)).runner === null, "stopped");
+  await one.settled();
+  assert.deepEqual(deletes(one.vendor), [], "kept after the stop");
+  one.clock.offset = 60_000;
+  await one.say("Look again.");
+  await until(async () => one.requests.length >= 4, "the follow-up's turn");
+  await one.rests("ended");
+  assert.deepEqual(creates(one.vendor), ["c1"], "the same computer");
+  assert.match(lastResults(one.requests), /left-here/);
 });
 
 test("with no message the kept computer is deleted at its time, once, by its runner", { timeout: 150_000 }, async (t) => {

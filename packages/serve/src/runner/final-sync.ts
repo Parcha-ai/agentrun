@@ -10,8 +10,8 @@ import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/index.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { RunLaunch } from "../run-launch.js";
-import { computerKeptWords } from "../workspace/computer-deps.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import type { computerKeptWords } from "../workspace/computer-deps.js";
 import type { AdapterRunSpec } from "./adapter-loop.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { keepCutCommands } from "./loop/cut-commands.js";
@@ -202,15 +202,16 @@ const outlivesTurn = (launch: RunLaunch): boolean =>
   !launch.sdk && !launch.cli_learning && !launch.native && launch.pane === undefined && !launch.hold && !launch.audit && !launch.replay && launch.harness !== "learning" && !launch.features?.live_usage_v1 && !launch.features?.turn_budget_v1;
 
 /** The keep of a computer past its run's turn (ClaimComputer.keepsFor) as a spec hands it to the loop
- *  (AdapterRunSpec.keepAfterEnd). Nothing where the computer is not kept past a turn. */
-export function keepAfterEndOf(computer: Pick<ClaimComputer, "keeps" | "keepsFor" | "keepAfterEnd" | "finalSync">, launch: RunLaunch, holds: { keepsComputer(): boolean; removeCheckout(): Promise<void> }): Pick<AdapterRunSpec, "keepAfterEnd"> {
+ *  (AdapterRunSpec.keepAfterEnd). Nothing where the computer is not kept past a turn. `words`: computer-deps.ts
+ *  computerKeptWords, handed in since that module loads far more than this one may. */
+export function keepAfterEndOf(computer: Pick<ClaimComputer, "keeps" | "keepsFor" | "keepAfterEnd" | "finalSync">, launch: RunLaunch, holds: { keepsComputer(): boolean; removeCheckout(): Promise<void> }, words: typeof computerKeptWords): Pick<AdapterRunSpec, "keepAfterEnd"> {
   const { keeps, keepsFor } = computer;
   if (!keeps || !keepsFor || !computer.keepAfterEnd || !outlivesTurn(launch)) return {};
   return {
     keepAfterEnd: () => (!holds.keepsComputer() ? undefined : {
       removeCheckout: () => holds.removeCheckout(),
       async keep(harness) {
-        if (await computer.keepAfterEnd!()) return computerKeptWords(keeps, keepsFor);
+        if (await computer.keepAfterEnd!()) return words(keeps, keepsFor);
         const lost = await computer.finalSync?.lostAtKeep();
         if (lost) await sayLost(lost, computer.finalSync!, FINAL_SYNC_MS, harness);
         return undefined;

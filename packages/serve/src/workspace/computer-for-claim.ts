@@ -3643,8 +3643,9 @@ export async function computerForClaim(
       // takes it back pulls the folder whole (pullFolder).
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
       if (finalTaken && finalTaken.answered !== "ok" && !cut) return false;
-      // A turn's end has just had its folder's last copy: another would only hold up the end.
-      if (cause === "ended" && finalTaken) return true;
+      // A turn's end has just had its folder's last copy (or save): another would only hold up the end. An Archil mount's
+      // modes and links are recorded once the end is written (park).
+      if (cause === "ended" && (finalTaken || resolved.folder === "archil")) return true;
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
       // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
@@ -3885,6 +3886,12 @@ export async function computerForClaim(
         // The viewer counts down on this process's clock, so it is told the end on it.
         await Promise.resolve(view?.close(cause === "ended" ? "released" : { parked: cause, until: localUntil })).catch(() => undefined);
         endHold();
+        // An Archil mount's modes and links, which a park records before its row (landed): the computer may be deleted
+        // at its time with no claim after this one.
+        if (cause === "ended" && resolved.folder === "archil") {
+          const recorded = await started.sync?.();
+          if (recorded && !recorded.ok) (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: recorded.error.code }));
+        }
         await keeps.computer.close();
         handover?.letGo(ref.name);
         // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.

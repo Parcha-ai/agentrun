@@ -13,7 +13,6 @@ import { type CallerImage, checkVolumes, configurationOf, imageSpecIssues, isIma
 import { needsIssues } from "./computer-needs.js";
 import { recorderMissing } from "./computer-record.js";
 import type { InputIssue } from "./errors.js";
-import { KEEP_MS } from "./workspace/computer-kept.js";
 import { MAX_ASKED_NAME } from "./volume-owner.js";
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -46,6 +45,10 @@ export type ComputerSetting =
 /** A GPU type's name as a setting keeps it: the vendor's own ("T4", "A100-80GB", "RTX-PRO-6000"); store/agent-body.ts
  *  keeps the same. */
 const GPU_TYPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+/** The most minutes a computer is kept after a turn (`keep_minutes`): as long as a waiting run's is (computer-kept.ts
+ *  KEEP_MS). Its own number here, as that module loads the computer code, which loads this file. */
+export const MAX_KEEP_MINUTES = 10;
 
 /** The GPUs a setting asks for, or undefined. */
 export const gpuOf = (computer: { readonly kind: string; readonly gpu?: GpuSetting }): GpuSetting | undefined => (computer.kind === "sandbox" ? computer.gpu : undefined);
@@ -122,7 +125,7 @@ const OPTIONAL: Readonly<Record<string, { readonly kinds?: readonly ComputerKind
   // run's is (workspace/computer-kept.ts), and at most as long. Absent: it goes at the turn's end.
   keep_minutes: {
     kinds: ["sandbox", "desktop", "phone"],
-    check: (value, field) => (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= KEEP_MS / 60_000 ? [] : [{ field, reason: "wrong_type", message: `${field} is a whole number of minutes from 1 to ${KEEP_MS / 60_000}: how long the computer is kept after a turn for the run's next message; absent, it goes at the turn's end` }]),
+    check: (value, field) => (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_KEEP_MINUTES ? [] : [{ field, reason: "wrong_type", message: `${field} is a whole number of minutes from 1 to ${MAX_KEEP_MINUTES}: how long the computer is kept after a turn for the run's next message; absent, it goes at the turn's end` }]),
   },
   // Named volumes of the provider's account, by the absolute path each is mounted at: made where missing, kept after
   // the computer (the computer package's checkVolumes: the paths and names it takes, each name MAX_ASKED_NAME characters

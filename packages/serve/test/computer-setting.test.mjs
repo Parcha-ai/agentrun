@@ -6,7 +6,8 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { computerIssues, computerOfPlace, placeOfComputer, settingConflict } from "../dist/computer-setting.js";
+import { computerIssues, computerOfPlace, MAX_KEEP_MINUTES, placeOfComputer, settingConflict } from "../dist/computer-setting.js";
+import { KEEP_MS } from "../dist/workspace/computer-kept.js";
 import { agent, serve } from "./support.mjs";
 
 test("the setting and its place map one to one where a place can say it; a desktop, phone or browser reads runner", () => {
@@ -242,4 +243,20 @@ test("an embedded computer can be written back with its runner place, never a sa
   assert.deepEqual(placeOfComputer(board), { mode: "runner" });
   assert.deepEqual(settingConflict(board, { mode: "runner" }, "definition"), []);
   assert.equal(settingConflict(board, { mode: "sandbox", box: "docker" }, "definition")[0].field, "definition.place");
+});
+
+test("keep_minutes is a whole number of minutes, at most a waiting run's keep, on a sandbox, desktop or phone that is not the agent's own", () => {
+  const issues = (value) => computerIssues(value, "definition.computer").map((issue) => [issue.field, issue.reason]);
+  assert.equal(MAX_KEEP_MINUTES * 60_000, KEEP_MS);
+  for (const kind of ["sandbox", "desktop", "phone"]) for (const keep_minutes of [1, 10]) assert.deepEqual(issues({ kind, provider: "x", keep_minutes }), [], `${kind} ${keep_minutes}`);
+  for (const keep_minutes of [0, 11, 1.5, "5"]) assert.deepEqual(issues({ kind: "sandbox", provider: "x", keep_minutes }), [["definition.computer.keep_minutes", "wrong_type"]], JSON.stringify(keep_minutes));
+  assert.deepEqual(issues({ kind: "browser", provider: "x", keep_minutes: 5 }), [["definition.computer", "not_allowed"]]);
+  assert.deepEqual(issues({ kind: "desktop", provider: "x", persistent: true, keep_minutes: 5 }), [["definition.computer.keep_minutes", "not_allowed"]]);
+});
+
+test("through the API: a sandbox's keep_minutes is saved and shown with its computer", async (t) => {
+  const { api } = await serve(t);
+  const made = await api("POST", "/agents", agent("kept", { computer: { kind: "sandbox", provider: "daytona", keep_minutes: 5 } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual((await api("GET", "/agents/kept")).body.definition.computer, { kind: "sandbox", provider: "daytona", keep_minutes: 5 });
 });
