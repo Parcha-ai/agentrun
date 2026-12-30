@@ -23,7 +23,7 @@ test("a start, a message and a stop that carry an earlier version's words are ta
   const said = await say();
   assert.deepEqual([said.status, (await say()).body.message_id], [202, said.body.message_id]);
   await follow(api, run, ["completed"], { done: async () => (await store.commands(run, 0)).every(({ takenAt }) => takenAt !== null) });
-  assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on.", goal: "anything" }, { "agentrun-caller": "person" })).status !== 422, "of any shape, from anybody");
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: "Go on.", goal: "anything" }, { "agentrun-caller": "person" })).status, 202, "of any shape, from anybody");
   await follow(api, run, ["completed"]);
   const stop = (key, query) => once(`/runs/${run}/stop${query}`, undefined, key);
   const [with_, repeat, without] = [await stop("stop-1", "?by_host=true"), await stop("stop-1", "?by_host=true"), await stop("stop-2", "")];
