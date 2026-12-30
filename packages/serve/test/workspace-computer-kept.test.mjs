@@ -1017,9 +1017,10 @@ for (const placed of [false, true]) test(`a paused Archil agent box resumes, det
   assert.deepEqual(calls, [[region, key], [region, key], [region, key]]);
 });
 
-async function parkedRegionalBox(t) {
+async function regionalBox(t, log) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
+  let disk;
   const defaults = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
   const control = archilControlFetch({ region, strict: true, disks: [{ id: DISK }] });
   const one = await server({ mode: 2, setting: { provider: "archil", kind: "sandbox" }, groups: ["exec", "files", "processes"], keys: { ARCHIL_API_KEY: DEFAULT_KEY } });
@@ -1029,24 +1030,55 @@ async function parkedRegionalBox(t) {
   await store.settings.put(agentDiskKey("agent-1"), { diskId: DISK, region, scope: { kind: "agent", id: "agent-1" } });
   const claim = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env, signal: new AbortController().signal,
     run: { agentId: "agent-1", store }, mount: { runId: "run-1", epoch: 3, ttlMs: MOUNT_TTL_MS },
-    control: { fetch: control.fetch }, makeDisk: options => Object.assign(new FakeArchilDisk(), { id: options.disk }) });
+    control: { fetch: control.fetch }, makeDisk: options => (disk = Object.assign(new FakeArchilDisk(), { id: options.disk })) });
   const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: claim, redact: Object.assign(text => text, { heldValues: () => [] }) });
   t.after(async () => { await opened.end(); claim.release(); });
   const made = [];
   const providers = { archil: options => { made.push([options.region, options.apiKey]); return one.account.provider; } };
-  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true,
+  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true, ...(log ? { log } : {}),
     settings: withArchilRegion({}, claim), ...archilMount(claim) });
   assert.deepEqual(made, [[region, key]]);
   const mount = one.account.computers.get("c1").mount;
   assert.equal(mount.region, region);
   assert.equal(mount.disk, DISK);
   assert.ok(!JSON.stringify(mount).includes(key), "the mount holds only the minted credential");
+  return { one, store, sealKey, env, control, defaults, region, key, made, providers, computer, disk, claim, workspace: opened.workspace };
+}
+
+async function parkedRegionalBox(t) {
+  const { computer, ...box } = await regionalBox(t);
+  const { store, region, key } = box;
   assert.equal(await computer.park("approval"), true);
   const kept = await readKept(store.settings, "run-1");
   assert.deepEqual([kept.disk, kept.region], [DISK, region]);
   assert.ok(!JSON.stringify(kept).includes(key));
-  return { one, store, sealKey, env, control, defaults, region, key, made, providers };
+  return box;
 }
+
+test("a runner's shutdown keeps a computer that mounts the folder also where its modes and links could not be recorded: the next claim takes the same one back, or says it was replaced where it no longer answers, and a park for another reason keeps nothing", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  for (const [cause, kept, answers] of [["shutdown", true, true], ["shutdown", true, false], ["approval", false]]) {
+    const lines = [];
+    const { one, computer, disk, claim, workspace, providers } = await regionalBox(t, (line) => lines.push(line));
+    const refused = [];
+    disk.putObject = async (name) => { refused.push(name); throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+    // A mode of its own, so there is something to record.
+    one.account.computers.get("c1").plant?.file("/workspace/run.sh", "x", 0o755);
+    if (kept) assert.equal(await computer.park(cause), true);
+    else await assert.rejects(computer.park(cause), /modes and links were not recorded/);
+    assert.ok(refused.length > 0, "the record was tried");
+    assert.deepEqual(deletes(one.account), kept ? [] : ["c1"], cause);
+    const said = lines.filter((line) => line.includes("event=mount_kept_unrecorded"));
+    assert.equal(said.length, kept ? 1 : 0, cause);
+    if (!kept) continue;
+    assert.match(said[0], /event=mount_kept_unrecorded run=run-1 provider=archil level=warn code=[a-z_]+$/);
+    delete disk.putObject;
+    if (!answers) one.account.computers.delete("c1");
+    const next = await one.claim(5, { providers, workspace, startNow: true, hadComputer: async () => true, settings: withArchilRegion({}, claim), ...archilMount(claim) });
+    assert.deepEqual([creates(one.account), next.replaced], answers ? [["c1"], undefined] : [["c1", "c2"], { kind: "sandbox", folder: "archil" }]);
+    await next.release();
+  }
+});
 
 test("a claim that loses the run before changing regions leaves the parked box and its mount for the new claim", async t => {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
@@ -2125,7 +2157,7 @@ for (const moved of [true, false]) {
   });
 }
 
-test("a sandbox whose folder did not reach the disk at the stop is not handed over: it goes as before", async () => {
+test("a sandbox whose folder did not reach the disk at the stop is handed over as any other: the next runner has the same one and saves its folder whole", async () => {
   const disk = new FakeArchilDisk();
   const one = await dialingServer({ workspace: archilWorkspace(disk, RUN_ROOT) });
   const first = await one.claimOn(3, RUNNER_A);
@@ -2134,9 +2166,12 @@ test("a sandbox whose folder did not reach the disk at the stop is not handed ov
   disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
   assert.equal((await first.finalSync.sync()).ok, false);
   disk.putObject = put;
-  assert.equal(await first.park("shutdown"), false);
-  assert.deepEqual([deletes(one.account), one.line.letGo], [["c1"], []]);
-  assert.equal((await readKept(one.store.settings, "run-1"))?.from, undefined);
+  assert.equal(await first.park("shutdown"), true);
+  assert.deepEqual(deletes(one.account), []);
+  const next = await one.claimOn(5, RUNNER_B, { hadComputer: async () => true });
+  assert.deepEqual([creates(one.account), next.savedWhole], [["c1"], "c1"]);
+  assert.equal(disk.files.has(`${RUN_ROOT}/late.log`), true);
+  await next.release();
 });
 
 test("a next runner without the switch never drives a handed-over sandbox: it lets it go and makes its own", async () => {
@@ -3550,8 +3585,8 @@ test("the time a computer is kept with its last sync cut, and the save its next 
   assert.deepEqual(await records(), [["c1", T0, T0 + 170_000, 50_000]], "30 s before the stop and 20 s after the save");
 });
 
-test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time, keeps the computer too and says it on the runner's log; one that failed keeps nothing", async (t) => {
-  for (const [how, kept] of [["late", true], ["failed", false]]) {
+test("a runner's shutdown whose keep makes the folder's last copy itself, still running at its time or failed, keeps the computer too and says it on the runner's log", async (t) => {
+  for (const how of ["late", "failed"]) {
     const one = await syncedServer();
     const lines = [];
     const a = await one.claim(3, { log: (line) => void lines.push(line) }, { holder: RUNNER_A });
@@ -3572,12 +3607,29 @@ test("a runner's shutdown whose keep makes the folder's last copy itself, still 
     } finally {
       t.mock.timers.reset();
     }
-    assert.equal(parked, kept, how);
+    assert.equal(parked, true, how);
     assert.equal(lines.filter((line) => line.includes("event=final_sync_failed")).length > 0, true, how);
     one.disk.putObject = put;
     const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
-    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], how);
-    if (kept) assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    assert.deepEqual([b.savedWhole, creates(one.account)], ["c1", ["c1"]], how);
+    assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+    await b.release();
+  }
+});
+
+test("a runner's shutdown after its last sync failed keeps the computer: the next claim takes the same one back and saves every file; a park for another reason keeps nothing", async () => {
+  for (const [cause, kept] of [["shutdown", true], ["approval", false]]) {
+    const one = await syncedServer();
+    const a = await one.claim(3, {}, { holder: RUNNER_A });
+    one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+    const put = one.disk.putObject;
+    one.disk.putObject = async () => { throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+    assert.equal((await a.finalSync.sync()).ok, false, cause);
+    assert.equal(await a.park(cause), kept, cause);
+    one.disk.putObject = put;
+    const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+    assert.deepEqual([b.savedWhole, creates(one.account)], kept ? ["c1", ["c1"]] : [undefined, ["c1", "c2"]], cause);
+    assert.equal(one.disk.files.has(`${RUN_ROOT}/late.txt`), kept, cause);
     await b.release();
   }
 });

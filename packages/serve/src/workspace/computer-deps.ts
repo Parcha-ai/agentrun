@@ -393,7 +393,8 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 /** What the run's model is told, once, on its next request after its claim gave it a computer that replaced an earlier
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
- *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it. */
+ *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it, and
+ *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files. */
 export const computerReplacedNote = (replaced: Replaced): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
@@ -402,7 +403,7 @@ export const computerReplacedNote = (replaced: Replaced): string => {
     ? "Check its files again before relying on them."
     : savedCopy(replaced)
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
-      : "The run folder is kept; anything outside it is gone.";
+      : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 

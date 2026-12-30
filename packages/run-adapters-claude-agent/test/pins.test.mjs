@@ -24,8 +24,8 @@ function cli(name, version) {
 }
 const mismatch = (pin, expected, found) => (e) => e instanceof ClaudeAgentPinMismatch && e.code === 'CLAUDE_AGENT_PIN_MISMATCH' && e.pin === pin && e.expected === expected && e.found === found;
 
-test('the pins are the production deployment\'s: SDK 0.3.355, whose CLI is 2.1.355', () => {
-  assert.deepEqual([CLAUDE_AGENT_SDK_VERSION, CLAUDE_AGENT_CLI_VERSION], ['0.3.355', '2.1.355']);
+test('the pins are the production deployment\'s: SDK 0.3.358, whose CLI is 2.1.358', () => {
+  assert.deepEqual([CLAUDE_AGENT_SDK_VERSION, CLAUDE_AGENT_CLI_VERSION], ['0.3.358', '2.1.358']);
 });
 
 // The install line names the constant, a consumer's npm resolves the peer pin, and this repository's tests (CI's real-CLI
@@ -48,8 +48,8 @@ test('the SDK pin is one version everywhere: the constant, the peer and dev pins
 });
 
 test("a CLI whose sha256 is not the pinned build's is refused, typed, with the pin, what was expected and what was found", () => {
-  const other = cli('other', '2.1.355 (stand-in)');
-  const result = verifyClaudeAgentCli(other.path, { sha256: 'f'.repeat(64), version: '2.1.355' });
+  const other = cli('other', '2.1.358 (stand-in)');
+  const result = verifyClaudeAgentCli(other.path, { sha256: 'f'.repeat(64), version: '2.1.358' });
   assert.ok(mismatch('cli_sha256', 'f'.repeat(64), other.sha256)(result), String(result));
   assert.equal(result.path, other.path);
 });
@@ -70,9 +70,9 @@ function large(name, out, mib) {
 }
 
 test("a CLI is hashed a chunk at a time, never read whole: checking a 128 MiB one leaves the process's peak memory where it was", () => {
-  const big = large('large', '2.1.355 (stand-in)', 128);
+  const big = large('large', '2.1.358 (stand-in)', 128);
   const before = process.resourceUsage().maxRSS;
-  assert.deepEqual(verifyClaudeAgentCli(big.path, { sha256: big.sha256, version: '2.1.355' }), { path: big.path });
+  assert.deepEqual(verifyClaudeAgentCli(big.path, { sha256: big.sha256, version: '2.1.358' }), { path: big.path });
   const grown = (process.resourceUsage().maxRSS - before) / 1024;
   assert.ok(grown < 32, `checking a 128 MiB CLI raised the peak by ${Math.round(grown)} MiB`);
 });
@@ -80,9 +80,9 @@ test("a CLI is hashed a chunk at a time, never read whole: checking a 128 MiB on
 test('a CLI is checked once per identity in a process: the same file answers again at once; touched, it is checked again', () => {
   const asked = join(ROOT, 'asked');
   const path = join(ROOT, 'counted');
-  writeFileSync(path, `#!/bin/sh\necho x >> "${asked}"\necho "2.1.355 (stand-in)"\n`);
+  writeFileSync(path, `#!/bin/sh\necho x >> "${asked}"\necho "2.1.358 (stand-in)"\n`);
   chmodSync(path, 0o755);
-  const pins = { sha256: createHash('sha256').update(readFileSync(path)).digest('hex'), version: '2.1.355' };
+  const pins = { sha256: createHash('sha256').update(readFileSync(path)).digest('hex'), version: '2.1.358' };
   const checks = () => (existsSync(asked) ? readFileSync(asked, 'utf8').split('\n').filter(Boolean).length : 0);
   assert.deepEqual(verifyClaudeAgentCli(path, pins), { path });
   assert.deepEqual(verifyClaudeAgentCli(path, pins), { path });
@@ -91,8 +91,8 @@ test('a CLI is checked once per identity in a process: the same file answers aga
   utimesSync(path, later, later);
   assert.deepEqual(verifyClaudeAgentCli(path, pins), { path });
   assert.equal(checks(), 2, 'touched: checked again');
-  assert.ok(mismatch('cli_version', '2.1.999', '2.1.355')(verifyClaudeAgentCli(path, { ...pins, version: '2.1.999' })), 'other pins: checked against them');
-  assert.ok(mismatch('cli_version', '2.1.999', '2.1.355')(verifyClaudeAgentCli(path, { ...pins, version: '2.1.999' })), 'a refusal is never kept');
+  assert.ok(mismatch('cli_version', '2.1.999', '2.1.358')(verifyClaudeAgentCli(path, { ...pins, version: '2.1.999' })), 'other pins: checked against them');
+  assert.ok(mismatch('cli_version', '2.1.999', '2.1.358')(verifyClaudeAgentCli(path, { ...pins, version: '2.1.999' })), 'a refusal is never kept');
   assert.equal(checks(), 4);
 });
 
@@ -103,9 +103,9 @@ test("the host's check hands its event loop back while the CLI answers --version
   const go = join(ROOT, 'go');
   const asked = join(ROOT, 'asked-free');
   const path = join(ROOT, 'waits');
-  writeFileSync(path, `#!/bin/sh\necho x >> "${asked}"\ni=0\nwhile [ ! -e "${go}" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\nif [ -e "${go}" ]; then echo "2.1.355 (stand-in)"; else echo "2.1.0 (held)"; fi\n`);
+  writeFileSync(path, `#!/bin/sh\necho x >> "${asked}"\ni=0\nwhile [ ! -e "${go}" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done\nif [ -e "${go}" ]; then echo "2.1.358 (stand-in)"; else echo "2.1.0 (held)"; fi\n`);
   chmodSync(path, 0o755);
-  const pins = { sha256: createHash('sha256').update(readFileSync(path)).digest('hex'), version: '2.1.355' };
+  const pins = { sha256: createHash('sha256').update(readFileSync(path)).digest('hex'), version: '2.1.358' };
   const checked = verifyClaudeAgentCliAsync(path, pins);
   // Released only once the binary has started (its first line writes `asked`): a check that ran --version synchronously
   // would hold this interval back until the binary gave up, so only an awaited --version passes.
@@ -113,40 +113,40 @@ test("the host's check hands its event loop back while the CLI answers --version
   assert.deepEqual(await checked, { path });
   assert.deepEqual(verifyClaudeAgentCli(path, pins), { path }, "the adapter's check: answered from the host's");
   assert.equal(readFileSync(asked, 'utf8').split('\n').filter(Boolean).length, 1, 'the CLI was asked its version once');
-  assert.ok(mismatch('cli_version', '2.1.999', '2.1.355')(await verifyClaudeAgentCliAsync(path, { ...pins, version: '2.1.999' })), 'a refusal, the same as the synchronous check gives');
+  assert.ok(mismatch('cli_version', '2.1.999', '2.1.358')(await verifyClaudeAgentCliAsync(path, { ...pins, version: '2.1.999' })), 'a refusal, the same as the synchronous check gives');
 });
 
 test("a CLI that is not the pinned version is refused, typed; the pinned one passes", () => {
   const wrong = cli('wrong', '2.1.999 (stand-in)');
-  assert.ok(mismatch('cli_version', '2.1.355', '2.1.999')(verifyClaudeAgentCli(wrong.path, { sha256: wrong.sha256, version: '2.1.355' })));
-  const right = cli('right', '2.1.355 (stand-in)');
-  assert.deepEqual(verifyClaudeAgentCli(right.path, { sha256: right.sha256, version: '2.1.355' }), { path: right.path });
+  assert.ok(mismatch('cli_version', '2.1.358', '2.1.999')(verifyClaudeAgentCli(wrong.path, { sha256: wrong.sha256, version: '2.1.358' })));
+  const right = cli('right', '2.1.358 (stand-in)');
+  assert.deepEqual(verifyClaudeAgentCli(right.path, { sha256: right.sha256, version: '2.1.358' }), { path: right.path });
 });
 
 test('an injected SDK that is not the pinned release is refused, typed, before anything else is checked', () => {
-  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.296', cliPath: join(ROOT, 'none') }), mismatch('sdk_version', '0.3.355', '0.3.296'));
+  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.296', cliPath: join(ROOT, 'none') }), mismatch('sdk_version', '0.3.358', '0.3.296'));
 });
 
 test('no SDK, no MCP library or no CLI is "Claude Agent SDK not installed", typed, in one line that ends with the exact install line', () => {
-  const LINE = 'npm install --save-exact @anthropic-ai/claude-agent-sdk@0.3.355';
+  const LINE = 'npm install --save-exact @anthropic-ai/claude-agent-sdk@0.3.358';
   assert.equal(CLAUDE_AGENT_SDK_INSTALL, LINE);
   assert.equal(CLAUDE_AGENT_PACKAGE, '@parcha/agentrun-harness-claude');
   const withLine = (e) => e instanceof ClaudeAgentNotInstalled && e.code === 'CLAUDE_AGENT_NOT_INSTALLED' && e.install === LINE
     && e.message.startsWith('Claude Agent SDK not installed: ') && e.message.endsWith(`; install it with: ${LINE}`) && !/\n/.test(e.message);
   // No SDK beside the adapter.
-  assert.throws(() => verifyClaudeAgent({}, () => undefined), (e) => withLine(e) && e.message.includes(`@anthropic-ai/claude-agent-sdk 0.3.355 is not installed beside ${CLAUDE_AGENT_PACKAGE}`));
+  assert.throws(() => verifyClaudeAgent({}, () => undefined), (e) => withLine(e) && e.message.includes(`@anthropic-ai/claude-agent-sdk 0.3.358 is not installed beside ${CLAUDE_AGENT_PACKAGE}`));
   // The SDK, but not the MCP library it brings as a peer (installing the SDK with npm installs it).
-  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.355' }, (name) => (name === '@modelcontextprotocol/sdk' ? undefined : '0.3.355')), (e) => withLine(e) && /@modelcontextprotocol\/sdk/.test(e.message));
+  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.358' }, (name) => (name === '@modelcontextprotocol/sdk' ? undefined : '0.3.358')), (e) => withLine(e) && /@modelcontextprotocol\/sdk/.test(e.message));
   // The SDK, but no CLI of its platform packages.
   const none = verifyClaudeAgentCli(undefined);
   assert.ok(withLine(none) && /CLI/.test(none.message), none.message);
   // A cliPath the host gave that holds nothing: the host's path to fix, so no install line.
-  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.355', cliPath: join(ROOT, 'missing') }), (e) => e instanceof ClaudeAgentNotInstalled && e.message === `Claude Agent SDK not installed: no CLI at ${join(ROOT, 'missing')}` && e.install === undefined);
+  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.358', cliPath: join(ROOT, 'missing') }), (e) => e instanceof ClaudeAgentNotInstalled && e.message === `Claude Agent SDK not installed: no CLI at ${join(ROOT, 'missing')}` && e.install === undefined);
 });
 
 test('making the adapter checks the pins, so a mismatch is thrown to the host before any run', () => {
   const wrong = cli('made', '2.1.999 (stand-in)');
-  assert.throws(() => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k' }, sdk: fakeSdk(), sdkVersion: '0.3.355', cliPath: wrong.path }), (e) => e instanceof ClaudeAgentPinMismatch);
+  assert.throws(() => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k' }, sdk: fakeSdk(), sdkVersion: '0.3.358', cliPath: wrong.path }), (e) => e instanceof ClaudeAgentPinMismatch);
   // A stand-in CLI is for a test runner that asked for one.
   assert.equal(process.env.AGENTRUN_CLAUDE_AGENT_STANDIN, undefined);
   assert.throws(() => claudeAgentAdapter({ model: 'm', provider: { origin: 'https://x.invalid', credential: () => 'k' }, sdk: fakeSdk(), standIn: { command: process.execPath } }), /tests only/);
@@ -160,8 +160,8 @@ test('an SDK whose own spawn marker says another release starts no CLI: the spaw
   const proc = spawn({ command: '/pinned/claude', args: [], env: { HOME: '/h', CLAUDE_AGENT_SDK_VERSION: '0.3.296' }, signal: new AbortController().signal });
   const failed = await new Promise((resolve) => proc.once('error', resolve));
   assert.equal(started, 0);
-  assert.ok(mismatch('sdk_version', '0.3.355', '0.3.296')(failed));
-  assert.ok(mismatch('sdk_version', '0.3.355', '0.3.296')(errors[0]));
+  assert.ok(mismatch('sdk_version', '0.3.358', '0.3.296')(failed));
+  assert.ok(mismatch('sdk_version', '0.3.358', '0.3.296')(errors[0]));
 });
 
 test('the installed SDK and its pinned CLI pass', { skip: !claudeAgentExecutable() && 'no pinned CLI installed here' }, () => {
@@ -170,8 +170,8 @@ test('the installed SDK and its pinned CLI pass', { skip: !claudeAgentExecutable
 });
 
 test('an injected SDK with no MCP library beside the adapter is refused when the adapter is made, typed, before any turn', () => {
-  const noMcp = (name) => (name === '@modelcontextprotocol/sdk' ? undefined : '0.3.355');
-  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.355', cliPath: join(ROOT, 'none') }, noMcp), (e) => e instanceof ClaudeAgentNotInstalled && /@modelcontextprotocol\/sdk/.test(e.detail));
+  const noMcp = (name) => (name === '@modelcontextprotocol/sdk' ? undefined : '0.3.358');
+  assert.throws(() => verifyClaudeAgent({ sdk: fakeSdk(), sdkVersion: '0.3.358', cliPath: join(ROOT, 'none') }, noMcp), (e) => e instanceof ClaudeAgentNotInstalled && /@modelcontextprotocol\/sdk/.test(e.detail));
 });
 
 test("the pinned CLI is found beside the adapter's install, whatever the process's working directory", { skip: !claudeAgentExecutable() && 'the pinned CLI is not installed here' }, () => {

@@ -507,9 +507,10 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	}
 }
 
-/** An Archil computer's sync, for syncingClient: computerd's mount.sync, which asks the resident serve to sync. */
-export function archilSync(client: ComputerClient): () => Promise<Result<void>> {
-	return async () => {
+/** An Archil computer's sync, for syncingClient: computerd's mount.sync, which asks the resident serve to sync. `failed`: told
+ *  the code of each one that failed. */
+export function archilSync(client: ComputerClient, failed?: (code: ComputerErrorCode) => void): () => Promise<Result<void>> {
+	const once = async (): Promise<Result<void>> => {
 		try {
 			const synced = await client.call("mount.sync", {});
 			if (!synced.ok) return fail(synced.error.code, synced.error.message);
@@ -518,6 +519,16 @@ export function archilSync(client: ComputerClient): () => Promise<Result<void>> 
 		} catch (error) {
 			return fail("refused", `archil sync could not be asked: ${error instanceof Error ? error.message : String(error)}`);
 		}
+	};
+	return async () => {
+		const synced = await once();
+		if (!synced.ok) {
+			// A teller that throws is never the save's failure, nor its call's.
+			try {
+				failed?.(synced.error.code);
+			} catch {}
+		}
+		return synced;
 	};
 }
 
@@ -534,7 +545,9 @@ function wroteUnsaved(method: DaemonMethod, params: unknown, unsaved: NonNullabl
 	const { path, to } = params as { path?: string; to?: string };
 	const at = posix.normalize((method === "files.move" ? to : path) ?? "").replace(/\/+$/, "");
 	const rel = at.startsWith(`${WORKSPACE}/`) ? at.slice(WORKSPACE.length + 1) : undefined;
-	if (rel !== undefined && unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`))) return true;
+	if (rel !== undefined && (unsaved.left?.(rel) || unsaved.paths.some((one) => one === rel || one.startsWith(`${rel}/`)))) return true;
+	// A folder over a cap: any other path in it is saved.
+	if (rel !== undefined && unsaved.left !== undefined && unsaved.links !== true) return false;
 	return unsaved.found === true && (rel === undefined || unsaved.links === true);
 }
 

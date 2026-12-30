@@ -15,6 +15,17 @@ export const boxAllowSetIn = (env: NodeJS.ProcessEnv): boolean => (env[BOX_ALLOW
 export const DEFAULT_BOX_ALLOW: readonly string[] = Object.freeze(["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "registry.yarnpkg.com", "github.com", "codeload.github.com", "api.github.com", "cache.agilebits.com", "*.1password.com", "*.1password.eu", "*.1password.ca"]);
 /** The most hosts the list may hold: Daytona's own limit on a sandbox's domain list. */
 export const MAX_BOX_ALLOW = 100;
+/** Whether every host `host` names (a host, or `*.` and one) is one `by` names too. */
+const coveredBy = (host: string, by: string): boolean => host === by || (by.startsWith("*.") && host.endsWith(by.slice(1)));
+
+/** What both rules allow: `none` where either is none or they share no host. Of two entries where one covers the other,
+ *  the narrower. */
+export function boxAllowBoth(a: readonly string[] | "none", b: readonly string[] | "none"): readonly string[] | "none" {
+  if (a === "none" || b === "none") return "none";
+  const both = [...a.filter((host) => b.some((by) => coveredBy(host, by))), ...b.filter((host) => a.some((by) => coveredBy(host, by)))];
+  return both.length === 0 ? "none" : Object.freeze([...new Set(both)]);
+}
+
 /** A host name, or `*.` and one: letters, digits and hyphens in dotted labels, the last one starting with a letter, so no
  *  IP address is one. */
 const ALLOW_HOST = /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;

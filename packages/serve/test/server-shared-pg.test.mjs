@@ -37,7 +37,7 @@ async function sharing(t, names, env = {}, args = []) {
   await d.migrate();
   const servers = [];
   for (const name of names) servers.push(await d.start(name, {}, args));
-  for (const server of servers) await until(`server ${server.name} serving`, () => serving(server));
+  for (const server of servers) await until(`server ${server.name} serving`, () => serving(server), { server });
   return { d, servers };
 }
 
@@ -67,16 +67,16 @@ test("servers that share a store are replaced one at a time under load: no reque
   const service = await front({ probeMs: 500, propagationMs: 500 });
   t.after(() => service.close());
   for (const server of servers) service.add(server.port);
-  await until("both in the rotation", () => service.ready().length === 2);
+  await until("both in the rotation", () => service.ready().length === 2, { server: servers });
   const { runId, agentId } = await seedInline(`http://127.0.0.1:${service.port}/v2`);
   const callers = load({ base: `http://127.0.0.1:${service.port}/v2`, token: TOKEN, runId, agentId, mcp: false });
   await sleep(1_000);
   for (const old of servers) {
     const next = await d.start(`${old.name}-next`);
-    await until("the new server serving beside both", () => serving(next));
+    await until("the new server serving beside both", () => serving(next), { server: next });
     assert.ok(!next.said(/standing by|waiting up to/), "it waited for no one");
     service.add(next.port);
-    await until("the new server in the rotation", () => service.ready().includes(next.port));
+    await until("the new server in the rotation", () => service.ready().includes(next.port), { server: next });
     old.child.kill("SIGTERM");
     service.terminating(old.port);
     assert.equal(await old.exited, 0, old.err.join("\n"));
@@ -138,7 +138,7 @@ test("a server that holds the store alone never serves beside those that share i
   const { runId } = await seedInline(base(a));
   // A rollback: the build from before the switch starts while both serve.
   const alone = await d.start("alone", ALONE);
-  await until("the server that holds the store alone standing by", async () => (await health(alone.port).catch(() => undefined))?.body.status === "standby");
+  await until("the server that holds the store alone standing by", async () => (await health(alone.port).catch(() => undefined))?.body.status === "standby", { server: alone });
   a.child.kill("SIGTERM");
   assert.equal(await a.exited, 0, a.err.join("\n"));
   await sleep(2_500);
@@ -146,16 +146,16 @@ test("a server that holds the store alone never serves beside those that share i
   assert.ok(await serving(b));
   b.child.kill("SIGTERM");
   assert.equal(await b.exited, 0, b.err.join("\n"));
-  await until("it serves once the last has stopped", () => serving(alone));
+  await until("it serves once the last has stopped", () => serving(alone), { server: alone });
   assert.deepEqual((await holders(d.schema)).map((row) => row.mode), ["ExclusiveLock"]);
   assert.equal((await call(alone, "GET", `/runs/${runId}`)).body.run_id, runId);
   // And forward again: the ones that share the store wait for it, then serve together.
   const [c, e] = [await d.start("c"), await d.start("e")];
-  for (const server of [c, e]) await until(`${server.name} standing by`, async () => (await health(server.port).catch(() => undefined))?.body.status === "standby");
+  for (const server of [c, e]) await until(`${server.name} standing by`, async () => (await health(server.port).catch(() => undefined))?.body.status === "standby", { server });
   assert.ok(await serving(alone));
   alone.child.kill("SIGTERM");
   assert.equal(await alone.exited, 0, alone.err.join("\n"));
-  for (const server of [c, e]) await until(`${server.name} serving`, () => serving(server));
+  for (const server of [c, e]) await until(`${server.name} serving`, () => serving(server), { server });
   assert.deepEqual((await holders(d.schema)).map((row) => row.mode), ["ShareLock", "ShareLock"]);
 });
 
@@ -164,8 +164,8 @@ test("a server that loses its lock's connection takes its share back while the o
   const { runId } = await seedInline(base(a));
   const [{ pid }] = await holders(d.schema);
   await admin("SELECT pg_terminate_backend($1)", [pid]);
-  await until("both holding their share again", async () => (await holders(d.schema)).length === 2);
-  for (const server of [a, b]) await until(`${server.name} serving`, async () => (await call(server, "GET", `/runs/${runId}`)).status === 200);
+  await until("both holding their share again", async () => (await holders(d.schema)).length === 2, { server: [a, b] });
+  for (const server of [a, b]) await until(`${server.name} serving`, async () => (await call(server, "GET", `/runs/${runId}`)).status === 200, { server });
   assert.ok(!(await holders(d.schema)).some((row) => row.pid === pid));
   for (const server of [a, b]) assert.equal(server.child.exitCode, null, `${server.name} never went down`);
 });
@@ -181,7 +181,7 @@ test("a start that may not share its store is refused in words that say what it 
   assert.notEqual(await disk.exited, 0);
   assert.ok(disk.said(/AGENTRUN_SHARED_STORE=1 .* needs the runs' folders on Archil/), disk.err.join("\n"));
   const other = await d.start("other-key", { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 3).toString("base64") });
-  await until("a start with another seal key serving", () => serving(other));
+  await until("a start with another seal key serving", () => serving(other), { server: other });
   assert.equal(other.child.exitCode, null, "the refused start recorded no key of its own");
 });
 
@@ -217,7 +217,7 @@ test("a script's calls are answered through either server, and either stops it",
   await chmod(jail, 0o755);
   const { d, servers: [a, b] } = await sharing(t, ["a", "b"], { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: jail }, ["--listen", "0.0.0.0"]);
   const inside = await d.start("inside");
-  await until("a server on loopback alone serving", () => serving(inside));
+  await until("a server on loopback alone serving", () => serving(inside), { server: inside });
   const refused = await call(inside, "POST", "/scripts", { code: "return 1;", calls: [{ name: "echo", input_schema: { type: "object" } }] });
   assert.deepEqual([refused.status, refused.body.error.code], [501, "unsupported_here"], "the others could not pass it its answers");
   const open = async (server, code) => {

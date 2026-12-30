@@ -284,6 +284,8 @@ export interface ModelPortOptions {
   noteReturned?: (note: string) => void;
   /** The host's cut of every string a request body carries, before the proxy reads it (ModelPort.cutRequest). */
   cutRequest?: (text: string) => string;
+  /** The host's cut of a value said over several records of one message (ModelPort.cutRecords). */
+  cutRecords?: ModelPort["cutRecords"];
   /** The host waits on a gateway's refusal of the run's own key (ModelPort.keySpent). */
   keySpent?: (said?: string) => void;
   /** The port ends the attempt (the turn limit, the host's refusal, a cost it could not record): the error it throws. */
@@ -1086,6 +1088,7 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     } } : {}),
     ...(options.noteReturned ? { noteReturned: options.noteReturned } : {}),
     ...(options.cutRequest ? { cutRequest: options.cutRequest } : {}),
+    ...(options.cutRecords ? { cutRecords: options.cutRecords } : {}),
     ...(options.keySpent ? { keySpent: options.keySpent } : {}),
     spentUsd: () => spentUsd,
     beforeRequest: (request: ModelRequest) => {

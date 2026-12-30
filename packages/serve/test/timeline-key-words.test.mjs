@@ -205,7 +205,7 @@ for (const [what, content] of [["across the summary's and the text's cut", "Fail
 // A loopback rewrite takes time in proportion to the text, so no caller can block the loop with a long one; and a
 // loopback address with no scheme (a refused connection to serve's proxy) is rewritten as the others are.
 test("the loopback rewrite is linear: 200 KB of the worst shapes in under 200 ms each", () => {
-  for (const text of [`,${" ".repeat(200_000)}x`, "url: ".repeat(40_000), `url: http://127.0.0.1${"a".repeat(200_000)} x`, `${"http://localhost:1/".repeat(10_000)}`, `${"localhost:1/a.".repeat(15_000)}`, `localhost:1/${"a.".repeat(100_000)}`]) {
+  for (const text of [`,${" ".repeat(200_000)}x`, "url: ".repeat(40_000), `url: http://127.0.0.1${"a".repeat(200_000)} x`, `${"http://localhost:1/".repeat(10_000)}`, `${"localhost:1/a.".repeat(15_000)}`, `localhost:1/${"a.".repeat(100_000)}`, " If it persists, check your inference gateway (".repeat(4_000), `If it persists, check your inference gateway (localhost/${"a".repeat(200_000)}`]) {
     const started = performance.now();
     withoutLoopback(text);
     const took = performance.now() - started;
@@ -265,5 +265,19 @@ test("a long error repeating a held key, its redaction's head ending inside a co
     const shown = redacted(`${CUT_KEY}\n`.repeat(copies), [CUT_KEY]);
     for (const piece of pieces(CUT_KEY)) assert.ok(!shown.includes(piece), `${copies} copies: ${piece} is shown`);
     assert.ok(shown.includes("[redacted]"), `${copies} copies: ${shown.slice(0, 80)}`);
+  }
+});
+
+// Claude Code ends a failed request's words with advice naming the address it was given for the model: the runner's own
+// proxy, which a reader can do nothing about. A gateway of the person's own at another address keeps the advice.
+test("the advice to check the gateway goes when it names a loopback address, and stays when it names another", () => {
+  const said = "API Error: 503 no answer. This is a server-side issue, usually temporary — try again in a moment.";
+  const advice = (address) => ` If it persists, check your inference gateway (${address}).`;
+  for (const address of ["127.0.0.1:39543", "localhost", "[::1]:39543", "http://127.0.0.1:39543/v1"]) {
+    assert.equal(withoutLoopback(`${said}${advice(address)}`), said, address);
+  }
+  for (const address of ["gateway.example.com", "localhost.run", "https://127.0.0.1.nip.io/v1"]) {
+    const text = `${said}${advice(address)}`;
+    assert.equal(withoutLoopback(text), text, address);
   }
 });

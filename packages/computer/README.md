@@ -16,7 +16,7 @@ import { checkMount, readBackOf, WORKSPACE, type MountSpec } from "@parcha/agent
 
 The package root holds the protocol, the registry and the descriptors, and loads no provider: a provider loads by its
 id (`providerFor(id, options)`, which imports that one provider's file), or from its subpath (`/docker`, `/daytona`,
-`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/tensorlake`). A provider's
+`/modal`, `/e2b`, `/orgo`, `/orgo-desktop`, `/phone-harness`, `/browserbase`, `/kernel`, `/local-chrome`, `/boxd`, `/smolcloud`, `/groundbox`, `/vercel`, `/sprites`, `/instabox`, `/northflank`, `/maritime`, `/freestyle`, `/archil`, `/archil-browser`, `/tensorlake`). A provider's
 option types (`DockerProviderOptions`, `ModalProviderOptions` and the like) come from its subpath too, not the root.
 
 The package carries the daemon for Linux amd64 and arm64 in `dist/`, so a provider runs it with no Go on the host. A
@@ -504,7 +504,8 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
 - `PROVIDERS` is what Settings offers: each entry's `id`, `label`, `keys` (the serve-side names Settings accepts, each
   required or not; never a value), `mounts` (the mount kinds its computers take; `[]` cannot mount the run's folder),
   `metered` (the vendor bills by time), and `capabilities`, the machine kind and groups of each configuration it
-  offers. Its `kinds` are derived from those by `serves`, never written by hand.
+  offers. Its `kinds` are derived from those by `serves`, never written by hand, without the kinds its descriptor says it
+  gives no agent (`unserved`): Settings lists a provider under its `kinds` alone, so one with none is not offered.
 - An entry's `defaultImage` names the image a computer of each setting kind starts from when its setting names none,
   each the constant its provider module owns. A kind with no entry has no default, and the caller refuses the setting in
   words. Docker has none: serve builds its image itself.
@@ -3296,8 +3297,8 @@ AGENTRUN_COMPUTER_LIVE_LOCAL_CHROME=1 [COMPUTER_LOCAL_CHROME_PATH=/usr/bin/chrom
 ## A browser in a sandbox of its own: only the hosts you list
 
 `browser/Dockerfile` builds an image that runs one Chromium in a sandbox and lets it reach only the hosts it is given. Its
-programs are this package's own (`src/listed-browser`). No provider here starts it yet: you make the sandbox, start the
-browser in it and delete the sandbox.
+programs are this package's own (`src/listed-browser`). The [`archil-browser` provider](#in-an-archil-sandbox-the-archil-browser-provider)
+runs it in an Archil sandbox. Anywhere else, you make the sandbox, start the browser in it and delete the sandbox.
 
 Releases publish it for linux/amd64 as `ghcr.io/parcha-ai/agentrun-browser:<recipe hash>`. The hash is the one
 `node node_modules/@parcha/agentrun-computer/browser/recipe.mjs` prints, so an installed package names the image made of its own
@@ -3331,7 +3332,7 @@ Start the browser once, as root, with its settings on stdin. Give the command's 
 - `only`: 1 to 64 exact host names, each with the public addresses you looked up for it. The browser reaches them over
   HTTPS on port 443 only. The sandbox resolves no name itself.
 - `deadline`: when the browser ends, at most a day from now.
-- `window`: optional.
+- `window`: optional. The size of the page, in pixels, 1280x800 if you leave it out. A tab in a window of its own has another size.
 
 It prints one line. `{"ready":true,"port":8722}` means the browser runs until its deadline. `{"failed":"..."}` says why it
 does not, with exit code 1. Settings with a wrong value or an unknown field are refused before anything starts.
@@ -3361,6 +3362,46 @@ What it needs from you:
 - **A kernel that lets a user make a user namespace**, which Chromium's own sandbox is built on. A start without it is
   refused, never made with the sandbox off. Docker's default seccomp profile does not let one.
 - **A new image for each Chromium security release.** Move the snapshot instant in `browser/install.sh`.
+
+### In an Archil sandbox: the archil-browser provider
+
+`src/archil-browser.ts`, provider id `archil-browser`, makes one Archil sandbox for each browser, and deletes it at the
+release. It needs the optional `disk` package, as [Archil's sandboxes](#archil) do.
+
+```ts
+import { providerFor } from "@parcha/agentrun-computer";
+
+const browsers = await providerFor("archil-browser", { apiKey, region: "aws-us-east-1" }); // serve passes ARCHIL_API_KEY and archilRegion
+const made = await browsers.create({ image: "chromium", lifetimeMs: 30 * 60_000, network: { allow: ["app.example.com"] } }, { requestId: "r1#3" });
+const connected = await browsers.connect(made.value); // connected.value.cdp: { url, headers, maxMessageBytes }
+await browsers.release(made.value, "delete");
+```
+
+- **A list, always.** `network` is `{ allow: [...] }`: 1 to 64 exact host names, reached over HTTPS on port 443. `open`,
+  `none`, a wildcard and an address are refused by `check()`. The list can't change afterwards.
+- **The list holds twice.** It is Archil's outbound rule, outside the sandbox, and the browser's own proxy, inside it. The
+  create answers once Archil reads that rule back exactly. Otherwise it deletes the sandbox and fails. `attach` and
+  `connect` read the rule again, and refuse a browser whose rule is not its list.
+- **Each host needs a public IPv4 address**, looked up on your machine at the create. A host without one fails the create.
+- **The way in has two locks**: Archil's own token for the port, and the image's secret. Both are headers in
+  `connect()`'s `cdp.headers`, never in the URL. The secret is derived from your API key and the sandbox's id, so any process
+  that holds the key can connect, and nothing stores it.
+- **The longest message is 32 MiB** (`cdp.maxMessageBytes`). Give it to your driver, so that a page can't fill its memory.
+- **Its end.** `lifetimeMs` is 1 minute to 6 hours. Archil deletes the sandbox at that deadline, even if your process has died.
+- **Size**: 1 vCPU and 2 GiB, which Archil bills by the second.
+- **The image** is `ghcr.io/parcha-ai/agentrun-browser:<recipe hash>`. To use your own, pass `image`, a public OCI image
+  built from `browser/Dockerfile`.
+- **Not declared**: saved profiles, stealth, downloads, a live view.
+
+No setting can give a browser a list, so its descriptor says it gives no agent a browser (`unserved`). Settings does not
+list it, `auto` never picks it, and an agent that names it is refused. A host that calls the package makes one as above.
+
+The conformance run makes one real, billed sandbox. Its browser may reach `example.com` alone:
+
+```sh
+AGENTRUN_COMPUTER_LIVE_ARCHIL_BROWSER=1 COMPUTER_ARCHIL_BROWSER_API_KEY=... COMPUTER_ARCHIL_BROWSER_REGION=aws-us-east-1 \
+  pnpm --filter @parcha/agentrun-computer run conformance --provider archil-browser
+```
 
 ## Phone harness (the phone kind)
 
@@ -4212,7 +4253,7 @@ status: 404 `not_found`, 401 and 403 `denied`, 409 `exists`, 400 and 422 `invali
 
 `ArchilHost.lasting` (`src/archil-lasting.ts`, the contract in `src/lasting.ts`) is for a computer that
 is kept over many runs and many runners. Nothing in serve calls it yet, and a run's own computers never go
-through it. Its caller names and labels these sandboxes itself, and must not use the `computer-`
+through it, but for the [listed browser](#in-an-archil-sandbox-the-archil-browser-provider)'s one port. Its caller names and labels these sandboxes itself, and must not use the `computer-`
 prefix: that is how the listing above, and the janitor behind it, never see one.
 
 | Call | What it does |
