@@ -18,8 +18,8 @@ const url = (query = "scope=active") => new URL(`https://run.test/v2/runs?${quer
 // The page hands its rows to its caller together (factoryRunsPage): here each is its id alone.
 const brief = async (rows) => rows.map((row) => ({ run_id: row.id }));
 const launch = { body: { input: { content: "Work." }, title: "Work", place: { mode: "runner" } } };
-async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1" } = {}) {
-  await store.runs.create({ id, agentId: agent, revisionId: revision }, launch);
+async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels } = {}) {
+  await store.runs.create({ id, agentId: agent, revisionId: revision, ...(labels ? { labels } : {}) }, launch);
   if (!state || state === "queued") return;
   const claim = await store.claim(id, "runner-test", { leaseMs: 60_000 });
   if (state === "running") return;
@@ -78,10 +78,34 @@ test("factory keysets survive changing membership and tie timestamps, with bound
 
 test("factory rejects malformed cursors and filters before querying", async () => {
   const store = { runs: { list: () => { throw new Error("must not read"); } } };
-  for (const query of ["scope=unknown", "scope=active&status=working", "scope=active&archived=false", "scope=active&limit=0", "scope=active&limit=101", "scope=active&limit=1.5", "scope=active&cursor=0", `scope=active&cursor=factory.${Buffer.from(JSON.stringify({ version: 1, scope: "active", before: { startedAt: 1, id: "bad/id" } })).toString("base64url")}`]) {
+  for (const query of ["scope=unknown", "scope=active&status=working", "scope=active&archived=false", "scope=active&label=team", "scope=active&label=team:a&label=team:b", "scope=active&limit=0", "scope=active&limit=101", "scope=active&limit=1.5", "scope=active&cursor=0", `scope=active&cursor=factory.${Buffer.from(JSON.stringify({ version: 1, scope: "active", before: { startedAt: 1, id: "bad/id" } })).toString("base64url")}`]) {
     await assert.rejects(factoryRunsPage(store, url(query), {}, brief), { code: "bad_request" }, query);
   }
   await assert.rejects(factoryRunsPage(store, url(), { revision: "bad/id" }, brief), { code: "bad_request" });
+});
+
+test("each factory scope keeps to one label, page after page, and its cursor to that label", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const n of [1, 2, 3]) {
+    for (const team of ["a", "b"]) {
+      clock.now += 1;
+      await make(store, `open-${team}${n}`, { labels: { team } });
+      await make(store, `failed-${team}${n}`, { state: "failed", labels: { team } });
+    }
+    await make(store, `open-none${n}`);
+    await make(store, `failed-none${n}`, { state: "failed" });
+  }
+  // needs_person reads the summary's status too (needsPerson).
+  const read = async (rows) => rows.map((row) => ({ run_id: row.id, status: row.state === "failed" ? "failed" : "working" }));
+  for (const [scope, kind] of [["active", "open"], ["review", "failed"], ["needs_person", "failed"]]) {
+    const page = (more) => factoryRunsPage(store, url(`scope=${scope}&limit=2&${more}`), {}, read);
+    const first = await page("label=team:a");
+    assert.deepEqual(first.runs.map((run) => run.run_id), [`${kind}-a3`, `${kind}-a2`], scope);
+    const next = await page(`label=team:a&cursor=${first.next_cursor}`);
+    assert.deepEqual([next.runs.map((run) => run.run_id), next.next_cursor], [[`${kind}-a1`], null], scope);
+    for (const other of ["label=team:b", "agent="]) await assert.rejects(page(`${other}&cursor=${first.next_cursor}`), { code: "bad_request" }, `${scope} ${other}`);
+  }
 });
 
 test("active factory includes independently stored internal workers while ordinary history and terminal review keep their boundary", async t => {

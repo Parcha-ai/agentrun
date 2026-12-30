@@ -644,7 +644,7 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent and revision. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "label",
@@ -4704,7 +4704,7 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent and revision. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "archived",
