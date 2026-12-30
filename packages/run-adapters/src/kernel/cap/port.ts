@@ -17,7 +17,21 @@ import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 /** The model id a decision is booked under (run-cap.ts decisions): `decision:<id>`, priced by its own model there. */
 export const DECISION_KEY = "decision:";
 
-const refusalOf = (error: CapRefused) => ({ refuse: error.message, code: error.code, forGood: error.forGood, ...(error.figures ? { figures: error.figures } : {}) });
+/** The key's own budget has no host equivalent. Keep its final verdict distinct from other unpriced refusals. */
+class ModelBudgetEnd extends CapRefused {
+  readonly hostWords: string;
+  constructor(words: string, model: string, spentUsd: number) {
+    const end = ", and raising the run's cap does not add to it.";
+    super(words + end, { forGood: true, spentUsd });
+    this.hostWords = `The run's budget for model requests has less left than one more request on ${model} needs` + end;
+  }
+}
+
+const refusalOf = (error: CapRefused) => ({
+  refuse: error.message, code: error.code, forGood: error.forGood,
+  ...(error.figures ? { figures: error.figures } : {}),
+  ...(error instanceof ModelBudgetEnd && { hostWords: error.hostWords }),
+});
 
 /** Whether `free` names request numbers of a prefix through `through` alone, each once. */
 const slotsValid = (free: unknown, through: number): boolean =>
@@ -496,7 +510,7 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
     if (grows && needsUsd !== undefined && Number.isFinite(needsUsd)) {
       throw new CapRefused(`${words}. ${KEY_RAISE_AWAITED}`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: keyRaise(grows.capUsd, key, needsUsd) } });
     }
-    throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
+    throw new ModelBudgetEnd(words, sized.model.id, key.spentUsd);
   }
   return keyed.outputTokensMax !== undefined && (capped.outputTokensMax === undefined || keyed.outputTokensMax < capped.outputTokensMax) ? { ...capped, outputTokensMax: keyed.outputTokensMax, heldUsd: keyed.heldUsd } : capped;
 }
