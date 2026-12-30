@@ -232,6 +232,20 @@ test("a journal batch whose intent landed and whose outcome did not (a drive cut
   assert.deepEqual([processKit.journalBatches(state).length, processKit.journalRecords(state).length], [0, 0]);
 });
 
+test("a stop with no turn open and only a steer waiting leaves the log as it is: nothing is written, no empty turn opens", async () => {
+  const store = memorySessionStore();
+  const drive = await openOn(store);
+  await drive.submit({ id: 's1', kind: 'prompt', text: 'Tell the story.' });
+  await processKit.placeSubmissions(drive, drive.pending());
+  await processKit.settleTurn(drive, { unsent: [] });
+  await drive.submit({ id: 's2', kind: 'steer', text: 'Shorter.' });
+  assert.equal(processKit.openTurn(drive.state()), undefined, 'setup: no turn is open');
+  const before = (await store.read('run-carry')).length;
+  assert.equal(await processKit.settleUnread(drive, []), false);
+  assert.equal((await store.read('run-carry')).length, before, 'nothing written');
+  assert.deepEqual([processKit.openTurn(drive.state()), drive.pending().map((s) => s.id)], [undefined, ['s2']], 'no turn opened, and the steer still waits');
+});
+
 test("a turn a person stopped that is left open for the next message carries no recovery note: no process was lost; one that is lost later, once that message is in it, does", async () => {
   const store = memorySessionStore();
   const drive = await openOn(store);
@@ -245,6 +259,12 @@ test("a turn a person stopped that is left open for the next message carries no 
   }
   await next.submit({ id: 's2', kind: 'prompt', text: 'Shorter.' });
   assert.equal(processKit.recoverySystemNote(next.state()), undefined, 'a message that waits changes nothing');
-  await processKit.placeSubmissions(next, next.pending());
+  // What a harness writes of the turn it is about to send, and is lost before the message is placed.
+  const journal = new processKit.NativeJournal(next);
+  journal.message({ type: 'message', role: 'user', text: 'Shorter.', synthetic: 'recovery' });
+  await journal.flush();
+  const last = await openOn(store);
+  assert.equal(processKit.recoverySystemNote(last.state()), undefined, 'lost before that message was in the turn: still the turn a person stopped');
+  await processKit.placeSubmissions(last, last.pending());
   assert.match(processKit.recoverySystemNote((await openOn(store)).state()), /the process running it stopped/, 'the turn goes on: a process lost now is told');
 });

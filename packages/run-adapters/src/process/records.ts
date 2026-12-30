@@ -271,9 +271,11 @@ export function openTurn(state: SessionState): OpenTurn | undefined {
   return { since, placed, calls, entries };
 }
 
-/** Whether a person stopped the open turn and nothing of it ran since: no process was lost, so no recovery note is due.
- *  Once the next message is placed in it, a turn found open is one a lost process left. */
-export function stoppedOpen(state: SessionState): boolean {
-  const last = openTurn(state)?.entries.at(-1);
-  return last?.data?.type === 'stopped' && !state.effectOrder.slice(last.at + 1).some((e) => e.placed.length > 0 || e.name.startsWith('tool.'));
+/** Where a person stopped the open turn, when nothing of it ran since: no process was lost, so no recovery note is due.
+ *  Once the next message is placed in it, a turn found open is one a lost process left. What the harness wrote of a message
+ *  it was about to place (`synthetic`) is no message placed. */
+export function stoppedOpen(state: SessionState): number | undefined {
+  const last = openTurn(state)?.entries.findLast(({ data }) => !(data?.type === 'message' && 'synthetic' in data));
+  if (last?.data?.type !== 'stopped' || state.effectOrder.slice(last.at + 1).some((e) => e.placed.length > 0 || e.name.startsWith('tool.'))) return undefined;
+  return last.at;
 }

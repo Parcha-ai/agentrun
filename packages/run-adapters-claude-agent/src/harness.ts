@@ -1637,7 +1637,7 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
  */
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), theirs: ReadonlySet<string> = new Set()): string | undefined {
   const found = recoveryNote(state, { pending: [] });
-  if (!found || stoppedOpen(state)) return undefined;
+  if (!found || stoppedOpen(state) !== undefined) return undefined;
   const note = { ...found, calls: found.calls.filter((call) => !theirs.has(call.callId.split('/')[0]!)) };
   const done = (c: (typeof note.calls)[number]) => c.status === 'completed' || c.status === 'failed';
   const own = (c: (typeof note.calls)[number]) => done(c) && shown.has(c.callId);

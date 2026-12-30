@@ -1,7 +1,7 @@
 // AgentRun's own (not copied): how a process harness settles a turn its session left open.
 import { abortedOutcome, type Drive, pendingSubmissions, SessionHalt } from "../kernel/index.js";
 import { NativeJournal } from "./journal.js";
-import { stoppedOpen } from "./records.js";
+import { openTurn, stoppedOpen } from "./records.js";
 
 /** How a settle treats the open turn's prompts beyond those still pending. */
 export interface SettleOptions {
@@ -61,7 +61,8 @@ export async function settleUnread(drive: Drive, unsent: readonly string[]): Pro
   const state = drive.state();
   const steer = (id: string) => state.submissions.find((s) => s.id === id)?.kind === "steer";
   if (unsent.some(steer) || ![...unsent, ...pendingSubmissions(state).map((s) => s.id)].some((id) => !steer(id))) {
-    if (!stoppedOpen(state)) {
+    // With no turn open (a steer alone waits) there is none to mark: the entry would open an empty one.
+    if (openTurn(state) && stoppedOpen(state) === undefined) {
       const journal = new NativeJournal(drive);
       journal.message({ type: "stopped" });
       await journal.flush();

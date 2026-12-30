@@ -99,6 +99,8 @@ test('a turn a person stopped, left open for their next message: that message go
   t.after(() => session.close());
   await session.send('go');
   await search.started;
+  // Handed to the CLI, which reads it only once the call is over: the stop leaves it unread.
+  await session.steer('and check the totals', 'steer-1');
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, 'interrupted');
   await session.stopCalls();
@@ -106,7 +108,7 @@ test('a turn a person stopped, left open for their next message: that message go
   await session.send('what is new');
   assert.equal((await session.turnEnd()).status, 'completed');
   assert.deepEqual(systems.map((s) => [s.resumed, s.snapshot, s.sent.includes('[Recovery]')]), [[false, true, false], [true, true, false]]);
-  assert.ok(users.at(-1).endsWith('what is new'), users.at(-1));
+  assert.match(users.at(-1), /and check the totals[^]*what is new$/, 'the unread steer goes out with it');
 });
 
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
