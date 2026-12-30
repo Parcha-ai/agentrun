@@ -160,17 +160,21 @@ export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
     const read = questionsOf({ questions: [item] }, undefined, kinds, true);
     return unaskable({ questions: [item] }, kinds) ? read.map(q => ({ ...q, wants: (item as Fields).wants as DeviceKind })) : read;
   });
-  // What the server adds for the person's device is no argument of the agent's.
-  for (const q of questions) {
-    const asks = q.wants && kindSpec(q.wants).asks;
-    for (const field of asks ? Object.keys(asks.served) : []) if (!(field in asks!.tool)) delete q[field as keyof Question];
-  }
   for (const q of questions) for (const option of q.options ?? []) {
     // An empty field is the schema-valid spelling of an omitted value. Execute records the omission.
     for (const key of option.left_out ?? []) option[key] = "";
     delete option.left_out;
   }
-  return { ...plain, questions };
+  return { ...plain, questions: asCalled(questions) };
+}
+
+/** Without what the server adds for the person's device: that is no argument of the agent's. */
+export function asCalled(questions: readonly Question[]): Question[] {
+  return questions.map(question => {
+    const asks = question.wants && kindSpec(question.wants).asks;
+    const added = asks ? Object.keys(asks.served).filter(field => !(field in asks.tool)) : [];
+    return added.length ? Object.fromEntries(Object.entries(question).filter(([field]) => !added.includes(field))) as unknown as Question : question;
+  });
 }
 
 /** Apply once across the calls of a round, before taking any call's slice. */

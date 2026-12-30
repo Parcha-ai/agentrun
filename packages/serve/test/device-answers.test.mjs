@@ -214,6 +214,10 @@ test("a phone can say that not every calendar was looked at, and no more than th
   // The other answer says nothing of it, and that is not that all were looked at.
   assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
   assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }, { free: [], not_all: true }]);
+  // The person's device reads that the server takes it. The agent's call never said so, and is not shown as if it had.
+  const call = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body.rows.find(one => one.kind === "tool_use" && one.tool_name === "ask_person");
+  assert.deepEqual(call.questions.map(one => one.not_all), [true, true, true]);
+  assert.deepEqual(call.tool_input.questions, [free, free, free].map(one => ({ ...one, multiSelect: false })));
   const kept = await api("GET", `/runs/${run.id}/export`);
   assert.deepEqual([kept.status, kept.body.error.details.reason], [409, "free_times"]);
   assert.match(kept.body.error.message, /was given when a person is free/);
