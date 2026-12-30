@@ -246,6 +246,7 @@ func stoppedGuard(t *testing.T, env map[string]string) {
 		others[holder] = openPidfd(t, g.Pid)
 	}
 
+	execrun.SetStartReportWait(t, 2*time.Second)
 	execrun.SetGuardArgs(t, func(p execrun.Program) []string { return append([]string{"wait-for-program"}, p.Argv...) })
 	file := filepath.Join(t.TempDir(), "pids")
 	program := execrun.Program{Env: env, Argv: []string{"/bin/sh", "-c", `kill -STOP $PPID; echo $PPID $$ > "$0"; exec /bin/sleep 300`, file}}
@@ -277,7 +278,7 @@ func stoppedGuard(t *testing.T, env map[string]string) {
 		if r.g != nil || kindOf(t, r.err) != rpc.KindTimeout || !strings.Contains(r.err.Error(), "guard") {
 			t.Fatalf("want a timeout naming the guard, got %v, %v", r.g, r.err)
 		}
-	case <-time.After(40 * time.Second):
+	case <-time.After(patience):
 		t.Fatal("start still waits for a stopped guard")
 	}
 	if !guard.ended(0) || !child.ended(0) || slices.Contains(execrun.Guards(), guard.pid) {
