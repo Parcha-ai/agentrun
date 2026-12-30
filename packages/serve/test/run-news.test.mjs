@@ -13,7 +13,7 @@ import { startRowId } from "../dist/team.js";
 import { NOT_STARTED, runNewsLine, wakesLead } from "../dist/wake-run.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
@@ -21,14 +21,15 @@ const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
 const FAUX_PRICED = new URL("./fixtures/faux-wake-priced.mjs", import.meta.url).pathname;
 const SECRET = "the worker's own words";
 
-/** A server with wakes on, a lead asleep on `wake`, and `worker` to start a run it started. */
+/** A server with wakes on, a lead asleep on `wake`, and `worker` to start a run it started. `settings`: the workers' tool
+ *  settings, on a server with an owner who can answer an ask. */
 async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1, settings } = {}) {
   // The lead is the first agent made: the workers are started by its team tool's own call, as no caller may label them.
   const listed = Array.from({ length: 19 }, (_, n) => `agent-${n + 2}`);
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1" });
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
-  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {} };
+  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {}, ...(settings ? { accounts: true, openSetup: true } : {}) };
   let server = await serve(t, options);
   const api = (...args) => server.api(...args);
   let made = 0;
@@ -58,6 +59,7 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
   return {
     api, clock, lead, start, done, messages, triggers, firings,
     store: () => server.store,
+    owner: (...args) => asOwner(server)(...args),
     /** The team tool, called for the lead. */
     tool: async (args) => {
       const row = await server.store.runs.get(lead);
@@ -181,7 +183,7 @@ test("a worker's three approvals in a row take no turn of the lead; the news of 
   const [, told] = await one.messages(2);
   assert.ok(told.includes(`Run ${other} ended: completed.`) && told.includes(`Run ${asks} waits for its person.`), told);
   for (let n = 0; n < 3; n++) {
-    assert.equal((await one.api("POST", `/runs/${asks}/approvals/${encodeURIComponent(id)}`, { decision: "allow" })).status, 204);
+    assert.equal((await one.owner("POST", `/runs/${asks}/approvals/${encodeURIComponent(id)}`, { decision: "allow" })).status, 204);
     if (n < 2) id = await pending(id);
   }
   await one.done(asks);
