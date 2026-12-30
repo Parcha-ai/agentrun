@@ -22,6 +22,7 @@ import type { requestReporting } from "./request-reporting.js";
 import type { attachUpgradeRoutes } from "./routes/attach.js";
 import type { liveViewRoutes } from "./routes/live-view.js";
 import { asCaller, CALLER_HEADER } from "./run-caller.js";
+import { OWNER_HEADER } from "./workspace/owned-computers.js";
 import { captureFault, routeTag } from "./sentry.js";
 import { SHARE_HOST_ROUTES } from "./share-host.js";
 import { answerSkill } from "./skill-route.js";
@@ -48,6 +49,8 @@ interface ListenerDeps extends ReturnType<typeof requestReporting>, ReturnType<t
   callerOf(req: IncomingMessage): string | undefined;
   serverTokenOrLog(req: IncomingMessage, raw: string): boolean;
   workspaceRequired(req: IncomingMessage): boolean | 0;
+  /** Whether people's own computers are served here (workspace/owned-computers.ts). */
+  readonly servesOwned: boolean;
   mcp(req: IncomingMessage, res: ServerResponse): Promise<void>;
   page(req: IncomingMessage, res: ServerResponse, raw: string): boolean;
   observation(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void>;
@@ -101,7 +104,7 @@ export function httpListener(deps: ListenerDeps) {
     if (answerHost(req, res, moved, deps.names, fail)) return;
     // Routed on the path as sent: a parsed URL folds `..` and `%2E%2E` segments away, and a file path must see them.
     const raw = rawPathOf(req);
-    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog);
+    const denied = requestHeaderRefusal(req, raw, serverTokenOrLog, (asked) => deps.servesOwned && Boolean(workspaceRequired(asked)));
     if (denied) return fail(denied);
     // A request's workspace (workspace-scope.ts): taken on an API-only server alone, from a request a server token opened,
     // and then served only for WORKSPACE_ROUTES, under the workspace for its every lookup, list and write.
@@ -181,6 +184,8 @@ export function httpListener(deps: ListenerDeps) {
     // address sends its own name as Origin too, which the Origin check below would take, so its Host is what gives it
     // away. Its name alone, on any port, as the HTTP routes check it.
     if (refusesHost(req, deps.names)) return deny("403 Forbidden");
+    // No socket takes it: whoever opens one is named as its caller.
+    if (req.headers[OWNER_HEADER] !== undefined) return deny("400 Bad Request");
     // A share host takes no upgrade: it has no live view, computer or paired machine.
     if (deps.shareHost) return deny("404 Not Found");
     // The owner attaches to a live Codex session. The runner hands it over in the store, its token sealed.
