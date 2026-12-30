@@ -300,22 +300,27 @@ export function downloadingConnection(
 		}
 		let answer: string;
 		let lost = 0;
+		// Whether the machine has said that it makes this piece: the first request begins the archive, each after it only asks.
+		let making = k > 1;
 		for (const end = Date.now() + pieceMs; ; argv = treeNext(dir, k)) {
 			const made = await runToExit(host, id, argv, { ms: bounds.execMs, signal, what });
-			if (!made.ok && k > 1 && lost < PIECE_AGAIN && !signal.aborted && Date.now() < end) {
+			// An exit nobody read (-1) is no answer either.
+			const unanswered = !made.ok || made.value.exitCode === -1;
+			if (unanswered && making && lost < PIECE_AGAIN && !signal.aborted && Date.now() < end) {
 				await pause(PIECE_PAUSE_MS * ++lost, signal);
 				if (signal.aborted) return undefined;
 				continue;
 			}
 			if (!made.ok || made.value.exitCode !== 0) {
 				const why = made.ok ? stageWords(made.value) : callWords("the copy", made.error);
-				tree.again = !made.ok || why === CHANGED;
+				tree.again = unanswered || why === CHANGED;
 				// One with no answer in all its time is not made again: the daemon's own line may well answer.
-				tree.lost = k === 1 && !made.ok && made.error.code !== "timeout";
+				tree.lost = !making && unanswered && (made.ok || made.error.code !== "timeout");
 				return broken(why);
 			}
 			answer = made.value.stdout.trim();
 			if (answer !== "wait") break;
+			making = true;
 			if (Date.now() > end) return broken("the copy took too long");
 			// tree-next waits in the machine; one that answers at once is not asked without a pause.
 			await pause(20, signal);
