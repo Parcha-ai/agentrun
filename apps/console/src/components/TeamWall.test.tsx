@@ -328,7 +328,7 @@ describe("the page of a run that leads a team", () => {
     for (const name of ["escalated-one", "missed-one"]) {
       const at = await tile(name);
       expect(at.parentElement!.dataset.size).toBe(size);
-      expect(at.dataset.state).toBe("failed");
+      expect(at.getAttribute("data-state")).toBe("failed");
       expect(at.outerHTML, name).not.toContain("destructive");
       expect(at.className).toContain("border-warning/60");
     }
