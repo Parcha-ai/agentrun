@@ -738,7 +738,23 @@ test("adding a last line keeps the preceding line as context", () => {
 
 test("a line added after a line break takes no empty line away", () => {
   assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
-  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\nbar", newText: "foo\n" }] }), ["edit example.txt", "foo", "- bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n\n", newText: "bar" }] }), ["edit example.txt", "- foo", "-", "+ bar"]);
+});
+
+test("a trailing line break after a mid-line old text shows as an empty line", async (t) => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  await t.test("appended line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import a\nimport b\n"), ["edit example.txt", "import a", "+ import b", "+"]);
+  });
+  await t.test("replaced line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import c\n"), ["edit example.txt", "- import a", "+ import c", "+"]);
+  });
+  await t.test("replaced line with two trailing breaks", () => {
+    assert.deepEqual(shown("import a", "import c\n\n"), ["edit example.txt", "- import a", "+ import c", "+", "+"]);
+  });
+  await t.test("removed trailing line replaced by break", () => {
+    assert.deepEqual(shown("foo\nbar", "foo\n"), ["edit example.txt", "foo", "- bar", "+"]);
+  });
 });
 
 test("line breaks alone added or taken away at the end each show", () => {
