@@ -338,12 +338,13 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
   value(await writeFile(own, `${tmp}/tree.names.gz`, gzipSync(go.map((name) => `./${name}\0`).join("")), signal ? { signal } : {}), "the list of files could not be written");
   const ran = await sh(own, PACK_GZ, [top!, tmp!, String(most), both ? "1" : ""], signal);
   const [tree, git] = ran.out.trim().split("\n").map(numbers);
-  if (ran.failed !== undefined || tree?.length !== 3 || !tree.every(isSize)) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
+  // git's line is left out where git doesn't go, or the files alone are past the bound; one that is there is held to the same.
+  if (ran.failed !== undefined || !tree || ![tree, ...(git ? [git] : [])].every((line) => line.length === 3 && line.every(isSize))) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
   const [size, bytes, code] = tree as [number, number, number];
   if (size > most) tooMuch(`${Math.floor(most / 1024 / 1024)} MB`);
   // 1: tar saw a file change as it read it, which may be there as a mix of both; 2: one could not be read, or is gone.
   if (code > 0) notes.push("Some files changed or went while they were copied.");
-  const gitGoes = git?.length === 3 && git.every(isSize) && git[0]! <= most - size && git[2]! <= 1;
+  const gitGoes = git !== undefined && git[0]! <= most - size && git[2]! <= 1;
   call.lap("pack");
 
   // Held here whole where there is room: read once, and what is sent is what was checked.

@@ -263,8 +263,10 @@ test("an archive larger than the computer said is not brought here: the pull end
 });
 
 test("each number the computer says of an archive is digits alone, or the copy is refused: a negative size gives no room, and a missing exit code is no 0", async (t) => {
-  // The last two: tar's exit code is missing, so whether the archive is whole is not known.
-  for (const lie of ["-5 10 0", "10 -5000000 0", "10 1.5 0", "0x10 10 0", "", "10 10", "10 10 \n10 10 0"]) {
+  // Without tar's exit code, whether the archive is whole is not known. git's line, where there is one, is held to the same.
+  const trees = ["-5 10 0", "10 -5000000 0", "10 1.5 0", "0x10 10 0", "", "10 10", "10 10 \n10 10 0"];
+  const gits = ["10 -5000000 0", "-5 10 0", "10 10", "10 10 ", "no such file"].map((line) => `10 10 0\n${line}`);
+  for (const lie of [...trees, ...gits]) {
     const one = world(t);
     const room = new CopyRoom(OFFLOAD_HELD_BYTES);
     const exec = one.own.client.call;
@@ -274,7 +276,7 @@ test("each number the computer says of an archive is digits alone, or the copy i
     };
     const said = await one.run({ command: "true" }, { room });
     assert.match(said.text, /^Not run: the files could not be packed/, lie);
-    assert.deepEqual([room.held, one.state.sizes], [0, []]);
+    assert.deepEqual([room.held, one.state.sizes, one.second.calls], [0, [], []], lie);
   }
   assert.equal(await new CopyRoom(10).take(-1, 0), undefined);
 });
