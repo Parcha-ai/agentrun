@@ -911,6 +911,10 @@ const releasedRunners = async ({ data }) => {
   await db.close();
 };
 
+/** The runner's polls for claims and commands and its lease renewal, shorter than its own (1 s, 500 ms and 10 s): no row
+ *  here is about them, and a claim a row takes away is noticed at the next renewal. */
+const RUNNER_TIMING = { pollMs: 100, commandPollMs: 100, renewEveryMs: 1_000 };
+
 /** A server whose runner runs `coder` on the stand-in for Codex's app-server, with `standInEnv` in its environment. */
 async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEnv = {}, inputTokens = undefined) {
   const gw = await gateway(t, said, inputTokens);
@@ -920,13 +924,13 @@ async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEn
   withEnv(t, {
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 2_000, ...bounds }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 1_000, ...bounds }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: "gpt-test",
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
     AGENT_MODEL_PRICE: "1,2,0.5",
   }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-  const server = await serve(t, { faux: undefined, ...more });
+  const server = await serve(t, { faux: undefined, runnerTiming: RUNNER_TIMING, ...more });
   await releasedRunners(server);
   assert.equal((await server.api("POST", "/agents", agent("coder", { harness: "codex" }))).status, 201);
   return { ...server, gw };
@@ -1151,7 +1155,7 @@ test("a client's stop-like frames, and a turn whose answer says the run was stop
 });
 
 test("a message sent while a run with no input still starts is its first turn, once, in the same claim", { timeout: 180_000 }, async (t) => {
-  const { api, gw, store } = await codexServe(t, {}, { attachFirstMs: 8_000 });
+  const { api, gw, store } = await codexServe(t, {}, { attachFirstMs: 4_000 });
   const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "very first" })).status, 202);
   const { rows } = await follow(api, id, ["completed"], { deadlineMs: 90_000 });
@@ -1723,8 +1727,10 @@ test("a request refused because the run parked is shown to a Codex terminal as a
 });
 
 // A held run with nothing to do pauses (idle-pause.ts): its claim is released, so it holds no slot, and a message wakes
-// it. IDLE: the bound these rows shorten it to.
-const IDLE = 3_000;
+// it. IDLE: the bound these rows shorten it to. IDLE_AGAINST: the longer one of the rows that act just before the bound,
+// where a busy computer needs the room.
+const IDLE = 2_000;
+const IDLE_AGAINST = 2_500;
 
 /** A TUI attached to a new run of `coder` that has had its first turn: the run, and how its socket closed. */
 async function talked(t, server, words = "first words", id) {
@@ -1838,11 +1844,11 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 const triggerSays = (store, id, words) => store.command(id, { kind: "steer", body: { text: words, message_id: randomUUID(), answers: false, origin: { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false } } });
 
 for (const who of ["a person", "a person with a key", "a trigger"]) test(`a message from ${who} sent as the run parks is run once, and an attach that asks as it parks gets a live session`, { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE_AGAINST });
   const { api, gw, store } = server;
   let { id, tui } = await talked(t, server);
   // Just before the bound, at it, and as the client hears of the pause: before, during and after the park.
-  for (const [n, delay] of [IDLE - 150, IDLE, undefined].entries()) {
+  for (const [n, delay] of [IDLE_AGAINST - 150, IDLE_AGAINST, undefined].entries()) {
     if (delay === undefined) await tui.closed;
     else await new Promise((resolve) => setTimeout(resolve, delay));
     const words = `raced message ${n}`;
@@ -1934,7 +1940,7 @@ test("a codex run the server keeps going, paused after an Esc: no reader is aske
 const pausedAgain = async (server, id, epoch) => {
   await until(async () => (await server.store.runs.get(id)).epoch > epoch, "claimed again", 60_000);
   await pausedSoon(server, id);
-  await new Promise((resolve) => setTimeout(resolve, 6_000));
+  await new Promise((resolve) => setTimeout(resolve, 3_000));
   await pausedSoon(server, id);
 };
 
@@ -1951,7 +1957,7 @@ test("the first message to a run that paused before its first turn runs once", {
 test("a codex run with a background command running does not pause until it ends and the model is told", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const start = (body) => JSON.stringify(body.input ?? "").includes("start the watcher") && !JSON.stringify(body.input).includes("function_call_output");
   const data = join(await scratch(t), "agents");
-  const server = await codexServe(t, { data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, { attachIdleMs: IDLE }, (body) => (start(body) ? { name: "bash_background", arguments: JSON.stringify({ command: "sleep 12" }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
+  const server = await codexServe(t, { data, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) }, { attachIdleMs: IDLE }, (body) => (start(body) ? { name: "bash_background", arguments: JSON.stringify({ command: "sleep 8" }) } : "Codex answered."), { FAKE_CODEX_MODEL: "responses" });
   await server.store.agents.create({ id: "watcher", name: "watcher" }, { id: "rev-watcher", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash", "bash_background"] } });
   const id = "run-watcher";
   await server.store.runs.create({ id, agentId: "watcher", revisionId: "rev-watcher" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-test" }, caller: "token:default" }) });
@@ -1965,9 +1971,9 @@ test("a codex run with a background command running does not pause until it ends
 
 const takeoverGrace = 10_000;
 
-async function heldMessageRun(t) {
+async function heldMessageRun(t, grace = takeoverGrace) {
   const answer = Promise.withResolvers();
-  const server = await codexServe(t, {}, { attachGraceMs: takeoverGrace }, async () => { await answer.promise; return server.gw.seen.length === 1 ? "First answer." : "Welcome back."; });
+  const server = await codexServe(t, {}, { attachGraceMs: grace }, async () => { await answer.promise; return server.gw.seen.length === 1 ? "First answer." : "Welcome back."; });
   const { api, gw } = server;
   const id = (await api("POST", "/agents/coder/runs", { input: { content: "first words" } })).body.run_id;
   await until(() => gw.seen.length === 1, "the first turn in flight", 60_000);
@@ -1979,7 +1985,9 @@ async function heldMessageRun(t) {
 }
 
 for (const returns of [true, false]) test(`a held message run taken over ${returns ? "answers a returning client" : "completes only after the reconnect grace"}`, { timeout: 180_000 }, async (t) => {
-  const { server, id } = await heldMessageRun(t);
+  // The row that waits the grace out takes a shorter one: a claim that gave none would end the run at once.
+  const grace = returns ? takeoverGrace : 6_000;
+  const { server, id } = await heldMessageRun(t, grace);
   const { api, store } = server;
   const [{ at }] = await store.agentAttaches.of(id);
   const db = await raw(join(server.data, "store.sqlite"));
@@ -1987,7 +1995,7 @@ for (const returns of [true, false]) test(`a held message run taken over ${retur
   await db.close();
   await until(async () => (await store.agentAttaches.of(id)).some((row) => row.at > at)
     || (await store.runs.get(id)).state === "ended", "the next claim opens its front or ends", 60_000);
-  await new Promise((resolve) => setTimeout(resolve, returns ? 2_000 : takeoverGrace - 1_000));
+  await new Promise((resolve) => setTimeout(resolve, returns ? 2_000 : grace - 1_000));
   assert.equal((await read(api, id)).status, "working");
   if (returns) {
     const client = await dial(t, server, id);
@@ -2001,7 +2009,7 @@ for (const returns of [true, false]) test(`a held message run taken over ${retur
 });
 
 test("a replacement claim keeps the held run's original idle deadline", { timeout: 90_000 }, async (t) => {
-  const bound = 8_000;
+  const bound = 6_000;
   const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: takeoverGrace });
   const { id } = await talked(t, server);
   await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
@@ -2017,7 +2025,7 @@ test("a replacement claim keeps the held run's original idle deadline", { timeou
 });
 
 test("a second replacement claim keeps the first deadline too", { timeout: 90_000 }, async (t) => {
-  const bound = 12_000;
+  const bound = 8_000;
   const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
   const { id } = await talked(t, server);
   await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
@@ -2036,7 +2044,7 @@ test("a second replacement claim keeps the first deadline too", { timeout: 90_00
 });
 
 test("a turn after the hold, its runner lost at its end, gets the whole idle bound", { timeout: 90_000 }, async (t) => {
-  const bound = 8_000;
+  const bound = 5_000;
   const server = await codexServe(t, {}, { attachIdleMs: bound, attachGraceMs: bound * 2 });
   const { id, tui } = await talked(t, server);
   await until(async () => (await read(server.api, id)).state === "idle", "held after the turn", 60_000);
@@ -2068,12 +2076,14 @@ test("a never attached message run taken over after its turn completes without g
   assert.equal(gw.seen.length, 1);
 });
 
+// Its grace, and the limit the reopened run completes within: a grace given to it would pass that limit.
+const reopenGrace = 6_000;
 test("a held message run reopened through the API after its end completes without grace", { timeout: 120_000 }, async (t) => {
-  const { server: { api, gw }, id, tui } = await heldMessageRun(t);
+  const { server: { api, gw }, id, tui } = await heldMessageRun(t, reopenGrace);
   await tui.close();
   await follow(api, id, ["completed"], { deadlineMs: 30_000 });
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the end" })).status, 202);
-  await follow(api, id, ["completed"], { deadlineMs: takeoverGrace });
+  await follow(api, id, ["completed"], { deadlineMs: reopenGrace });
   assert.equal(askedWith(gw, "after the end"), 1);
 });
 
@@ -2146,7 +2156,7 @@ for (const said of [false, true]) {
 
 test("a run parked at its cap is not woken by an attach that asks to, and its stop waits for a full runner's slot", { timeout: 300_000 }, async (t) => {
   let tokens = 1_199_500;
-  const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 8_000 }, undefined, {}, () => tokens);
+  const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 5_000 }, undefined, {}, () => tokens);
   const { api, store } = server;
   const made = await api("POST", "/agents/coder/runs", { input: { content: "" }, max_cost_usd: 1.2, raises: "never" });
   const { id } = await talked(t, server, "first words", made.body.run_id);
@@ -2178,17 +2188,17 @@ test("a trigger's message wakes a paused run and runs once", { timeout: 300_000 
 });
 
 test("a client attaching is a use of the run: the idle bound counts from it", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
+  const server = await codexServe(t, {}, { attachIdleMs: IDLE_AGAINST });
   const { id, tui } = await talked(t, server);
-  await new Promise((resolve) => setTimeout(resolve, IDLE * 0.7));
+  await new Promise((resolve) => setTimeout(resolve, IDLE_AGAINST * 0.7));
   const from = Date.now();
   assert.ok(await dial(t, server, id, { "agentrun-wake": "1" }), "a second client");
   await tui.closed;
-  assert.ok(Date.now() - from >= IDLE, `paused ${Date.now() - from} ms after the client attached`);
+  assert.ok(Date.now() - from >= IDLE_AGAINST, `paused ${Date.now() - from} ms after the client attached`);
 });
 
 test("a stop of a paused run ends it at once, with every slot taken", { timeout: 300_000 }, async (t) => {
-  const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 8_000 });
+  const server = await codexServe(t, { maxRuns: 1 }, { attachIdleMs: 5_000 });
   const { api, store } = server;
   const { id } = await talked(t, server);
   await pausedSoon(server, id);
@@ -2287,7 +2297,7 @@ for (const late of [false, true]) {
     await until(async () => (tui = await dial(t, server, id)) !== undefined, "attached again", 40_000);
     assert.match(JSON.stringify(tui.resumed.result), /no room words/);
     await until(() => gw.seen.length > 1, "a model request once raised", 60_000);
-    await new Promise((resolve) => setTimeout(resolve, IDLE));
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
     const after = gw.seen.slice(1);
     assert.deepEqual([...new Set(after.map((request) => request.auth))], [`Bearer ${second}`], "every later request on the new key");
     const users = after.at(-1).body.input.filter((item) => item.role === "user").map((item) => item.content.map((part) => part.text).join(""));
