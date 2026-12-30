@@ -322,6 +322,21 @@ test("a write of 64 KiB, the most that rides in env, and one byte more, which is
 	}
 });
 
+test("an empty write sends nothing and holds nothing up; a write of NULs, control characters and a character cut in two reaches the command whole", { timeout: 30_000 }, async (t) => {
+	const { calls, host, streams } = hostOf(() => undefined);
+	t.after(streams.stopAll);
+	// A command's input is text (framedExec decodes it for every vendor): every character below U+0080, then one of four bytes.
+	const bytes = Buffer.concat([Buffer.from(Array.from({ length: 128 }, (_, at) => at)), Buffer.from("\u{1F600}")]);
+	const proc = await host.exec(ID, ["head", "-c", String(bytes.length)], CTX);
+	await proc.write(Buffer.alloc(0));
+	assert.equal(calls.filter((call) => call.path.endsWith("/exec")).length, 0, "no call for no bytes");
+	await proc.write(bytes.subarray(0, 130));
+	await proc.write(bytes.subarray(130));
+	const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
+	assert.deepEqual([...out], [...bytes]);
+	assert.equal(await proc.wait(), 0);
+});
+
 test("a long write goes in calls of at most 256 KiB, one after another, and every byte comes back as it was written", async (t) => {
 	const { calls, host, streams } = hostOf(() => undefined);
 	t.after(streams.stopAll);
