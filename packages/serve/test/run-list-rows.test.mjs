@@ -13,7 +13,8 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createHash, randomBytes } from "node:crypto";
-import { agent, answerFlow, client, FAUX, flowAgent, follow, serve, startServe } from "./support.mjs";
+import { agent, answerFlow, client, FAUX, flowAgent, follow, serve, startServe, withEnv } from "./support.mjs";
+import { wakeTarget } from "../dist/run-wakes.js";
 import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { workflow } from "./learn-format-support.mjs";
@@ -127,6 +128,8 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   await server.listingSettled();
   const listed = await everyItem(api, "/runs");
   assert.deepEqual(new Set(listed.map((item) => item.status)), new Set(STATUSES), "a run in every status");
+  assert.deepEqual((await everyItem(api, "/runs?scope=needs_person")).map(item => item.run_id), [paused, failed],
+    "the paused workflow and failure need a person, the deliberate stop does not");
   await sameAsViews(api, listed, "settled");
   await sameAsViews(api, await everyItem(api, "/runs?archived=true"), "archived");
   await filtersMatchViews(api);
@@ -149,6 +152,7 @@ test("a runs list shows each run as the run's own read does, field by field, in 
   await sameAsViews(api, await everyItem(api, "/runs?agent=asks"), "before its ask");
   await writeFile(join(data, "ask"), "");
   for (const end = Date.now() + 30_000; (await api("GET", `/runs/${asks}`)).body.status !== "input_required"; await new Promise((resolve) => setTimeout(resolve, 50))) assert.ok(Date.now() < end, "the run asks");
+  assert.deepEqual((await everyItem(api, "/runs?scope=needs_person&agent=asks")).map(item => item.run_id), [asks]);
   await sameAsViews(api, await everyItem(api, "/runs?agent=asks"), "asked");
   await filtersMatchViews(api, "?agent=asks");
 });
@@ -668,4 +672,35 @@ test("one Agent Factory page builds no run's view once its runs' listings are ke
     // The page's rows, their listings and the runners' ticks, then each run's row and revision for its computer.
     assert.ok(at[60].calls <= 3 + 2 * 4, `${scope}: one page of four runs makes at most 11 store calls (${at[60].calls})`);
   }
+});
+
+test("one missed wake costs the same list reads among one and 200 completed runs", async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const counts = storeCallsPerList(t);
+  const { api, store, listingSettled } = await serve(t, { runner: false, listerIdleMs: Infinity });
+  await store.agents.create({ id: "bench", name: "bench" }, { id: "rev", kind: "agentic", body: { instructions: "Answer." } });
+  const complete = async (id) => {
+    await store.runs.create({ id, agentId: "bench", revisionId: "rev" });
+    const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+    await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: Date.now() });
+  };
+  await complete("first");
+  const at = Date.now();
+  await store.triggers.create({
+    id: "wake", agentId: "bench", name: "wake", enabled: false, source: { kind: "schedule", at: new Date(at).toISOString() },
+    target: wakeTarget("first", { by: "run", reason: "Check again." }), nextAt: null, catchupWindowS: 3600,
+  });
+  await store.triggers.record("wake", [{ key: "fire", by: "schedule", nominalAt: at, status: "skipped", reason: "not_ready" }]);
+  await listingSettled();
+  const read = async () => {
+    const page = await api("GET", "/runs?scope=needs_person");
+    assert.equal(page.status, 200);
+    assert.deepEqual(page.body.runs.map(run => [run.run_id, run.wake_missed.reason]), [["first", "not_ready"]]);
+    assert.equal(page.body.next_cursor, null);
+    return counts();
+  };
+  const one = await read();
+  assert.ok(one.calls > 0 && one.rows > 0);
+  for (let n = 1; n < 200; n++) await complete("done-" + n);
+  assert.deepEqual(await read(), one, "even when the 199 newer completions have no listing yet");
 });
