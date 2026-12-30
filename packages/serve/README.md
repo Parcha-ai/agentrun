@@ -5948,7 +5948,7 @@ message that started the run, where it names exactly one plain address) either, 
 topmost Authentication-Results header carries the account provider's authserv-id and says `dmarc=pass` with a
 `header.from` equal to the From's domain (case-blind, ASCII letters only). A header lower down may be the sender's own
 and is never read; `dkim=pass` or `spf=pass` alone doesn't count. The provider's authserv-id is known for Gmail
-(`mx.google.com`, by the Gmail preset or an IMAP host under gmail.com) and for no other provider yet, so there the
+(`mx.google.com`, where the account's IMAP server is imap.gmail.com) and for no other provider yet, so there the
 starter asks like any new address. A starter with no DMARC pass asks too, since their From may be forged. Anyone else
 that message names, such as a stranger it Cc'd, asks on a reply-all. The 5-send cap still counts
 every send. A Sent folder that can't be read (or none, or no account saved when the send is checked) asks, saying so.
