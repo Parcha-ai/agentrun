@@ -299,18 +299,22 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
    *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
    *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. A stop of a message is
-   *  answered once it is on the message's row, or once its turn was stopped or the message refused. Where that fails
+   *  answered once it is on the message's row, or once the message was taken or refused. Where that fails
    *  the client is told to stop it again, and its next stop is this message's: the stop stays kept in this runner, and a
-   *  write whose answer was lost may stand. One still open after
-   *  `stopWaitMs` is answered as done: it is kept here and written once it can be, and an error reads as not stopped. */
+   *  write whose answer was lost may stand. One still open after `stopWaitMs` is answered as done: it is kept here and
+   *  written once it can be, and an error reads as not stopped. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
     const kept = !named && (turning === false || stopping > 0) ? unbegun.stopNext() : undefined;
     if (kept) {
-      const holds = async () => !(await kept.sent) || kept.used() || (await given.stopWaiting?.(kept.id)) !== false || kept.used();
+      // Where no row of it waits any more, this runner took it, and stops its turn as that begins: only this runner's own
+      // loss in between lets it run.
+      const holds = async (): Promise<void> => {
+        if ((await kept.sent) && !kept.used()) await given.stopWaiting?.(kept.id);
+      };
       let timer: NodeJS.Timeout | undefined;
       const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_WAIT_MS)));
-      const held = holds().catch((error: unknown) => kept.used() || { cause: error });
+      const held = holds().then(() => true as const, (error: unknown) => kept.used() || { cause: error });
       const told = await Promise.race([held, late]);
       clearTimeout(timer);
       if (told === true) return true;

@@ -504,18 +504,25 @@ test("while a stopped turn is ending, a stop that names it is not kept for the m
   assert.deepEqual([stops, wrote, front.stopped(message)], [1, [message], true]);
 });
 
-for (const [when, stopWaiting] of [["does not take it, for the message no longer waits", async () => false], ["cannot be written", async () => { throw new Error("the store took no write"); }]]) {
-  test(`a stop kept for a message whose row ${when} is not said to be done, stays kept in this runner, and the next stop is that message's again`, { timeout: 60_000 }, async (t) => {
-    let answers = stopWaiting;
-    const { front, message, stop } = await frontWith(t, { submit: async () => {}, interrupt: assert.fail, stopWaiting: (id) => answers(id) });
-    const { result, error } = await stop(2, {});
-    assert.deepEqual([result, error?.message], [undefined, STOP_NOT_KEPT]);
-    assert.equal(front.stopped(message), true);
-    answers = async (id) => (assert.equal(id, message), true);
-    assert.deepEqual((await stop(3, {})).result, {});
-    assert.equal(front.stopped(message), true);
-  });
-}
+test("a stop kept for a message whose row cannot be written is not said to be done, stays kept in this runner, and the next stop is that message's again", { timeout: 60_000 }, async (t) => {
+  let answers = async () => { throw new Error("the store took no write"); };
+  const { front, message, stop } = await frontWith(t, { submit: async () => {}, interrupt: assert.fail, stopWaiting: (id) => answers(id) });
+  const { result, error } = await stop(2, {});
+  assert.deepEqual([result, error?.message], [undefined, STOP_NOT_KEPT]);
+  assert.equal(front.stopped(message), true);
+  answers = async (id) => (assert.equal(id, message), true);
+  assert.deepEqual((await stop(3, {})).result, {});
+  assert.equal(front.stopped(message), true);
+});
+
+test("a stop kept for a message this runner has taken, its turn not begun, is done and stays kept; the next stop is not spent on it", { timeout: 60_000 }, async (t) => {
+  let stops = 0;
+  const { front, message, stop } = await frontWith(t, { submit: async () => {}, interrupt: async () => void (stops += 1), stopWaiting: async () => false });
+  assert.deepEqual((await stop(2, {})).result, {});
+  assert.deepEqual([front.stopped(message), stops], [true, 0]);
+  assert.deepEqual((await stop(3, {})).result, {});
+  assert.deepEqual([front.stopped(message), stops], [true, 1]);
+});
 
 test("a stop kept for a message whose check stays out is answered in time with no error, and written once the check is back; the next stop is not spent on that message", { timeout: 60_000 }, async (t) => {
   let passed;
