@@ -304,6 +304,29 @@ test("two workers that wait one after the other are one turn of the lead and two
   assert.equal((await one.firings()).length, 3, "the other's wait was told");
 });
 
+test("a worker that ends and the last other one, come to its wait within the same seconds, are one turn of the lead", { timeout: 240_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const dir = await scratch(t);
+  const [end, wait] = [join(dir, "end"), join(dir, "wait")];
+  const ends = await one.worker([], { tools: ["ask_person"], hold: end });
+  const asks = await one.worker([list], { tools: ["wake"], hold: wait });
+  await writeFile(end, "");
+  await one.done(ends);
+  await one.heard(1);
+  // Its end is gathered still, as the other one was at work.
+  await writeFile(wait, "");
+  await pendingOf(one, asks);
+  await one.heard(2);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.equal(more.length, 0);
+  assert.ok(told.includes(`Run ${ends} ended: completed.`) && told.split("agent-3 waits for its person: a tool call waits for approval.").length === 2, told);
+  await one.restart();
+  await sleep(1_500);
+  assert.ok((await one.firings()).every((firing) => firing.status !== "due"), "nothing is left to tell");
+  assert.equal((await one.messages(2)).length, 2, "no second turn");
+});
+
 test("a lead that stops its last worker at work reads in the answer which others wait, and one that was stopped itself is not woken by a wait", { timeout: 300_000 }, async (t) => {
   const one = await leading(t, asking);
   const gate = join(await scratch(t), "go");
