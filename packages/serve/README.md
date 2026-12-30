@@ -5678,8 +5678,8 @@ run's next message goes on in it at once, and its files are saved while it works
 that files may be missing. The turn's end waits for them as for any save.
 
 - **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A folder over its
-  limits keeps none, nor does a save that left out only what can't be saved (`left_out` in `folder_sync_failed`).
+  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A save that left
+  out only what is over the folder's limits, or can't be saved (`left_out` in `folder_sync_failed`), keeps none.
 - **What it costs.** The provider bills the kept time to its account; it is counted to no run.
 - **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
   ended at its time.
@@ -7995,6 +7995,12 @@ answered in words.
 
 A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted or
 offered.
+
+A question whose `wants` was left out, of a kind this server has switched on, is told of where the agent reads the
+person's answer (`answers`): a line under that question starts `Server: asked in words, without wants:` and gives the
+first of these that holds: something in it was covered, it was too long, other questions were added to it (or it came
+after the fourth question of its round), it had choices. The line holds those fixed words alone. The person's question
+and the row of their answer don't show it, and what learning keeps of the message is their own words.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

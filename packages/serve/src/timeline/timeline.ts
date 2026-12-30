@@ -1,5 +1,5 @@
 import { LIVE_TOOL } from "../device-kinds/index.js";
-import { type Answer, type Offer, type Question, asCalled, questionsOf } from "../questions.js";
+import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutServerLines } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -181,10 +181,11 @@ export type AgentEventLike = { type: string; [key: string]: unknown };
 /** The base caps, so a row is the same on both sides. `thinking` cuts the first sentence of a thinking summary. */
 export const CAPS = { summary: 500, preview: 500, text: 2000, thinking: 100 };
 
-/** A person's message as its `user_message` row's text shows it: trimmed, then cut at `max` (CAPS.text). The one rule
+/** A person's message as its `user_message` row's text shows it: without the server's lines to the agent
+ *  (withoutServerLines), trimmed, then cut at `max` (CAPS.text). The one rule
  *  every such row is made by, so a reader that pairs a row with the message it came from (runner/learning-end.ts
  *  messagesOf) reads the message's text by it, never by a rule of its own. */
-export const shownMessage = (text: string, max: number = CAPS.text): string => cut(text.trim(), max);
+export const shownMessage = (text: string, max: number = CAPS.text): string => cut(withoutServerLines(text).trim(), max);
 /** The most of a call's output a read for a grader shows (`calls`, tool_result_text): most of what a grader's whole
  *  prompt takes (template-eval.ts GRADER_PROMPT_MAX), so a grader judges what the run read, not a head of it; the grader's own
  *  fit (fitCalls) shares that room among the calls. The run's redaction reads it in pieces of an answer's size

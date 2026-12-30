@@ -1081,6 +1081,79 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+// A question asked while the run's session is held open (a browser is up): no line closes, so the terminals are told it
+// by a frame of its own.
+const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
+const WHICH = { questions: [{ question: "Which colour?", options: [{ label: "Blue" }, { label: "Green" }] }] };
+const ASKS = "Which colour? [Blue, Green]";
+const questions = (client) => client.got.filter((f) => f.question);
+const turnEnds = (client) => client.got.filter((f) => f.message?.type === "result").map((f) => [f.message.subtype, f.message.is_error]);
+
+for (const [where, more, names] of [["in the runner", {}, true], ["in a run's own process", { childRuns: {} }, true], ["in the runner, by a terminal that names no question", {}, false]]) {
+  test(`${where}: a question asked while the run's session is held is told each terminal once, with its choices; the turn's end is no error, and the next message is the answer, once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const fake = await fakeAnthropic({
+      reply: (request) => request.text.includes("the colour is blue") ? { text: "Painted." } : { tool: Object.keys(request.results).length === 0 ? { name: "mcp__hands__snapshot", input: {} } : { name: "mcp__hands__ask_person", input: WHICH } },
+    });
+    t.after(() => fake.close());
+    const log = join(await scratch(t), "browser.jsonl");
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    // The fake browser is read only beside the fake model's switch: the runner has both, or, for a run's own process,
+    // that process alone (faux-browser-in-run.mjs). The model is the stand-in API either way.
+    const envWith = more.childRuns
+      ? { NODE_OPTIONS: `--import=${new URL("./fixtures/faux-browser-in-run.mjs", import.meta.url).href}` }
+      : { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER };
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more, envWith });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["browser", "ask_person"] }))).status, 201);
+    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    const id = run.body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    let sent = 0;
+    const say = async (client, content, asked) => {
+      const ack = `a${++sent}`;
+      client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } }, ack, ...(names ? { question_asked_at: asked } : {}) });
+      await until(() => client.got.some((f) => f.ack === ack), `${ack} answered`, 60_000);
+      return client.got.find((f) => f.ack === ack).error?.message;
+    };
+    assert.equal(await say(tui, "paint it", null), undefined);
+    await until(() => questions(tui).length >= 1, "the terminal is told the question", 120_000);
+    const read = (await api("GET", `/runs/${id}`)).body;
+    assert.deepEqual([read.status, read.pending?.question], ["input_required", ASKS]);
+    const asked = read.pending.asked_at;
+    assert.deepEqual(questions(tui), [{ question: { text: ASKS, asked_at: asked } }]);
+    assert.deepEqual(turnEnds(tui), [["success", false]], "the turn cut at its question");
+    // One that joins while it is held is told it too.
+    const second = await attachClaude(t, url, token, id);
+    await until(() => questions(second).length >= 1, "the second is told", 60_000);
+    assert.deepEqual(questions(second), [{ question: { text: ASKS, asked_at: asked } }]);
+    if (names) {
+      // Words typed before the question was shown, or as the answer to another one, never answer it.
+      const before = await written();
+      for (const other of [null, "2026-01-01T00:00:00.000Z"]) assert.match(await say(second, "typed early", other), /^agentrun: your message was not sent: /, String(other));
+      assert.match(await say(second, "typed early", null), /the run asks you: Which colour\? \[Blue, Green\] Your next message here is the answer\./);
+      assert.equal(await written(), before, "nothing written");
+    }
+    assert.equal(await say(tui, "the colour is blue", asked), undefined);
+    await until(() => said(tui, "assistant", "Painted.") && results(tui) >= 2, "the answer's turn", 120_000);
+    if (names) assert.match(await say(second, "the colour is green", asked), /^agentrun: your message was not sent: the run has gone on/);
+    await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    assert.equal(fake.messages().filter((one) => one.text.includes("the colour is blue")).length, 1, "the answer reaches the model once");
+    assert.ok(!fake.messages().some((one) => one.text.includes("typed early") || one.text.includes("green")));
+    assert.deepEqual(turnEnds(tui), [["success", false], ["success", false]]);
+    assert.equal(questions(tui).length, 1, "told once");
+    const later = await attachClaude(t, url, token, id);
+    await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.deepEqual(questions(later), [], "answered: no longer said");
+    await tui.close();
+    await second.close();
+    await later.close();
+  });
+}
+
 // A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a
 // computer and bash, and never to Claude's screen, whose TUI refuses a `!command` itself). A claude-agent run with both
 // still gives its clients none: whatever a client sends for one runs nothing in the computer and writes no row, while the

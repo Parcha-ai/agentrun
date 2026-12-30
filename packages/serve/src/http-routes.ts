@@ -88,6 +88,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/runs\/([^/]+)\/messages$/, name: "sendMessage" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/pull-request-events$/, name: "handPullRequestEvent" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/wake-events$/, name: "handWakeEvent" },
+  { method: "POST", pattern: /^\/runs\/([^/]+)\/keys-ended$/, name: "endRunKeys" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/stop$/, name: "stopRun" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/cancel$/, name: "cancelRun" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/approvals\/([^/]+)$/, name: "answerApproval" },

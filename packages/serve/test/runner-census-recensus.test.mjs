@@ -11,16 +11,21 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
+import * as censusModule from "../dist/run-census.js";
 import { censusOf, heldMac, isCensusMarker, markerOver, newTally, pathMac, recensusRun, recensusValues, runCensus } from "../dist/run-census.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { readRunFile } from "../dist/run-reads-over-store.js";
 import { recensusMain } from "../dist/recensus-command.js";
+import { forgetCount } from "../dist/run-count-left.js";
+import { checkedFile } from "../dist/run-file-checked.js";
+import { keyEnded, keySum, sha256Of } from "../dist/run-keys-ended.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { metricLine } from "../dist/runner/runner-metrics.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { writeRecensus } from "../dist/store/sqlite/run-launch.js";
 import { CENSUS_UNSCANNED } from "../dist/store/store.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
+import { folderMarks, runFolderMounted } from "../dist/workspace/folder-mounted.js";
 import { runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fauxLoops, STEADY_LEASE, sleep } from "./runner-support.mjs";
@@ -29,6 +34,7 @@ import { onPostgres, raw } from "./store-target.mjs";
 
 const TOOL_KEY = "fake-recensus-tool-value-0123456789";
 const OTHER_KEY = "fake-recensus-other-value-9876543210";
+const THIRD_KEY = "fake-recensus-third-value-5647382910";
 const ARCHIL_KEY = "fake-recensus-archil-account-key";
 const SETTINGS = { region: "aws-us-east-1", s3Url: "https://s3.archil.example" };
 const DISK = "dsk-0000000000000fb2";
@@ -49,7 +55,7 @@ const failingLoop = () => ({
  *  (a count of list calls to fail), `disk.delayMs` (the next list call held that long) and `disk.readFail` (a count of
  *  reads to fail) stand for an Archil slow or down. */
 async function mode2Run(t) {
-  const { store, dir } = await storeOn(t);
+  const { store, dir, file } = await storeOn(t);
   await agentWithRevision(store);
   await saveArchilSettings(store, SETTINGS);
   await storeAgentDisk(store, "agent-1", { diskId: DISK });
@@ -89,7 +95,7 @@ async function mode2Run(t) {
   });
   // The server's log of Archil's own words, which the cut read's and the census's workspace say, kept off the test's.
   const options = { data: dir, sealKey, env: ENV, makeDisk: () => disk, log: () => {} };
-  return { store, dir, sealKey, gate, disk: fake, options, census: runCensus(store, options) };
+  return { store, dir, file, sealKey, gate, disk: fake, options, census: runCensus(store, options) };
 }
 
 /** Runs run-1 to its end on a runner under `census` (censusMs `censusMs`), and the runner's events, collected until
@@ -135,6 +141,47 @@ async function cutRead({ store, sealKey, options }, path) {
     return [error.status ?? 500, error.code];
   }
 }
+
+/** run-1's `path` as a mounted run's file is sent: [status, text or error code, the retry's wait]. */
+async function sentRead({ store, sealKey, options }, path) {
+  try {
+    const sent = await checkedFile(store, "run-1", await serverRunWorkspace(store, "run-1", options), path, { sealKey, cutValues: (runId) => runCutValues({ serverSecrets: () => [], sealKey }, store, runId) });
+    return [200, Buffer.from(await sent.read(path)).toString("utf8")];
+  } catch (error) {
+    return [error.status ?? 500, error.code, error.headers?.["retry-after"]];
+  }
+}
+
+test("files checked as read, 27", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const counted = (events) => events.some((event) => event.type === "census" || event.type === "census-failed");
+  const turn = async (keys, files) => {
+    if (keys) await run.store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } }, { launchSealed: sealRunLaunch(run.sealKey, "run-1", { keys }) });
+    for (const [path, text] of Object.entries(files)) run.disk.files.set(`${runKey("agent-1", "run-1")}/${path}`, Buffer.from(text));
+    await endRun(t, run, { completes: true, censusMs: 5_000, done: counted });
+    await turnEnded(run);
+  };
+  const gone = (...values) => keyEnded(run.store, "run-1", values.map((value) => keySum(run.sealKey, "run-1", sha256Of(value))));
+  await turn(undefined, {});
+  await turn({ TOOL_KEY: OTHER_KEY }, { "second.md": `both ${OTHER_KEY}\n` });
+  await turn({ TOOL_KEY: THIRD_KEY }, { "third.md": "third\n" });
+  const texts = { "notes.md": "key [redacted] end\n", "second.md": "both [redacted]\n", "third.md": "third\n" };
+  const shown = async () => Object.fromEntries(await Promise.all(Object.keys(texts).map(async (path) => [path, [await cutRead(run, path), await sentRead(run, path)]])));
+  const sent = (path) => [[200, texts[path]], [200, texts[path]]];
+  const checking = [[503, "unavailable"], [503, "unavailable", "5"]];
+  assert.deepEqual(await shown(), { "notes.md": sent("notes.md"), "second.md": checking, "third.md": checking });
+  const row = await run.store.runs.launchWithCensus("run-1");
+  assert.equal(row.census.includes(TOOL_KEY), false);
+  const { soon } = JSON.parse(row.census);
+  assert.ok(soon > Date.now() && soon < Date.now() + 3_600_000);
+  t.mock.method(Date, "now", () => soon + 1);
+  assert.deepEqual((await shown())["second.md"], [[403, "forbidden"], [403, "forbidden", undefined]]);
+  await gone(TOOL_KEY);
+  assert.deepEqual(await shown(), { "notes.md": sent("notes.md"), "second.md": sent("second.md"), "third.md": [[403, "forbidden"], [403, "forbidden", undefined]] });
+  await gone(OTHER_KEY);
+  await gone(OTHER_KEY);
+  assert.deepEqual(await shown(), { "notes.md": sent("notes.md"), "second.md": sent("second.md"), "third.md": sent("third.md") });
+});
 
 /** The fields of a metric line (print.ts logLine: `at=<ISO> event=<name> key=value ...`), its time left out. */
 const fields = (line) => Object.fromEntries(line.split(" ").slice(1).map((pair) => pair.split("=")));
@@ -415,4 +462,241 @@ test("agentrun-serve recensus counts a run again from stdin's values and prints 
   assert.deepEqual({ ...fields(done.out), ms: "N" }, { event: "recensus", run: "run-1", ms: "N", files: "1", bytes: String(Buffer.byteLength(NOTES)), capped: "0" });
   assert.equal(`${done.out}${done.err}${short.err}`.includes(TOOL_KEY), false, "no value said");
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+});
+
+/** Run-1's `path` as its files are read (GET /v2/runs/{id}/files/{path}): [status, bytes sent]. */
+async function sizeRead({ store, sealKey, options }, path) {
+  const deps = {
+    withheld: async () => false, mounted: () => runFolderMounted(store, "run-1"), sealKey, search: async () => false,
+    runWorkspace: (_, runId) => serverRunWorkspace(store, runId, options),
+    cutValues: (_, runId) => runCutValues({ serverSecrets: () => [], sealKey }, store, runId),
+  };
+  let size = 0;
+  const res = { writeHead(status) { this.status = status; }, write(chunk) { size += chunk.length; return true; }, end(chunk) { size += chunk?.length ?? 0; }, destroy() {} };
+  await readRunFile(store, "run-1", path, { method: "GET", headers: {} }, res, new URL("http://x/"), deps);
+  return [res.status, size];
+}
+
+test("files checked as read, 28", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, sealKey, options } = run;
+  await store.settings.put("run-folder:run-1", { by: "computer" });
+  const root = runKey("agent-1", "run-1");
+  const video = Buffer.alloc(200 * 1024 * 1024);
+  const holds = Buffer.concat([Buffer.alloc(65 * 1024 * 1024), Buffer.from(TOOL_KEY)]);
+  options.makeDisk().files.set(`${root}/a.mp4`, video);
+  options.makeDisk().files.set(`${root}/b.mp4`, holds);
+  options.makeDisk().files.set(`${root}/c.png`, Buffer.from([0, 1, 2]));
+  run.census = runCensus(store, { ...options, others: async (bytes, values) => values.some((value) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).includes(value)) });
+  const censuses = (events) => events.filter((event) => event.type === "census");
+  const events = await endRun(t, run, { censusMs: 20_000, done: (all) => censuses(all).length === 3 });
+  assert.deepEqual(censuses(events).map(({ files, retry }) => [files, retry]), [[1, undefined], [1, true], [2, true]]);
+  const read = (path) => sizeRead(run, path);
+  assert.deepEqual(await read("a.mp4"), [200, video.length]);
+  assert.deepEqual(await read("c.png"), [200, 3]);
+  await assert.rejects(read("b.mp4"), { code: "forbidden" });
+  assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+});
+
+test("files checked as read, 29", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options } = run;
+  await store.settings.put("run-folder:run-1", { by: "computer" });
+  options.makeDisk().files.set(`${runKey("agent-1", "run-1")}/c.png`, Buffer.from([0, 1, 2]));
+  let go;
+  const held = new Promise((resolve) => (go = resolve));
+  run.census = runCensus(store, { ...options, others: async () => (await held, false) });
+  const began = performance.now();
+  const ended = endRun(t, run, { censusMs: 20_000, done: (all) => all.some((event) => event.type === "census") });
+  for (const until = Date.now() + 5_000; Date.now() < until && (await store.runs.get("run-1")).state !== "failed"; ) await sleep(20);
+  assert.equal((await store.runs.get("run-1")).state, "failed");
+  assert.ok(performance.now() - began < 6_000);
+  await assert.rejects(sizeRead(run, "c.png"), (error) => error.code === "unavailable" && Number(error.headers["retry-after"]) > 0);
+  assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+  await sleep(200);
+  go();
+  await ended;
+  assert.deepEqual(await sizeRead(run, "c.png"), [200, 3]);
+});
+
+test("files checked as read, 30", () => {
+  const sealKey = randomBytes(32);
+  const at = Date.now();
+  assert.equal(censusModule.countingYet(JSON.stringify({ v: 1, files: {}, later: at + 1_000 }), "a.png", sealKey, at), true);
+  assert.equal(censusModule.countingYet(JSON.stringify({ v: 1, files: {}, later: at - 1 }), "a.png", sealKey, at), false);
+  assert.equal(censusModule.countingYet(JSON.stringify({ v: 1, files: {} }), "a.png", sealKey, at), false);
+  assert.equal(censusModule.countingYet(JSON.stringify({ v: 1, files: { [pathMac(sealKey, "a.png")]: { mac: "0", cut: [] } }, later: at + 1_000 }), "a.png", sealKey, at), false);
+  assert.equal(censusModule.countingYet("unscanned", "a.png", sealKey, at), false);
+});
+
+test("files checked as read, 31", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store);
+  const sealKey = randomBytes(32);
+  const [sealed, again] = [TOOL_KEY, OTHER_KEY].map((key) => sealRunLaunch(sealKey, "run-1", { keys: { key } }));
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: {}, sealed });
+  const [first, whole] = [{ later: 1 }, {}].map((more) => JSON.stringify({ v: 1, files: {}, ...more }));
+  const over = { json: first, sealed, follows: true };
+  assert.equal(await store.runs.recensus("run-1", whole, over), "waiting");
+  const db = await raw(file);
+  t.after(() => db.close());
+  await db.run("UPDATE run_launch SET census = ?, sealed = ? WHERE run_id = ?", first, again, "run-1");
+  assert.equal(await store.runs.recensus("run-1", whole, { json: first, sealed }), "moved");
+  assert.equal(await store.runs.recensus("run-1", whole, over), "written");
+  const now = await store.runs.launchWithCensus("run-1");
+  assert.deepEqual([now.census, Buffer.from(now.sealed).equals(Buffer.from(again))], [whole, true]);
+  assert.equal(await store.runs.recensus("run-1", first, over), "moved");
+});
+
+test("files checked as read, 32", { timeout: 30_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options, sealKey } = run;
+  const { startedAt } = await store.runs.get("run-1");
+  await folderMarks(store.settings, "run-0", 1, () => startedAt - 60_000).opened();
+  await store.computerIntervals.opened({ runId: "run-1", provider: "daytona", providerId: "made-1", kind: "sandbox", gpuType: null, gpuCount: null, cpus: null, memoryMb: null, diskGb: null, startedAt });
+  options.makeDisk().files.set(`${runKey("agent-1", "run-1")}/a.mp4`, Buffer.alloc(5 * 1024 * 1024));
+  run.census = async (runId) => {
+    const { sealed } = await store.runs.launchWithCensus(runId);
+    return { json: JSON.stringify(await censusOf(await serverRunWorkspace(store, runId, options), [TOOL_KEY], sealKey)), sealed };
+  };
+  await endRun(t, run, { censusMs: 5_000, done: (all) => all.some((event) => event.type === "ended" || event.type === "census") });
+  assert.notEqual((await store.runs.launchWithCensus("run-1")).census, null);
+  assert.deepEqual(await sizeRead(run, "a.mp4"), [200, 5 * 1024 * 1024]);
+});
+
+/** Run-1 of `run`, mounted, with c.png beside its text, ended by runner-a whose search never answers, and that runner
+ *  gone as at a crash. Its count is kept: the row, as stored. */
+async function diedCounting(t, run, others = () => new Promise(() => {})) {
+  const { store, options } = run;
+  await store.settings.put("run-folder:run-1", { by: "computer" });
+  options.makeDisk().files.set(`${runKey("agent-1", "run-1")}/c.png`, Buffer.from([0, 1, 2]));
+  const runner = startRunner({ store, createLoop: failingLoop, name: "runner-a", census: runCensus(store, { ...options, others }), censusMs: 5_000, countSweepMs: 100, ...TIMING });
+  for (const until = Date.now() + 8_000; Date.now() < until && (await store.runs.get("run-1")).state !== "failed"; ) await sleep(20);
+  assert.equal((await store.runs.get("run-1")).state, "failed");
+  runner.kill();
+  const kept = await store.settings.get("run-count:run-1");
+  assert.equal((await store.runs.launchWithCensus("run-1")).sealed, null);
+  assert.ok(kept?.sealed);
+  assert.equal(JSON.stringify(kept).includes(TOOL_KEY), false);
+  return kept;
+}
+
+const erased = async (store) => {
+  for (const until = Date.now() + 8_000; Date.now() < until && (await store.settings.get("run-count:run-1")) !== undefined; ) await sleep(20);
+  assert.equal(await store.settings.get("run-count:run-1"), undefined);
+};
+
+test("files checked as read, 33", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options } = run;
+  const kept = await diedCounting(t, run);
+  assert.ok(kept.until <= Date.now() + 300_000);
+  await assert.rejects(sizeRead(run, "c.png"), { code: "unavailable" });
+  let searchedFor;
+  const other = startRunner({ store, createLoop: failingLoop, name: "runner-b", census: runCensus(store, { ...options, others: async (_, values) => ((searchedFor = values), false) }), countSweepMs: 100, ...TIMING });
+  t.after(() => other.close());
+  await erased(store);
+  assert.ok(searchedFor.includes(TOOL_KEY));
+  assert.deepEqual(await sizeRead(run, "c.png"), [200, 3]);
+  assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+});
+
+test("files checked as read, 34", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options } = run;
+  await diedCounting(t, run);
+  let go;
+  let counting = false;
+  const held = new Promise((resolve) => (go = resolve));
+  const events = [];
+  const other = startRunner({ store, createLoop: failingLoop, name: "runner-b", census: runCensus(store, { ...options, others: async () => ((counting = true), await held, false) }), countSweepMs: 100, onEvent: (event) => events.push(event), ...TIMING });
+  t.after(() => other.close());
+  for (const until = Date.now() + 8_000; Date.now() < until && !counting; ) await sleep(20);
+  assert.ok(counting);
+  await forgetCount(store.settings, "run-1");
+  await sleep(500);
+  assert.equal(await store.settings.get("run-count:run-1"), undefined);
+  await store.runs.purge("run-1", { meters: { tools: 0, tokens: 0, browser: { usd: 0, seconds: 0 }, others: 0, known: { tokens: 0, browser: 0, others: 0 } }, spend: { usd: 0, basis: "list" }, learning: { state: "dropped", reason: null } });
+  const rows = async () => (await store.settings.all({ prefix: "" })).filter(({ key, value }) => `${key} ${JSON.stringify(value)}`.includes("run-count")).length;
+  go();
+  const failed = () => events.find((event) => event.type === "census-retry-failed");
+  for (const until = Date.now() + 8_000; Date.now() < until && !failed(); ) await sleep(20);
+  assert.equal(failed()?.cause, "moved", JSON.stringify(events.map((event) => event.type)));
+  assert.equal(events.some((event) => event.type === "census"), false);
+  await sleep(500);
+  assert.equal(await rows(), 0);
+  await assert.rejects(store.runs.launchWithCensus("run-1"), { name: "StoreLaunchMissing" });
+  assert.notEqual((await store.runs.get("run-1")).purgedAt, null);
+});
+
+test("files checked as read, 35", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options } = run;
+  const kept = await diedCounting(t, run);
+  const past = Date.now() - 1;
+  await store.settings.put("run-count:run-1", { ...kept, until: past });
+  const { census } = await store.runs.launchWithCensus("run-1");
+  assert.equal(await store.runs.recensus("run-1", JSON.stringify({ ...JSON.parse(census), later: past }), { json: census }), "written");
+  let searched = false;
+  const other = startRunner({ store, createLoop: failingLoop, name: "runner-b", census: runCensus(store, { ...options, others: async () => ((searched = true), false) }), countSweepMs: 100, ...TIMING });
+  t.after(() => other.close());
+  await erased(store);
+  assert.equal(searched, false);
+  await assert.rejects(sizeRead(run, "c.png"), (error) => error.code === "forbidden" && /[Aa]sk the agent to write it again/.test(error.message));
+});
+
+test("files checked as read, 36", { timeout: 60_000 }, async (t) => {
+  const run = await mode2Run(t);
+  const { store, options } = run;
+  await store.settings.put("run-folder:run-1", { by: "computer" });
+  options.makeDisk().files.set(`${runKey("agent-1", "run-1")}/c.png`, Buffer.from([0, 1, 2]));
+  let go;
+  const held = new Promise((resolve) => (go = resolve));
+  const first = startRunner({ store, createLoop: failingLoop, name: "runner-a", census: runCensus(store, { ...options, others: async () => (await held, false) }), censusMs: 5_000, countSweepMs: 200, ...TIMING });
+  t.after(() => first.close());
+  for (const until = Date.now() + 8_000; Date.now() < until && (await store.runs.get("run-1")).state !== "failed"; ) await sleep(20);
+  let taken = false;
+  const other = startRunner({ store, createLoop: failingLoop, name: "runner-b", census: runCensus(store, { ...options, others: async () => ((taken = true), false) }), countSweepMs: 200, ...TIMING });
+  t.after(() => other.close());
+  await sleep(1_500);
+  assert.ok(await store.settings.get("run-count:run-1"));
+  assert.equal(taken, false);
+  go();
+  await erased(store);
+  assert.deepEqual(await sizeRead(run, "c.png"), [200, 3]);
+});
+
+test("files checked as read, 37", { timeout: 60_000 }, async (t) => {
+  for (const taker of ["the same runner", "another"]) {
+    const run = await mode2Run(t);
+    const { store, options, sealKey } = run;
+    const files = options.makeDisk().files;
+    const root = runKey("agent-1", "run-1");
+    let go;
+    const held = new Promise((resolve) => (go = resolve));
+    const census = runCensus(store, { ...options, others: async () => (await held, false) });
+    let events;
+    if (taker === "another") await diedCounting(t, run);
+    else {
+      await store.settings.put("run-folder:run-1", { by: "computer" });
+      files.set(`${root}/c.png`, Buffer.from([0, 1, 2]));
+      run.census = census;
+      events = endRun(t, run, { censusMs: 5_000, done: (all) => all.some((event) => event.type === "census" && event.retry) });
+      for (const until = Date.now() + 5_000; Date.now() < until && (await store.runs.get("run-1")).state !== "failed"; ) await sleep(20);
+    }
+    files.set(`${root}/late.png`, Buffer.alloc(9, 1));
+    const db = await raw(run.file);
+    await db.run("UPDATE run_launch SET sealed = ? WHERE run_id = ?", sealRunLaunch(sealKey, "run-1", { keys: { OTHER_KEY } }), "run-1");
+    await db.close();
+    await assert.rejects(sizeRead(run, "late.png"), { code: "unavailable" }, taker);
+    go();
+    const other = taker === "another" ? startRunner({ store, createLoop: failingLoop, name: "runner-b", census, countSweepMs: 100, ...TIMING }) : undefined;
+    await events;
+    await erased(store);
+    await other?.close();
+    assert.deepEqual(await sizeRead(run, "c.png"), [200, 3], taker);
+    await assert.rejects(sizeRead(run, "late.png"), { code: "forbidden" }, taker);
+    const own = await runCensus(store, { ...options, others: async () => false })("run-1", Object.assign(newTally(), {}));
+    assert.equal(censusModule.censusEntry(own.json, "late.png", sealKey), undefined, taker);
+  }
 });

@@ -32,6 +32,8 @@ public enum Attach {
 		public static let idle = 4408
 		/// Sent by the driver: the person at this Mac pressed Stop. The server ends the run that holds it.
 		public static let stopped = 4410
+		/// Sent by the server: it moves the line between itself and the runner of a run, and takes the next dial at once.
+		public static let moved = 4411
 		/// The driver speaks another protocol version: update it.
 		public static let `protocol` = 4426
 	}
@@ -55,6 +57,38 @@ public enum Attach {
 		let doubled = 1000 * Double(1 << max(0, min(attempt, 16)))
 		let base = min(Double(redialMaxMs), doubled)
 		return Int((base * (1 - random / 5)).rounded())
+	}
+
+	/// How long to wait after each end of the socket, by attach.md's rule: redialDelayMs, its count from 0 again after a
+	/// socket that stood steadyMs. A move the server announced (Close.moved) waits the first delay and leaves the count
+	/// as it was. After movesAMinute of those within a minute, a move waits like any other close, until a socket has
+	/// stood steadyMs.
+	public struct RedialWait: Sendable {
+		public static let movesAMinute = 10
+		private var attempt = 0
+		private var moves: [Double] = []
+		private var bounded = false
+
+		public init() {}
+
+		/// The person's own press counts the waits from the first one again.
+		public mutating func restart() { attempt = 0 }
+
+		/// stoodMs: how long the socket was open, 0 for a dial that opened none. moved: the server announced this end and
+		/// the next dial comes at once.
+		public mutating func after(_ code: Int, stoodMs: Double, nowMs: Double, random: Double = Double.random(in: 0..<1)) -> (delayMs: Int, moved: Bool) {
+			if stoodMs >= Double(steadyMs) { (attempt, bounded) = (0, false) }
+			if code == Close.moved, !bounded {
+				moves.removeAll { nowMs - $0 >= 60_000 }
+				if moves.count < Self.movesAMinute {
+					moves.append(nowMs)
+					return (redialDelayMs(0, random: random), true)
+				}
+				bounded = true
+			}
+			defer { attempt = min(attempt + 1, 16) }
+			return (redialDelayMs(attempt, random: random), false)
+		}
 	}
 
 	/// A code as a person typed it, made canonical: upper case, the dash put in. Nil when it is not a pairing code.

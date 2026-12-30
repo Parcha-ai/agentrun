@@ -82,7 +82,8 @@ async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
     await server.close().catch(() => {});
     // A lost runner leaves its work folder sealed.
     execFileSync("chmod", ["-R", "u+rwX", dir]);
-    rmSync(dir, { recursive: true, force: true });
+    // Its program may still write there for a moment.
+    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   });
   await server.agents.create({ id: "agent-1", name: "Cap" }, { id: "rev-1", kind: "agentic", body: {} });
   const start = (id) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
