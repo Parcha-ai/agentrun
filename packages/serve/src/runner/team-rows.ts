@@ -31,7 +31,8 @@ import { permissionOf, type PermissionSettings } from "../tool-gate.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
-import { centsDown, centsUp, moneyOf, type RunMoney } from "../host-cap.js";
+import { centsDown, centsUp, type RunMoney } from "../host-cap.js";
+import { mostOf } from "@parcha/agentrun-kernel/kernel/cap";
 import { readLaunchBody } from "../run-launch.js";
 import { ApiError } from "../errors.js";
 import { storeTurns } from "../store-turn.js";
@@ -154,9 +155,6 @@ async function startsUsed(store: Store, workers: ReadonlyMap<string, Worker>): P
   for (const { row } of workers.values()) used += row ? Math.max(1, (await store.triggers.firings(row.id)).length + (yetToFire(row) ? 1 : 0)) : 1;
   return used;
 }
-
-/** The most a worker with `money` may spend, a raise that did not say its host's dollars counted in them. */
-const mostOf = ({ most, may }: RunMoney): number | undefined => (most === undefined && may === undefined ? undefined : Math.max(most ?? 0, may ?? 0));
 
 /** What the lead's own cap leaves for a worker to spend, and the books that say why. An open worker counts the most it was
  *  given, a raise of its own included, or what it spent where its last request passed that. */

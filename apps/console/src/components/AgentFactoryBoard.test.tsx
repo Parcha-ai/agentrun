@@ -4,6 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentFactoryBoard, type AgentFactoryBoardProps, type FactoryCard } from "./AgentFactoryBoard";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui";
 import { optionsOf, pick, picker } from "@/test/picker";
+import running from "../fixtures/run.working.working.1.json";
+import { factoryCards } from "@/lib/factory";
+import type { FactoryRun } from "@/lib/v2";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -356,6 +359,19 @@ describe("Agent Factory board", () => {
     act(() => toggle("Needs review", "Ended runs").click());
     expect(rows("Needs review", "Ended runs")).toHaveLength(0);
     expect(host.querySelectorAll('table[aria-label="Active agent sessions"] tr[data-factory-row]')).toHaveLength(4);
+  });
+
+  it("says on a row, under Resting, that a run is being cancelled", () => {
+    const run = {
+      ...running.body, run_id: "cancel", status: "cancelled", ended_at: null,
+      factory: {
+        lifecycle_version: "10", source: "managed", runtime: "pi", control: "managed", controls: { stop: true, cancel: true, approve: false },
+        observation: { basis: "runner", status: "current", last_seen_at: AT }, last_activity_at: AT, github: null, children: [],
+      },
+    } as FactoryRun;
+    const { host } = mount({ view: "list", review: [], cards: factoryCards([run], () => "Builder") });
+    expect(host.querySelector('tbody[data-factory-group="waiting"] tr[data-factory-row="cancel"]')?.textContent).toContain("It is being cancelled.");
+    expect(host.textContent).not.toContain("Cancelling");
   });
 
   it("keeps a child under its parent only where both are in one state, and names the parent either way", () => {

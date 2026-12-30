@@ -52,6 +52,7 @@ import { lightMaxOf, lightRecord } from "./light-record.js";
 import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
+import { markFolderUnsaved } from "../folder-unsaved-mark.js";
 import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, nameUnanswered, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
@@ -169,6 +170,7 @@ export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dial
   await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
     encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } }));
   await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
+  await markFolderUnsaved(tx, runId, at);
   await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
   return true;
 }
@@ -1366,6 +1368,7 @@ export class RunStorage implements Journal {
         const value = write.value as EntryRecord & { head?: number };
         await this.#claimId(executor, value.id as unknown as number, "entry");
         await executor.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, run, value.id as unknown as number, value.conversationId as unknown as number, value.head ?? null, seq as unknown as number, encodeJson(value));
+        if (value.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(executor, run, this.#now());
         break;
       }
       case "task": {

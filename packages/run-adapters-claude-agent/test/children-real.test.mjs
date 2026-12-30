@@ -11,6 +11,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { foldSession } from '@parcha/agentrun-kernel/kernel';
 import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { findClaudeExecutable } from '../dist/binary.js';
+import { lineMessage } from '../dist/attach.js';
 import { AGENT_TOOLS, Children } from '../dist/children.js';
 import { builtinsOff, CLAUDE_BUILTINS_OFF } from '../dist/harness.js';
 import { fakeAnthropic } from '../dist/testing/index.js';
@@ -63,6 +64,8 @@ const until = async (what, ms = 20_000) => {
   for (const end = Date.now() + ms; !(await what()); await new Promise((r) => setTimeout(r, 25))) if (Date.now() > end) assert.fail(`not within ${ms} ms: ${what}`);
 };
 const system = (one) => JSON.stringify(one.body.system);
+/** How often a request's conversation says that sub-agents were cut. Its system prompt never does. */
+const toldCut = (one) => (assert.ok(!system(one).includes(CUT)), one.text.split(CUT).length - 1);
 const completed = async (session) => {
   const end = await session.turnEnd();
   assert.equal(end.status, 'completed', JSON.stringify(end));
@@ -131,7 +134,7 @@ for (const background of [true, false]) {
     assert.ok(w.bodies.filter((one) => one.who === MAIN).at(-1).text.includes('answer of CHILD-a 2'), 'its new answer is read');
     assert.equal(w.ran.length, 2, 'nothing ran again');
     assert.ok(!w.events.some((e) => e.type === 'text' && e.conversation === undefined && e.delta.includes('CHILD')), 'its words are never the run\'s');
-    assert.ok(!w.bodies.some((one) => system(one).includes(CUT)), 'nothing was cut, so nothing is said to be');
+    assert.ok(w.bodies.every((one) => toldCut(one) === 0), 'nothing was cut, so nothing is said to be');
     await b.close();
   });
 
@@ -165,7 +168,8 @@ for (const background of [true, false]) {
     assert.deepEqual(w.gated.map((call) => call.conversation), [id, id]);
     assert.equal(w.gated[0].callId, w.gated[1].callId);
     assert.ok(w.events.some((e) => e.type === 'child' && e.id === id && e.state === 'unknown'), 'it was cut off');
-    assert.ok(system(w.followed).includes(CUT) && system(w.followed).includes(id), 'the main conversation is told which');
+    assert.equal(toldCut(w.followed), 1);
+    assert.match(w.followed.text, new RegExp(`${CUT}, and are not running now: ${id}\\.`), 'the main conversation is told which');
     if (!background) assert.match(w.followed.text, new RegExp(`agentId: ${id}`), 'and its call is answered with it');
     assert.ok(w.bodies.filter((one) => one.who === 'CHILD-a').at(-1).text.includes('found'), 'the sub-agent goes on with its call\'s result');
     assert.equal(w.children().get('a').state, 'idle');
@@ -174,8 +178,38 @@ for (const background of [true, false]) {
     const c = await w.open();
     await c.send('and then');
     await completed(c);
-    assert.ok(!system(w.bodies.at(-1)).includes(CUT), 'never told again');
+    assert.equal(toldCut(w.bodies.at(-1)), 1, 'never told again');
     await c.close();
+  });
+
+  test(`a sub-agent ${background ? 'in the background' : 'its caller waits for'} is cut and its turn is settled: the next message is told of it once, in a block before its words`, { skip, timeout: 120_000 }, async (t) => {
+    let parked;
+    const wasParked = new Promise((resolve) => (parked = resolve));
+    const w = await world(t, async (who, k) => (who !== MAIN ? lookupBy('x') : k === 0 ? { tools: [spawn('a', { run_in_background: background })] } : { text: 'main rests' }), { gate: async () => (parked(), { park: true }) });
+    const stop = new AbortController();
+    const a = await w.open(stop.signal);
+    await a.send('go');
+    await wasParked;
+    const { id } = w.children().get('a');
+    stop.abort();
+    await a.turnEnd().catch(() => undefined);
+    await a.close();
+
+    // The host answers the calls of a turn that is over: none waits for an approval any more.
+    const b = await w.open(undefined, async () => ({ deny: 'That turn is over.' }));
+    await b.settleOpenTurn();
+    for (const words of ['what now', 'and then']) {
+      await b.send(words);
+      await completed(b);
+      assert.equal(toldCut(w.bodies.at(-1)), 1, words);
+    }
+    const line = journalRecords(foldSession('s1', await w.store.read('s1')), 'claude').map((record) => record.data).filter((one) => one?.type === 'user' && JSON.stringify(one).includes(CUT));
+    assert.equal(line.length, 1);
+    assert.deepEqual(line[0].message.content.map((block) => block.text.includes(CUT)), [true, false]);
+    assert.ok(line[0].message.content[0].text.startsWith('<system-reminder>The harness, not the user, adds this about the sub-agents') && line[0].message.content[0].text.includes(id));
+    assert.match(line[0].message.content[1].text, /what now$/, 'the words are a block of their own');
+    assert.ok(!JSON.stringify(lineMessage(line[0], () => 'said')).includes('sub-agents'), 'and all a terminal that joins is shown');
+    await b.close();
   });
 }
 
@@ -540,7 +574,8 @@ test('a stop ends every sub-agent, asks nobody and sends nothing more', { skip, 
   await a.send('what now');
   await completed(a);
   const last = w.bodies.at(-1);
-  for (const name of ['a', 'b']) assert.ok(system(last).includes(w.children().get(name).id), `${name} is named`);
+  assert.equal(toldCut(last), 1);
+  for (const name of ['a', 'b']) assert.match(last.text, new RegExp(`${CUT}, and are not running now:[^.]*${w.children().get(name).id}`), `${name} is named`);
   await a.close();
 });
 
@@ -679,18 +714,18 @@ test('a main turn that fails while a sub-agent works fails the turn, and ends th
   w.over = 1;
   await new Promise((r) => setTimeout(r, 1_000));
   assert.equal(w.bodies.length, spent, 'nothing is asked after the end');
-  const named = () => system(w.bodies.at(-1)).includes(w.children().get('a').id);
+  const named = () => toldCut(w.bodies.at(-1));
   await a.send('what now');
   assert.equal((await a.turnEnd()).status, 'failed');
-  assert.ok(named(), 'the sub-agent is named as cut');
+  assert.equal(named(), 1, 'the sub-agent is named as cut');
   assert.equal(w.children().get('a').state, 'unknown');
   await a.close();
   w.over = 2;
-  for (const again of [true, false]) {
+  for (let times = 0; times < 2; times += 1) {
     const b = await w.open();
     await b.send('and now');
     await completed(b);
-    assert.equal(named(), again, 'named until a turn that did not fail');
+    assert.equal(named(), 1, 'named once: the conversation holds it, though the turn it came with failed');
     await b.close();
   }
 });
@@ -795,7 +830,7 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   await session.close();
 });
 
-test('reopened without sub-agents, the system note reports a background or foreground call once', { skip, timeout: 120_000 }, async (t) => {
+test('reopened without sub-agents, the recovery note reports a background or foreground call once', { skip, timeout: 120_000 }, async (t) => {
   for (const background of [true, false]) {
     const w = await world(t, async (who, k) => {
       if (who !== MAIN) return lookupBy('pay');
@@ -813,7 +848,8 @@ test('reopened without sub-agents, the system note reports a background or foreg
     const b = await off.open();
     await b.recover();
     await completed(b);
-    assert.match(system(off.bodies[0]), /lookup, call .*?interrupted.*?may have taken effect/);
+    assert.match(off.bodies[0].text, /lookup, call .*?interrupted.*?may have taken effect/);
+    assert.equal(off.bodies.at(-1).text.split('lookup, call ').length, 2);
     assert.deepEqual([...w.ran, ...off.ran], ['pay']);
     await b.close();
   }

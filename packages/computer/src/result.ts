@@ -103,6 +103,11 @@ export interface ComputerError {
 	 */
 	readonly left?: true;
 	/**
+	 * The vendor could not make the image a create starts from, which it does before it makes any machine: so none was made,
+	 * and none can land after this answer.
+	 */
+	readonly noImage?: true;
+	/**
 	 * With code timeout: the machine this create made and gave up on before anything was put in it (CreateContext.startWithinMs),
 	 * its delete not asked yet: that is the caller's, by this ref. Said from what the provider itself sent, never from the
 	 * vendor's word for the machine's state: its create request held no token, key, folder or volume, and nothing was sent

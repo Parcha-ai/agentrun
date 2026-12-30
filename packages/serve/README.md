@@ -5576,7 +5576,10 @@ launch hook's host to say, below. The agent calls it so:
 { "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
 ```
 
-`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The computer starts from the dev box image: Node, Python, Go,
+C compilers, pnpm, bun, uv, tmux, and PostgreSQL and Valkey, which `agentrun-dev-services start` starts. Where the provider
+can't get that image, the computer starts from the plain box image (Node, npm, Python and git) and the answer says so;
+where it can't get that one either, the call is refused and none is made. The git repository the run's folder is in is copied to the
 computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
 Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
@@ -10037,8 +10040,10 @@ whether the answer is booked before or after the call. A more expensive answer c
 the gate may still refuse the call. A paid tool also needs room for its own charge. The figure is never below
 `fresh_needs_usd` and is absent when unknown, for a paid call's refusal and on a plan.
 
-`least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
-cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
+`least_cap_usd` gives the minimum raise in whole cents above the cap. Use this field for a raise. A host that sends
+`host_cap` gives the whole run's cap in its own dollars. The refusal then quotes amounts in those dollars, rounding
+holds, needs and the raise up to cents. It omits amounts when the host names no cap or when the converted minimum
+would not raise the displayed cap. The numeric fields keep the units of `max_cost_usd`. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the
 cap, so a `PATCH` with it (below) resumes the run; it is absent with the other figures. The figures come from the refusal's own start mark, so a
 server started again says them too, shown as `cost.usd` is (to a millionth of a dollar), except `spent_usd` once the paused process is gone: the refusal counted requests
