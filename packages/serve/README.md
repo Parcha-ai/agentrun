@@ -7090,6 +7090,13 @@ with 409 `not_continuable`, `details.reason` `run_working`, no failure is counte
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
+A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing that woke it, so a host
+needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped": true` when the
+worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team": "not_started"}` or
+`"not_delivered"`, for a start or a message of the team that came to nothing. A worker that only waits for its
+person woke nobody: the text alone names it. The list is whole or absent: it is left out when the wake tells of no worker,
+or holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news: true` on a server that sends it.
+
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
 `due` with a reason that says so, and goes once the earlier one is `sent` or `skipped`; a restart keeps that order.
@@ -7912,8 +7919,17 @@ client that has the person's yes answers with `answers: [{"question": 0, "given"
 two decimals, about a kilometre; it refuses `given` where the question did not ask for it, and a time to come. Words
 alone still answer such a question. The agent repeats a place in its searches and its answer, so a run that was given one
 is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
-that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
-the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
+that shares a run in another way, and nothing is learned from them. Unset, the tool, the routes and the served document are as
+they were.
+
+A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
+computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
+(`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
+worker of a team is offered them only where its lead is, and a run that is offered them, or whose team was given one,
+does not move to a version whose computer keeps files. Two things stay with the operator. What the agent sends to a tool
+or a connected server is kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`,
+a run can read what the server's own user can, other runs' folders and the data directory included: offer these there to
+nobody but the server's owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { LIVE } from "./device-kinds/index.js";
+import { LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { dayAtStart, type Starter } from "./person-zone.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
@@ -43,9 +43,10 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
-import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
+import { computerOfPlace, outlastsRun, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
+import { STARTED_BY } from "./wake-run.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
 import { hostMemory, neverFits } from "./host.js";
 import { NOT_SET_UP } from "./runnable.js";
@@ -469,7 +470,7 @@ export async function message(
     await refuseNeverFits(store, moment, env);
     await refuseReopen();
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await askedAnew(() => store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) }));
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
@@ -533,6 +534,26 @@ export async function message(
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+}
+
+/** A turn of the run ended since its move was asked, so nothing was written. `again` asks up to that end: it throws the
+ *  move's refusal, or lets it be written. */
+export class TurnSince extends Error {
+  constructor(readonly again: () => Promise<void>) { super("a turn ended since the move was asked"); }
+}
+
+/** Writes a move with `write`, asked again by itself where a turn ended meanwhile: whoever sent it sees nothing of that. */
+async function askedAnew(write: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await write();
+      return;
+    } catch (error) {
+      if (!(error instanceof TurnSince)) throw error;
+      if (attempt === 3) throw new ApiError("unavailable", "The run moved on while this message was written, so nothing was: send it again.", { retry_after_ms: 1000 });
+      await error.again();
+    }
+  }
 }
 
 const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: the run moved to another version of its agent while this message was written. Send it again.", { retry_after_ms: 1000 });
@@ -1405,7 +1426,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     }
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
-  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...dayAtStart(prepared, revision.kind, person) };
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? { deviceAnswers: await asLeadIs(store, own?.[STARTED_BY], prepared.deviceAnswers) } : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1710,6 +1731,13 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   }
 }
 
+/** Of `offers`, what a worker of run `lead` is offered: its lead reads what it answers, so nothing that stays with a run
+ *  unless the lead was offered it too. A lead that does not read was offered none. */
+async function asLeadIs(store: Store, lead: string | undefined, offers: readonly Offer[]): Promise<readonly Offer[]> {
+  const leads = lead === undefined ? undefined : await store.runs.launch(lead).then((one) => readLaunchBody(one.body)?.deviceAnswers, () => undefined);
+  return offers.filter((offer) => !stays(offer) || leads?.includes(offer));
+}
+
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
  *  resolves, whether the revision can run here; then its title, plane, model and learning start. Nothing is written: the
@@ -1983,6 +2011,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // Where a person is, a contact, when they are free: nothing that stays with a run is asked for where what the run writes
+  // may outlast it, for others to read.
+  const outlasts = pane !== undefined || existing !== undefined || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -1990,7 +2022,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
-    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: ownRepo ? deps.deviceAnswers.filter((offer) => offer !== LIVE) : deps.deviceAnswers } : {}),
+    // Said too where it is nothing, for a run that must not be asked for more once the server offers it.
+    ...((deviceAnswers.length || outlasts || ownRepo) && revision.kind === "agentic" ? { deviceAnswers } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),

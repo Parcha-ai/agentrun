@@ -12663,6 +12663,7 @@ class Features(_FeaturesRequired, total=False):
     slack: FeaturesSlack
     triggers: FeaturesTriggers
     launch_hook: bool
+    launch_hook_news: Literal[True]
     email: FeaturesEmail
     sdk_runs: FeaturesSdkRuns
 

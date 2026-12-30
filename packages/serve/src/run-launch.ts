@@ -73,7 +73,8 @@ const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
 };
 
 export interface RunLaunch {
-  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
+  /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
+   *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
   /** The day it was for the person who started it, where that is not the run's own (person-day.ts). */
   readonly personDay?: string;
@@ -393,7 +394,7 @@ export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
     ...(launch.features ? { features: launch.features } : {}),
-    ...(launch.deviceAnswers?.length ? { device_answers: [...launch.deviceAnswers] } : {}),
+    ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
     ...(launch.heldUsageDigest ? { held_usage_digest: launch.heldUsageDigest } : {}),
     ...(launch.initialTurnId ? { turn_id: launch.initialTurnId } : {}),
@@ -514,7 +515,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
-  const deviceAnswers = offersOf(stored.device_answers);
+  const deviceAnswers = stored.device_answers === undefined ? undefined : offersOf(stored.device_answers);
   const personDay = personDayOf(stored.person_day);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
@@ -562,7 +563,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
     ...(features ? { features } : {}),
-    ...(deviceAnswers.length ? { deviceAnswers } : {}),
+    ...(deviceAnswers ? { deviceAnswers } : {}),
     ...(personDay !== undefined ? { personDay } : {}),
     ...(typeof stored.held_usage_digest === "string" ? { heldUsageDigest: stored.held_usage_digest } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),

@@ -505,6 +505,60 @@ test("a create whose answer was lost: one list without its computer closes nothi
   assert.deepEqual(await one.rows(), []);
 });
 
+test("a create whose answer was lost: two looks whose lists were asked for at one moment are one miss, however late the second list comes", async (t) => {
+  const answers = [];
+  const one = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "timeout", message: "no answer" } }), list: () => new Promise((resolve) => answers.push(() => resolve({ ok: true, value: [] }))) } });
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers.shift()();
+  assert.equal((await taking).ok, false);
+  one.clock.at += OFFLOAD_LAND_MS;
+  const looks = [lookAt(one), lookAt(one)];
+  await until(() => answers.length === 2, "both ask for their lists");
+  answers[0]();
+  assert.equal(await looks[0], 1, "the first miss");
+  one.clock.at += MINUTE;
+  answers[1]();
+  assert.equal(await looks[1], 1, "its list is as old as the first one: no second miss");
+  const last = lookAt(one);
+  await until(() => answers.length === 3, "a later look asks for its own");
+  answers[2]();
+  assert.equal(await last, 0, "a list asked for a minute after the first closes the row");
+  assert.deepEqual(await one.rows(), []);
+});
+
+test("a create whose answer was lost: a list asked for before the one that saw its computer counts nothing, however late it comes", async (t) => {
+  const computers = [];
+  const answers = [];
+  const one = await setUp(t, { on: { create: async (make) => (computers.push(make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const list = one.account.provider.list;
+  one.account.provider.list = (labels) => new Promise((resolve) => answers.push(async (seen) => resolve(seen ? await list(labels) : { ok: true, value: [] })));
+  one.account.provider.releaseById = async () => ({ ok: false, error: { code: "timeout", message: "no answer" } });
+  const look = async () => {
+    const nth = answers.length;
+    const said = lookAt(one);
+    await until(() => answers.length > nth, "it asks for its list");
+    return async (seen) => (answers[nth](seen), said);
+  };
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers[0](false);
+  assert.equal((await taking).ok, false);
+  computers[0]();
+  one.clock.at += OFFLOAD_LAND_MS;
+  const a = await look();
+  one.clock.at += 1_000;
+  const b = await look();
+  one.clock.at += 1_000;
+  assert.equal(await b(true), 1, "seen, and its delete not answered");
+  assert.equal(await a(false), 1, "older than the one that saw it");
+  one.clock.at += MINUTE;
+  assert.equal(await (await look())(false), 1, "the first miss since it was seen");
+  one.clock.at += 10_000;
+  assert.equal(await (await look())(false), 0, "the second closes its row");
+  assert.deepEqual(await one.rows(), []);
+});
+
 test("one made and never reached is not billed: nothing booked, held or owed, its usage lines at $0 and the host told 0 s; one that worked is billed from its create's answer, its connecting too", async (t) => {
   let reached = false;
   const ended = [];
