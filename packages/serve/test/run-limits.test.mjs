@@ -8,7 +8,7 @@ import { FAL_TOOL } from "../dist/fal-gateway-models.js";
 import { MODEL_KEYS } from "../dist/model.js";
 import { budgetProviders, offKeyProviders, pricesInForce, timeProviders, TOOL_PROVIDERS } from "../dist/prices.js";
 import { MONID_PROVIDER } from "../dist/tool-names.js";
-import { capOfBody, launchAllowancesOf, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, modelKeyUsdOf, raisedLimits as raisedOf, runLimitsOf } from "../dist/run-limits.js";
+import { capOfBody, launchAllowancesOf, limitsAfterRaisesOf, limitsBody, limitsIssues as issuesOf, limitsNowOf, limitsSumUsd, modelKeyUsdOf, raisedLimits as raisedOf, raiseRowLimits, runLimitsOf } from "../dist/run-limits.js";
 
 const fields = (issues) => issues.map((issue) => [issue.field, issue.reason]);
 // The providers a server prices, as their charges name them: an allowance names one of them, letter for letter.
@@ -166,6 +166,30 @@ test("the budgets a raise starts from: the newest raise written, taken or not, e
   assert.deepEqual(limitsAfterRaisesOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, null)]), runLimitsOf({ time_usd: 3, other_usd: 1 }));
   assert.deepEqual(limitsAfterRaisesOf(launched, [raise({ time_usd: 2, other_usd: 1 }, 5), raise({ time_usd: 3, other_usd: 1 }, 6, "ended")]), runLimitsOf({ time_usd: 2, other_usd: 1 }), "a refused row is none");
   assert.deepEqual(limitsAfterRaisesOf(launched, [{ kind: "steer", body: { limits: { time_usd: 9, other_usd: 9 } }, takenAt: null, refused: null }]), launched);
+});
+
+test("a move takes from one allowance what it gives the shared budget: the sum stays the same to the last digit, in any order beside a raise", () => {
+  const micros = (limits) => [limits.timeUsd, limits.otherUsd, ...limits.allowances.map((one) => one.usd)].reduce((sum, usd) => {
+    assert.equal(Math.round(usd * 1e6) / 1e6, usd, `no float's tail: ${usd}`);
+    return sum + Math.round(usd * 1e6);
+  }, 0);
+  const row = (kind, body, takenAt = 1, refused = null) => ({ kind, body, takenAt, refused });
+  const move = (id, from, usd, ...rest) => row("move", { id, from, usd }, ...rest);
+  const launched = runLimitsOf({ time_usd: 0.1, other_usd: 0.2, allowances: [{ provider: "daytona", usd: 0.7 }, { provider: "e2b", usd: 1.1 }] });
+  const moves = [move("a", "daytona", 0.1), move("b", "e2b", 0.333333), move("c", "daytona", 0.3), move("d", "daytona", 0.3)];
+  for (let taken = 0; taken <= moves.length; taken++) assert.equal(micros(limitsNowOf(launched, moves.slice(0, taken))), 2_100_000);
+  assert.deepEqual(limitsNowOf(launched, moves), { ...launched, otherUsd: 1.233333, allowances: [{ provider: "e2b", usd: 0.766667 }] }, "one moved whole is left out");
+  assert.deepEqual(limitsNowOf(launched, [move("a", "daytona", 0.1, null), move("b", "e2b", 0.1, 5, "refused")]), launched, "one not taken, or refused, moved nothing");
+  // A raise over the budgets as they stand keeps the moves taken, those still to be taken, and an allowance moved whole.
+  const raised = raisedLimits(limitsAfterRaisesOf(limitsNowOf(launched, moves), moves), { limits: { other_usd: 2, allowances: [{ provider: "daytona", usd: 0.25 }] } });
+  assert.ok(!raised.issues, JSON.stringify(raised.issues));
+  const raise = row("raise", { capUsd: raised.capUsd, limits: limitsBody(raiseRowLimits(raised.limits, moves)) });
+  const now = limitsNowOf(launched, [...moves, raise]);
+  const sorted = (limits) => ({ ...limits, allowances: [...limits.allowances].sort((x, y) => x.provider.localeCompare(y.provider)) });
+  assert.deepEqual(sorted(now), sorted(raised.limits));
+  assert.equal(micros(now), Math.round(raised.capUsd * 1e6));
+  const later = move("e", "e2b", 0.7);
+  for (const order of [[...moves, raise, later], [...moves, later, raise]]) assert.deepEqual(sorted(limitsNowOf(launched, order)), { ...launched, otherUsd: 2.7, allowances: [{ provider: "daytona", usd: 0.25 }, { provider: "e2b", usd: 0.066667 }] });
 });
 
 test("kept budgets that are not budgets read as none", () => {

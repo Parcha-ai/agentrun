@@ -231,18 +231,66 @@ export function raisedLimits(from: RunLimits, body: { readonly limits?: unknown;
   return { limits, capUsd };
 }
 
-/** The budgets a run stands under now: those of its newest raise its runner took (a raise row's `limits`), else its
- *  launch's; none for a run launched without them. Read beside capNowOf (runner/journal-kinds.ts), which reads the cap the
- *  same raise set. */
-export function limitsNowOf(launched: RunLimits | undefined, commands: readonly RaiseRow[]): RunLimits | undefined {
-  return newestRaised(launched, commands, true);
+/** A host's move of part of an allowance to the shared budget (`other_usd`), its `id` the host's own. */
+export interface BudgetMove { readonly id: string; readonly from: string; readonly usd: number }
+
+/** A move as its command row or a raise entry keeps it, or undefined for what is not one. */
+export function budgetMoveOf(value: unknown): BudgetMove | undefined {
+  const { id, from, usd } = (value ?? {}) as { id?: unknown; from?: unknown; usd?: unknown };
+  return typeof id === "string" && id !== "" && typeof from === "string" && from !== "" && figure(usd, false) ? { id, from, usd } : undefined;
 }
 
-/** The budgets a raise starts from (raisedLimits' `from`): those of the newest raise written, taken or not, else
- *  `launched`, the run's own now. A raise its runner has not taken yet is still the run's next budgets, so the raise after
- *  it builds on it, never on what it raised from; a refused raise is none. */
-export function limitsAfterRaisesOf(launched: RunLimits, commands: readonly RaiseRow[]): RunLimits {
-  return newestRaised(launched, commands, false)!;
+/** `usd` without the tail adding dollars and cents as floats leaves (0.3 - 0.1): a moved figure reads as its digits do. */
+export const dollars = (usd: number): number => Number(usd.toFixed(12));
+const movedUsd = (moves: readonly BudgetMove[], from: string): number => moves.reduce((sum, move) => (move.from === from ? sum + move.usd : sum), 0);
+
+/** `allowances` once `moves` are out of them. One moved whole stays, at $0, so the list a runner keeps never reads as none
+ *  (the launch's would hold again). */
+export const allowancesAfterMoves = (allowances: readonly Allowance[], moves: readonly BudgetMove[]): readonly Allowance[] =>
+  moves.length === 0 ? allowances : allowances.map((one) => ({ provider: one.provider, usd: Math.max(0, dollars(one.usd - movedUsd(moves, one.provider))) }));
+
+/** `limits` once `moves` are taken: each allowance less what left it, `otherUsd` more by all of it, the sum the same. An
+ *  allowance moved whole is left out. */
+export function limitsAfterMoves(limits: RunLimits, moves: readonly BudgetMove[]): RunLimits {
+  if (moves.length === 0) return limits;
+  return { ...limits, otherUsd: dollars(moves.reduce((sum, move) => sum + move.usd, limits.otherUsd)), allowances: allowancesAfterMoves(limits.allowances, moves).filter((one) => one.usd > 0) };
+}
+
+/** `limits` before `moves`, which limitsAfterMoves gives back: what a raise's row keeps. A raise and a move then land in
+ *  either order with nothing lost: the row's figures are the raises' alone, and every move taken comes off them. */
+function limitsBeforeMoves(limits: RunLimits, moves: readonly BudgetMove[]): RunLimits {
+  if (moves.length === 0) return limits;
+  const named = new Set(limits.allowances.map((one) => one.provider));
+  const emptied = [...new Set(moves.map((move) => move.from))].filter((from) => !named.has(from));
+  return {
+    ...limits,
+    otherUsd: dollars(moves.reduce((sum, move) => sum - move.usd, limits.otherUsd)),
+    allowances: [...limits.allowances, ...emptied.map((provider) => ({ provider, usd: 0 }))].map((one) => ({ provider: one.provider, usd: dollars(one.usd + movedUsd(moves, one.provider)) })),
+  };
+}
+
+/** The moves among `commands` the run's runner took. */
+const movesTaken = (commands: readonly RaiseRow[]): readonly BudgetMove[] =>
+  commands.flatMap((command) => (command.kind === "move" && command.takenAt !== null && !command.refused ? (budgetMoveOf(command.body) ?? []) : []));
+
+/** A raise row's `limits` for raised budgets `limits`, built over `commands` (limitsBeforeMoves). */
+export const raiseRowLimits = (limits: RunLimits, commands: readonly RaiseRow[]): RunLimits => limitsBeforeMoves(limits, movesTaken(commands));
+
+/** The budgets a run stands under now: those of its newest raise its runner took (a raise row's `limits`), else its
+ *  launch's, less the moves its runner took (limitsAfterMoves); none for a run launched without them. Read beside capNowOf
+ *  (runner/journal-kinds.ts), which reads the cap the same raise set. */
+export function limitsNowOf(launched: RunLimits | undefined, commands: readonly RaiseRow[]): RunLimits | undefined {
+  const raised = newestRaised(launched, commands, true);
+  return raised && limitsAfterMoves(raised, movesTaken(commands));
+}
+
+/** The budgets a raise starts from (raisedLimits' `from`): those of the newest raise written, taken or not, less the moves
+ *  taken, else `now`, the run's own. A raise its runner has not taken yet is still the run's next budgets, so the raise
+ *  after it builds on it, never on what it raised from; a refused raise is none. A move not taken yet may still be refused,
+ *  so none is counted. */
+export function limitsAfterRaisesOf(now: RunLimits, commands: readonly RaiseRow[]): RunLimits {
+  const raised = newestRaised(undefined, commands, false);
+  return raised ? limitsAfterMoves(raised, movesTaken(commands)) : now;
 }
 
 /** A launch's allowances as the run's cap reads them (the kernel runCap's `allowances`), spread into its config: none for
@@ -288,7 +336,7 @@ type RaiseRow = { readonly kind: string; readonly body: unknown; readonly takenA
 /** The budgets of the newest raise among `commands` (only those taken, with `taken`) that was not refused, else
  *  `launched`. */
 function newestRaised(launched: RunLimits | undefined, commands: readonly RaiseRow[], taken: boolean): RunLimits | undefined {
-  if (launched === undefined) return undefined;
+  if (launched === undefined && taken) return undefined;
   const raised = commands.findLast((command) => command.kind === "raise" && (!taken || command.takenAt !== null) && !command.refused && runLimitsOf((command.body as { limits?: unknown } | null)?.limits) !== undefined);
   return raised ? runLimitsOf((raised.body as { limits: unknown }).limits) : launched;
 }

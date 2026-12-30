@@ -177,9 +177,28 @@ type Place = { wake?: () => void; under?: true };
 /** Whether a request of `conversation` (undefined: the main one) may be one a paid call in `within` runs under. */
 const mayBeOver = (within: readonly string[] | undefined, conversation: string | undefined): boolean => within === undefined || conversation === undefined || within.includes(conversation);
 
+/** The run's totals as an admission reads them, for a look at them that admits nothing (RunBooking.look): its spend (null:
+ *  unknown), the part each provider charged, what is in flight, and the holds an earlier claim left open (each at the rate
+ *  its records are read at). */
+export interface BookedTotals {
+  readonly spentUsd: number | null;
+  readonly spentByUsd: Readonly<Record<string, number>>;
+  readonly inFlight: readonly InFlight[];
+  readonly leftOpen: readonly { readonly chargedBy?: string; readonly usd: number | undefined }[];
+}
+
+export type RunBooking = BeforeRequest & {
+  /** Shows `read` the run's totals in turn with its admissions: none is judged from the read of them until `read`
+   *  returned, so what it sets aside is set aside before the next one. Rejects, nothing read, once `signal` aborts. */
+  look(read: (totals: BookedTotals) => void, signal?: AbortSignal): Promise<void>;
+};
+
+/** What a look asks as: no request, and no verdict. */
+const LOOKING: Parameters<BeforeRequest>[0] = { key: "", label: "", model: "", turn: 0, maxTurns: null, spentUsd: 0, inFlight: [] };
+
 /** `before`, asked about each request with the run's totals over `sessions` in place of its session's own; a refusal that
  *  waits is asked again once the room may be there (above). */
-export function runBooking(sessions: RunSessions, before: BeforeRequest, options: RunBookingOptions = {}): BeforeRequest {
+export function runBooking(sessions: RunSessions, before: BeforeRequest, options: RunBookingOptions = {}): RunBooking {
   /** Admitted here and not yet answered, by session and turn, with when. One whose record never lands (its write refused,
    *  its process gone) stays held: the run's spend is never under-counted. */
   const admitted = new Map<string, InFlight & { at: number; key: string; conversation?: string }>();
@@ -190,7 +209,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
 
   /** One admission, in turn with every other: `before`'s verdict on `request` over the run's totals now, and the steps in
    *  flight it was judged beside that settle on their own (what a refusal that waits waits on). */
-  const ask = (request: Parameters<BeforeRequest>[0], signal: AbortSignal | undefined) => {
+  const ask = (request: Parameters<BeforeRequest>[0], signal: AbortSignal | undefined, look?: (totals: BookedTotals) => void) => {
     const asked = queue.then(async () => {
       // A step whose client went, or whose run stopped, while it waited its turn here is never admitted: nothing is held,
       // recorded or charged for it, and the next one asks.
@@ -209,6 +228,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       const journal: { key: string; turn: number; usd: number; by?: string }[] | undefined = options.identifyFlights ? [] : undefined;
       const recorded = new Set<string>();
       const answered = new Set<string>();
+      const leftOpen: { chargedBy?: string; usd: number | undefined }[] = [];
       for (const key of await sessions.keys()) {
         const raw = await sessions.read(key);
         const records = prices ? ratedRecords(raw, prices.turn, options.servedBy) : raw;
@@ -239,6 +259,11 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
           if (by !== undefined && usd !== null) spentByUsd[by] = (spentByUsd[by] ?? 0) + usd;
         }
         spentUsd = spentUsd === null || own === null ? null : spentUsd + own;
+        if (look) for (const turn of spend.openHolds) {
+          if (admitted.has(idOf(key, turn))) continue;
+          const by = chargers?.get(turn);
+          leftOpen.push({ usd: spend.held.get(turn), ...(by === undefined ? {} : { chargedBy: by }) });
+        }
       }
       if (sessions.beside) {
         const raw = await sessions.beside();
@@ -260,6 +285,10 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
         const stays = flight.stays === true || (!recorded.has(id) && now - at > RECORD_WAIT_MS) || (under !== undefined && key === under && (mayBeOver(within, conversation) || (conversation !== undefined && [...(options.calling ?? [])].some((chain) => chain.includes(conversation)))));
         if (!stays) settling.add(id);
         inFlight.push(stays ? { ...flight, stays: true } : flight);
+      }
+      if (look) {
+        look({ spentUsd, spentByUsd, inFlight, leftOpen });
+        return { verdict: undefined, settling };
       }
       const verdict = await before({ ...request, spentUsd, ...(prices && { keySpentUsd }), ...(journal && { journal }), ...(charging ? { spentByUsd } : {}), inFlight, freeRequestsMade, localRequestsMade });
       if (!(verdict && "refuse" in verdict)) {
@@ -357,7 +386,7 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
     return refusal;
   };
 
-  return async (request) => {
+  const booked: BeforeRequest = async (request) => {
     // What ends its wait: its own client's going (a model request's), or the run's stop (any step's: a paid call's or a
     // decision's has no client of its own here), but for money already owed: nothing starts with it, so the stop never
     // refuses it (a computer's last stretch, a session's release, booked as the run lets go of them after its stop).
@@ -413,4 +442,5 @@ export function runBooking(sessions: RunSessions, before: BeforeRequest, options
       leave(place);
     }
   };
+  return Object.assign(booked, { look: async (read: (totals: BookedTotals) => void, signal?: AbortSignal) => void (await ask(LOOKING, signal, read)) });
 }

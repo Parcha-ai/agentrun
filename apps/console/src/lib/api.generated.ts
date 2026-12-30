@@ -266,6 +266,7 @@ export interface components {
       host_cap_with_caller?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
+      moves?: boolean;
       tool_providers?: string[];
       allowances: boolean;
     };
@@ -8868,6 +8869,11 @@ export interface operations {
           usd: number;
         }[];
       };
+      move?: {
+        id: string;
+        from: string;
+        usd: number;
+      };
     };
     answer: {
       run_id: string;
@@ -8882,6 +8888,13 @@ export interface operations {
         rates?: Record<string, number>;
       };
       resumed: boolean;
+      move?: {
+        id: string;
+        from: string;
+        usd: number;
+        state: "pending" | "taken" | "refused";
+        reason?: "below_used" | "no_allowance" | "run_ended" | "unsupported" | "not_resumed";
+      };
       message_id?: string;
       note?: string;
       status: components["RunStatus"];

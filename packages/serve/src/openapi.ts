@@ -2168,6 +2168,27 @@ const RUN_LIMITS_ALLOWANCE = {
     usd: { type: "number", exclusiveMinimum: 0, description: "Its dollars, above 0: what only this provider's charges draw, before the rest of the cap." },
   },
 };
+/** A move of a run's budgets (budget-moves.ts): the body's, then the answer's with how it stands. */
+const BUDGET_MOVE_FIELDS = {
+  id: { type: "string", minLength: 1, maxLength: 200, description: "The caller's own name for this move, one per move for the run's whole life." },
+  from: { type: "string", minLength: 1, description: "The provider whose allowance the amount leaves. It goes to `other_usd`, which any charge may draw." },
+  usd: { type: "number", exclusiveMinimum: 0, description: "The dollars moved, at most 6 decimals, in the run's own dollars, as `limits` are." },
+};
+const BUDGET_MOVE = {
+  type: "object", additionalProperties: false, required: ["id", "from", "usd"], properties: BUDGET_MOVE_FIELDS,
+  description: "Moves part of a run's unused allowance to its shared budget, its cap unchanged: the allowance falls by `usd` and `limits.other_usd` rises by it. Sent alone (422 beside any other field), by a server token without `AgentRun-Caller` (403 otherwise), for an agent's run started with `limits` and without `features.turn_budget_v1` (422 `not_allowed` otherwise). The run's runner takes or refuses it, so the first answer is normally `pending`: send the same body again to read what became of it. The same `id` has one effect; with another `from` or `usd` it is 409 `idempotency_mismatch`. A run paused at its cap goes on once the move is taken, with one follow-up turn. 422 at `move.from` for an allowance the run does not have, and at `move.usd` for more than the whole allowance; a run takes at most 200 moves. 409 `not_continuable` for a run that is over or has a stop on its way.",
+  "x-agentrun-serve": "budgetmoves/1",
+};
+const BUDGET_MOVED = {
+  type: "object", additionalProperties: false, required: ["id", "from", "usd", "state"],
+  properties: {
+    ...BUDGET_MOVE_FIELDS,
+    state: { type: "string", enum: ["pending", "taken", "refused"], description: "`pending`: written, not judged yet. `taken`: in force, `limits` shows it. `refused`: nothing moved, and nothing will under this `id`." },
+    reason: { type: "string", enum: ["below_used", "no_allowance", "run_ended", "unsupported", "not_resumed"], description: "Why it was refused, on a refused move alone. `below_used`: the allowance would fall below what it has spent and holds. `no_allowance`: the run has no such allowance. `run_ended`: the run ended, or was stopped, before the move was taken. `unsupported`: the run's runner is of an earlier version, which takes no move. `not_resumed`: the paused run could not be started again to take it, and stands paused as it was." },
+  },
+  description: "On a `move`: it, and how it stands.",
+  "x-agentrun-serve": "budgetmoves/1",
+};
 const RUN_LIMITS = {
   type: "object", additionalProperties: false, required: ["time_usd", "other_usd"],
   properties: {
@@ -3789,14 +3810,16 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)." },
         limits: { type: "object", additionalProperties: false, properties: { ...RUN_LIMITS_FIGURES, allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "The allowances to raise or add, each provider at most once: one the run has is raised to this figure, a new one is added, and one left out keeps its own." } }, description: "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).", "x-agentrun-serve": "budgets/1" },
+        move: BUDGET_MOVE,
       } } } } },
       responses: {
         "200": json({ type: "object", additionalProperties: false, required: ["run_id", "max_cost_usd", "resumed", "status", "state"], properties: {
-          run_id: { type: "string" }, max_cost_usd: { type: "number" }, limits: { ...RUN_LIMITS, description: "On a raise of budgets: the run's budgets as raised, `max_cost_usd` their sum." }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go." },
+          run_id: { type: "string" }, max_cost_usd: { type: "number" }, limits: { ...RUN_LIMITS, description: "On a raise of budgets: the run's budgets as raised, `max_cost_usd` their sum." }, resumed: { type: "boolean", description: "A run paused at its cap goes on: its follow-up turn is sent once its process has been let go. On a `move` still `pending`, it goes on if the move is taken." },
+          move: BUDGET_MOVED,
           message_id: { type: "string", description: "That follow-up's id, when `resumed`." }, note: { type: "string", description: "Said when the run is working: the raised cap holds from its next step, and a step already under way keeps the cap it was admitted at." },
           status: ref("schemas/RunStatus"), state: ref("schemas/RunState"),
         } }, "The run, its cap raised."),
-        ...errors(401, 404, 409, 412, 422, 429, 500, 503),
+        ...errors(401, 403, 404, 409, 412, 422, 429, 500, 503),
       },
       "x-agentrun-serve": "cappause/1",
     },
@@ -6969,6 +6992,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         host_cap_with_caller: { type: "boolean", description: "Whether a server token may send `host_cap` on a request that names a caller (AgentRun-Caller). Absent on an earlier server, which refuses it there (403).", "x-agentrun-serve": "hostcapcaller/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
         raises: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)." },
+        moves: { type: "boolean", description: "Whether PATCH /runs/{run_id} takes `move`: part of an allowance moved to `other_usd`, the run's cap unchanged. False while a runner of an earlier version is there: a move is then 503 `unavailable`, and so is a raise of a run that took one, with nothing written. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "budgetmoves/1" },
         tool_providers: { type: "array", items: { type: "string" }, description: "The paid tools whose provider a run's allowance may name (`limits.allowances[].provider`), beside the computer, browser and model providers: `fal`, whose jobs the built-in `fal` tool makes, each charged by `fal`, and `monid`, whose granted endpoints' calls (`monid:<provider>/<endpoint>` tools) are each charged by `monid`, whatever provider monid lists. A server that leaves one out takes no allowance for it (`422 not_an_option`); one that leaves the field out takes an allowance for none of them." },
         allowances: { type: "boolean", description: "Whether this server enforces each provider's allowance (`limits.allowances`). True: a charge draws the allowance of the provider it names first, then the pool `time_usd` and `other_usd` add up to; a model request or paid tool call that neither covers is refused before it is sent (`spend_cap_reached`, naming the provider), and computer or browser time that neither covers winds the run down, as the cap does. A model request's charge names the provider that served it, as the model gateway's answer says, else the model's own provider, marked as a fallback." },
       },
@@ -7570,6 +7594,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // allowancesused/1: what each allowance has paid, on Cost, and the capability that says so.
   fields.push("Capabilities.budgets.allowances_used");
+  // budgetmoves/1: a move of an allowance to the shared budget, inside the budgets capability.
+  fields.push("Capabilities.budgets.moves");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.host_cap", "Capabilities.budgets.host_cap_with_caller");
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");

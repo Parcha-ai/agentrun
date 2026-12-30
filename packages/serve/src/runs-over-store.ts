@@ -35,7 +35,7 @@ import type { MessageOrigin } from "./timeline/index.js";
 import { type AgentEntry, type ExternalRef, externalKey, getAgent, ownedElsewhere } from "./agents-store.js";
 import { CAP_TOLERANCE, money } from "./cap.js";
 import { type HostCap, hostCapOf } from "./host-cap.js";
-import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, paneRaiseIssue, raisedLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
+import { capOfBody, ceilingIssues, type KnownProviders, limitsAfterRaisesOf, limitsBody, paneRaiseIssue, raisedLimits, raiseRowLimits, rateOfLimits, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { toolQuotasOf } from "./tool-quotas.js";
 import { deniesNotHeld, paneDeniesRefusal, runToolSettingsOf } from "./run-tool-settings.js";
 import type { BrowserSendLimits } from "./browser-sends.js";
@@ -66,7 +66,7 @@ import { noteRunLearning } from "./agent-run-learning.js";
 import { keyTargetOf, type ModelKeyTarget, modelKeyRequired, serverKeyMissing } from "./run-model-key.js";
 import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-view.js";
 import { sendCommand } from "./runner/commands.js";
-import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
+import { refuseBudgetMovesWhileEarlierRunner, refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
 import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
@@ -677,8 +677,9 @@ async function raiseState(store: RunsStore, moment: RunMoment) {
  *  same as its newest raise (a retry, which changes nothing). A raise command row the run's runner reads: it resumes a run
  *  paused at its cap and sends its continuation, or (for a run working now) holds the raised cap from the run's next
  *  step. The answer reports whether the run resumed; the runner owns the resume itself. `after`: the id of the newest raise
- *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced). */
-export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null, hostCap?: HostCap): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
+ *  row `limits` or a pane's ceiling were built on (0: none). Write only while it is still the newest (CommandRaced).
+ *  `rowLimits`: `limits` as the row keeps them (raiseRowLimits). */
+export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment: RunMoment, cap: number, limits?: RunLimits, after?: number, ceilingUsd?: number, afterMessageId?: string | null, hostCap?: HostCap, rowLimits?: RunLimits): Promise<{ resumed: boolean; messageId?: string; note?: string }> {
   if (moment.importedSource !== undefined) throw importedRefusal(moment);
   if (moment.cancelled || moment.terminal) throw finished(moment);
   // Before the retry check below, which answers an older raise of the same figure as done. The store checks again in the write.
@@ -715,7 +716,7 @@ export async function raiseCap(store: RunsStore & Pick<Store, "runners">, moment
   await refuseTurnWhileEarlierRunner(store.runners, moment);
   try {
     // A pane with a ceiling carries it on every raise, even when the caller omitted it.
-    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(hostCap ? { host_cap: hostCap } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
+    await sendCommand(store, moment.id, { kind: "raise", body: { capUsd: cap, ...(limits ? { limits: limitsBody(rowLimits ?? limits) } : {}), ...(ceilingUsd !== undefined ? { ceilingUsd } : {}), ...(hostCap ? { host_cap: hostCap } : {}), ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }, after === undefined ? undefined : { after: { kind: "raise", id: after } });
   } catch (error) {
     if (error instanceof CommandRaced && boundUsd !== undefined) throw new ApiError("precondition_failed", "Another raise changed the pane's budget. Read the run and retry the raise.");
     // A run a person stopped reads waiting on its next message (its moment is not terminal), but its row takes no command
@@ -753,8 +754,10 @@ export async function raiseBudgets(store: RunsStore & Pick<Store, "runners">, mo
     // Its ceiling (ceiling/1), at or above the cap the budgets add up to.
     const ceilingIssued = ceilingIssues(body, raised.capUsd);
     if (ceilingIssued.length) throw invalid(ceilingIssued);
+    // Its row is the raises' budgets alone (raiseRowLimits), so only a runner that knows its moves may take it.
+    if (commands.some((command) => command.kind === "move" && command.refused === null)) await refuseBudgetMovesWhileEarlierRunner(store.runners);
     try {
-      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId, hostCapOf(body.host_cap))), capUsd: raised.capUsd, limits: raised.limits };
+      return { ...(await raiseCap(store, moment, raised.capUsd, raised.limits, newest, typeof body.ceiling_usd === "number" ? body.ceiling_usd : undefined, afterMessageId, hostCapOf(body.host_cap), raiseRowLimits(raised.limits, commands))), capUsd: raised.capUsd, limits: raised.limits };
     } catch (error) {
       if (!(error instanceof CommandRaced)) throw error;
       if (tries >= RAISE_TRIES) throw new ApiError("precondition_failed", "Other raises of this run kept landing while this one was written, so it was not: read the run's limits and send it again.");

@@ -730,6 +730,22 @@ export async function filesFromRunKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsFilesFromRun(row.version, build, row));
 }
 
+/** The first release whose runner takes a move of a run's budgets (PATCH /runs/{run_id} `move`): one before it refuses the
+ *  move's row, and holds a raised run to the budgets of the raise's row alone, without the moves taken since. By
+ *  OPENCODE_LOGIN_FLOOR's rule (v0.1.0-beta.1721 was the newest when this was written): it stays above every tag cut before
+ *  this landed. */
+export const BUDGET_MOVES_FLOOR = "0.1.0-beta.1761";
+const knowsBudgetMoves = (version: string | null, server: string, row: RunnerRow): boolean => knowsSince(BUDGET_MOVES_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
+/** Refuses a move, and a raise of a run that took one, while a runner that does not know moves is there. 503
+ *  `unavailable`, retryable: nothing is written. */
+export async function refuseBudgetMovesWhileEarlierRunner(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsBudgetMoves, "move", BUDGET_MOVES_FLOOR, "it could hold this run to its budgets without its moves");
+}
+/** budgets.moves: true while neither is refused for a runner there. */
+export async function budgetMovesKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsBudgetMoves(row.version, build, row));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

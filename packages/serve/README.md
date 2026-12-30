@@ -10025,6 +10025,15 @@ journal under the new cap. A raise for a run a runner holds now takes effect fro
 under way keeps the cap it was admitted at, and the answer's `note` says so. A run a person stopped takes no raise
 (`409 not_continuable`): send it a message to go on, then raise its cap.
 
+A run started with budgets (`limits`) can be paused because the shared budget is spent while a provider's allowance has
+room. Its host can move part of that allowance to the shared budget, the run's cap unchanged:
+`PATCH /runs/{run_id}` with `{"move": {"id", "from", "usd"}}`, sent alone, by a server token without `AgentRun-Caller`
+(`403` otherwise). The allowance of `from` falls by `usd` and `limits.other_usd` rises by it. The run's runner judges the
+move against what the allowance has spent and holds, so the first answer's `move.state` is normally `pending`. The same
+body sent again has no second effect and reads what became of it: `taken`, or `refused` with a `reason`, and then nothing
+moved. A paused run goes on once the move is taken, with one follow-up turn. A stop wins over a move not taken yet.
+`budgets.moves` in the capabilities says that a server takes moves.
+
 A request carrying a native web search tool reads pages into its input that its body does not hold (the provider bills
 them as input): under a cap its input bound is its body's plus an allowance. Claude's own search, an explicit `native`
 pick, does not run under a cap: each search has a per-use fee the cap cannot reserve yet, so a capped claude-agent run

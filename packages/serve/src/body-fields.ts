@@ -49,7 +49,7 @@ export const BODY_FIELDS = {
   createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision" && field !== "mcp_grants"), ...HANDED_SECRET_FIELDS],
   // A host's message for a firing (trigger_firing), as createRun's run for one.
   sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
-  raiseRunCap: ["max_cost_usd", "host_cap", "limits", "ceiling_usd", "after_message_id"],
+  raiseRunCap: ["max_cost_usd", "host_cap", "limits", "ceiling_usd", "after_message_id", "move"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],
   gradeRun: ["correct", "expected", "source", "label"],

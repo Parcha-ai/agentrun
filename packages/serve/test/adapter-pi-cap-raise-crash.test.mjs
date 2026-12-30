@@ -88,7 +88,10 @@ function stoppingAt(point) {
   return { wrap, stopped, release: () => fail(new Error("the test ended")) };
 }
 
-async function crashedRaise(t, point, { short = false } = {}) {
+/** `move`: the run's cap is split and the shared budget is spent, and a move of the unused allowance wakes it, its cap as
+ *  it was. `meanwhile(server)`: what lands between the first runner's loss and the next claim. */
+const SPLIT = { capUsd: 1.0001, allowances: [{ provider: "anthropic", usd: 0.0001 }, { provider: "openai", usd: 1 }] };
+async function crashedRaise(t, point, { short = false, move = false, meanwhile } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-raise-crash-"));
   const { server, stores, runOut } = await openStores(dir);
   const runners = [];
@@ -102,7 +105,7 @@ async function crashedRaise(t, point, { short = false } = {}) {
   });
   await server.agents.create({ id: "agent-1", name: "Raise crash" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
-  let capUsd = CAP;
+  let capUsd = move ? SPLIT.capUsd : CAP;
   const sent = [];
   const script = [{ say: "done" }];
   const spec = piAdapterSpec({ script, tools: {}, hooks: quiet }, { fetch: scriptedOrigin(script, sent) });
@@ -110,7 +113,7 @@ async function crashedRaise(t, point, { short = false } = {}) {
   const loop = createAdapterLoop(async (claim, run) => ({
     ...(await spec(claim, run)),
     cap: runCap,
-    runCap: ({ capUsd: () => capUsd, modelOf: () => SONNET }),
+    runCap: move ? { capUsd: () => capUsd, modelOf: () => ({ ...SONNET, chargedBy: "anthropic" }), allowances: () => SPLIT.allowances } : { capUsd: () => capUsd, modelOf: () => SONNET },
   }), { restartLimit: MAX_RESTARTS });
   // The first runner's journal stops at the point; the second's is the store's own.
   const first = (deps) => loop({ ...deps, journal: (claim) => stop.wrap(deps.journal(claim)) });
@@ -130,13 +133,14 @@ async function crashedRaise(t, point, { short = false } = {}) {
   // `short`: above the cap, below the request's least cap: it resumes the run, and the follow-up's request is refused.
   const [budget] = await rootEntries(stores[0], "agentrun.budget");
   const to = short ? Number(((CAP + budget.pending.least_cap_usd) / 2).toFixed(6)) : RAISED;
-  capUsd = to;
-  const raise = await sendCommand(server, "run-1", { kind: "raise", body: { capUsd: to } });
+  if (!move) capUsd = to;
+  const raise = await sendCommand(server, "run-1", move ? { kind: "move", body: { id: "m-1", from: "openai", usd: 1 } } : { kind: "raise", body: { capUsd: to } });
   await within(stop.stopped, `the first runner's journal to stop at ${point}`);
   // The run moves from the first runner to the second by the first's loss alone: killed, its claim run out on the
   // stores' clock. A claim lost while its follow-up's request was out would have that request sent once more by the
   // claim that took it (the lost one booked cut): that path is its own case below, forced, never left to the clock.
   runners[0].kill();
+  await meanwhile?.(server);
   runOut();
   runners.push(startRunner({ store: stores[1], createLoop: loop, name: "runner-b", ...STEADY }));
   const row = await settled(short ? "parked" : "ended").catch(async (error) => {
@@ -158,6 +162,19 @@ for (const [point, words] of [["submission", "before its follow-up's submission 
     assert.ok(taken.takenAt !== null && taken.refused === null, `the raise row is taken, not refused: ${JSON.stringify(taken)}`);
     const raises = await rootEntries(w.store, "agentrun.raise");
     assert.deepEqual(raises.map((data) => [data.capUsd, data.takes]), [[RAISED, [w.raise.id]]], "one raise entry, never a second");
+  });
+}
+
+// The same loss with a move of the run's budgets in the raise's place, and with a raise landing before the next claim.
+for (const [point, raised] of [["submission", false], ["after", false], ["submission", true]]) {
+  test(`a move taken whose runner is lost at the follow-up's ${point}${raised ? ", a raise landing before the next claim" : ""}: moved once, told once, and the run ends`, async (t) => {
+    const to = 1.5;
+    const w = await crashedRaise(t, point, { move: true, ...(raised ? { meanwhile: (server) => sendCommand(server, "run-1", { kind: "raise", body: { capUsd: to } }) } : {}) });
+    const told = w.sent.map((body) => JSON.stringify(body.messages ?? []).split("continue the task").length - 1);
+    assert.deepEqual(told, [1], `one request, the run told once: ${JSON.stringify(w.sent.map((body) => body.messages))}`);
+    const raises = await rootEntries(w.store, "agentrun.raise");
+    assert.deepEqual(raises.map((data) => [data.capUsd, data.moves]), [[SPLIT.capUsd, [{ id: "m-1", from: "openai", usd: 1 }]], ...(raised ? [[to, undefined]] : [])]);
+    assert.deepEqual(raises[0].allowances, [{ provider: "anthropic", usd: 0.0001 }, { provider: "openai", usd: 0 }]);
   });
 }
 

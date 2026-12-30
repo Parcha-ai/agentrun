@@ -126,6 +126,9 @@ export interface RunDecisions {
 export interface RunCap {
   /** The run's one rule for every model request (a model booking's beforeRequest), its decisions' models known to it. */
   readonly before: BeforeRequest;
+  /** What the charges naming `provider` have spent and hold now, as the run's allowances draw them (allowanceRoomOf), given
+   *  to `read` in turn with the run's admissions (RunBooking.look). Null: not known. 0 for a provider the host absorbs. */
+  drawn(provider: string, read: (usd: number | null) => void, signal?: AbortSignal): Promise<void>;
   /** A model request as `before` prices it (port.ts capRequestOf, with the same models): what the wrap-up's note and the
    *  reserve (requestFigures) price, so they price it as admission does. */
   asked(request: PricedRequest): ModelCapRequest;
@@ -339,6 +342,13 @@ export function runCap(options: RunCapOptions): RunCap {
   const rating = options.rateOf ? { rateOf: options.rateOf, ...(options.turnBudget && options.pendingTickets && { pendingTickets: options.pendingTickets }), ...(options.amendReservation && { amendReservation: options.amendReservation }), ...(options.recoverReservation && { recoverReservation: options.recoverReservation }), ...(servedBy ? { servedBy } : {}) } : undefined;
   return {
     before,
+    drawn: (provider, read, signal) => before.look(({ spentUsd, spentByUsd, inFlight, leftOpen }) => {
+      if (absorbs?.(provider)) return read(0);
+      let usd = spentUsd === null ? Number.NaN : (spentByUsd[provider] ?? 0);
+      for (const flight of inFlight) if (flight.chargedBy === provider) usd += (flight.holdUsd ?? Number.NaN) * (options.rateOf?.(provider, flight.meter ?? "tokens") ?? 1);
+      for (const open of leftOpen) if (open.chargedBy === provider) usd += open.usd ?? Number.NaN;
+      read(Number.isFinite(usd) && usd >= 0 ? usd : null);
+    }, signal),
     asked: (request) => capRequestOf("asked", request, pricing),
     async decisions(writer, decisionOptions = {}) {
       const steps = await stepsOn(writer, before, decisionOptions.flush, "decision", forget, rating);
