@@ -1419,7 +1419,7 @@ test("a folder that shuts others out and holds nothing any more is emptied in th
 	assert.deepEqual(written(sink, "remove"), ["d/a"]);
 });
 
-test("where the synced folder itself lists with nothing in it, it is looked at: one its user can't enter fails the save, one filled by then deletes nothing, one empty is emptied", async () => {
+test("where the synced folder itself lists with nothing in it, it is looked at: one its user can't enter fails the save, one opened again is saved whole, one filled by then deletes nothing, one empty is emptied", async () => {
 	const { state, sink, client, sync } = overCap([dir("d"), file("d/a")]);
 	assert.equal((await sync.baseline()).ok, true);
 	const { call } = client;
@@ -1433,7 +1433,18 @@ test("where the synced folder itself lists with nothing in it, it is looked at: 
 	};
 	state.entries = [];
 	const { code, message } = (await sync.sync()).error;
-	assert.deepEqual([code, message, sink.calls], ["denied", "the computer's user can't read the folder itself, so nothing of it is saved: chmod u+rx it", []]);
+	assert.deepEqual([code, message, sink.calls], ["denied", "the run's folder itself can't be read by the computer's user, so nothing is saved: chmod u+rx it", []]);
+	client.call = ((was) => (method, params) => {
+		if (method === "files.list" && state.entries.length > 0) return call(method, params);
+		return was(method, params);
+	})(client.call);
+	state.entries = [dir("d"), file("d/a"), file("n")];
+	assert.equal((await sync.sync()).ok, true, "opened again");
+	assert.deepEqual(sink.calls, [["put", "n", "x"]]);
+	state.entries = [dir("d"), file("d/a")];
+	assert.equal((await sync.sync()).ok, true);
+	sink.calls.length = 0;
+	state.entries = [];
 	inside = NOT_THERE;
 	lists = 0;
 	entries.push(file("d/a"));

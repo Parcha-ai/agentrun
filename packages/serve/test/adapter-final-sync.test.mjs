@@ -75,7 +75,7 @@ test("a final sync of a folder over a cap, what fits saved: the run says how man
 });
 
 /** A run's last copy as its claim makes it (synced-folder.ts), of a folder saved as `before` whose computer now lists `now`,
- *  the directory `shut` unreadable at the client's answer: the guarded final sync, and the saved copy's paths. */
+ *  the directory `shut` unreadable at the client's answer ("" the folder itself, which lists as empty and is not entered): the guarded final sync, and the saved copy's paths. */
 async function lastCopy(before, now, shut) {
   const { FolderSync } = await import("@parcha/agentrun-computer");
   const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
@@ -86,6 +86,8 @@ async function lastCopy(before, now, shut) {
     async call(method, { path }) {
       if (method === "files.list" && shut !== undefined && path === at(shut)) return { ok: false, error: { code: "denied", message: "permission denied" } };
       if (method === "files.list") return { ok: true, value: { entries: state.entries, truncated: false } };
+      if (method === "files.stat" && path.includes("/.not-there-")) return { ok: false, error: { code: shut === "" ? "denied" : "not_found", message: "no" } };
+      if (method === "files.stat" && path === "/workspace") return { ok: true, value: { type: "dir", size: 1, mode: 0o644, mtimeMs: 1 } };
       if (method === "files.stat") return { ok: true, value: { ...state.entries.find((one) => one.path === path), mode: 0o700 } };
       if (method === "files.read") return { ok: true, value: { data: "eA==", size: 1, eof: true } };
       return { ok: false, error: { code: "unsupported", message: method } };
@@ -117,6 +119,18 @@ test("the last copy of a folder with a name that can't be stored, or a folder it
   assert.deepEqual([...shut.files].sort(), ["d/a", "d/b", "old", ...fresh].sort());
   assert.deepEqual(two.said.map((entry) => entry.data.words), ["Not saved in the run's folder: \"d/\" (the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it). The rest is saved."]);
   assert.deepEqual(outcomeOf(two.row), outcomeOf(clean.row));
+});
+
+test("the last copy of a folder whose user can't enter the folder itself: nothing saved is gone, and the run says that files may be missing, with no number", async (t) => {
+  const whole = await lastCopy(["d/", "d/a", "old"], [], "");
+  const shut = await ended(t, whole.final);
+  assert.deepEqual([...whole.files].sort(), ["d/a", "old"]);
+  const words = "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.";
+  assert.deepEqual(shut.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["denied", words, false]]);
+  assert.deepEqual([shut.view.folder_sync_failed.reason, "left_out" in shut.view.folder_sync_failed], ["failed", false]);
+  const emptied = await lastCopy(["d/", "d/a", "old"], []);
+  assert.deepEqual((await ended(t, emptied.final)).said, []);
+  assert.deepEqual([...emptied.files], [], "really emptied");
 });
 
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {

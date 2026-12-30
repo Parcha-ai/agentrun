@@ -792,7 +792,7 @@ export class FolderSync {
 		if (listed.size === 0 && got.value.unkept.length === 0 && manifest.size > 0) {
 			const root = await this.#look("", undefined, signal);
 			if (!root.ok) return root;
-			if (root.value === "shut") return fail("denied", "the computer's user can't read the folder itself, so nothing of it is saved: chmod u+rx it");
+			if (root.value === "shut") return fail("denied", "the run's folder itself can't be read by the computer's user, so nothing is saved: chmod u+rx it");
 			rootFilled = root.value === "filled";
 		}
 		const counts: SyncCounts = { put: 0, mkdir: 0, removed: 0, meta: false };

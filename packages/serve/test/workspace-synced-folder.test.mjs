@@ -157,7 +157,7 @@ test("a file whose name the disk can't take keeps nothing else from it: the comm
 const wordsFor = (path, redact = keepText, dir = false) => unkeptWords({ named: [{ path, dir, reason: "name" }], count: 1, entries: 1 }, redact);
 const BACKSLASH = "(its name holds a backslash: rename or remove it)";
 
-test("a name is covered by the run's redactor before it is quoted or cut", () => {
+test("a name that can't be kept is covered as the run's other words are", () => {
   const plain = "made-up-Held-value-4711";
   const long = `made-up-${"Qz7".repeat(17)}x`;
   assert.equal(long.length, 60);

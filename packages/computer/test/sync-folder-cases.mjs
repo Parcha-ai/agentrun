@@ -162,6 +162,24 @@ export const CASES = [
 		},
 	},
 	{
+		name: "the synced folder itself, its user may list it and not enter: the sync fails and deletes nothing; entered again, it is whole; emptied, its files are deleted",
+		setup: "mkdir d && printf 'a\\n' > d/a",
+		async run(folder) {
+			const enters = await folder.chmod("644");
+			const shut = await folder.asked(10_000);
+			// Root enters it all the same.
+			if (enters) assert.equal(shut.ok, true);
+			else assert.deepEqual([shut.error.code, shut.error.unsaved], ["denied", undefined]);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call !== "meta"), []);
+			await folder.chmod("755");
+			assert.equal((await folder.asked(20_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call !== "meta"), []);
+			await folder.sh("rm -r d");
+			assert.equal((await folder.asked(30_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove").map(([, path]) => path), ["d/a", "d"]);
+		},
+	},
+	{
 		name: "a move: the file put at its new path before it is removed from its old, each once",
 		setup: "printf 'a\\n' > a.txt && mkdir keep && printf 'k\\n' > keep/k",
 		async run(folder) {
@@ -355,6 +373,12 @@ export async function folderOf(client, base, name, setup, { pieces = false } = {
 	assert.equal(baseline.ok, true, JSON.stringify(baseline));
 	return {
 		sh,
+		/** The folder itself given `mode`: whether the computer's user can still enter it. */
+		async chmod(mode) {
+			const ran = await client.call("exec.run", { argv: ["sh", "-c", 'chmod "$2" "$1" && if test -x "$1"; then echo yes; fi', "sh", root, mode], timeoutMs: 30_000 });
+			assert.equal(ran.ok && ran.value.exitCode, 0, JSON.stringify(ran));
+			return Buffer.from(ran.value.stdout, "base64").toString() === "yes\n";
+		},
 		sink,
 		reads,
 		/** `entries` pushed into the folder as a runner pushes them (FolderSync.push), its baseline taken again. */

@@ -794,8 +794,8 @@ export const lostOf = ({ code, unsaved }: { readonly code: string; readonly unsa
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */
 const NAME_SHOWN = 80;
 /** `path` as a person reads it, `end` after it (a folder's "/"). The whole of it passes `redact` first, as the computer has
- *  it: a value it holds is found neither in a quoted name nor in half of one. Then it is quoted, a line break and every
- *  other character not seen as it stands written as its escape, and cut short last, never inside an escape. */
+ *  it. Then it is quoted, a line break and every other character not seen as it stands written as its escape, and cut short
+ *  last, never inside an escape. */
 function quotedName(path: string, end: string, redact: (text: string) => string): string {
   const escaped = (char: string) => JSON.stringify(char).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (one) => Array.from({ length: one.length }, (_, i) => `\\u${one.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
   const all = Array.from(`${redact(path)}${end}`, escaped);
