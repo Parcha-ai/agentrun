@@ -91,7 +91,7 @@ export const TREE_WIDE = {
 /** The tests that hold a list, a count or a hash of what the source declares (the routes, the package layers, a skill's length)
  *  and import none of it by a path a change would show: near runs them for any change. Same shape as TREE_WIDE. */
 export const GUARDS = {
-  'test:release': ['scripts/check-direction.test.mjs'],
+  'test:release': ['scripts/check-direction.test.mjs', 'scripts/ci-affected.test.mjs'],
   '@parcha/agentrun': ['test/skill.test.mjs'],
   '@parcha/agentrun-serve': ['test/server-extraction-contract.test.mjs', 'test/server-reads-contract.test.mjs'],
 };
@@ -120,6 +120,8 @@ export const REACHES = [
   { paths: /^packages\/serve\/src\/decision-cap\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/workflow-cap.test.mjs'] },
   // What the server says of a run's budgets (GET /capabilities, the OpenAPI document) and the limits it takes.
   { paths: /^packages\/serve\/src\/(?:run-limits|server|openapi)\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/run-limits-routes.test.mjs'] },
+  // The cap in a host's own dollars, which the team tool says.
+  { paths: /^packages\/serve\/src\/host-cap\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/host-cap.test.mjs', 'test/host-cap-who.test.mjs'] },
 ];
 
 /** Near leaves a test file that takes longer than this (scripts/ci-timings.json) to the merge queue, unless it changed or REACHES names it. */
