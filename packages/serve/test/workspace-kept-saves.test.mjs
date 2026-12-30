@@ -165,7 +165,7 @@ test("what the run was handed is cut from a file saved later, though its end era
   await (await runnerOf(t, one, "runner-b")).look();
   await until(() => one.account.calls.length === 2, () => `the computer stays: ${JSON.stringify(one.account.calls)}\n${one.log.join("\n")}`);
   assert.deepEqual([one.text("notes.txt"), one.text("plain.txt")], ["the key is [redacted]\n", "nothing in it\n"]);
-  assert.deepEqual(await one.notes(), [], "and nothing sealed is left beside it");
+  await until(async () => (await one.notes()).length === 0, "something sealed is left beside it");
 });
 
 test("where what the run was handed can't be read back, no file is saved", async (t) => {
