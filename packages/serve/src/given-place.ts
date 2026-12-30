@@ -76,6 +76,9 @@ export async function givePlace<T>(store: Places, runId: string, kind: DeviceKin
   }
 }
 
+/** Marks run `runId`, which has files of a run that holds a `kind` that stays (runner/earlier-folder.ts), as that one is. */
+export const holdsToo = (store: Pick<Store, "settings">, runId: string, kind: DeviceKind): Promise<void> => store.settings.put(markOf(runId), kind);
+
 /** Before run `runId` is deleted: a run its lead started since the place was given is marked too. */
 export async function keepPlace(store: Places, runId: string): Promise<void> {
   const kind = await holdsPlace(store, runId);
