@@ -317,9 +317,13 @@ test("another checkout in this one, or a new file gone before it is read, is lef
   await put("alpha.ts", "two\n");
   await put("gone", "gone\n");
   await put("new", "new\n");
-  // Listed and then removed, before its turn to be read.
+  // Listed, then removed as its turn comes, before it is read.
   const hands = shell(cwd);
-  const went = { exec: (command, ...rest) => hands.exec(command.replace("\n} | {\n", "\n  rm -f gone\n} | {\n"), ...rest) };
+  const went = { exec: (command, ...rest) => {
+    const removes = command.replace("\n    old=\n", '\n    old=\n    [ "$path" != gone ] || rm gone\n');
+    assert.notEqual(removes, command);
+    return hands.exec(removes, ...rest);
+  } };
   const diff = await diffOf(went)();
   assert.deepEqual(diff.perFileStats.map((row) => row.path), ["alpha.ts", "new"]);
   assert.deepEqual(diff.omitted, { files: 0, exact: true });

@@ -35,7 +35,7 @@ export const idleStoppedTurn = `${stoppedTurn} AND imported_from IS NULL AND pur
 
 /** Reopening checks the launch harness, even before a proposal links the learning run.
  *  The caller supplies its dialect's JSON expression for the harness. `orFailed`: the failed ends a message opens too
- *  (machineFailed), and the one a goal's wake does. */
+ *  (machineFailed). */
 export const reopenableRun = (harness: string, orFailed = ""): string => `(state = 'ended' OR (${stoppedTurn})${orFailed}) AND imported_from IS NULL AND purged_at IS NULL
   AND ${agenticRevision}
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${harness} = 'learning')`;

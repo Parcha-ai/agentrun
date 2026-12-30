@@ -14,7 +14,6 @@ import { WebSocket } from "ws";
 import { FAL_LENGTH_RULES } from "../dist/fal-length-rule.js";
 import { attachMessage } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { goalRowId } from "../dist/store/goal-row.js";
 import { openStore } from "../dist/store/index.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
@@ -109,18 +108,17 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
 }
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
-  test(`${harness}: without the option, a spent budget at 429 ends the run in the gateway's words, asked once, and a run the server keeps going gets no wake`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
-    withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_GOES_ON: "granted" });
+  test(`${harness}: without the option, a spent budget at 429 ends the run in the gateway's words, asked once`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
     const at = await behindGateway(t, harness, { definition: { tools: ["wake"] } });
     at.state.refusal = { ...SPENT, status: 429 };
     const runId = await at.start();
     const run = await at.settle(runId);
-    assert.deepEqual([run.status, run.pending, run.goes_on], ["failed", null, undefined], JSON.stringify(run));
+    assert.deepEqual([run.status, run.pending], ["failed", null], JSON.stringify(run));
     assert.match(run.error?.message, /Budget has been exceeded! Current cost: 1\.02, Max budget: 1\.0/);
     assert.equal(at.posts().length, 1, "the refused request is not asked again");
     assert.equal(run.cost?.usd ?? 0, 0, "the refused request cost nothing");
     await until(async () => (await at.store.runs.get(runId)).endedAt !== null, 60_000, "the run's end");
-    assert.equal(await at.store.triggers.get(goalRowId(runId)) ?? undefined, undefined, "no wake");
   });
 }
 
