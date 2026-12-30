@@ -2050,7 +2050,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
         }
         const turn = held.line.turn();
-        const answered = await held.client.call(method, params, options);
+        const answered = await watched(held, method, held.client.call(method, params, options));
+        // Its connection was replaced while it went unanswered: no step of a sync is asked again alone, the sync is made
+        // again whole.
+        if (answered === undefined) return { ok: false, error: state.spent ?? { code: "gone", message: unansweredInCallWords(renewal.replaces) } };
         if (answered.ok || state.spent || superseded(state, held) || answered.error.code !== "gone") return answered;
         if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const unsent = answered.error.goneReason === "not_connected";

@@ -612,7 +612,7 @@ test("a connection that hangs is asked for a sign of life once at the run's end,
 });
 
 /** Bounds under which a call unanswered for 30 ms has its computer asked for a sign of life. */
-const SILENT = { ...BOUNDS, quietMs: Number(process.env.QUIET_MS ?? 30), pingMs: 20 };
+const SILENT = { ...BOUNDS, quietMs: 30, pingMs: 20 };
 /** A first connection that stands and answers nothing `but` these methods, until `free`; every later one answers. */
 function hush(machine, ...but) {
   let free;
@@ -1768,6 +1768,25 @@ test("a last copy cut while it moves, the connection back: the same copy goes on
   await one.answer.release();
   assert.deepEqual(one.seen.released, ["c1"]);
 });
+
+for (const step of ["files.list", "files.read"])
+  test(`a save whose connection goes silent at ${step}: a second connection takes its place, the save never counts as done with a file missing, and the next one holds every file`, { timeout: 20_000 }, async (t) => {
+    const { seen, answer, machine, disk, pass } = await desktop(t, { reconnect: { ...SILENT, withinMs: 60_000 } });
+    const names = Array.from({ length: 12 }, (_, n) => `f${n}.txt`);
+    for (const name of names) writeFileSync(join(machine.root, name), name);
+    const landed = () => [...disk.files.keys()].filter((key) => /\/f\d+\.txt$/.test(key)).length;
+    let hung = false;
+    machine.hold = (method, nth) => (nth === 1 && (hung ||= method === step) ? new Promise(() => {}) : undefined);
+    const save = answer.finalSync.sync();
+    await until(() => hung);
+    pass(5_000);
+    const first = await save;
+    assert.ok(!first.ok || landed() === names.length, `said done with ${landed()} of ${names.length}`);
+    assert.equal((await answer.finalSync.sync()).ok, true);
+    assert.equal(landed(), names.length);
+    assert.deepEqual([seen.connects, seen.created, seen.released], [2, ["c1"], []]);
+    await answer.release();
+  });
 
 test("a last copy cut while it moves, the connection never back: given up once it stood still for the copy's own time, never held for a call's longer wait, said once, and the computer goes", async (t) => {
   const one = await desktop(t, { reconnect: { ...BOUNDS, withinMs: 600_000 } });
