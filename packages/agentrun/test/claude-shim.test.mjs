@@ -2362,10 +2362,18 @@ test("no sign of work is given in a run opened between two turns", async (t) => 
   assert.equal(await passes(10_000), 0);
 });
 
-test("a server that says no turn's start: an answer of the turn says that it works", async (t) => {
+test("a server that says no turn's start: a piece of an answer says that a turn works", async (t) => {
   const { hub, passes } = await watched(t);
+  hub.send({ live: { id: "m-1", at: 0, text: "one" } });
   hub.send({ message: callOf("t-1") });
-  assert.equal(await passes(2_000), 1);
+  assert.equal(await passes(2_000), 2);
+});
+
+test("no sign of work is given for a message the run sends again after the history of a run between two turns", async (t) => {
+  const { hub, passes } = await watched(t);
+  // As the run does with what its journal did not have yet when the history was read.
+  hub.send({ message: callOf("t-1") });
+  assert.equal(await passes(10_000), 0);
 });
 
 test("no sign of work is given to a terminal that joins a turn the run shows nobody at work: its sub-agents alone work", async (t) => {
@@ -2428,9 +2436,10 @@ test("no sign of work is given once Esc asked for a stop: not while the turn win
   hub.send({ message: resultOf("t-1") });
   assert.equal(await passes(10_000), 1);
   hub.send({ message: ended("r-1") });
-  // The next turn, also one of which only an answer says that it works.
+  // The next turn, also one of which only a piece of an answer says that it works.
+  hub.send({ live: { id: "m-2", at: 0, text: "one" } });
   hub.send({ message: callOf("t-2", "m-2") });
-  assert.equal(await passes(2_000), 2);
+  assert.equal(await passes(2_000), 3);
 });
 
 test("a stop the run refuses leaves the turn working, and the terminal is given the sign of work again", async (t) => {

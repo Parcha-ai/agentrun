@@ -20,9 +20,9 @@ stand-in session with the CLI's own recorded output:
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
 - It takes that sign away when one of its own dialogs (`/help`, `/diff`) closes, and says nothing of it. So while a turn
   works, the shim gives it the start of an answer again every 2 seconds, with nothing in it and nothing sent to the run.
-  A turn works from what the run sends of it (its start, or an answer) until its result or the connection's loss: none is
-  given between turns or while the run waits, is paused or has ended. None is given after Esc either, until the turn ends
-  or the stop is refused, nor while an answer is being written.
+  A turn works from a `live` frame (its start, or a piece of its answer) until its result or the connection's loss: none
+  is given between turns or while the run waits, is paused or has ended. None is given after Esc either, until the turn
+  ends or the stop is refused, nor while an answer is being written.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent

@@ -332,7 +332,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const acks = new Map();
   let socket;
   let takesAgain = false; // this connection's history said the server takes a second sending of a message
-  let works = false; // the run has said on this connection that a turn works (its start, or an answer), and no result of its own since
+  let works = false; // a `live` frame on this connection (a turn's start, an answer's piece), and no result of the run's since
   let stopping; // the request id of an Esc pressed in that turn, until it has ended or the run refused the stop
   let typings = 0; // the messages and stops typed here
   let shut = false;
@@ -586,7 +586,6 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
       if (frame.message.type === "result") written(), (works = false), (stopping = undefined);
-      if (frame.message.type === "assistant") works = true;
       // A stop the run refused: the turn goes on.
       const { response } = frame.message;
       if (frame.message.type === "control_response" && response?.subtype === "error" && response.request_id === stopping) stopping = undefined;
@@ -594,7 +593,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
-    if (isObject(frame.live)) return frame.live.starts === true ? ((works = true), starts()) : write(frame.live);
+    if (isObject(frame.live)) {
+      // Unlike a message, never sent again after a history: the turn works now.
+      works = true;
+      return frame.live.starts === true ? starts() : write(frame.live);
+    }
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
