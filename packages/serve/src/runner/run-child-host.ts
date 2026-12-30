@@ -1687,7 +1687,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     githubToken: async () => {
       // None once the claim is let go: a process its runner could not reap asks for nothing more.
       if (!commandGrants || grantsReleased || launch.github !== GITHUB_OPERATOR) return undefined;
-      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
+      operatorTokens ??= runOperatorGithub({ store, sealKey, data: deps.data, githubApi: deps.githubApi }, { runId: claim.runId, epoch: claim.epoch, agentId: run.agentId, labels: run.labels ?? {} }, (token) => cut.carry(claim.runId, [token]));
       return operatorTokens.current();
     },
     githubAppAccess: async () => {

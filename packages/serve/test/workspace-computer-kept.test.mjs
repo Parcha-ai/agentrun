@@ -3858,6 +3858,287 @@ test("a runner's shutdown after its last sync failed keeps the computer: the nex
   }
 });
 
+test("a runner that stops keeps the run's computer before it copies the folder a last time: ended in that copy, its next claim takes the same one back and saves every file", async () => {
+  const { RunnerClosing } = await import("../dist/workspace/archil-claim.js");
+  const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+  const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
+  const one = await syncedServer();
+  const stops = new AbortController();
+  const a = await one.claim(3, { close: runnerCloseOf(stops.signal) }, { holder: RUNNER_A });
+  const hooks = [];
+  registerComputerRelease({ beforeRelease: (hook) => void hooks.push(hook), beforeJobEnd() {}, releaseCut() {}, settle() {} }, a, { runId: "run-1", log: () => {} });
+  one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+  assert.deepEqual(await a.endCommands(), []);
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "nothing kept while its runner stays");
+  stops.abort(new RunnerClosing());
+  const put = one.disk.putObject;
+  let copying;
+  const copies = new Promise((resolve) => (copying = resolve));
+  one.disk.putObject = () => (copying(), new Promise(() => {}));
+  // The release's hooks in their order. The runner is ended while the copy still runs: nothing after it is ever reached.
+  const harness = { commit: async (fn) => fn({ appendEntry: async () => {} }) };
+  void (async () => { for (const hook of hooks) await hook(harness); })().catch(() => {});
+  await copies;
+  assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1", "kept before the copy ended");
+  one.disk.putObject = put;
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.deepEqual([b.savedWhole, creates(one.account), deletes(one.account)], ["c1", ["c1"], []]);
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+  await b.release();
+});
+
+test("a run that ends as its runner stops keeps no computer: the row written first is taken off and the computer goes", async () => {
+  const { RunnerClosing } = await import("../dist/workspace/archil-claim.js");
+  const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+  const one = await syncedServer();
+  const a = await one.claim(3, { close: runnerCloseOf(AbortSignal.abort(new RunnerClosing())) }, { holder: RUNNER_A });
+  await a.endCommands();
+  assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1");
+  await a.release();
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+/** A's release begun as its runner closes: the row that keeps the computer written, before any copy of the folder. */
+async function closingFirst(launch = {}, deps = {}, ran = 0) {
+  const { RunnerClosing } = await import("../dist/workspace/archil-claim.js");
+  const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+  const one = await syncedServer();
+  const a = await one.claim(3, { close: runnerCloseOf(AbortSignal.abort(new RunnerClosing())), ...deps }, { holder: RUNNER_A, ...launch });
+  one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+  one.clock.now += ran;
+  await a.endCommands();
+  assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1");
+  return { one, a };
+}
+
+for (const how of ["release", "leave"]) test(`a runner whose computer the run's next claim took back meanwhile lets nothing go at its ${how}: the next claim works on in it`, async () => {
+  const { one, a } = await closingFirst();
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(b.savedWhole, "c1");
+  assert.ok(!(await a[how]()));
+  await a.release();
+  assert.deepEqual(deletes(one.account), []);
+  one.account.computer.plant.file("/workspace/after.txt", "b's\n");
+  assert.equal((await b.finalSync.sync()).ok, true);
+  assert.equal(text(one.disk.files.get(`${RUN_ROOT}/after.txt`)), "b's\n");
+  await b.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const how of ["settle", "release", "leave"]) test(`the time of a computer the run's next claim took back, its stopping runner's ${how} after that, is booked up to that runner's keep and then from the next claim's start`, async () => {
+  const { ledger } = ledgerOf();
+  const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+  let lost = false;
+  // A claim that lost the run books nothing: its ledger refuses every step.
+  const paid = { ...ledger.paid, admit: async (step) => (lost ? Promise.reject(new Error("the claim lost the run")) : ledger.paid.admit(step)) };
+  const [first, next] = [ticker(), ticker()];
+  const { one, a } = await closingFirst({}, { spec: SIZED, compute: { ledger: { ...ledger, paid }, env, every: first.every } }, 30_000);
+  one.clock.now += 10_000;
+  lost = true;
+  const b = await one.claim(5, { hadComputer: async () => true, spec: SIZED, compute: { ledger, env, every: next.every } }, { holder: RUNNER_B });
+  assert.equal(b.savedWhole, "c1");
+  one.clock.now += 20_000;
+  await a[how]();
+  await a.release();
+  one.clock.now += 5_000;
+  await b.settle();
+  await b.release();
+  assert.deepEqual((await intervalsOf(one)).map((row) => [row.providerId, row.bookedMs]), [["c1", 55_000]], "30 s before the keep and 25 s of the next claim's");
+  assert.equal(one.store.computerIntervals.owed.size, 0);
+});
+
+test("the time a stopping runner's computer is kept counts from the end of its last copy; a park with its own end, as the runner closes, makes its copy and keeps it no longer than that", async () => {
+  const stops = await closingFirst();
+  stops.one.clock.now = T0 + 7 * 60_000;
+  assert.equal(await stops.a.park("shutdown"), true);
+  assert.equal((await readKept(stops.one.store.settings, "run-1")).until, T0 + 17 * 60_000);
+  assert.equal(text(stops.one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+  const parks = await closingFirst();
+  assert.equal(await parks.a.keepRow(parks.one.clock.now + 60_000), true);
+  assert.equal(text(parks.one.disk.files.get(`${RUN_ROOT}/late.txt`)), "whole\n");
+  const { until } = await readKept(parks.one.store.settings, "run-1");
+  assert.equal(until, T0 + 60_000);
+  assert.equal(await parks.a.park("approval"), true);
+  assert.equal((await readKept(parks.one.store.settings, "run-1")).until, until);
+});
+
+/** Runner B took the computer A's stop kept, and saves its folder whole, 30 files, when `how` comes after the tenth. */
+async function saveCut(how, extra = {}) {
+  const { one, a, on } = await cutShort(30, 5, extra);
+  await a.settle?.();
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const put = one.disk.putObject;
+  const leaves = new AbortController();
+  let puts = 0;
+  let stuck;
+  const reached = new Promise((resolve) => (stuck = resolve));
+  one.disk.putObject = async (...args) => {
+    if ((puts += 1) < 10) return put.apply(one.disk, args);
+    if (how === "killed") return (stuck(), new Promise(() => {}));
+    if (puts === 10 && how === "lost") one.store.runs.take("run-1", 6);
+    if (puts === 10) leaves.abort(new Error("the claim's work is cut"));
+    throw new FakeDiskError(503, "ServiceUnavailable", "cut");
+  };
+  one.clock.now = T0 + 8 * 60_000;
+  const b = one.claim(5, { hadComputer: async () => true, ...extra, signal: leaves.signal }, { holder: RUNNER_B }).then((claimed) => ({ claimed }), (error) => ({ error }));
+  if (how === "killed") await reached;
+  else assert.ok((await b).error, how);
+  one.disk.putObject = put;
+  return one;
+}
+
+for (const [how, says] of [["stops", "that stops"], ["lost", "that loses the run"], ["killed", "ended at once"]]) test(`a second runner ${says} while it saves the folder whole leaves the computer to the next claim, which saves every file`, async () => {
+  const one = await saveCut(how);
+  assert.deepEqual(deletes(one.account), [], "the only copy of its files is not let go");
+  // Past the end its first keep had.
+  one.clock.now = T0 + 12 * 60_000;
+  const c = await one.claim(7, { hadComputer: async () => true }, { holder: RUNNER_A });
+  assert.deepEqual([c.savedWhole, creates(one.account), deletes(one.account)], ["c1", ["c1"], []]);
+  assert.equal(saved(one).filter((path) => /^f\d+\.txt$/.test(path)).length, 30);
+  assert.equal(await readKept(one.store.settings, "run-1"), undefined, "its own once saved");
+  await c.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const [how, says] of [["killed", "ended"], ["lost", "lost the run"]]) test(`the time a computer waits after a runner ${says} while it saved the folder is booked to nobody: 40 minutes later the next claim books from when it holds the folder`, async () => {
+  const { ledger, admits } = ledgerOf();
+  const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+  const every = ticker();
+  const compute = { ledger, env, every: every.every };
+  const one = await saveCut(how, { spec: SIZED, compute });
+  const atStop = bookings(admits);
+  const before = (await intervalsOf(one)).map((row) => row.bookedMs);
+  assert.equal(one.store.computerIntervals.owed.size, 0);
+  one.clock.now = T0 + 48 * 60_000;
+  const c = await one.claim(7, { hadComputer: async () => true, spec: SIZED, compute }, { holder: RUNNER_A });
+  assert.deepEqual([c.savedWhole, creates(one.account)], ["c1", ["c1"]]);
+  assert.deepEqual(bookings(admits), atStop, "none of the wait");
+  one.clock.now += 20_000;
+  await c.release();
+  await every.settle();
+  assert.deepEqual((await intervalsOf(one)).map((row) => row.bookedMs), before.map((ms) => ms + 20_000), "20 s after the save");
+});
+
+test("a computer whose folder takes longer to save than its row's hour is kept while the save goes on", async (t) => {
+  const { one, a, on } = await cutShort(30, 5);
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const put = one.disk.putObject;
+  const ends = [];
+  // Each file takes six minutes, on the claim's clock and the store's: three hours in all.
+  let at = Date.now();
+  t.mock.method(Date, "now", () => at);
+  one.disk.putObject = async (...args) => {
+    at += 6 * 60_000;
+    one.clock.now += 6 * 60_000;
+    const landed = await put.apply(one.disk, args);
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    ends.push([one.clock.now, (await readKept(one.store.settings, "run-1")).until]);
+    await one.janitor();
+    return landed;
+  };
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.ok(ends.length >= 30 && ends.at(-1)[0] > T0 + 2 * 60 * 60_000, "longer than an hour");
+  assert.ok(ends.every(([clock, until]) => until > clock), "never over while it is saved");
+  assert.deepEqual([b.savedWhole, creates(one.account), deletes(one.account)], ["c1", ["c1"], []]);
+  await b.release();
+});
+
+test("a computer whose later end the store took, its answer lost, is still its claim's once its folder is saved", async (t) => {
+  const { one, a, on } = await cutShort(30, 5);
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const { settings } = one.store;
+  const { replaceIf } = settings;
+  let lost = 0;
+  settings.replaceIf = async (...args) => {
+    const took = await replaceIf.apply(settings, args);
+    if (took && lost === 0 && args[1]?.taker?.saving && args[2].until > args[1].until) throw ((lost += 1), new Error("the answer was lost"));
+    return took;
+  };
+  const put = one.disk.putObject;
+  let at = Date.now();
+  t.mock.method(Date, "now", () => at);
+  one.disk.putObject = async (...args) => {
+    at += 6 * 60_000;
+    one.clock.now += 6 * 60_000;
+    const landed = await put.apply(one.disk, args);
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    return landed;
+  };
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(lost, 1);
+  assert.deepEqual([b.savedWhole, creates(one.account), deletes(one.account)], ["c1", ["c1"], []]);
+  assert.equal(await readKept(settings, "run-1"), undefined, "its own once saved");
+  await b.release();
+});
+
+test("a disk that can't be listed as a kept computer's folder is saved leaves the computer to the next claim", async () => {
+  const { one, a, on } = await cutShort(30, 5);
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const list = one.disk.listPage;
+  let asked = 0;
+  one.disk.listPage = async () => { asked += 1; throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+  await assert.rejects(one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B }));
+  assert.ok(asked > 0, "it was to be listed");
+  assert.deepEqual(deletes(one.account), []);
+  one.disk.listPage = list;
+  const c = await one.claim(6, { hadComputer: async () => true }, { holder: RUNNER_A });
+  assert.deepEqual([c.savedWhole, creates(one.account)], ["c1", ["c1"]]);
+  assert.equal(saved(one).filter((path) => /^f\d+\.txt$/.test(path)).length, 30);
+  await c.release();
+});
+
+test("a computer that is gone while its folder is saved whole is not kept: its row goes, and the next claim starts a new one", async () => {
+  const { one, a, on } = await cutShort(30, 5);
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const { putObject } = one.disk;
+  const { connect } = one.account.provider;
+  let gone = false;
+  let puts = 0;
+  one.account.provider.connect = async (ref) => {
+    const connected = await connect(ref);
+    if (!connected.ok || ref.id !== "c1") return connected;
+    const client = connected.value.client;
+    const call = (...args) => (gone ? Promise.resolve({ ok: false, error: { code: "gone", message: "the sandbox is gone", retryable: false } }) : client.call(...args));
+    return { ok: true, value: { ...connected.value, client: Object.assign(Object.create(client), { call }) } };
+  };
+  one.disk.putObject = async (...args) => {
+    if ((puts += 1) === 10) (gone = true, one.account.computers.delete("c1"));
+    return putObject.apply(one.disk, args);
+  };
+  const b = await one.claim(5, { hadComputer: async () => true, reconnect: FAST }, { holder: RUNNER_B }).then((claimed) => ({ claimed }), (error) => ({ error }));
+  assert.ok(gone);
+  const row = await readKept(one.store.settings, "run-1");
+  assert.ok(row === undefined || row.ended === true, JSON.stringify(row));
+  assert.deepEqual([...new Set(deletes(one.account))], ["c1"]);
+  await b.claimed?.release();
+  const c = await one.claim(7, { hadComputer: async () => true, reconnect: FAST }, { holder: RUNNER_A });
+  assert.equal(c.savedWhole, undefined);
+  assert.ok(creates(one.account).length > 1, "a new one");
+  await c.release();
+});
+
+test("a run a person cancels while its folder is saved whole ends with no computer kept: its end lets it go", async () => {
+  const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
+  const one = await saveCut("stops");
+  one.store.runs.take("run-1", 5);
+  one.store.runs.end("run-1");
+  one.store.runs.set("run-1", "cancelled");
+  const setting = { kind: "sandbox", provider: "daytona" };
+  (await one.store.runs.get("run-1")).revisionId = "rev";
+  const runs = { ...one.store.runs, launch: async () => ({ body: { input: {}, title: "Test", place: { mode: "runner" } } }) };
+  const agents = { ...one.store.agents, revision: async () => ({ body: { computer: setting } }) };
+  assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1", "kept, as it was cut");
+  await runEndComputers({ store: { ...one.store, runs, agents }, computers: { kinds: KINDS, providers: { daytona: () => one.account.provider }, keyOf: (name) => getSealedKey(one.store, one.sealKey, name) }, env: {}, sealKey: one.sealKey, log: () => {}, retryMs: 50 })({ runId: "run-1", epoch: 5, startedAt: STARTED });
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.ok([undefined, true].includes((await readKept(one.store.settings, "run-1"))?.ended));
+});
+
 test("a second runner lost while it saves the folder whole says nothing is saved: what the run says stands", async () => {
   const { landedNote } = await import("../dist/runner/final-sync.js");
   const { one, a, notes, on } = await cutShort(30, 5);
