@@ -7,7 +7,8 @@ import Network
 /// URLSession: cancel(with:) there ends the connection and sends no close frame at all (read as bytes on macOS 26), and
 /// the server would take the Stop for a lost line.
 enum TellStopped {
-	/// True once the server answered the close. Nothing it sends before that is answered.
+	/// True once the server answered with the same code. A close of its own (it restarts, or it knows this Mac no more) is
+	/// no answer: it may have come before ours was read. Nothing else it sends is answered.
 	static func tell(_ settings: AttachSettings, token: String, within seconds: Double = 10) async -> Bool {
 		guard let url = try? settings.attachURL() else { return false }
 		let options = NWProtocolWebSocket.Options()
@@ -31,7 +32,10 @@ enum TellStopped {
 			func hear() {
 				line.receiveMessage { _, context, _, error in
 					let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
-					if meta?.opcode == .close { return end(true) }
+					if let meta, meta.opcode == .close {
+						if case .privateCode(let code) = meta.closeCode { return end(Int(code) == Attach.Close.stopped) }
+						return end(false)
+					}
 					if error != nil || context == nil { return end(false) }
 					hear()
 				}

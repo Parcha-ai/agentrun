@@ -88,10 +88,10 @@ the token could not be kept, Computerd says so: remove the Mac in the console's 
   says its token is revoked or unknown, or it paired as another kind of machine (pair again), or it speaks another
   protocol version (update Computerd).
 - **Stop the Agent**, in Computerd's menu: the step and every command under way end at once, with the programs they left
-  running, over SSH too, and the server stops the run that holds this Mac. With the server out of reach it is told at the
-  next contact, before anything else. It holds after a restart, until you choose **Allow Agents Again**. A program that
-  launchd or `open` started for an agent goes on, and what it did to your files stays.
-  Whoever can log in over SSH can still use Computerd there: the Stop is between this Mac and its server.
+  running, and the server stops the run that holds this Mac. With the server out of reach it is told at the next contact,
+  before anything else. It holds after a restart, until you choose **Allow Agents Again**. It also ends what was started
+  through Computerd over SSH. It does not end a program that launchd or `open` started for an agent, or undo what was done
+  to your files, and whoever can log in over SSH can still use Computerd: the Stop is between this Mac and its server.
 - **Which apps, and what the server gets:** `~/Library/Application Support/Computerd/policy.json` is yours to write.
   `"apps"` lets connections touch only the apps whose bundle ids it lists. `"server"` is what the server this Mac is
   paired with may use besides apps: `"exec"` (run programs), `"files"` (read and write files, tar archives too) and

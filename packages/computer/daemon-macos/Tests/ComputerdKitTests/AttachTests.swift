@@ -72,6 +72,22 @@ final class AttachTests: XCTestCase {
 		XCTAssertEqual(AttachSettings.load(path), AttachSettings(server: "https://a.example", computer: "c1"))
 	}
 
+	func testAFileWrittenBySomebodyElseLiftsNoStop() throws {
+		let path = NSTemporaryDirectory() + "computerd-\(UUID().uuidString)/attach.json"
+		defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		var stop = PersonStop(path: path)
+		stop.press()
+		stop.keep()
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		stop.read()
+		XCTAssertTrue(stop.stopped && stop.untold)
+		XCTAssertEqual(AttachSettings.load(path)?.stopped, true, "and it is written down again")
+		try AttachSettings(server: "https://a.example", computer: "c2").save(path)
+		stop.read()
+		XCTAssertFalse(stop.stopped || stop.untold, "a new pairing begins without one")
+	}
+
 	func testAStopNeedsNoFileAndSaysWhenItIsNotKept() throws {
 		let dir = NSTemporaryDirectory() + "computerd-\(UUID().uuidString)"
 		defer { try? FileManager.default.removeItem(atPath: dir) }

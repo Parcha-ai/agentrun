@@ -162,9 +162,12 @@ public struct PersonStop: Sendable {
 		read()
 	}
 
-	/// At the start, and after this Mac was paired or unpaired: a new pairing begins with no Stop.
+	/// At the start, and after this Mac was paired or unpaired. A new pairing begins with no Stop; for the same computer the
+	/// one held here stays, whatever the file says: what an agent left running can write there.
 	public mutating func read() {
+		let before = settings?.computer
 		settings = AttachSettings.load(path)
+		if let before, before == settings?.computer { return keep() }
 		stopped = settings?.stopped == true
 		untold = settings?.untold == true
 		kept = true

@@ -16,8 +16,11 @@ private final class FakeServer: @unchecked Sendable {
 	private var held: [Data] = []
 	private(set) var port: UInt16 = 0
 
-	/// first: sent on each socket as soon as it is open.
-	func start(port wanted: UInt16 = 0, first: String) throws {
+	private var closes: UInt16?
+
+	/// first: sent on each socket as soon as it is open. closes: instead, the first socket is closed with this code.
+	func start(port wanted: UInt16 = 0, first: String, closes code: UInt16? = nil) throws {
+		closes = code
 		let parameters = NWParameters.tcp
 		parameters.allowLocalEndpointReuse = true
 		let made = try NWListener(using: parameters, on: wanted == 0 ? .any : NWEndpoint.Port(rawValue: wanted)!)
@@ -45,7 +48,8 @@ private final class FakeServer: @unchecked Sendable {
 				let key = asked.split(separator: "\r\n").first { $0.lowercased().hasPrefix("sec-websocket-key:") }!.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
 				let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
 				let answer = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\nSec-WebSocket-Protocol: \(Attach.subprotocol)\r\n\r\n"
-				line.send(content: Data(answer.utf8) + frame(1, Data(first.utf8)), completion: .idempotent)
+				let own = n == 0 ? closes : nil
+				line.send(content: Data(answer.utf8) + (own.map { frame(8, Data([UInt8($0 >> 8), UInt8($0 & 255)])) } ?? frame(1, Data(first.utf8))), completion: .idempotent)
 				held[n] = Data(held[n][end.upperBound...])
 				open = true
 			}
@@ -54,7 +58,7 @@ private final class FakeServer: @unchecked Sendable {
 				case 1: got[n].append("text")
 				case 8:
 					got[n].append("close \(body.count < 2 ? "with no code" : "\(Int(body[0]) << 8 | Int(body[1]))")")
-					line.send(content: frame(8, Data(body)), completion: .idempotent)
+					if n > 0 || closes == nil { line.send(content: frame(8, Data(body)), completion: .idempotent) }
 				case 9: line.send(content: frame(10, Data(body)), completion: .idempotent)
 				default: break
 				}
@@ -168,6 +172,20 @@ final class StopTests: XCTestCase {
 		await until("an answer", on: server) { server.said.last == ["text"] }
 		XCTAssertEqual(server.said.first, ["close 4410"], "the stop comes first")
 		XCTAssertFalse(server.said.dropLast().joined().contains("text"), "and until it is told nothing is answered: \(server.said)")
+	}
+
+	/// A server that closes for a reason of its own has not heard the Stop, whichever came first.
+	func testAServersOwnCloseIsNoAnswerToTheStop() async throws {
+		for code in [1001, 1012, 4401, 4426] as [UInt16] {
+			let server = FakeServer()
+			try server.start(first: hello, closes: code)
+			defer { server.stop() }
+			let settings = AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1")
+			let first = await TellStopped.tell(settings, token: "t"), second = await TellStopped.tell(settings, token: "t")
+			XCTAssertFalse(first, "closed with \(code)")
+			XCTAssertTrue(second, "the next contact")
+			XCTAssertEqual(server.said.last, ["close 4410"])
+		}
 	}
 
 	func testStoppedBeforeARestartAndToldItDoesNotDial() async throws {
