@@ -601,6 +601,7 @@ test("a computer that isn't the run's own is neither recorded nor called a new o
     const held = await computerForClaim({ runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "desktop", provider: row.id } }, store, pairedDeps);
     assert.deepEqual([told, held.replaced], [[], undefined], "a paired computer");
     assert.equal(held.fresh, undefined, "a paired computer is never one the claim started: a person's own machine");
+    assert.deepEqual([held.paired, fauxDesk.paired], [true, undefined], "and the claim says it is one");
     assert.deepEqual(said.map((one) => one.replaced), [undefined], "its ready line says no new one");
     await held.release();
   } finally {
