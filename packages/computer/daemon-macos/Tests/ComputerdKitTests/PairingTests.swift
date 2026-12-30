@@ -113,6 +113,22 @@ final class PairingTests: XCTestCase {
 		XCTAssertEqual(e?.message, "This code is wrong, used, or has run out. Make a new one.")
 	}
 
+	func testACodeTheServerDoesNotKnowIsAWrongOneAtBothSteps() async throws {
+		for status in [401, 404, 501] {
+			let refused = pairer(status: status, body: Data(#"{"error":{"message":"not served here"}}"#.utf8), keep: { _, _ in XCTFail("kept a token for a refused code") })
+			var p = PairParams(server: "https://api.agentrun.ai", code: "K7PD-W3QX")
+			let first = await error { try await refused.owner(p) }
+			XCTAssertEqual(first?.message, "This code is wrong, used, or has run out. Make a new one.", "\(status)")
+			p.owner = "m1"
+			let second = await error { try await refused.pair(p, name: "m", hello: hello) }
+			XCTAssertEqual(second?.message, "This code is wrong, used, or has run out. Make a new one.", "\(status)")
+			let foreign = try await refused.owner(PairParams(server: "https://agents.example.com", code: "K7PD-W3QX"))
+			XCTAssertNil(foreign.owner, "\(status): another server is one that names nobody")
+		}
+		let broken = await error { try await pairer(status: 500).owner(PairParams(server: "https://api.agentrun.ai", code: "K7PD-W3QX")) }
+		XCTAssertTrue(broken?.message.contains("(500)") ?? false, "a broken server is no wrong code")
+	}
+
 	/// One `computerd pair`: what is said, which calls the app gets, and why it stopped.
 	private func line(_ whose: PairOwner, yes: Bool = false, types: String?) -> (said: String, calls: [String], owner: String?, stopped: String?) {
 		var said = "", calls: [String] = [], owner: String?

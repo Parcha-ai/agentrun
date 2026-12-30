@@ -57,6 +57,10 @@ public struct Pairer: Sendable {
 		return code
 	}
 
+	/// How a server answers a code it doesn't know: 501 is one that keeps no person's computers, and says no more than that.
+	private static let unknown: Set<Int> = [401, 404, 501]
+	private static var wrongCode: RPCError { .denied("This code is wrong, used, or has run out. Make a new one.") }
+
 	/// Whose the code is. A server that keeps no person's computers answers as for a wrong code (401), so there nobody is
 	/// named and the person decides about the server. AgentRun's own always names one: there it is a wrong code.
 	public func owner(_ p: PairParams) async throws -> PairOwner {
@@ -70,8 +74,8 @@ public struct Pairer: Sendable {
 			}
 			return PairOwner(server: base.absoluteString, owner: said.owner, account: PairOwner.line(said.account), place: PairOwner.line(said.place))
 		}
-		guard status == 401 || status == 404 else { throw RPCError.denied("\(base.absoluteString) didn't say whose the code is (\(status)): \(Self.words(data))") }
-		guard !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("This code is wrong, used, or has run out. Make a new one.") }
+		guard Self.unknown.contains(status) else { throw RPCError.denied("\(base.absoluteString) didn't say whose the code is (\(status)): \(Self.words(data))") }
+		guard !AttachSettings.isOwn(base.absoluteString) else { throw Self.wrongCode }
 		return PairOwner(server: base.absoluteString)
 	}
 
@@ -85,6 +89,8 @@ public struct Pairer: Sendable {
 		let path = p.owner == nil ? Attach.pairPath : Attach.ownedPairPath
 		let (status, data) = try await post(try AttachSettings.pairURL(p.server, path), try Coders.encode(PairRequest(code: code, name: name, hello: hello, owner: p.owner)))
 		guard status == 200 || status == 201 else {
+			// A person's code: it was good when they were asked, and is not any more.
+			if p.owner != nil && Self.unknown.contains(status) { throw Self.wrongCode }
 			throw RPCError.denied("\(base.absoluteString) refused the code (\(status)): \(Self.words(data))")
 		}
 		let result: PairResult
