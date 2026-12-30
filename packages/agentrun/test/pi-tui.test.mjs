@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
@@ -1435,9 +1436,7 @@ const showQuestion = (screen, pending) => screen.pause("question", parkOf({ pend
 test("trigger and server inputs are dim notices, and only the person's own echo clears a lost draft", () => {
   const words = "look again";
   const screen = questionScreen([user("first message"), { ...user(words), origin: "trigger" }]);
-  const box = screen.chat.children.find((child) => child.constructor.name === "UserMessageComponent");
-  assert.ok(box);
-  const boxes = () => screen.chat.children.filter((child) => child instanceof box.constructor);
+  const boxes = () => screen.chat.children.filter((child) => child instanceof UserMessageComponent);
   assert.equal(boxes().length, 1);
   assert.equal(screen.mine.has(words), false);
   screen.editor.setText(words);

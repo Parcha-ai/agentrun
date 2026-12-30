@@ -80,10 +80,10 @@ function questionNotice(question, questions) {
 
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
 export function parkOf(answer) {
-  if (answer?.idle_paused === true) return { park: "paused" };
-  if (answer?.status === "completed") {
+  if (answer?.idle_paused === true || answer?.status === "completed") {
     const text = typeof answer.result?.final_answer === "string" ? inert(answer.result.final_answer) : undefined;
-    return { park: "completed", notice: COMPLETED_NOTICE, ...(text ? { answer: text } : {}) };
+    const parked = answer.idle_paused === true ? { park: "paused" } : { park: "completed", notice: COMPLETED_NOTICE };
+    return text ? { ...parked, answer: text } : parked;
   }
   if (answer?.pending?.kind === "question") {
     const question = inert(String(answer.pending.question ?? "")).trim();
@@ -187,6 +187,11 @@ class Footer {
   }
   invalidate() {}
 }
+
+const originNotice = (message) => {
+  if (message.origin === "trigger") return "agentrun: this came from a trigger, not from a person:";
+  if (message.origin === "server") return "agentrun: the server wrote this:";
+};
 
 const userText = (message) => (typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 
@@ -792,8 +797,11 @@ export class PiScreen {
     const same = this.parkId === id;
     if (!same && this.waitingQuestion) this.finishQuestion();
     const reply = answer?.trim();
-    if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
-    else this.clearStreaming(false);
+    if (reply && reply !== this.lastAnswer) {
+      // A local send leaves the park before dialing. Still parked, we missed a whole turn between reads.
+      if (this.park?.mode === "completed" || this.park?.mode === "paused") this.say("agentrun: the run went on by itself and answered:");
+      this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
+    } else this.clearStreaming(false);
     if (mode === "completed" && this.queued) {
       const queued = this.queued;
       this.queued = undefined;
@@ -1010,7 +1018,7 @@ export class PiScreen {
           // A message pi's components cannot draw is left out, and the history after it is drawn.
         }
       }
-      this.recall(frame.history.filter((message) => message?.role === "user").map((message) => {
+      this.recall(frame.history.filter((message) => message?.role === "user" && !originNotice(message)).map((message) => {
         try {
           return userText(message);
         } catch {
@@ -1043,6 +1051,10 @@ export class PiScreen {
   placed(message) {
     if (message.role === "assistant") return this.turned();
     if (message.role !== "user") return;
+    if (originNotice(message)) {
+      this.stopped = false;
+      return;
+    }
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
     const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
@@ -1064,9 +1076,11 @@ export class PiScreen {
       case "user": {
         this.lastUser = undefined;
         const text = userText(message);
-        this.lastUser = text.trim();
         if (!text) return;
         this.finishQuestion();
+        const notice = originNotice(message);
+        if (notice) return this.say(`${notice}\n${text}`, "info", inert);
+        this.lastUser = text.trim();
         this.mine.set(text.trim(), (this.mine.get(text.trim()) ?? 0) + 1);
         if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
         this.chat.addChild(new P.UserMessageComponent(text, this.md));

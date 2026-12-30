@@ -430,7 +430,7 @@ for (const [where, more] of MODES) {
     const id = await blankRun(api, store);
     const tui = await attachPi(t, url, token, id);
     assert.deepEqual(tui.got[0].history, [], "no turn before the terminal's");
-    tui.send({ event: { type: "prompt", message: "Hello from the tui" }, ack: "a1" });
+    tui.send({ event: { type: "prompt", message: "Hello from the tui" }, ack: "a1", origin: "server" });
     await until(() => tui.answer("a1"), "its ack", 60_000);
     assert.deepEqual(tui.answer("a1"), { ack: "a1" });
     await until(() => answered(tui, "On Hello from the tui: done."), "the terminal hears its turn's answer", 120_000);
