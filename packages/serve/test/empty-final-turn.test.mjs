@@ -4,7 +4,8 @@
 // `details.reason` `no_answer`), never completed. The output contract's retry is never sent for an empty answer: what it
 // asks for is the answer the run does not have yet. Only a natural stop of a run no person has opened a turn in since its input
 // is asked again: a turn the cap's wrap-up ended, one a person stopped, a harness's halt, and a person's own follow-up
-// that shows nothing (a CLI's /compact) end as they did before. One whose cap leaves no room to ask again ends as it did
+// that shows nothing (a CLI's /compact) end as they did before. A turn a person's message joined is asked too, and with
+// nothing again its run ends as it is (message-joins-silent-turn.test.mjs). One whose cap leaves no room to ask again ends as it did
 // too, field for field, and its timeline says why it has no answer, in one line (NO_ROOM).
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -129,7 +130,7 @@ test("pi: a person who spoke in the run is there to see its turn: their own mess
   assert.equal(continuesOf(rows).length, 0, "never asked to go on once a person spoke");
 });
 
-test("pi: a person's message that joins the running turn leaves it owing an answer: asked once, and nothing again fails the run with no answer, never completed", { timeout: 120_000 }, async (t) => {
+test("pi: a person's message that joins the running turn leaves it owing an answer: asked once, and with nothing again the run ends as it is", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t);
   assert.equal((await api("POST", "/agents", agent("joined"))).status, 201);
   const gate = join(await scratch(t), "go");
@@ -141,11 +142,11 @@ test("pi: a person's message that joins the running turn leaves it owing an answ
   await follow(api, runId, ["completed", "failed"], { deadlineMs: 55_000 });
   const run = (await api("GET", `/runs/${runId}`)).body;
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
-  assert.deepEqual([run.status, run.error?.details], ["failed", { reason: "no_answer" }], JSON.stringify(run.error ?? run.result));
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(continuesOf(rows).length, 1, "one question for the turn, however many messages joined it");
 });
 
-test("pi: a person's message that joins the running turn, its cap leaving no room to ask again: the run ends as any silent one at its cap, with the line that says so", { timeout: 120_000 }, async (t) => {
+test("pi: a person's message that joins the running turn, its cap leaving no room to ask again: the run ends as it is", { timeout: 120_000 }, async (t) => {
   const { api } = await serve(t, { faux: OUTPUT_PRICED });
   assert.equal((await api("POST", "/agents", agent("joined"))).status, 201);
   const gate = join(await scratch(t), "go");
@@ -159,7 +160,7 @@ test("pi: a person's message that joins the running turn, its cap leaving no roo
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
   assert.equal(continuesOf(rows).length, 0);
-  assert.equal(noRoomOf(rows).length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  assert.equal(noRoomOf(rows).length, 0, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
 });
 
 test("pi: a turn a person stops is not asked to go on: the run ends stopped as before", { timeout: 120_000 }, async (t) => {

@@ -8,6 +8,7 @@ import { type CallEndData, type CallStartData, type CallStatus, type ChildData, 
 import { cutWordsOf } from "./cut-commands.js";
 import type { EndOfRunKept } from "../loop-contract.js";
 import { entriesOf, type Gate } from "../loop.js";
+import { endsCut } from "../redact.js";
 import { replayCliAsk } from "./look-back.js";
 
 /** The run's visible record, as the loop keeps it for a harness whose own records are resume log only (record: "loop"):
@@ -132,8 +133,9 @@ export interface CliRecord {
  *  message's timestamp: the Timeline dates its rows by them. `endsItsCalls`: a harness that says each call's end itself
  *  (pi, of the calls its tools nest: it reruns a replay-safe one a crash cut), so none is ended interrupted here.
  *  `rerunsSafe`: a CLI whose resume runs a replay-safe call a crash or a lapse cut again (its facts do not say
- *  rerunsStarted false: resumeUnstartedCalls), so that call's end is its run's, never interrupted here. */
-export async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false): Promise<CliRecord> {
+ *  rerunsStarted false: resumeUnstartedCalls), so that call's end is its run's, never interrupted here. `held`: the values
+ *  the run holds, for one the model says over a message that joins its turn. */
+export async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false, held: () => readonly string[] = () => []): Promise<CliRecord> {
   const root = await harness.root(context);
   // The sub-agents the harness started, by its id for each: their newest facts (KINDS.child) and conversation, what each
   // is saying, and the sub-agent each call is of.
@@ -311,10 +313,13 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       // Whitespace after a message flushed at the request before it joined that message's row, as the turn's text up to its
       // call always has: it is no message of its own.
       const joined = flushedAtRequest && said.trim() === "";
+      const goesOn = flushedAtRequest;
       flushedAtRequest = atRequest;
       if (joined) return;
+      // Words cut at a request or a message, and those that go on after them: a held value may run over that place.
+      const words = atRequest || goesOn ? endsCut(held())(said) : said;
       const length = cut?.stopReason === "length" ? { stopReason: "length" as const, ...(cut.outputTokens === undefined ? {} : { outputTokens: cut.outputTokens }), ...(cut.capCut === undefined ? {} : { capCut: { capUsd: cut.capCut.capUsd, raiseToUsd: cut.capCut.raiseToUsd } }) } : {};
-      await append(KINDS.message, { role: "model", text: said, ...length });
+      await append(KINDS.message, { role: "model", text: words, ...length });
     });
   };
   /** What sub-agent `child` said since its last boundary, on its own conversation. */
