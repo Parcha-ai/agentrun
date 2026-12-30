@@ -118,3 +118,4 @@ for (const kind of ["stop", "cancel"]) {
     assert.deepEqual(await Promise.all(runs.map((run) => messagesOf(store, run))), before, "no wake is told after");
   });
 }
+// Played once more on this commit.
