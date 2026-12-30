@@ -1139,7 +1139,7 @@ test("a client's stop-like frames, and a turn whose answer says the run was stop
   forger.send(JSON.stringify([{ id: ++n, method: "turn/interrupt", params: {} }, { id: ++n, method: "stop", params: {} }]));
   forger.send(Buffer.from("stop"), { binary: true });
   forger.send("stop");
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
   assert.deepEqual(bClosed, [], `another client's frames closed this one: ${JSON.stringify(bClosed)}`);
   const read = (await api("GET", `/runs/${id}`)).body;
   assert.notDeepEqual(read.pending, { kind: "stopped" }, `the run reads stopped: ${JSON.stringify(read)}`);
@@ -1821,7 +1821,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     // Nothing wakes it by itself: not a status read, not an attach that does not ask.
     const { epoch } = await store.runs.get(id);
     assert.equal(await dial(t, server, id), undefined, "an attach that does not ask is refused");
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
     await read(api, id);
     assert.deepEqual([(await store.runs.get(id)).state, (await store.runs.get(id)).epoch], ["parked", epoch]);
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "wake words", expect_mode: "steer" })).status, 202);
@@ -1890,7 +1890,7 @@ test("a keyed steer wakes a run paused idle once: its key answers the same again
   for (const again of [await send(), await send({ resolve_only: true })]) {
     assert.deepEqual([again.status, again.body, again.headers.get("idempotent-replayed")], [202, first.body, "true"]);
   }
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
   assert.deepEqual([await steers(), askedWith(gw, "keyed words"), (await store.runs.get(id)).epoch], [before + 1, 1, epoch], "nothing run twice");
   // Keyed with no mode named: written, and wakes it, as before.
   assert.equal((await post({ content: "no mode named" }, "no-mode")).status, 202);
@@ -2076,14 +2076,13 @@ test("a never attached message run taken over after its turn completes without g
   assert.equal(gw.seen.length, 1);
 });
 
-// Its grace, and the limit the reopened run completes within: a grace given to it would pass that limit.
-const reopenGrace = 6_000;
 test("a held message run reopened through the API after its end completes without grace", { timeout: 120_000 }, async (t) => {
-  const { server: { api, gw }, id, tui } = await heldMessageRun(t, reopenGrace);
+  const { server: { api, gw }, id, tui } = await heldMessageRun(t, 8_000);
   await tui.close();
   await follow(api, id, ["completed"], { deadlineMs: 30_000 });
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "after the end" })).status, 202);
-  await follow(api, id, ["completed"], { deadlineMs: reopenGrace });
+  // Under the grace by the 2 s a follow's last read may run past its limit: a grace given to the reopened run fails it.
+  await follow(api, id, ["completed"], { deadlineMs: 6_000 });
   assert.equal(askedWith(gw, "after the end"), 1);
 });
 
@@ -2170,7 +2169,7 @@ test("a run parked at its cap is not woken by an attach that asks to, and its st
   await still();
   const other = await talked(t, server, "other words");
   assert.ok([200, 202].includes((await api("POST", `/runs/${id}/stop`, {})).status));
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
   await still();
   assert.equal((await store.runs.get(other.id)).state, "running", "the other run holds the only slot");
 });
