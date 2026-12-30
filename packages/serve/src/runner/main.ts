@@ -430,12 +430,13 @@ export async function startRunnerProcess(options: RunnerProcessOptions): Promise
     // And a workflow run's own folder under this machine's temporary folder (workflow-temp.ts).
     const runEnded = removingWorkflowTemp(tmpdir(), projectRunEnded(store, typeof parts !== "function" ? runEndComputers({ store, computers: parts.computers, log: warn, env: parts.env, sealKey: seal.key, self: () => ({ runner: name, incarnation }) }) : undefined));
     const gates = runnerGates(store, options.dataDir, env, kind);
+    const livePlaces = livePlacesTold(env);
     runner = startRunner({
       store,
       sealKey: seal.key,
       usageEnv: env,
       createLoop,
-      livePlaces: livePlacesTold(env),
+      livePlaces: () => livePlaces,
       name,
       presence,
       // Each end counts where in the run's files what its caller handed it sits, as the server reads them.

@@ -1873,7 +1873,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     personLocation: async () => {
       if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
-      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.()?.livePlaces !== true);
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal, say) => {
@@ -3181,7 +3181,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
             ...((await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
-            ...(deps.serverFacts?.().livePlaces === true ? { livePlaces: true as const } : {}),
+            ...(deps.serverFacts?.()?.livePlaces === true ? { livePlaces: true as const } : {}),
             ...(launch.modelAccess && options.testModelLoginBaseUrl ? { testModelLoginBaseUrl: options.testModelLoginBaseUrl } : {}),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),

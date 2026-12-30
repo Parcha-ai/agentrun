@@ -1441,7 +1441,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // and where its requests reach no proxy of ours, nothing tells its sub-agents' calls apart. There the tool is not given
   // and no question asks for it: one place is all a person can give. So too on a runner not told that its server offers it.
   const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
-  const follows = !ownScripts && !children?.enabled && facts.wire !== "plan" && deps.serverFacts?.().livePlaces === true;
+  const follows = !ownScripts && !children?.enabled && facts.wire !== "plan" && deps.serverFacts?.()?.livePlaces === true;
   const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? [], follows) as never, ctx) : undefined;
   const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
