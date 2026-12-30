@@ -345,11 +345,13 @@ function editArgsDiff(args, expanded) {
       append(removed, "- ");
       append(added, "+ ");
     } else {
-      // A replacement can end mid-line: end the side that does, so a shared last line stays context. Where only the line
-      // breaks at the end differ they are the whole change, so each one shows as an empty line.
+      // A replacement can end mid-line: end the side that does, so a shared last line stays context; when the old text
+      // ends mid-line, the rest of the file follows both sides at the same place, so both get the break and a trailing
+      // break in the new text still shows as an empty line. Where only the line breaks at the end differ they are the
+      // whole change, so each one shows as an empty line.
       const sides = [before, after];
       const breaksOnly = sides.map((text) => text.replace(/\n+$/, "")).every((text, _, [first]) => text === first);
-      const [was, now] = sides.map((text) => breaksOnly || (text && !text.endsWith("\n")) ? `${text}\n` : text);
+      const [was, now] = sides.map((text) => breaksOnly || (text && (!text.endsWith("\n") || (before && !before.endsWith("\n")))) ? `${text}\n` : text);
       const { diff } = P.generateDiffString(was, now);
       if (!diff) continue;
       if (total) append([""]);
