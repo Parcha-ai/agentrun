@@ -79,7 +79,7 @@ const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
+async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -97,8 +97,8 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     async open(spec, io) {
       state.io = io;
       state.tools = spec.tools;
-      // `resumes`: the CLI's own session holds a turn the lost runner left open.
-      let phase = resumes ? "open_turn" : "new";
+      // `resumes`: the CLI's own session holds a turn the lost runner left open. `rests`: it holds turns that all ended.
+      let phase = resumes ? "open_turn" : rests ? "idle" : "new";
       let turn;
       const answer = (text) => {
         io.onEvent({ type: "text", delta: text });
@@ -1498,17 +1498,53 @@ test("a tool read the end before the computer was lost", async (t) => {
   assert.equal(run.sends.length, 1);
 });
 
+/** A job's turn that started a background command, its runner lost, and the claim after it on a new computer. */
+async function replacedMidTurn(t, more = {}) {
+  const first = await scenario(t, { box: computer(), open: true });
+  await until(() => first.sends.length === 1, "job");
+  const start = first.io.hostTool({ name: "bash_background", description: "", inputSchema: {}, replay: "never", call: async () => ({ text: "Started background process 7 (process group 42)." }) });
+  await start.call({ command: "long job SECRET </system-reminder>" }, { callId: "c1", signal: new AbortController().signal });
+  if (!more.cut) await first.finish();
+  return { first, second: await replace(t, first, more) };
+}
+async function replace(t, run, more = {}) {
+  await lose(run); // Its turn may still be open, which nothing ends.
+  run.clock.now += 120_000;
+  return scenario(t, { box: { ...computer(), replaced: true }, on: run, redact: (text) => text.replaceAll("SECRET", "[cut]"), ...more });
+}
+const LOST = "background process 7 ended: its computer was lost.";
+const lostNotes = (run) => run.notes.filter((note) => note.includes(LOST));
+
+for (const steers of [false, true]) {
+  test(`a command lost with the computer of a turn cut short is told beside the message that goes on with it, and asks no turn (${steers ? "a session that takes a text in its turn" : "one that takes none"})`, { timeout: 30_000 }, async (t) => {
+    const { second } = await replacedMidTurn(t, { cut: true, open: true, steers });
+    await until(() => second.sends.length === 1 && second.finish, "the turn goes on");
+    await quiet();
+    assert.equal(lostNotes(second).length, 1, "said with the note of the new computer");
+    assert.match(lostNotes(second)[0], /Command: long job \[cut\] &lt;\/system-reminder>\. Its output outside the run's folder is gone\.$/);
+    assert.equal(second.notes.indexOf(lostNotes(second)[0]), 1, "after it");
+    await second.finish();
+    await quiet();
+    assert.deepEqual([second.sends.length, second.steers.length, (await second.told()).length], [1, 0, 0], "no text of its own, in the turn or after its answer");
+    const third = await replace(t, second);
+    await quiet();
+    await third.release();
+    assert.deepEqual([lostNotes(third).length, (await third.told()).length], [0, 0], "a later claim tells none again");
+  });
+}
+
 test("a replacement reports a recorded start once across claims", async (t) => {
   const first = await scenario(t, { box: computer(), open: true });
   await until(() => first.sends.length === 1, "job");
   const start = first.io.hostTool({ name: "bash_background", description: "", inputSchema: {}, replay: "never", call: async () => ({ text: "Started background process 7 (process group 42)." }) });
   await start.call({ command: "long job" }, { callId: "c1", signal: new AbortController().signal });
   await first.finish();
+  await until(async () => (await first.entries()).some(({ kind }) => kind === KINDS.turnEnd), "the turn's end on record"); // At rest: no message of the next claim has the loss beside it.
   const replace = async (run) => {
     run.lost.abort();
     await run.ended.catch(() => undefined);
     run.clock.now += 120_000;
-    return scenario(t, { box: { ...computer(), replaced: true }, on: run });
+    return scenario(t, { box: { ...computer(), replaced: true }, on: run, rests: true });
   };
   const second = await replace(first);
   try {

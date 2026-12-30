@@ -28,7 +28,7 @@
 //
 // Links, as a live run on a dev disk showed. The file API cannot make a symbolic link, but an exec can, and the API
 // never follows one: it lists a link as a file (it cannot tell them apart, so this backend lists it as one, and the
-// port says so), a read of it answers 501 (UNAVAILABLE here), a read through a linked folder 404, a write through one
+// port says so), a read of it answers 501 (ESCAPE here), a read through a linked folder 404, a write through one
 // 409 "an existing object blocks the path" (EXISTS here), and nothing is listed under one. A remove takes the link
 // itself, never what it points at, and a recursive remove never walks into one. exec refuses a link on the way to its
 // cwd (ESCAPE).
@@ -175,6 +175,8 @@ const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+/** What a read of a link says. */
+const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 
 /** A call Archil refused 409 for the whole of the workspace's wait (queueMs): another client held the folder, a
  *  computer's mount of it (Archil's write delegation) or an exec (its checkout). `words` name no path: Archil's own
@@ -443,7 +445,7 @@ class ArchilWorkspace implements Workspace {
         : undefined;
       if (kind === "dir") throw new WorkspaceError("REFUSED", `${show(rel)} is a directory`, { path: rel, cause: error });
       if (statusOf(error) === 501) {
-        throw new WorkspaceError("UNAVAILABLE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error });
+        throw new WorkspaceError("ESCAPE", `${show(rel)} is a symbolic link (an exec made it): Archil's file API does not read one`, { path: rel, cause: error, words: LINK_NOT_READ });
       }
       throw this.#failed(error, rel, "read");
     }
@@ -1021,10 +1023,10 @@ class ArchilWorkspace implements Workspace {
     // reads back with no source: the runner pushed this folder into it (synced-folder.ts).
     await checkReadBack(computer, check.sync ? { kind: "sync" } : this.#mount("", ""), check);
     // The computer syncs the mount after each changing call (the attach contract), and a synced folder's client lands
-    // the delta here before each answers: nothing more to make durable here. Only a synced folder's commands may answer
-    // before their end is seen: the run syncs it once more before its end or park is written. A mount has no such sync.
+    // the delta here before each answers: nothing more to make durable here. A synced folder's run also waits, before its
+    // end or park is written, for the sync behind a command answered early (`behind`); a mount's release makes its own.
     const { runId, log } = this.#tell;
-    return attachedWorkspace(this, computer, { synced: async () => true, ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
+    return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 
   /** The folder as a synced folder's runner keeps it (synced-folder.ts): its files and directories through the file
