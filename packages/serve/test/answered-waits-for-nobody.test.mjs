@@ -165,7 +165,8 @@ test("an answered question its runner has not taken: nobody is waited on, a trig
 test("a raised cap, a real park: the message sent behind the raise is read by the run it resumes", { timeout: 300_000 }, async (t) => {
   const gateway = await startFauxGateway({ text: "Answered." });
   t.after(() => gateway.close());
-  const env = { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "not-a-secret-faux" };
+  const faux = "not-a-secret-faux";
+  const env = { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: faux };
   const at = await workerWaiting(t, "Say hello.", { env, faux: null, cap: 0.001, waits: (view) => view.pending?.kind === "budget" });
   assert.match(await at.person("too early"), /^409 The run is paused at its/);
   const raised = await at.api("PATCH", `/runs/${at.run}`, { max_cost_usd: 5 });
