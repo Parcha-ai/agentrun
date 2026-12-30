@@ -24,7 +24,7 @@ const network = async (input, init) => {
 globalThis.fetch = network;
 
 const data = await import("../dist/openrouter-data.js");
-const { holdOpenRouterData, openRouterDataFrom, openRouterDataChildEnv, NO_HOST_WORDS, OPENROUTER_DATA_ENV } = data;
+const { holdOpenRouterData, openRouterDataFrom, openRouterDataChildEnv, openRouterOwnDigests, openRouterKeyNames, NO_HOST_WORDS, OPENROUTER_DATA_ENV } = data;
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { geminiChatFetch } = await import("../dist/runner/gemini-chat-fetch.js");
 const { policyFor } = await import("../dist/runner/adapters/pi.js");
@@ -36,6 +36,7 @@ const OWN = `not-a-secret-${"server-key"}`;
 const SAVED = `not-a-secret-${"saved-key"}`;
 const SESSION = "session-key-for-tests";
 const BASE = "https://openrouter.ai/api";
+const started = (name) => (name === "OPENROUTER_API_KEY" ? OWN : undefined);
 const OWN_SETTINGS = { sort: "price", data_collection: "allow", zdr: true };
 
 /** One Messages or Responses request through the model proxy a harness's requests go through, on `key`; `booked`, what
@@ -125,15 +126,16 @@ test("a server refuses to start on a word the setting does not take: the CLI, it
 });
 
 test("off: fetch is left as it is and a run's process is told nothing", async () => {
-  holdOpenRouterData({}, [OWN]);
+  holdOpenRouterData({}, started);
   assert.equal(globalThis.fetch, network);
   assert.deepEqual(openRouterDataChildEnv(), {});
+  assert.equal(openRouterOwnDigests(), undefined);
   asBefore = await everySender(OWN);
   for (const [name, request] of Object.entries(asBefore)) assert.ok(!request.body.includes("data_collection"), name);
 });
 
 test("on, a key saved on the server or in a workspace: every sender's body is the same to the byte as with the setting off", async () => {
-  holdOpenRouterData({ [OPENROUTER_DATA_ENV]: "no-training" }, [OWN]);
+  holdOpenRouterData({ [OPENROUTER_DATA_ENV]: "no-training" }, started);
   assert.notEqual(globalThis.fetch, network);
   const saved = await everySender(SAVED);
   for (const [name, request] of Object.entries(saved)) assert.deepEqual(request, asBefore[name], name);
@@ -186,17 +188,44 @@ test("a body that cannot be held is not sent; another host, and a read, go as th
 test("a run's process, told the runner's keys as digests, holds them and no saved key", () => {
   const env = openRouterDataChildEnv();
   assert.equal(env[OPENROUTER_DATA_ENV], "no-training");
-  assert.ok(!JSON.stringify(env).includes(OWN), "no key in the environment");
+  assert.deepEqual(env, { [OPENROUTER_DATA_ENV]: "no-training" });
+  const told = openRouterOwnDigests();
+  assert.ok(!told.includes(OWN), "no key on the pipe by this");
   const probe = `
     const sent = [];
     globalThis.fetch = async (_url, init) => (sent.push(init.body), new Response("{}"));
     const { holdOpenRouterData } = await import(${JSON.stringify(new URL("../dist/openrouter-data.js", import.meta.url).href)});
-    holdOpenRouterData(process.env);
+    holdOpenRouterData(process.env, undefined, ${JSON.stringify(told)});
     for (const key of [${JSON.stringify(OWN)}, ${JSON.stringify(SAVED)}]) await fetch("${BASE}/v1/messages", { method: "POST", headers: { authorization: "Bearer " + key }, body: "{}" });
     console.log(JSON.stringify(sent));`;
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", probe], { env: { PATH: process.env.PATH, ...env }, encoding: "utf8", timeout: 60_000 });
   assert.equal(run.status, 0, run.stderr);
   assert.deepEqual(JSON.parse(run.stdout), ['{"provider":{"data_collection":"deny"}}', "{}"]);
+});
+
+test("the server's keys are OPENROUTER_API_KEY and another provider's only where its base address is OpenRouter's; no other value is read", async () => {
+  assert.deepEqual(openRouterKeyNames({}), ["OPENROUTER_API_KEY"]);
+  const bases = {
+    AGENT_MODEL_BASE_URL: ["AGENT_MODEL_API_KEY"], ANTHROPIC_BASE_URL: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN"],
+    AZURE_OPENAI_BASE_URL: ["AZURE_OPENAI_API_KEY"], OPENAI_BASE_URL: ["OPENAI_API_KEY"], TYPESAFE_BASE_URL: ["TYPESAFE_API_KEY"],
+  };
+  try {
+    for (const [base, names] of Object.entries(bases)) {
+      for (const elsewhere of ["https://gateway.example/api", "https://openrouter.ai.example/api", "not an address", ""]) assert.deepEqual(openRouterKeyNames({ [base]: elsewhere }), ["OPENROUTER_API_KEY"], `${base} ${elsewhere}`);
+      const env = { [OPENROUTER_DATA_ENV]: "no-training", [base]: "https://openrouter.ai/api/v1" };
+      assert.deepEqual(openRouterKeyNames(env), ["OPENROUTER_API_KEY", ...names], base);
+      for (const name of names) {
+        const asked = [];
+        holdOpenRouterData(env, (wanted) => (asked.push(wanted), `value-of-${wanted}`));
+        assert.deepEqual(asked, ["OPENROUTER_API_KEY", ...names], base);
+        sent.length = 0;
+        await fetch(`${BASE}/v1/messages`, { method: "POST", headers: { "x-api-key": `value-of-${name}` }, body: "{}" });
+        assert.equal(sent[0].body, '{"provider":{"data_collection":"deny"}}', name);
+      }
+    }
+  } finally {
+    holdOpenRouterData({ [OPENROUTER_DATA_ENV]: "no-training" }, started);
+  }
 });
 
 /** OpenRouter's answers where no host is left (read 2026-12-30): the data rules' 404, in both its forms, and the errors

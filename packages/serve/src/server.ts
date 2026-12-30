@@ -1370,7 +1370,7 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   listedHarnesses(process.env);
   jevOperatorLimit(process.env);
   // Which of OpenRouter's hosts its own requests may reach, read once: an unknown word refuses the start.
-  holdOpenRouterData(process.env, SECRET_NAMES.map(handedSecret));
+  holdOpenRouterData(process.env, handedSecret);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);

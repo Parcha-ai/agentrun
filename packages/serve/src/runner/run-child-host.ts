@@ -21,8 +21,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
-import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
-import { openRouterDataChildEnv } from "../openrouter-data.js";
+import { copyEnv, encode, OPENROUTER_OWN_PAIR, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
+import { openRouterDataChildEnv, openRouterOwnDigests } from "../openrouter-data.js";
 import { commandGrantsAllowed, forRun } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
@@ -2854,7 +2854,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const value = handed(name);
           return value === undefined ? [] : [[name, value] as const];
         });
-        const keys = encode(handedKeys);
+        // With them on the pipe, which OpenRouter keys are the server's (openrouter-data.ts), where it holds them.
+        const own = openRouterOwnDigests();
+        const keys = encode(own === undefined ? handedKeys : [...handedKeys, [OPENROUTER_OWN_PAIR, own]]);
         // Which of those the run carries (claimSecrets carried them into this runner's cut): their names alone, so the run's
         // process carries the same values into its own (redact.ts carryNamed) and its native journals cut them before they
         // name a record, as this runner cuts them from every commit.

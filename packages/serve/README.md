@@ -7980,7 +7980,7 @@ that refuses the run's key (401) fails the run naming the key and where to set i
 OPENROUTER_API_KEY (401: User not found): set it where AgentRun starts, or save it in Settings → Model keys."), on every
 harness, with the provider's first sentence only.
 Every request to OpenRouter carries AgentRun's app attribution (`HTTP-Referer: https://github.com/Parcha-ai/agentrun`, `X-OpenRouter-Title: AgentRun`), so a self-hosted server's usage on its own key counts toward AgentRun's listing on OpenRouter; `AGENTRUN_OPENROUTER_ATTRIBUTION=off` where AgentRun starts sends none.
-`AGENTRUN_OPENROUTER_DATA=no-training` where AgentRun starts (default `off`; any other word refuses the start) asks OpenRouter only for hosts that do not train on prompts (`provider.data_collection: deny`) on every request made with a key the server was started with, never with a key a person, a workspace or a run brings; where no host of the model is allowed, the request is refused in words and nothing is booked.
+`AGENTRUN_OPENROUTER_DATA=no-training` where AgentRun starts (default `off`; any other word refuses the start) asks OpenRouter only for hosts that do not train on prompts (`provider.data_collection: deny`) on every request made with a key the server was started with (`OPENROUTER_API_KEY`, and another provider's key where that provider's base address is set to OpenRouter's), never with a key a person, a workspace or a run brings; where no host of the model is allowed, the request is refused in words and nothing is booked.
 
 **Claude Code through a gateway.** Set `ANTHROPIC_BASE_URL` to a gateway that speaks Anthropic Messages, such as
 LiteLLM's `/v1/messages`, and `ANTHROPIC_API_KEY` to the key it wants, or any placeholder when it adds its own. No
