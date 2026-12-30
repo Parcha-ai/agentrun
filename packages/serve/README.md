@@ -2546,6 +2546,8 @@ it, an audit's shadow and every replay of it, its owner's too; a message or a ca
 pane start joins a live pane only when both have it or neither does; and the run starts no team workers. A run that
 can't be held to it never gets the list instead. Its start is refused 422, or, where what it would use changed since, its
 claim, before the provider is sent anything:
+On a server whose folders are on Archil, its computer that holds the shell stays on where a deny of its tools would
+otherwise turn it off (the denied tools are still refused), since the shell would move to a place with a network.
 
 - a computer whose provider makes no network `none`: a browser or a phone of a vendor's, and a paired computer;
 - a computer the agent keeps between its runs, or one that exists already, neither made for the run;
