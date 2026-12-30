@@ -1076,15 +1076,22 @@ test("two servers at once, one with it off: a point in the moment of that one's 
   const said = { on: 0, over: 0 };
   for (let round = 0; round < 30; round += 1) {
     await begin(store, run.id, by, { ...gate({ at: at(round * 10) }), live: true }, Date.now());
-    // The look a little later each time, so that it comes before the point is written, as it is and after.
-    const [answer] = await Promise.all([run.put({ latitude: 52.51, at: at(round * 10 + 5) }), new Promise((resolve) => setTimeout(resolve, 3 * round)).then(look)]);
+    const point = () => run.put({ latitude: 52.51, at: at(round * 10 + 5) });
+    const gone = () => until(async () => !(await run.kept()), 20_000);
+    // The first five come after the look's end, the last five are answered before it; between them the two meet, the look a
+    // little later each time.
+    let answer;
+    if (round < 5) answer = await (look(), gone().then(point));
+    else if (round >= 25) answer = await point();
+    else [answer] = await Promise.all([point(), new Promise((resolve) => setTimeout(resolve, 3 * round)).then(look)]);
     assert.equal(answer.status, 200, JSON.stringify(answer.body));
     said[answer.body.sharing] += 1;
     look();
     // Asked for well within the minute after which it looks by itself.
-    await until(async () => !(await run.kept()), 20_000);
+    await gone();
     assert.equal(await store.settings.get(liveOverKey(run.id)), "other");
   }
+  assert.ok(said.on >= 5 && said.over >= 5, JSON.stringify(said));
   t.diagnostic(`of ${said.on + said.over} points in the moment of a look ${said.on} were on and ${said.over} over`);
   await run.step("Bye.");
   await follow(api, run.id, ["completed"]);
