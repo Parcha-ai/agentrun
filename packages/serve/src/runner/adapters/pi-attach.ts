@@ -11,8 +11,8 @@
 // - Then each commit to the conversation, as its watch sees it, goes to every client as pi's events: a run's start and
 //   end, each new message once its entry is committed, each tool call's start and result, and the messages waiting for
 //   the turn; while a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as `{ live }` frames,
-//   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A message the console, the API or a trigger sent looks the same as a
-//   client's.
+//   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A message
+//   the console, the API or a trigger sent looks the same as a client's.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
 //   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
 // - The run's background commands alive now (`background`) go to every client when the list changes, and to a new client
