@@ -2,18 +2,20 @@
 // run's computer is written, taken, moved on and taken off as that store gives it back, under the claims the store gives
 // out. Every other case of a kept computer is in workspace-computer-kept.test.mjs, on a store in memory.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { test } from "node:test";
 import { END_LEFT, readBackOf } from "@parcha/agentrun-computer";
 import { bookedIn } from "../dist/paid-calls.js";
 import { launchBody } from "../dist/run-launch.js";
+import { placeMessageFiles } from "../dist/runner/message-files.js";
 import { putSealedKey } from "../dist/server-keys.js";
 import { RunnerClosing } from "../dist/workspace/archil-claim.js";
 import { KEEP_MS, readKept, SAVE_KEPT_MS, sweepKept, UNSAVED_KEEPS, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
-import { archilWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
+import { archilWorkspace, attachedWorkspace, computerForClaim, runKey, serverIdOf } from "../dist/workspace/index.js";
 import { runnerCloseOf } from "../dist/workspace/open-commands.js";
 import { runEndComputers } from "../dist/workspace/run-end-computers.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -32,7 +34,11 @@ function vendor(root, more) {
   const computer = fakeComputer(root, more);
   const held = new Map();
   const calls = [];
-  // The fake has no tar: a push into a new computer is taken as landed.
+  // The fake has no tar: a push into a new computer is taken as landed, and a new folder is read by this host's.
+  let tar;
+  computer.overrides["tar.pull.begin"] = ({ path }) => ((tar = execFileSync("tar", ["-cf", "-", "-C", join(root, relative("/workspace", path)), "."])), { id: "pull-1" });
+  computer.overrides["tar.pull.read"] = () => ({ data: tar.toString("base64"), eof: true });
+  computer.overrides["tar.pull.end"] = () => ({});
   const call = (method, params, options) => (method.startsWith("tar.push.") ? Promise.resolve({ ok: true, value: method === "tar.push.begin" ? { id: "push-1" } : {} }) : computer.client.call(method, params, options));
   const client = Object.assign(Object.create(computer.client), { call });
   const provider = {
@@ -287,11 +293,15 @@ test("a turn in a computer kept for its files begins at once: its first command 
 test("a file that comes with the message that takes the computer back is there during the turn and after it, whether the save beside it lands or is made again", async (t) => {
   for (const fails of [false, true]) {
     const { one, next, land } = await besideRun(t);
-    const at = `${runKey("acme", "run-1")}/attached.txt`;
+    const at = `${runKey("acme", "run-1")}/inputs/m1/attached.txt`;
     const text = () => one.disk.files.has(at) && Buffer.from(one.disk.files.get(at)).toString();
-    // As the run's own files are laid once a computer holds its folder: through the computer.
-    const { client } = next.got.computer.computer;
-    assert.equal((await client.call("files.write", { path: "/workspace/attached.txt", data: Buffer.from("made up, attached\n").toString("base64") })).ok, true);
+    // Laid as the runner lays a message's files: through the computer that holds the run's folder.
+    const { computer } = next.got.computer;
+    const { client } = computer;
+    const bytes = Buffer.from("made up, attached\n");
+    const from = { list: async () => ({ value: [{ file_id: "f1", path: "attached.txt", size_bytes: bytes.length }] }), read: async (command, file, offset) => ({ value: bytes.subarray(offset) }) };
+    const placed = await placeMessageFiles(from, attachedWorkspace({}, computer), { id: 1, kind: "steer", body: { text: "Read it.", message_id: "m1", file_ids: ["f1"] } }, true, () => {});
+    assert.match(placed.body.text, /^Read it\.\n\n.*inputs\/m1\/attached\.txt/s);
     one.disk.away = fails;
     land();
     await next.got.finalSync.open();
