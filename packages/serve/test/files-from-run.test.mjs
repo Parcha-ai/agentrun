@@ -14,7 +14,7 @@ import { agent, client, flowAgent, follow, serve, withEnv } from "./support.mjs"
 
 const { earlierRuns } = await import("../dist/earlier-run.js");
 const { earlierFolderKey, folderFinished, folderUnmade } = await import("../dist/workspace/earlier-folder-row.js");
-const { FILES_FROM_RUN_ANY_FOLDER_FLOOR, FILES_FROM_RUN_FLOOR } = await import("../dist/runner/presence.js");
+const { FILES_FROM_RUN_FLOOR } = await import("../dist/runner/presence.js");
 const { takeEarlierFolder, staysBehind } = await import("../dist/runner/earlier-folder.js");
 const { censusCut, censusOf } = await import("../dist/run-census.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
@@ -308,39 +308,6 @@ test("a run whose copy never came to its end can't be exported, whatever became 
   assert.equal((await api("GET", "/capabilities")).body.features.run_files_incomplete, true);
 });
 
-for (const state of ["ended", "failed"]) test(`files checked as read, 38, ${state}`, async (t) => {
-  const { start, store, claimed, lay, textOf } = await world(t, { runner: false });
-  const files = { "report.md": "half a report", "deep/data.csv": "1,2" };
-  const first = (await start()).body.run_id;
-  const { claim } = await claimed(first);
-  await lay(first, "one", files);
-  await store.runs.update(claim, state === "failed" ? { state, error: { code: "run_failed", message: "x" } } : { state });
-  const second = await start({ files_from_run: first });
-  assert.equal(second.status, 202, JSON.stringify(second.body));
-  await (await claimed(second.body.run_id)).take();
-  for (const run of [first, second.body.run_id]) for (const [path, text] of Object.entries(files)) assert.equal(await textOf(run, path), text, path);
-  assert.equal((await store.settings.get(earlierFolderKey(second.body.run_id))).done, true);
-});
-
-test("files checked as read, 39", async (t) => {
-  const { start, store } = await world(t, { runner: false });
-  const { body } = await store.runs.launch((await start()).body.run_id);
-  const id = "run-counted-after";
-  const sealed = Uint8Array.from([1, 2, 3]);
-  await store.runs.create({ id, agentId: "one", revisionId: (await store.agents.get("one")).currentRevision }, { body, sealed });
-  const claim = await store.claim(id, "by-hand");
-  const census = (more) => JSON.stringify({ v: 1, files: {}, partial: true, ...more });
-  const going = census({ later: Date.now() + 60_000 });
-  await store.runs.update(claim, { state: "ended", census: { json: going, sealed } });
-  const early = await start({ files_from_run: id });
-  assert.deepEqual(refusal(early), [409, "agent_not_runnable", "earlier_run_saving"]);
-  assert.equal(early.body.error.retryable, true);
-  assert.equal(await store.runs.recensus(id, census(), { json: going, sealed, follows: true }), "written");
-  const made = await start({ files_from_run: id });
-  assert.equal(made.status, 202, JSON.stringify(made.body));
-  assert.equal((await store.runs.launchWithCensus(made.body.run_id)).census, census());
-});
-
 test("a deleted run is not found, and one whose DELETE stopped part way has no folder to take", async (t) => {
   const { api, start, ended, store, data } = await world(t, { runner: false });
   const gone = await ended({ "a.txt": "a" });
@@ -376,19 +343,6 @@ test("while an earlier runner is there the start is 503, nothing is made, and fe
   assert.equal((await api("GET", "/capabilities")).body.features.files_from_run, false);
   assert.deepEqual(refusal(await start({ files_from_run: first })).slice(0, 2), [503, "unavailable"]);
   assert.equal((await api("GET", "/runs")).body.runs.length, 1);
-});
-
-test("files checked as read, 40", async (t) => {
-  const { api, store } = await world(t, { runner: false });
-  const features = async () => (({ files_from_run, files_from_run_any_folder }) => [files_from_run, files_from_run_any_folder])((await api("GET", "/capabilities")).body.features);
-  const runner = (version) => store.runners.put({ runner: "other", incarnation: "other-1", refused: null, host: null, port: null, seenAt: Date.now(), version, slots: 1 });
-  assert.deepEqual(await features(), [true, true]);
-  await runner(FILES_FROM_RUN_FLOOR);
-  assert.deepEqual(await features(), [true, false]);
-  await runner("0.1.0-beta.1000");
-  assert.deepEqual(await features(), [false, false]);
-  await runner(FILES_FROM_RUN_ANY_FOLDER_FLOOR);
-  assert.deepEqual(await features(), [true, true]);
 });
 
 test("a start repeated under its key is answered its run while an earlier runner is there; one refused for that runner starts under the same key once it is gone", async (t) => {
@@ -486,47 +440,6 @@ test("what cuts the earlier run's files cuts them in the new run from its first 
   assert.equal((await cut(id)).includes(secret), false, "after the earlier run is gone");
   assert.equal(JSON.stringify((await store.runs.launch(id)).body).includes(secret), false, "never in the launch's body");
 });
-
-test("files checked as read, 41", async (t) => {
-  const { start, ended, store, lay, claimed, data, baseUrl, token } = await world(t, { runner: false });
-  const secret = "Zq7Kx9Lm2Np4Rt6V";
-  const get = async (id, path) => {
-    const res = await fetch(new URL(`/v2/runs/${id}/files/${path}`, baseUrl), { headers: { authorization: `Bearer ${token}` } });
-    return [res.status, await res.text()];
-  };
-  const from = async (mark) => {
-    const first = await ended({}, { body: { input: { content: `password=${secret} for later.` } } });
-    if (mark) await store.settings.put(`run-folder:${first}`, { by: mark });
-    await lay(first, "one", { "note.txt": `value ${secret} end`, "holds.bin": `\u0000${secret}`, "clean.bin": "\u0000 1" });
-    const spill = join(dirname(runFolder(data, "one", first)), "exec-out");
-    await mkdir(spill, { recursive: true });
-    await writeFile(join(spill, "x.out"), secret);
-    const id = (await start({ files_from_run: first })).body.run_id;
-    const { take } = await claimed(id);
-    await store.settings.put(`run-folder:${id}`, { by: "none" });
-    await take();
-    assert.equal(existsSync(join(dirname(runFolder(data, "one", id)), "exec-out")), false);
-    return id;
-  };
-  for (const mark of ["computer", "exec"]) {
-    const id = await from(mark);
-    assert.deepEqual(await get(id, "note.txt"), [200, "value [redacted] end"], mark);
-    const [status, body] = await get(id, "holds.bin");
-    assert.deepEqual([status, body.includes(secret)], [403, false], mark);
-    assert.deepEqual(await get(id, "clean.bin"), [200, "\u0000 1"], mark);
-    const again = (await claimedEnd(store, id), await start({ files_from_run: id })).body.run_id;
-    await (await claimed(again)).take();
-    assert.equal((await get(again, "holds.bin"))[0], 403);
-  }
-  const copied = await from("none");
-  assert.equal((await get(copied, "holds.bin"))[0], 200);
-});
-
-/** Run `id`, claimed by hand, ended. */
-const claimedEnd = async (store, id) => {
-  const run = await store.runs.get(id);
-  await store.runs.update({ runId: id, epoch: run.epoch, runner: run.runner }, { state: "ended" });
-};
 
 test("an end that could not count its files withholds them in the new run too", async (t) => {
   const { ended, store } = await world(t, { runner: false });

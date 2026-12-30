@@ -5646,7 +5646,9 @@ the lead's folder under `team/<worker>/`, at a place the server chooses, over no
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
 each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers. The lead's run says how many workers it started, as `team: {workers}`, and a
+person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
+A stopped lead hears only about workers that finish after a person messages the lead again.
+The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
@@ -7907,6 +7909,13 @@ A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messag
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
+A start and a message can say in which time zone the person writes (`time_zone`, `America/New_York`;
+`features.messages.time_zone`). Where the agent would take another day for theirs as it gets the words, it reads them
+with one sentence after them that names the day they were written on, so "tomorrow" is theirs, also when the words waited
+past midnight. It does so too where that day is another than the one of the words before. The server keeps the day, never
+the zone. No timeline row, share or export has the sentence, and nothing is learned from it. The day is reckoned as the
+request arrives. A zone the server does not know is passed over.
+
 A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
 agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
 kinds. The question's row and the run's `pending` carry `wants`, and `exact` where the question needs the exact spot. A
@@ -7954,8 +7963,12 @@ trigger, a wake, a worker's news, a sender not known) and before the agent reads
 `DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
 agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
 attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
-answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
-command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answers `"over"`. Behind a backend words are the person's own by their name too: `AgentRun-Caller` names the same person
+(`user:` and a name) under another of the server's tokens. Any other name, or none, is never taken for the same one under
+another token. A name is thus one person under every token that reaches the run: a backend that numbers its people for
+itself gives them names no other backend on the server uses (`user:shop-17`, not `user:17`). A message that is refused
+reaches no agent and ends nothing. To tell whose a command in an attached terminal was, the server keeps who ran it until
+the agent has read of it, in no read of the run. The text that a command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
 answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
 worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
@@ -8268,7 +8281,7 @@ a tree that is not whole is installed again. Until it is installed, capabilities
 install: the shipped `package.json` and `package-lock.json` copied into a fresh `<data>/harnesses/<harness>.new`, `npm ci
 --ignore-scripts --include=optional` there, then that directory put in place of `<data>/harnesses/<harness>` (made
 writable first: the server leaves its install read-only). A server that stops
-mid-install stops its npm (SIGTERM). `opencode` needs `opencode-ai@1.19.5` installed beside the server (an exact optional peer of
+mid-install stops its npm (SIGTERM). `opencode` needs `opencode-ai@1.19.6` installed beside the server (an exact optional peer of
 it), and its model goes where codex's does: the gateway at `AGENT_MODEL_BASE_URL`, or
 OpenAI with `OPENAI_API_KEY`, on the Responses API. The packages and pins are checked once, at the start
 (`event=harness_offers why=start`): a harness
@@ -8720,7 +8733,9 @@ route. Use `needs_person` for unarchived runs waiting for input, broken turns, p
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
 The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
-a short or empty page. Cursors are bound to scope, agent, revision and label.
+a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
+With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
+ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
 orders overlapping observations across scopes. A run's summary is built once per change of the run and

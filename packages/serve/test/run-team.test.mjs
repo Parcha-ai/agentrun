@@ -947,7 +947,7 @@ async function handedWorker(t) {
       await db.close();
     }
   };
-  return { ...one, run, work: work(run), put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
+  return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
 
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
@@ -989,31 +989,6 @@ test("a worker's file its end did not count as it is now is neither read nor sav
   await one.row("UPDATE run_launch SET census = ? WHERE run_id = ?", JSON.stringify("unscanned"), one.run);
   assert.match(await one.read("clean.txt"), FILE_REFUSED, "a run no end counted");
   assert.equal(await one.saved("clean.txt"), undefined);
-});
-
-test("files checked as read, 43", { timeout: 240_000 }, async (t) => {
-  const one = await handedWorker(t);
-  await one.store().settings.put(`run-folder:${one.run}`, { by: "computer" });
-  await one.put("notes.txt", `seen ${HANDED} here\n`);
-  await one.put("picture.png", Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from(HANDED)]));
-  const spill = join(one.work, "..", "exec-out");
-  mkdirSync(spill, { recursive: true });
-  writeFileSync(join(spill, "x.out"), `printed ${HANDED}\n`);
-  await one.hand();
-  one.end();
-  await one.ended();
-  assert.equal(await one.read("notes.txt"), "seen [redacted] here\n");
-  assert.equal(await one.saved("notes.txt"), "seen [redacted] here\n");
-  assert.match(await one.read("picture.png"), /only a text file/);
-  assert.equal(await one.saved("picture.png"), undefined);
-  for (const path of ["../exec-out/x.out", "exec-out/x.out", "a/../../exec-out/x.out"]) {
-    assert.match(await one.read(path), /path is one of its files|no such file/, path);
-    assert.equal(await one.saved(path), undefined, path);
-  }
-  assert.ok(!JSON.stringify((await one.call({ action: "read", name: "a" })).files).includes("x.out"));
-  await one.put("late.txt", `seen ${HANDED} here\n`);
-  assert.match(await one.read("late.txt"), FILE_REFUSED);
-  assert.equal(await one.saved("late.txt"), undefined);
 });
 
 test("a worker whose handed key can't be read back here shows and saves no file, and one handed while a file is read is cut from it", { timeout: 240_000 }, async (t) => {

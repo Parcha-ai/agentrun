@@ -21,7 +21,6 @@ import { unseal } from "../sealing.js";
 import { besideTheStore, ServerSecrets } from "../server-secrets.js";
 import { SLACK_CHANNEL, slackUrlForms } from "../slack-url.js";
 import type { SealedSecretRow, Store } from "../store/index.js";
-import type { RunLaunchSecrets } from "../store/seal.js";
 import type { TriggerAdapter } from "../trigger-adapter.js";
 import { TRIGGER_ADAPTERS } from "../trigger-adapters.js";
 import type { HeldRedact } from "./redact.js";
@@ -89,48 +88,6 @@ function jsonSecrets(text: string): string[] {
     }
   }
   walk(value);
-  return out;
-}
-
-/** The credential in `value`: what follows the scheme of an authorization header (`Bearer <token>`), else `value`. */
-export const credentialOf = (value: string): string => {
-  const scheme = /^([A-Za-z][\w.-]*)\s+(\S+)\s*$/.exec(value);
-  return scheme && CREDENTIAL_SCHEMES.has(scheme[1]!.toLowerCase()) ? scheme[2]! : value;
-};
-
-/** The field of what the person of an earlier run typed (RunLaunchSecrets.said): one entry a run, with no value. */
-export const SAID_FIELD = "said";
-
-/** Each value a launch's sealed part `launch` holds, by the field it was handed in: `model_key`, `keys.<NAME>`,
- *  `onepassword_token`, `mcp_auth.<server>.<header>` (its credential alone), `mcp_auth.<server>.composio_user_id` and
- *  `.connected_account_id`, and `retired` for one a message replaced, and SAID_FIELD. One launchSecrets lists that has no field here is
- *  "?" with no value. */
-export function launchFields(launch: RunLaunchSecrets): { readonly field: string; readonly value?: string; readonly run?: string }[] {
-  const out: { field: string; value?: string; run?: string }[] = [];
-  const named = new Set<string>();
-  const add = (field: string, value: unknown): void => {
-    if (typeof value !== "string" || value.length < MIN_SECRET) return;
-    out.push({ field, value: credentialOf(value) });
-    for (const listed of launchSecrets(JSON.stringify({ headers: { [field]: value } }))) named.add(listed);
-    named.add(value);
-  };
-  for (const [server, entry] of Object.entries(launch.mcp ?? {})) {
-    if ("headers" in entry) for (const [header, value] of Object.entries(entry.headers)) add(`mcp_auth.${server}.${header.toLowerCase()}`, value);
-    else {
-      add(`mcp_auth.${server}.composio_user_id`, entry.composio.user_id);
-      add(`mcp_auth.${server}.connected_account_id`, entry.composio.connected_account_id);
-    }
-  }
-  add("model_key", launch.model?.key);
-  for (const [name, value] of Object.entries(launch.keys ?? {})) add(`keys.${name}`, value);
-  add("onepassword_token", launch.onepassword);
-  const said = new Set(Object.values(launch.said ?? {}).flat());
-  for (const value of launch.retired ?? []) {
-    if (!said.has(value)) add("retired", value);
-    else for (const listed of [value, ...launchSecrets(JSON.stringify({ retired: [value] }))]) named.add(listed);
-  }
-  for (const [run, values] of Object.entries(launch.said ?? {})) if (values.length) out.push({ field: SAID_FIELD, run });
-  if (launchSecrets(JSON.stringify(launch)).some((value) => value.length >= MIN_SECRET && !named.has(value))) out.push({ field: "?" });
   return out;
 }
 

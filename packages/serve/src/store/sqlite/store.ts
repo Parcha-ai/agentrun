@@ -13,6 +13,7 @@ import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
+import { samePerson } from "../../workspace/owned-computers.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { COMPUTER_LABEL, heldKeyUsed } from "../../held-key-used.js";
 import { browserHoldKey } from "../../browser-hold.js";
@@ -80,7 +81,8 @@ import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
+import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -320,12 +322,12 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
 
 /** Whether a command brings the model somebody's words: a message, or a tool call declined with a note. */
 const isWords = (kind: string, body: unknown): boolean => kind === "steer" || (kind === "deny" && !!(body as { note?: unknown } | null)?.note);
-/** A place is shared while nobody but the one who shares it writes to the run (live-place.ts): `by`'s words, or with none
+/** A place is shared while nobody but the one who shares it (samePerson) writes to the run (live-place.ts): `by`'s words, or with none
  *  words of a sender not known (a trigger's, a wake's), end the sharing in their own write, so before any model reads them.
  *  Under the commands lock, as a sharing begins. `moves`: that write goes on to take the run's row "update". */
 async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, moves = false): Promise<void> {
   const live = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", liveKey(runId));
-  if (!live || (by !== undefined && (JSON.parse(live.value) as { by?: string }).by === by)) return;
+  if (!live || samePerson((JSON.parse(live.value) as { by?: string }).by, by)) return;
   await tx.dialect.lockRow(tx, "runs", "id", runId, moves ? "update" : undefined);
   await tx.run(...endsLive(runId, by === undefined ? "other" : "message"));
 }
@@ -333,7 +335,7 @@ async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, mov
  *  their own, a message that waits or the record of somebody else's command in a terminal. */
 async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Promise<Ended | undefined> {
   const rows = liveFromRows(runId);
-  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => by === undefined || sender !== by);
+  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => !samePerson(sender ?? undefined, by));
   if (others.some((sender) => sender !== null)) return "message";
   return others.length > 0 || (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId)) ? "other" : undefined;
 }
@@ -1714,14 +1716,7 @@ class SqliteStore implements Store, LeaseStore {
     const ownWake = `CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
     const ownWakes = `SELECT id FROM triggers WHERE ${ownWake}`;
     const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
-    // A run with no workspace of its own is its agent's (Runs.workspace).
-    const workspaceOf = (run: string) => `COALESCE(${run}.workspace, (SELECT agents.workspace FROM agents WHERE agents.id = ${run}.agent_id), '')`;
-    // The runs (w) that a lead's (l) start rows (t) started in its workspace: what proves a worker (team-proof.ts workerOf).
-    // Read as ownWakes reads its own: a target holds what an agent wrote, and one of another run's must fail no list.
-    const inTeam = (path: string[]) => `CASE WHEN t.target LIKE '%"team"%' THEN ${d.jsonText(readableJson(d, "t.target"), path)} END`;
-    const startLead = inTeam(["team", "lead"]);
-    const startedRuns = `FROM triggers t JOIN trigger_firings f ON f.trigger_id = t.id JOIN run_origins o ON o.key = f.key JOIN runs w ON w.id = o.run_id JOIN runs l ON l.id = ${startLead}
-      WHERE ${inTeam(["kind"])} = 'start_run' AND w.purged_at IS NULL AND ${workspaceOf("w")} = ${workspaceOf("l")}`;
+    const { startLead, startName, startedRuns } = teamStarts(d);
     this.triggers = {
       get: async (id) => {
         const row = await db.get<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE id = ?`, id);
@@ -1739,7 +1734,7 @@ class SqliteStore implements Store, LeaseStore {
       },
       leadsOf: async (runs, starts) => {
         if (starts.length === 0) return new Map();
-        const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${inTeam(["team", "name"])} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
+        const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${startName} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
         return new Map(rows.map(({ id, lead, name }) => [id, { lead, name }]));
       },
       due: async (until, most, after) =>
@@ -2367,7 +2362,7 @@ class SqliteStore implements Store, LeaseStore {
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
       openedAgain: (agentId) => readOpenedAgain(db, agentId, NOT_A_LEARNING_RUN),
-      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
+      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, failedSince, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
@@ -2407,10 +2402,13 @@ class SqliteStore implements Store, LeaseStore {
               const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
               const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
                 AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
-              where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
+              // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
+              // no end goes by its start, the run's created_at.
+              const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;
+              where.push(`(${reviewed} OR (state = 'ended' AND id IN (${targets}))
                 OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
                   OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
-              params.push(...behind.params(n.params));
+              params.push(...(failedSince === undefined ? [] : [failedSince]), ...behind.params(n.params));
             }
           }
         }
@@ -2943,6 +2941,7 @@ class SqliteStore implements Store, LeaseStore {
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
+          if (!firing && personSteer(kind, body)) await restoreWorkerStart(tx, d, runId, written);
           await this.#waitForNewRunner(tx, runId, { kind, body });
           if (receipt) await commitReceipt(tx, acknowledgement ? { ...receipt, answer: acknowledgement } : receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
@@ -4855,6 +4854,7 @@ class SqliteStore implements Store, LeaseStore {
         params: [kind, json(body), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
         expect: { kind: "final", runId },
       });
+      if (personSteer(kind, body)) await restoreWorkerStart(tx, tx.dialect, runId, this.#now());
       await this.#waitForNewRunner(tx, runId, { kind, body });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, this.#db.dialect.claimOneLock);
@@ -4911,6 +4911,10 @@ class SqliteStore implements Store, LeaseStore {
 
   async refusedMessages(runId: string): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  }
+
+  async opensAfterStop(runId: string): Promise<readonly number[]> {
+    return opensAfterStop(this.#db, runId, this.#db.dialect);
   }
 
   async pauseRequest(runId: string): Promise<PauseRequest> {

@@ -616,7 +616,9 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   await paneReadsAhead(store, runId, records.entries);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
-  await store.commands(runId, 0);
+  const rows = await store.commands(runId, 0);
+  // With a stop waiting, what its end will open the run for.
+  if (!FINAL_STATES.includes(stored.state) && rows.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) await store.opensAfterStop(runId);
   if (withPauseRequest) await store.pauseRequest(runId);
   if (withRefused) await store.refusedMessages(runId);
   // The at-work non-billable read (nonBillableOfRecords): its claims' attempts and the operator's decisions.
@@ -840,14 +842,18 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // A run opened again since a turn of it was stopped or broke off asks nobody, so there a trigger's message counts too: it
   // is the one that opened it. Not once it parked since, for what no message answers. A subagent's entries, which come after
   // the root's, say nothing here.
+  // While a stop is asked for and its end isn't written, that end decides instead of the above: a message counts exactly
+  // when the end will open the run for it (opensAfterStop), one whose turn stands on a person included.
+  const opens = asked ? new Set(await store.opensAfterStop(runId)) : undefined;
   const lastOfRoot = records.entries.findLast(({ kind, conversationId }) => conversationId === ROOT_CONVERSATION_ID && (kind === KINDS.end || startsTurn(kind)));
   const openedAgain = stored.state === "running" && lastOfRoot?.kind === KINDS.end && (lastOfRoot.data as { state?: unknown } | undefined)?.state === "stopped";
-  const pending = (command: { kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+  const pending = (command: { id: number; kind: string; takenAt: number | null; refused: string | null; body: unknown }) => {
+    if (opens) return opens.has(command.id);
     const body = command.body as { answers?: unknown; wakes?: unknown } | null;
     return command.takenAt === null && command.refused === null &&
     ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
-  const submitted = terminal || row.kind !== "agentic" || working ? 0 : (await commandsNow()).filter(pending).length;
+  const submitted = terminal || row.kind !== "agentic" || (working && !opens) ? 0 : (await commandsNow()).filter(pending).length;
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.

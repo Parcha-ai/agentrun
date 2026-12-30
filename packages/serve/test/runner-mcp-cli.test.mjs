@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 import { registryPin } from "./store-helpers.mjs";
 
 /** A tool as the registry keeps it: as its server listed it (input_schema). */
@@ -108,12 +109,24 @@ async function cliRun(t, { settings = {}, grants = ["mcp:fake/add"], before, gat
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   const fake = await startFakeMcp({ token: TOKEN });
   let runner;
+  const runs = runsOfLoops();
+  // Each loop a runner makes, by runner: a runner killed (a crash) leaves its loops as they stand, holding what they opened
+  // (the session's model proxy), which a crashed process would let go as it died. Here they are stopped at the case's end.
+  let made = [];
+  const dead = [];
   t.after(async () => {
     await runner?.close();
+    // A commit a crash held fails now, as a dead process's write never lands, and its loop unwinds and is stopped.
+    for (const fail of holds.splice(0)) fail(new Error("the runner died"));
+    await Promise.all(dead.map((one) => one.stop({ kind: "shutdown" }).catch(() => {})));
     await fake.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.mcp.put({ name: "fake", url: fake.url, auth: "bearer", tools: [listed(ADD)], sealed: sealMcpCredential(KEY, "fake", { type: "headers", headers: { authorization: `Bearer ${TOKEN}` } }, fake.url) });
   await server.agents.create({ id: "agent-1", name: "Cli" }, { id: "rev-1", kind: "agentic", body: {}, mcpPin: await registryPin(server) });
@@ -138,22 +151,13 @@ async function cliRun(t, { settings = {}, grants = ["mcp:fake/add"], before, gat
       ...(mcp ? { mcp } : {}),
     };
   });
-  // Each loop a runner makes, by runner: a runner killed (a crash) leaves its loops as they stand, holding what they opened
-  // (the session's model proxy), which a crashed process would let go as it died. Here they are stopped at the case's end.
-  let made = [];
-  const dead = [];
   const tracked = (deps) => {
     const one = loop(deps);
     made.push(one);
     return one;
   };
-  t.after(async () => {
-    // A commit a crash held fails now, as a dead process's write never lands, and its loop unwinds and is stopped.
-    for (const fail of holds.splice(0)) fail(new Error("the runner died"));
-    await Promise.all(dead.map((one) => one.stop({ kind: "shutdown" }).catch(() => {})));
-  });
   // `wrap`: the first runner's store as a case sees it (a commit held, the way a crash would stop it); `timing` its claim.
-  runner = startRunner({ store: wrap(store), createLoop: tracked, name: "runner-a", ...timing });
+  runner = startRunner({ store: wrap(store), createLoop: runs.of(tracked), name: "runner-a", ...timing });
   /** The run once it is no longer running (or once `done` says so), and its journal's entries. */
   const settled = async (done = (row) => row.state !== "running" && row.state !== "queued" && row.runner === null) => {
     const from = Date.now();
@@ -169,7 +173,7 @@ async function cliRun(t, { settings = {}, grants = ["mcp:fake/add"], before, gat
   /** The runner goes (closed while the run is parked: it holds no claim) and another starts on the same store. */
   const replaceRunner = async () => {
     await runner.close();
-    runner = startRunner({ store, createLoop: tracked, name: "runner-b", ...STEADY });
+    runner = startRunner({ store, createLoop: runs.of(tracked), name: "runner-b", ...STEADY });
   };
   /** The runner dies where it stands (no release, its claim left to run out) and another starts on the same store, which
    *  claims the run once that claim has run out. The short lease belongs to the deliberate crash; the successor uses
@@ -178,7 +182,7 @@ async function cliRun(t, { settings = {}, grants = ["mcp:fake/add"], before, gat
     runner.kill();
     dead.push(...made);
     made = [];
-    runner = startRunner({ store, createLoop: tracked, name: "runner-b", ...STEADY });
+    runner = startRunner({ store, createLoop: runs.of(tracked), name: "runner-b", ...STEADY });
   };
   // `settle: false`: the case starts its own wait (a run held mid-commit never settles before its runner is killed).
   return { ...(settle ? await settled() : {}), seen, fake, server, settled, replaceRunner, crashRunner };

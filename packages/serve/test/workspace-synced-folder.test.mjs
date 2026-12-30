@@ -139,7 +139,7 @@ test("a file whose name the disk can't take keeps nothing else from it: the comm
   let work = () => undefined;
   const { client, run } = await started(disk, loopback(root, { exec: () => (work(), undefined) }), { redact: keepText });
   const command = (now) => ((work = now), client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 }));
-  const NOTE = "not saved: \"a\\\\b\" (its name holds a backslash: rename or remove it). The rest is saved; until then files deleted since are kept in the saved copy";
+  const NOTE = "not saved: \"a\\\\b\" (its name holds a backslash: rename or remove it); until then files deleted since are kept in the saved copy. The rest is saved";
   const first = await command(() => { writeFileSync(join(root, "a\\b"), "odd"); writeFileSync(join(root, "new"), "new"); rmSync(join(root, "old")); });
   assert.deepEqual([first.ok, first.value?.exitCode, first.value?.note], [true, 0, NOTE], JSON.stringify(first));
   assert.deepEqual([text(disk.files.get(`${ROOT}/new`)), text(disk.files.get(`${ROOT}/old`))], ["new", "old"]);
@@ -198,7 +198,7 @@ test("a name reads as a name, whatever it says: in a command's answer and on the
     names.push(...more.map((name) => (name === "\\" ? `${said}\\` : name)));
     const ran = await client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 });
     const { note } = ran.value;
-    assert.equal(note, `not saved: ${listed}. The rest is saved; until then files deleted since are kept in the saved copy`);
+    assert.equal(note, `not saved: ${listed}; until then files deleted since are kept in the saved copy. The rest is saved`);
     const unkept = { named: names.slice(0, 3).map((path) => ({ path, dir: false, reason: "name" })), count: names.length, entries: names.length };
     const { words } = lostNote({ code: "refused", unkept, leftOut: names.length }, "daytona", 45_000, keepText);
     assert.equal(words, `Not saved in the run's folder: ${listed}. The rest is saved.`);
@@ -224,7 +224,7 @@ test("a name that can't be kept is on no log line of the run, nor in the words i
     const lost = [];
     const { client, run } = await started(new FakeArchilDisk(), loopback(root, { exec: () => (writeFileSync(join(root, "odd\\name"), "odd"), undefined) }), { ...(redact ? { redact } : {}), tell: { runId: "run-names", log: (line) => void lines.push(line) }, copyLost: (one) => void lost.push(one) });
     const ran = await client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 });
-    assert.equal(ran.value?.note, `not saved: ${redact ? `"odd\\\\name" ${BACKSLASH}` : "1 entry that can't be kept"}. The rest is saved; until then files deleted since are kept in the saved copy`);
+    assert.equal(ran.value?.note, `not saved: ${redact ? `"odd\\\\name" ${BACKSLASH}` : "1 entry that can't be kept"}; until then files deleted since are kept in the saved copy. The rest is saved`);
     const words = await run.release().then(() => undefined, (error) => error.message);
     assert.match(words, /the final sync failed \(1 of its entries can't be kept\)/);
     assert.doesNotMatch(lines.join("\n"), /odd/);
@@ -785,7 +785,7 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
 
     const over = await second.client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && echo a > a.txt && echo b > b.txt"], timeoutMs: 30_000 });
     assert.equal(over.ok, true, JSON.stringify(over.error));
-    assert.equal(over.value.note, "the run's folder holds 20001 entries, more than 20000, the most a synced folder holds, so this is not saved: 1 file at the top of the folder (less than 1 MiB). The rest is saved. Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy");
+    assert.equal(over.value.note, "the run's folder holds 20001 entries, more than 20000, the most a synced folder holds, so this is not saved: 1 file at the top of the folder (less than 1 MiB). Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy. The rest is saved");
     assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), ["a.txt"]);
     // A write of a file that is left out says so itself.
     const written = await second.client.call("files.write", { path: "/workspace/c.txt", data: Buffer.from("c").toString("base64") });
@@ -804,7 +804,7 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     await sh(client, "echo old > older.txt && echo gone > gone.txt");
     const heavy = await client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && mkdir -p app/deps && cd app/deps && seq 1 20001 | xargs touch && cd ../.. && echo r > report.md && echo m > app/main.js && echo new > older.txt && rm gone.txt"], timeoutMs: 60_000 });
     assert.equal(heavy.ok, true, JSON.stringify(heavy.error));
-    assert.match(heavy.value.note, /so this is not saved: app\/deps\/ \(20002 entries, less than 1 MiB\)\. The rest is saved\./);
+    assert.match(heavy.value.note, /so this is not saved: app\/deps\/ \(20002 entries, less than 1 MiB\)\. .*\. The rest is saved$/);
     await assert.rejects(run.release(), /app\/deps\/ \(20002 entries/);
     assert.equal([...disk.files.keys()].filter((key) => key.includes("/deps/")).length, 0);
     assert.equal(text(disk.files.get(`${ROOT}/gone.txt`)), "gone\n", "nothing is deleted while something is left out");
