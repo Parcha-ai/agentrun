@@ -80,10 +80,10 @@ const statements = {
               AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic')
               AND NOT (COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic' AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND json_extract(run_launch.body, '$.native') IS NOT NULL))
               AND id > ? ORDER BY id LIMIT ?`,
-    reopen: `UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
+    reopen: `UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped') OR (state = 'failed' AND substr(summary, 1, 53) = 'computer_unavailable: the machine this run was given ')) AND imported_from IS NULL AND purged_at IS NULL
   AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND json_extract(run_launch.body, '$.harness') = 'learning')`,
-    reopenAt: `UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
+    reopenAt: `UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped') OR (state = 'failed' AND substr(summary, 1, 53) = 'computer_unavailable: the machine this run was given ')) AND imported_from IS NULL AND purged_at IS NULL
   AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND json_extract(run_launch.body, '$.harness') = 'learning') AND ended_at = ?`,
     waiting: `UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
@@ -101,10 +101,10 @@ const statements = {
               AND NOT (state = 'stopped' AND COALESCE(outcome, '') = 'stopped' AND COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic')
               AND NOT (COALESCE((SELECT kind FROM revisions WHERE revisions.id = runs.revision_id), 'agentic') = 'agentic' AND EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND (regexp_replace(run_launch.body, '(?<!\\)((?:\\\\)*)\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\1\\u0020', 'g')::json #>> '{native}') IS NOT NULL))
               AND id > ? ORDER BY id LIMIT ?`,
-    reopen: String.raw`UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
+    reopen: String.raw`UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped') OR (state = 'failed' AND substr(summary, 1, 53) = 'computer_unavailable: the machine this run was given ')) AND imported_from IS NULL AND purged_at IS NULL
   AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND (regexp_replace(run_launch.body, '(?<!\\)((?:\\\\)*)\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\1\\u0020', 'g')::json #>> '{harness}') = 'learning')`,
-    reopenAt: String.raw`UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
+    reopenAt: String.raw`UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped') OR (state = 'failed' AND substr(summary, 1, 53) = 'computer_unavailable: the machine this run was given ')) AND imported_from IS NULL AND purged_at IS NULL
   AND EXISTS (SELECT 1 FROM revisions WHERE revisions.id = runs.revision_id AND revisions.kind = 'agentic')
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND (regexp_replace(run_launch.body, '(?<!\\)((?:\\\\)*)\\u(0000|[dD][89a-fA-F][0-9a-fA-F]{2})', '\1\\u0020', 'g')::json #>> '{harness}') = 'learning') AND ended_at = ?`,
     waiting: String.raw`UPDATE runs SET state = 'running', runner = NULL, claimed_until = NULL, wake_at = NULL, backoff_until = NULL, ended_at = NULL, summary = NULL, outcome = NULL WHERE id = ? AND (state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')) AND imported_from IS NULL AND purged_at IS NULL
@@ -151,8 +151,9 @@ for (const dialect of [SQLITE, postgresDialect("test")]) {
       [expected.costAfter, ["a", 10]],
     ]);
 
-    // Direct reopen can compare the end time. A steer that was already waiting uses the same
-    // condition inside the transaction that ends the run, with its own command guard.
+    // Direct reopen can compare the end time, and takes a run that failed since the machine it was given could not be had.
+    // A steer that was already waiting opens no failed run: inside the transaction that ends the run, with its own command
+    // guard, it takes the other ends alone.
     for (const endedAt of [undefined, T0]) {
       await assert.rejects(runs.reopen("turn", { kind: "steer" }, { endedAt }), RunFinal);
     }

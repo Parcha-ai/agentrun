@@ -366,7 +366,8 @@ Its whole tree ends when the program ends or is signalled to its end. Ids are `p
   and the reply says `INT` was not sent: `{note}`. A terminal with no foreground group left (the program let go of it, or is ending) has `INT` go to the
   program's group, and the reply says so: `{note}`. `TERM`, `KILL` and `HUP` always go to the program's group.
 - Starts take turns. A `process.start` cancelled while it waits for its turn, or before its program runs, is `aborted`,
-  and nothing it started is left.
+  and nothing it started is left. The 30 s wait for the guard to report back includes handing it the program.
+  If it gives no answer, the daemon ends that guard and its descendants and returns a `timeout` error.
 - Writes to one process take turns. A write waits at most 10 s, its turn included, for the program to read; the rest is
   a `timeout` error that says how much was written. A cancelled write, waiting for its turn or writing, is `aborted`.
 - The guard keeps no copy of a program's stdin, stdout or stderr pipes once the program runs. So when the program, and

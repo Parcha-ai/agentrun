@@ -5828,8 +5828,9 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
+        broke_off: { const: true, description: "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up." },
       },
-      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
       "x-agentrun-serve": "stoppedpending/1",
     },
     {

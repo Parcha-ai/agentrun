@@ -260,6 +260,9 @@ function pieces(redact: (text: string) => string, held: () => readonly string[])
   return { sent: pieceOut, whole };
 }
 
+/** A turn begins: the hub's one other live frame, with nothing of the run in it. */
+const STARTS = JSON.stringify({ live: { starts: true } });
+
 export interface ClaudeClientOptions {
   readonly session: AttachableSession;
   /** The run's door, bound to the person the server named at this client's attach (the front's). */
@@ -313,7 +316,7 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
       if ("live" in frame) {
         // Read now, not when its turn comes: what was said by then may be more.
         const before = records?.end();
-        const live = () => { for (const text of piece?.sent(frame.live, before) ?? []) opts.send(text); };
+        const live = () => { for (const text of isObject(frame.live) && frame.live.starts === true ? [STARTS] : (piece?.sent(frame.live, before) ?? [])) opts.send(text); };
         return queue.waits(chars) ? queue.add(chars, async () => live()) : live();
       }
       const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld, opts.held);

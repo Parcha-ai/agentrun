@@ -28,13 +28,14 @@
 // in words, never parked.
 
 import { COMPUTER_OP_TOOL, computerToolDefs, defaultPermissionOf, hostToolDefs, savePathOf, SHELL_FAMILY, SHELL_WATCHERS, type ShellPlace, shellPermission, shellToolOf } from "@parcha/agentrun-kernel/kernel";
+import { posix } from "node:path";
 import { type AdapterFacts, READ_SKILL_FILE } from "@parcha/agentrun-kernel";
 import { COMPUTER_ROOT, piToolPaths, portPath } from "./workspace/paths.js";
 import type { Workspace } from "./workspace/workspace.js";
 import { META_TOOLS } from "./meta-tool-names.js";
 import { DEFAULT_HARNESS } from "./harness.js";
 import { DECISION_PROVIDER_KEYS, KIND_KEYS, SERVE_OWN_TOOLS, type ToolSettingsRead } from "./tool-plane.js";
-import { asksByDefault, isTableTool, isToolRow, tableTools } from "./tool-list.js";
+import { asksByDefault, isTableTool, isToolRow, onMachineOf, tableTools } from "./tool-list.js";
 import { CANT_BE_CALLED, computerOffText, computerOffWords, DENIED_OPENING, deniedText, NOT_RUN, RAN_UNKNOWN, type SettingFrom } from "./refusal-words.js";
 import { type Approvals, approvalsOf } from "./approvals.js";
 import { settingOfDefinition } from "./computer-setting.js";
@@ -194,9 +195,9 @@ function runFilePaths(key: string, name: string, args: unknown): NamedFiles | un
  *  tools take, a CLI's scratch folder among them), relative to it ("" for the folder), each way a tool may open it: every
  *  spelling pi's file tools try (piToolPaths, as given first), and with one leading `@` dropped, which pi kept to before
  *  1.11.0 and a CLI's own file tools may. Each is resolved by the port's own portPath. Lexical (posix): no file is read,
- *  so a link is not followed. */
-const inRunFolder = (names: readonly string[], given: string): string[] =>
-  [...new Set([given, given.replace(/^@/, "")].flatMap(piToolPaths))].flatMap((path) => portPath(path, names) ?? []);
+ *  so a link is not followed. `cwd`: where a relative path starts, where that is another folder than the run's. */
+const inRunFolder = (names: readonly string[], given: string, cwd?: string): string[] =>
+  [...new Set([given, given.replace(/^@/, "")].flatMap(piToolPaths))].flatMap((path) => portPath(cwd === undefined ? path : posix.resolve(cwd, path), names) ?? []);
 /** The run-file paths a call saves a file a tool makes at, which inputsRefusal holds: computer_screenshot's save_as as the
  *  kernel saves it and web_save's path as where it saves (runFilePaths), and a browser screenshot's save_as as the write
  *  tool reads a path; each refused in the tool's own name. Undefined for any other call, the agent's own write and edit
@@ -528,10 +529,10 @@ export function previewOf(text: string): string {
  *  settings as the runner read them from the one store at the claim (tool-plane.ts loadToolSettings), read at each call as
  *  the gate reads them. `approvers`: whether anyone can answer an ask here, the store's (server-approvers.ts, read at each
  *  claim). The gate reads nothing of the run's own files: they are the agent's to write. */
-export function runGate(where: { root: string; work: string; names?: readonly string[]; computer?: boolean; effectOf?: (name: string) => ToolEffect | undefined; argumentsOf?: ArgumentsOf; facts: AdapterFacts | undefined }, runId: string, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals; computer?: unknown; place?: unknown } }, serverSettings: () => ToolSettingsRead, approvers: boolean): RunGate {
+export function runGate(where: { root: string; work: string; cwd?: string; names?: readonly string[]; computer?: boolean; effectOf?: (name: string) => ToolEffect | undefined; argumentsOf?: ArgumentsOf; facts: AdapterFacts | undefined }, runId: string, revision: { kind: string; body: { tools?: readonly string[]; toolSettings?: unknown; harness?: string; approvals?: Approvals; computer?: unknown; place?: unknown } }, serverSettings: () => ToolSettingsRead, approvers: boolean): RunGate {
   // The run's computer kind, from its revision's setting (as the claim starts it): a computer tool's words name it.
   const kind = settingOfDefinition(revision.body)?.computer.kind;
-  return new RunGate({ root: where.root, work: where.work, ...(where.names ? { names: where.names } : {}), runId, harness: revision.body.harness ?? DEFAULT_HARNESS, tools: revision.body.tools ?? [], ...(where.computer === undefined ? {} : { computer: where.computer }), ...(kind !== undefined ? { kind } : {}), ...(where.effectOf ? { effectOf: where.effectOf } : {}), ...(where.argumentsOf ? { argumentsOf: where.argumentsOf } : {}), facts: where.facts }, serverSettings, (revision.body.toolSettings ?? {}) as PermissionSettings, approvers, approvalsOf(revision.body.approvals));
+  return new RunGate({ root: where.root, work: where.work, ...(where.cwd === undefined ? {} : { cwd: where.cwd }), ...(where.names ? { names: where.names } : {}), runId, harness: revision.body.harness ?? DEFAULT_HARNESS, tools: revision.body.tools ?? [], ...(where.computer === undefined ? {} : { computer: where.computer }), ...(kind !== undefined ? { kind } : {}), ...(where.effectOf ? { effectOf: where.effectOf } : {}), ...(where.argumentsOf ? { argumentsOf: where.argumentsOf } : {}), facts: where.facts }, serverSettings, (revision.body.toolSettings ?? {}) as PermissionSettings, approvers, approvalsOf(revision.body.approvals));
 }
 
 /** The host tools that run on a computer that holds the run's shell (the kernel registry's, for shell "computer"). */
@@ -574,7 +575,7 @@ export class RunGate {
    *  pinned revision's (definition.approvals): "never" runs the agent unattended, an ask allowed (permissionFrom). */
   /** `where.effectOf`: an MCP tool's effect as the run's pin marks it (ClaimMcp.effectOf), what "allow reads" reads;
    *  never a live listing, so a server can't widen a run's access mid-run. */
-  constructor(private readonly where: { root: string; work: string; /** Every name of the run's folder its file tools take (RunTools.names: cwd, its path here, each alias, a CLI's scratch folder among them), held with `work` and the computer's root for a filed folder (filedRefusal). */ names?: readonly string[]; runId: string; harness?: string; computer?: boolean; /** The run's computer kind (its revision's setting): the key a computer tool's refusal and ask name on a tie (kindSetting). */ kind?: string; /** The tools the agent is given (its revision's `tools`): a screenshot's save_as is refused unless write is among them, and a script's file op unless its tool is (OP_GRANTS); none given, none. */ tools?: readonly string[]; effectOf?: (name: string) => ToolEffect | undefined; /** The arguments each MCP tool's listing in the run's pin declares (ClaimMcp.argumentsOf), for a pinned tool's closure (pinRefusal). */ argumentsOf?: ArgumentsOf; /** The harness's adapter facts on the owner's table (its native tools' names, nameMapOf); undefined for one with none. */ facts: AdapterFacts | undefined }, private readonly readServerSettings: () => ToolSettingsRead, private readonly overrides: PermissionSettings = {}, private readonly approvers = true, private readonly approvals: Approvals = "ask") {}
+  constructor(private readonly where: { root: string; work: string; /** Where the run's shell starts and its file tools' relative paths too, on a machine's own disk (machine-disk.ts): `work` is then the folder of the run's own files there, and its one name. */ cwd?: string; /** Every name of the run's folder its file tools take (RunTools.names: cwd, its path here, each alias, a CLI's scratch folder among them), held with `work` and the computer's root for a filed folder (filedRefusal). */ names?: readonly string[]; runId: string; harness?: string; computer?: boolean; /** The run's computer kind (its revision's setting): the key a computer tool's refusal and ask name on a tie (kindSetting). */ kind?: string; /** The tools the agent is given (its revision's `tools`): a screenshot's save_as is refused unless write is among them, and a script's file op unless its tool is (OP_GRANTS); none given, none. */ tools?: readonly string[]; effectOf?: (name: string) => ToolEffect | undefined; /** The arguments each MCP tool's listing in the run's pin declares (ClaimMcp.argumentsOf), for a pinned tool's closure (pinRefusal). */ argumentsOf?: ArgumentsOf; /** The harness's adapter facts on the owner's table (its native tools' names, nameMapOf); undefined for one with none. */ facts: AdapterFacts | undefined }, private readonly readServerSettings: () => ToolSettingsRead, private readonly overrides: PermissionSettings = {}, private readonly approvers = true, private readonly approvals: Approvals = "ask") {}
   private names?: NameMap;
 
   /** A tool's permission now (permissionOf): the revision's own over the server's setting, read at each call, so a change
@@ -762,6 +763,8 @@ export class RunGate {
    *  "unattended", an ask the agent's approvals allowed. */
   readonly denyFrom = (tool: string): SettingFrom => this.setting(tool).from;
   private setting(tool: string): { permission: Permission; from: SettingFrom } {
+    // On a machine's own disk a tool that works on files this server holds is refused, whatever a setting says of it.
+    if (this.where.cwd !== undefined && onMachineOf(tool) === "refused") return { permission: "deny", from: "default" };
     if (META_TOOLS.has(tool)) return this.settingOf(tool, tool);
     // A tool the desktop and the phone both have is held to the stricter of both keys' settings,
     // never more permissive than the run's own kind's.
@@ -809,8 +812,14 @@ export class RunGate {
     // a CLI's own shell (codex's shell, claude-agent's Bash).
     const tool = shellToolOf(name) ?? "bash";
     if (!(BASH_POLICIES as readonly string[]).includes(policy)) return `${tool}${CANT_BE_CALLED}this agent's bash policy ${JSON.stringify(policy).slice(0, 60)} is not one this server knows (${BASH_POLICIES.join(", ")}), so no command is let through until its tool_settings name one. ${NOT_RUN}`;
-    const reason = call === undefined ? readOnlyToolReason(tool) : readOnlyReason(tool, call.args, [this.where.work, COMPUTER_ROOT]);
+    const reason = call === undefined ? readOnlyToolReason(tool) : readOnlyReason(tool, call.args, this.where.cwd === undefined ? [this.where.work, COMPUTER_ROOT] : [this.where.cwd, this.where.work]);
     return reason === undefined ? undefined : readOnlyText(tool, reason, NOT_RUN);
+  }
+
+  /** Every name of the run's folder: on a machine's own disk (`where.cwd`) its one there, since COMPUTER_ROOT on it is the
+   *  machine's own. */
+  private folderNames(): readonly string[] {
+    return this.where.cwd === undefined ? [this.where.work, COMPUTER_ROOT, ...(this.where.names ?? [])] : [this.where.work];
   }
 
   /** The folders the revision's own file settings file answers in (filed-tool.ts filedFolders), read at the first file
@@ -829,9 +838,9 @@ export class RunGate {
     if (!named?.paths.length) return undefined;
     const folders = (this.filed ??= filedFolders(this.overrides));
     if (!folders.length) return undefined;
-    const names = [this.where.work, COMPUTER_ROOT, ...(this.where.names ?? [])];
+    const names = this.folderNames();
     for (const given of named.paths) {
-      const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
+      const rels = named.opens ? named.opens(given) : inRunFolder(names, given, this.where.cwd);
       if (named.tool === "grep") {
         const inside = folders.find(({ folder }) => rels.some((rel) => rel === "" || inFolder(folder, rel)));
         if (inside) return `grep${CANT_BE_CALLED}the search includes ${inside.folder}/, where this agent's setting for ${inside.key} files its answers. Search a folder outside it. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
@@ -851,9 +860,9 @@ export class RunGate {
   private inputsRefusal(key: string, name: string, args: unknown, ran: "no" | "unknown"): string | undefined {
     const named = madeFilePaths(key, name, args);
     if (!named?.paths.length) return undefined;
-    const names = [this.where.work, COMPUTER_ROOT, ...(this.where.names ?? [])];
+    const names = this.folderNames();
     for (const given of named.paths) {
-      const rels = named.opens ? named.opens(given) : inRunFolder(names, given);
+      const rels = named.opens ? named.opens(given) : inRunFolder(names, given, this.where.cwd);
       if (rels.some((rel) => inFolder(rel, INPUTS_DIR))) return `${named.tool}${CANT_BE_CALLED}${given} is in ${INPUTS_DIR}/, the folder of the files given to this run (its uploads and its message), so a file a tool makes is not saved there; give a path outside ${INPUTS_DIR}/. ${ran === "no" ? NOT_RUN : RAN_UNKNOWN}`;
     }
     return undefined;

@@ -13,7 +13,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { agent, client, FAUX, follow, runDir, runsFolders, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
+import { agent, client, FAUX, follow, runDir, runsFolders, scratch, serve as serveOff, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 
@@ -131,13 +131,11 @@ test("AGENTRUN_MESSAGE_FILES: only 1 turns files on a message on", { timeout: 90
 test("off, a message with files is refused before anything is written, to a run at rest and to a running turn; one without is taken as ever", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_MESSAGE_FILES"]);
   const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-off-"));
+  const dir = await scratch(t);
   const [release, noted] = [join(dir, "release"), join(dir, "requests")];
   t.after(async () => {
     // The turn's fetch waits for this file for good: a test that failed before it wrote it would never end.
     await writeFile(release, "");
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    await rm(dir, { recursive: true, force: true });
   });
   withEnv(t, { [REQUESTS_ENV]: noted });
   const server = await serveOff(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs") });
@@ -172,8 +170,7 @@ test("off, a message with files is refused before anything is written, to a run 
 
 test("a message taken while files were on is delivered with them, once, by a server started with them off, and its repeat there gets the first answer", { timeout: 90_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_MESSAGE_FILES"]);
-  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-turned-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const root = await scratch(t);
   const data = join(root, "agents");
   const first = await serve(t, { data, runner: false });
   const stop = await startInProcessRunner(data, { faux: FAUX, mcpOwn: first.own });
@@ -469,9 +466,8 @@ test("a message that declines a waiting call brings its files; refused for a fil
 /** A run whose turn stays open until `release` exists. */
 async function heldTurn(t, id, more = {}) {
   const fixture = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-files-held-"));
+  const dir = await scratch(t);
   const [release, noted] = [join(dir, "release"), join(dir, "requests")];
-  t.after(() => rm(dir, { recursive: true, force: true }));
   withEnv(t, { [REQUESTS_ENV]: noted });
   const server = await serve(t, { faux: fixture("faux-gate.mjs"), harnessTable: fauxTable(fixture("faux-gate.mjs")), fauxWeb: fixture("faux-gate-web.mjs"), ...more });
   const { api } = server;

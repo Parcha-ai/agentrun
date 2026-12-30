@@ -80,6 +80,9 @@ import type { NodeLine } from "../pause.js";
 import { servedProviderOn } from "../model-charger.js";
 import { rateOfLimits } from "../run-limits.js";
 import { cutStrings } from "../key-refusal.js";
+import { existingComputerIssues } from "../existing-computer-rules.js";
+import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
+import { ClaimRefused } from "./loop-contract.js";
 import { CLOSE_MS } from "./loop.js";
 import { type CapRefusal, PAUSED_WORDS, type WorkflowCapRule, type WorkflowHostHooks, type WorkflowRunSpec, type WorkflowSpecRun } from "./workflow-loop.js";
 import { holdClaimed, mustHold, requestCut, type HeldRedact } from "./redact.js";
@@ -1662,6 +1665,9 @@ async function readClaim(deps: WorkflowSpecDeps, runId: string): Promise<ClaimRe
   if (launch && (launch as { tool_quotas?: unknown }).tool_quotas !== undefined && !read?.toolQuotas) throw new Error(`run ${runId}: its launch's tool_quotas could not be read`);
   // Its own denies too (RunCreate tool_settings): read as none, a node would call a tool its start denied.
   if (launch && (launch as { tool_settings?: unknown }).tool_settings !== undefined && !read) throw new Error(`run ${runId}: its launch's tool_settings could not be read`);
+  // A machine somebody else made is an agent's alone: a workflow never asks for its computer, so none refuses it later.
+  const [barred] = launch && (launch as { existing_computer?: unknown }).existing_computer !== undefined ? existingComputerIssues(revision, {}) : [];
+  if (barred) throw new ClaimRefused(machineEnd(`${NOT_FOR_RUN}${barred.message}`));
   // As the run runs it (default-tools.ts runRevision): its start's denies over its definition's tool settings, which each
   // call node's gate reads.
   return { agentId: run.agentId, revisionId: run.revisionId, revision: runRevision(revision, read) as unknown as Revision, workflow: (revision.body as { workflow: Workflow }).workflow, input, capUsd, ...(read?.limits ? { limits: read.limits } : {}), ...(documents !== undefined ? { documents } : {}), plane: deps.plane ?? (launch?.plane as RunLaunch["plane"]), hold: read?.hold, ...(read?.toolQuotas ? { toolQuotas: read.toolQuotas } : {}), ...(read?.raises ? { raises: read.raises } : {}), launch: read };

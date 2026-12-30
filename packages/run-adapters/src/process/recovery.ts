@@ -3,7 +3,8 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
 import { type OpenTurn, openTurn } from './records.js';
-import { clip, withoutHunks } from './tools.js';
+import type { CutSpan } from '../types.js';
+import { clip, clipAnswer, withoutHunks } from './tools.js';
 
 export { type OpenTurn, openTurn };
 
@@ -48,6 +49,8 @@ export interface RecoveryOptions {
   clipChars?: number;
   /** The agent runs tools of its own, whose calls the log does not hold: the note says so, and that one may have run. */
   ownTools?: boolean;
+  /** The host's finder of spans no cut may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
 }
 
 export interface RecoveryNote {
@@ -64,7 +67,7 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
   const turn = openTurn(state);
   if (!turn) return undefined;
   const max = options.clipChars ?? 1500;
-  const calls = turn.calls.map((e) => recoveryCall(e, max));
+  const calls = turn.calls.map((e) => recoveryCall(state, e, max, options.crosses));
   const pending = options.pending ?? pendingSubmissions(state);
   const lines: string[] = [
     '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
@@ -73,13 +76,13 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
     const texts = turn.placed
       .map((id) => state.submissions.find((s) => s.id === id)?.text)
       .filter((t): t is string => !!t);
-    if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t) => quote(clip(t, max))));
+    if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t) => quote(clip(t, max, options.crosses))));
   }
   lines.push('');
   if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');
   else {
     lines.push('What the log records about the tool calls since that turn began:');
-    for (const c of calls) lines.push(...describe(c));
+    for (const c of calls) lines.push(...describe(c, options.crosses));
   }
   if (options.ownTools) lines.push('', 'The log does not hold the calls of your own tools: one you made in that turn may have taken effect.');
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
@@ -104,7 +107,7 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map()): string | undefined {
   const turn = openTurn(state);
   if (!turn) return undefined;
-  const calls = turn.calls.map((e) => recoveryCall(e, 0));
+  const calls = turn.calls.map((e) => recoveryCall(state, e, 0));
   const words = (c: RecoveryCall): string | undefined => {
     if (c.status !== 'completed' && c.status !== 'failed') return undefined;
     if (shown.has(c.callId)) return endedShown(c);
@@ -161,22 +164,22 @@ export function recoveryUserTurn(lost: string[], pending: string[]): string {
   return words.length ? words.join('\n\n') : 'Continue.';
 }
 
-function recoveryCall(e: EffectRecord, max: number): RecoveryCall {
+function recoveryCall(state: SessionState, e: EffectRecord, max: number, crosses?: CutSpan): RecoveryCall {
   const base = {
     callId: e.key.startsWith('tool:') ? e.key.slice(5) : e.key,
     name: e.name.slice('tool.'.length),
     input: e.input,
     replay: e.replay,
   };
-  if (e.status === 'completed') return { ...base, status: 'completed', output: clip(text(withoutHunks(e.output)), max) };
+  if (e.status === 'completed') return { ...base, status: 'completed', output: clipAnswer(state, base.callId, e.output, text(withoutHunks(e.output)), max, crosses) };
   if (e.status === 'pending') return { ...base, status: 'retryable' };
   if (e.status === 'running') return { ...base, status: 'running' };
   if (e.error?.interrupted) return { ...base, status: e.replay === 'safe' ? 'retryable' : 'interrupted' };
-  return { ...base, status: 'failed', error: clip(e.error?.message ?? 'failed', max) };
+  return { ...base, status: 'failed', error: clipAnswer(state, base.callId, undefined, e.error?.message ?? 'failed', max, crosses) };
 }
 
-function describe(c: RecoveryCall): string[] {
-  const head = `- ${c.name}(${clip(text(c.input), 300)}), call ${c.callId}:`;
+function describe(c: RecoveryCall, crosses?: CutSpan): string[] {
+  const head = `- ${c.name}(${clip(text(c.input), 300, crosses)}), call ${c.callId}:`;
   switch (c.status) {
     case 'completed':
       return [`${head} completed. Its result:`, ...indent(c.output ?? '')];

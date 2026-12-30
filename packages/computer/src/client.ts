@@ -29,6 +29,12 @@ export interface DaemonStream {
 
 export interface CallOptions {
 	signal?: AbortSignal;
+	/**
+	 * Told the daemon's own answer to a call this client gave up (its `signal`, or its time). The daemon answers a cancelled
+	 * exec.run once the program and everything it started have ended, so this is where that is seen. Never told of a call
+	 * answered in its time, nor where no answer comes (the connection ended, a computer with no daemon).
+	 */
+	late?: (answer: Result<unknown>) => void;
 }
 
 type ReplyError = { code?: unknown; message?: unknown; data?: { kind?: unknown } };
@@ -147,7 +153,8 @@ function fromReply(error: ReplyError): ComputerError {
 
 /**
  * Calls a daemon's methods. Each call gets its own id; replies may come in any order. An aborted call sends
- * $/cancelRequest and returns `aborted` at once; the daemon still ends what the call started. A call whose params carry
+ * $/cancelRequest and returns `aborted` at once; the daemon still ends what the call started, and answers then
+ * (CallOptions.late). A call whose params carry
  * a timeoutMs and that has no answer ANSWER_SLACK_MS past it sends the same cancel and returns `timeout`. When the
  * stream ends, every pending and later call fails with `gone`; a later one says it was never sent (goneReason
  * not_connected). A line that is not a reply to a pending call is dropped, and a stream that brings more of them than
@@ -157,8 +164,8 @@ export class DaemonClient implements ComputerClient {
 	readonly #writable: Writable;
 	readonly #readable: Readable;
 	readonly #pending = new Map<number, (result: Result<unknown>) => void>();
-	/** The calls this client gave up whose answer has not come: it may still, once each. */
-	readonly #late = new Set<number>();
+	/** The calls this client gave up whose answer has not come: it may still, once each, for who asked to be told of it. */
+	readonly #late = new Map<number, CallOptions["late"]>();
 	#unaskedLines = 0;
 	#unaskedBytes = 0;
 	#nextId = 1;
@@ -197,7 +204,7 @@ export class DaemonClient implements ComputerClient {
 	}
 
 	async #call<R>(method: DaemonMethod | keyof HolderMethods, params: unknown, options: CallOptions): Promise<Result<R>> {
-		const { signal } = options;
+		const { signal, late } = options;
 		if (this.#gone) return { ok: false, error: { ...this.#gone, goneReason: "not_connected" } };
 		if (signal?.aborted) return fail("aborted", `${method} was aborted before it was sent`);
 		const id = this.#nextId++;
@@ -209,7 +216,7 @@ export class DaemonClient implements ComputerClient {
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const giveUp = (result: Result<never>) => {
 				if (!this.#pending.delete(id)) return;
-				this.#late.add(id);
+				this.#late.set(id, late);
 				clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
 				this.#write({ jsonrpc: "2.0", method: CANCEL_METHOD, params: { id } });
@@ -333,9 +340,15 @@ export class DaemonClient implements ComputerClient {
 		}
 		if (typeof message?.id !== "number") return false;
 		const settle = this.#pending.get(message.id);
-		if (settle === undefined) return this.#late.delete(message.id);
+		const answer: Result<unknown> = message.error != null ? { ok: false, error: fromReply(message.error) } : ok(message.result);
+		if (settle === undefined) {
+			const late = this.#late.get(message.id);
+			if (!this.#late.delete(message.id)) return false;
+			late?.(answer);
+			return true;
+		}
 		this.#pending.delete(message.id);
-		settle(message.error != null ? { ok: false, error: fromReply(message.error) } : ok(message.result));
+		settle(answer);
 		return true;
 	}
 
