@@ -158,7 +158,7 @@ test("in: a turn with an ack, its text alone and within the door's bound; abort;
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 
-async function piFront(t, { script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
+async function piFront(t, { input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
   let holding = true;
@@ -173,7 +173,7 @@ async function piFront(t, { script = [{ say: "the key is hold-me" }], submit = a
     return {
       adapter: { ...adapter, open: async (spec, io) => { const one = await adapter.open(spec, io); opened(one); await going; return one; } },
       session: { key: "root", label: "root", system: ["Follow the script."], tools: [], context: "fresh" },
-      input: "List the files.",
+      input, inputOrigin,
       runCap: { capUsd: () => undefined, modelOf: () => undefined },
       hooks: { beforeIntent: async () => {}, beforeResult: async () => {} },
       gate: () => "allow",
@@ -207,6 +207,28 @@ async function dialPi(t, front, headers = {}) {
   return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)), answer: (ack) => got.find((f) => f.ack === ack) };
 }
 const events = (client, type) => client.got.filter((f) => f.message?.type === type).map((f) => f.message);
+
+for (const inputOrigin of [
+  { kind: "trigger", source: "run", trigger_id: "wake-private", owner: false },
+  { kind: "server", reason: "background_ended" },
+  undefined,
+]) test(`pi input from a ${inputOrigin?.kind ?? "person"} carries only its own origin kind live and on joining later`, async (t) => {
+  const input = "this came from a trigger";
+  const { front, go, turns } = await piFront(t, { input, inputOrigin });
+  const first = await dialPi(t, front);
+  go();
+  await until(() => events(first, "agent_settled").length === 1, "the first turn");
+  const later = await dialPi(t, front);
+  const expected = { role: "user", content: input, ...(inputOrigin && { origin: inputOrigin.kind }) };
+  for (const message of [events(first, "message_end")[0].message, later.got[0].history[0]]) {
+    const { timestamp, ...rest } = message;
+    assert.deepEqual(rest, expected);
+  }
+  first.send({ event: { type: "prompt", message: input, origin: "trigger" }, ack: "fake" });
+  await until(() => first.answer("fake"), "the extra field refused");
+  assert.equal(first.answer("fake").error.message, TEXT_ONLY);
+  assert.deepEqual(turns, []);
+});
 
 test("a pi client's turn goes through the run's door as the person its attach named, answered under its ack; the run's events reach it redacted; Esc is the run's stop; every other command is refused in words", async (t) => {
   const { front, turns, order, stops, go } = await piFront(t);
@@ -419,6 +441,10 @@ for (const [where, more] of MODES) {
     await until(() => [tui, second].every((client) => answered(client, "On from the second: done.")), "both hear the second's turn", 120_000);
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "from the api" })).status, 202);
     await until(() => [tui, second].every((client) => answered(client, "On from the api: done.")), "both hear the console's turn", 120_000);
+    for (const message of [events(tui, "message_end")[0].message, second.got[0].history[0], events(tui, "message_end").at(-2).message]) {
+      assert.equal(message.role, "user");
+      assert.ok(!Object.hasOwn(message, "origin"), "terminal and API messages have no origin field");
+    }
     assert.deepEqual(transcript(tui), transcript(second), "one conversation");
     await second.close();
     await tui.close();

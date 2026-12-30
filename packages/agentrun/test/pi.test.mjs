@@ -640,6 +640,25 @@ test("POST whose answer is lost repeats with the same Idempotency-Key", { timeou
   assert.doesNotMatch(after, /send the same words again/, "resend prompt gone once taken");
 });
 
+const WENT_ON = "agentrun: the run went on by itself and answered:";
+
+for (const paused of [false, true]) test(`a run that ${paused ? "pauses idle" : "ends"} again between reads shows one notice above its new answer`, { timeout: 30_000 }, async (t) => {
+  const stand = await standIn(t, { answers: (n) => n === 1 ? undefined : 404, status: paused ? "working" : "completed", reads: () => undefined });
+  if (paused) Object.assign(stand.run, { state: "idle", idle_paused: true });
+  stand.run.result = { final_answer: "Earlier answer." };
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base], { pausedPollMs: 80, watchMs: 80 });
+  await shows(run, paused ? PAUSED_FOOTER : ENDED_NOTICE);
+  assert.ok(!(await onOneLine(run)).includes(WENT_ON));
+  const before = stand.seen.reads;
+  stand.run.result = { final_answer: "Later answer." };
+  await until(() => stand.seen.reads >= before + 3, "repeated reads of the new answer");
+  const screen = await onOneLine(run);
+  assert.equal(screen.split(WENT_ON).length - 1, 1, screen);
+  assert.equal(screen.split("Later answer.").length - 1, 1, screen);
+  assert.ok(screen.includes(WENT_ON + " Later answer."), screen);
+  assert.deepEqual(stand.seen.messages, []);
+});
+
 test("a turn that ends before the terminal rejoins shows its final answer", { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
     answers: (n) => (n === 1 ? undefined : 404),
@@ -656,6 +675,7 @@ test("a turn that ends before the terminal rejoins shows its final answer", { ti
   run.term.type("\r");
   await until(async () => run.over() || (await run.term.screen()).includes("Done before you rejoined."), "the final answer shown");
   assert.equal(run.over(), false, run.err());
+  assert.ok(!(await onOneLine(run)).includes(WENT_ON));
 });
 
 test("pi --run shows the review once above the prompt even when the reply is empty", { timeout: 30_000 }, async (t) => {
