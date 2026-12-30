@@ -563,6 +563,21 @@ test("a cancel the server answers 202 with already_terminal (the run had ended) 
   assert.doesNotMatch(said.err, /run run-7 cancelled/, "a queued cancel is never said as done");
 });
 
+test("a terminal that has no folder to write to starts no run, and a run whose Codex ends before it opened it is cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-never-opened");
+  const quits = join(dir, "codex");
+  writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli 0.180.0" && exit\nexit 3\n');
+  chmodSync(quits, 0o755);
+  const { seen, base } = await standIn(t);
+  const start = (more = {}) => cli({ ...env, AGENTRUN_API_KEY: TOKEN, ...more }, ["codex", "--agent", "coder", "--base-url", base, "--codex", quits], { cwd: dir });
+  const nowhere = await start({ XDG_CACHE_HOME: join(quits, "cache") });
+  assert.deepEqual([nowhere.code, seen.creates], [1, []], nowhere.err);
+  assert.match(nowhere.err, /^agentrun codex: the terminal needs a folder it can write to, and \S+agentrun is none \(ENOTDIR\): make room there, or name another with XDG_CACHE_HOME\n$/);
+  const own = await start();
+  assert.deepEqual([own.code, seen.cancels?.length], [1, 1], own.err);
+  assert.match(own.err, /Codex ended before it opened the run \(exit code 3\): it draws on a terminal, so run this command in one\n.*run run-7: cancellation requested, as its terminal never started/);
+});
+
 test("a cancel that does not answer within its 5 s is said unconfirmed, with how to cancel it, and never holds the refusal past it", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-cancel-hangs");
   const codex = join(dir, "codex");
