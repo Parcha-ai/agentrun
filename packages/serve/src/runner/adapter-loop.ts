@@ -12,7 +12,7 @@
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
 import { held as heldSeam, setProcessHolds } from "./held.js";
-import { messageFileIds } from "./message-files.js";
+import { messageFileIds, sayPersonDay } from "./message-files.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -1574,6 +1574,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (!("command" in filed)) return filed;
       command = filed.command;
     }
+    command = sayPersonDay(command);
     // The session is still new and this is no reopen's message (the claim has yet to send the run's input), or the run's
     // learned workflow runs first, or a message before it still waits for either: it waits for the input, off the runner's
     // delivery, as a computer channel's call does (channelCommand). The runner hands the run's rows on one at a time, each
@@ -6095,7 +6096,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           wakeInbox();
           return { refused: `no call of this run waits for approval ${JSON.stringify(approval ?? "")}` };
         }
-        inbox.push(command);
+        inbox.push(sayPersonDay(command));
         wakeInbox();
         return { taken: true };
       }

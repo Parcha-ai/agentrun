@@ -7,16 +7,20 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
 import { kindSpec } from "../dist/device-kinds/index.js";
+import { holdsPlace } from "../dist/given-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { prepareLaunch, TurnSince } from "../dist/runs-over-store.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { messagesOf, ownerWords, traceOf } from "../dist/runner/learning-end.js";
 import { shownMessage } from "../dist/timeline/timeline.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { agentOf, box, OFFERS } from "./revision-move-support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
@@ -403,6 +407,114 @@ test("a proposed entry's title and place are covered as a question's words are",
       assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
     }
   }
+});
+
+const launched = async (definition, body = {}, deviceAnswers = OFFERS) => {
+  const { deps, entry } = agentOf(definition);
+  return (await prepareLaunch({ ...deps, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
+};
+
+test("nothing that stays with a run is asked for where what the run writes may outlast it", async () => {
+  for (const [what, definition] of Object.entries({
+    "no computer said": {}, none: { computer: { kind: "none" } }, sandbox: { computer: box }, "not kept": { computer: { ...box, persistent: false } }, place: { place: { mode: "sandbox", box: "docker" } },
+    "a person's own computer": { computer: { kind: "desktop", provider: "paired-1" } },
+  })) assert.deepEqual((await launched(definition)).deviceAnswers, OFFERS, what);
+  const left = ["calendar_entry", "confirm"];
+  for (const [what, definition, body] of [
+    ["a sandbox the agent keeps", { computer: { ...box, persistent: true } }],
+    ["a desktop the agent keeps", { computer: { kind: "desktop", provider: "e2b", persistent: true } }],
+    ["a board", { computer: { kind: "embedded", provider: "board-1" } }],
+    ["named volumes", { computer: { ...box, volumes: { "/data": "shared" } } }],
+    ["one that does not read", { computer: "box" }],
+    ["one of no kind known", { computer: { kind: "tank", provider: "x" } }],
+    ["kept in no word known", { computer: { ...box, persistent: "yes" } }],
+    ["a computer there already", {}, { computer: { kind: "sandbox", provider: "e2b", existing: "sbx-1", folder: "/work/repo" } }],
+    ["a terminal", { harness: "codex", computer: box }, { pane: "codex" }],
+  ]) {
+    assert.deepEqual((await launched(definition, body)).deviceAnswers, left, what);
+    // Said where the server offers nothing yet, for it may later; an ordinary run's launch is as it was.
+    assert.deepEqual(launchBody(await launched(definition, body, [])).device_answers, [], what);
+  }
+  assert.ok(!("device_answers" in launchBody(await launched({ computer: box }, {}, []))));
+});
+
+test("a run that may hold what stays with it is not moved to a version whose computer outlasts it", async () => {
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const run = { id: "run-1", epoch: 3, endedAt: 70 };
+  const move = (launch, computer, holds = async () => undefined) => revisionMoveOf(deps, entry, run, launch, revision, { revision: agentOf({ computer }, "r2").revision, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds });
+  const launch = await launched({ computer: box }), kept = { ...box, volumes: { "/data": "shared" } };
+  await assert.rejects(move(launch, kept), (error) => error.code === "not_continuable" && /keeps files after a run.*Go on with the version it has, or start a new run/.test(error.message));
+  assert.equal((await move(launch, box)).revision.to, "r2");
+  assert.equal((await move({ ...launch, deviceAnswers: ["confirm"] }, kept)).revision.to, "r2");
+  // Started where nothing was offered, it moves and is offered nothing from then on.
+  const { deviceAnswers: _, ...unsaid } = launch;
+  const relaunched = async (computer, afterTurn = "3.70") => (await move(unsaid, computer)).relaunch(launchBody(unsaid), { messageId: "m", afterTurn, at: 80 }).device_answers;
+  assert.deepEqual([await relaunched(kept), await relaunched(box)], [[], undefined]);
+  // Not over a turn that ended since that was read, in which it may have asked and been answered, until asked again.
+  let held;
+  const since = await move(unsaid, kept, async () => held);
+  const write = (afterTurn) => since.relaunch(launchBody(unsaid), { messageId: "m", afterTurn, at: 80 }).device_answers;
+  const turnSince = (afterTurn) => { try { write(afterTurn); } catch (error) { assert.ok(error instanceof TurnSince); return error; } assert.fail("written"); };
+  await turnSince("4.75").again();
+  assert.deepEqual(write("4.75"), []);
+  held = "location";
+  await assert.rejects(turnSince("5.80").again(), (error) => error.code === "not_continuable");
+  turnSince("5.80");
+  assert.equal(await relaunched(box, "4.75"), undefined);
+  // Nor where what it was given does not read.
+  await assert.rejects(move(unsaid, kept, async () => { throw new Error("no store"); }), /no store/);
+  // One that is on such a computer since before a start looked at that moves as it did.
+  const old = agentOf({ computer: kept }, "r0").revision;
+  assert.equal((await revisionMoveOf(deps, entry, run, launch, old, { revision: agentOf({ computer: kept, instructions: "Ask again." }, "r2").revision, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false })).revision.to, "r2");
+});
+
+test("a question of a run whose launch does not say what it was offered is read by what the server offers, as it was", { timeout: 120_000 }, async t => {
+  const before = await setup(t, { faux });
+  const { id } = await before.ask(where);
+  assert.ok(!("device_answers" in (await before.store.runs.launch(id)).body));
+  await before.stop();
+  const { api } = await serve(t, { ...WHERE, data: before.data });
+  const { pending } = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual(pending.questions, [{ question: "Where are you?", multiSelect: false, wants: "location" }]);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: place }], question_asked_at: pending.asked_at })).status, 202);
+});
+
+test("a run started while the setting was off and given a place once it was on is not moved to where that outlasts it; given nothing, it moves", { timeout: 120_000 }, async t => {
+  const before = await setup(t, { faux });
+  const [given, words] = [await before.ask(where), await before.ask(where)];
+  await before.stop();
+  const { api, store } = await serve(t, { ...WHERE, data: before.data });
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
+  const moved = async ({ id }, answer) => {
+    const { pending } = (await api("GET", `/runs/${id}`)).body;
+    assert.equal((await api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...answer }], question_asked_at: pending.asked_at })).status, 202);
+    await follow(api, id, ["completed"]);
+    const [row, { body }] = [await store.runs.get(id), await store.runs.launch(id)];
+    const move = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: next, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(store, id) });
+    return move.relaunch(body, { messageId: "m", afterTurn: `${row.epoch}.${row.endedAt}`, at: row.endedAt + 1 }).device_answers;
+  };
+  await assert.rejects(moved(given, { given: place }), (error) => error.code === "not_continuable" && /keeps files after a run/.test(error.message));
+  assert.deepEqual(await moved(words, { text: "In Lisbon." }), []);
+});
+
+test("a question of a run that was not offered it is one in words, whatever its agent wrote and the server offers since", { timeout: 120_000 }, async t => {
+  const before = await setup(t, { faux });
+  const { id } = await before.ask(where);
+  // As a run on a computer the agent keeps is started.
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(before.data, "store.sqlite"));
+  const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(body), device_answers: [] }), id);
+  await db.close();
+  await before.stop();
+  const { api } = await serve(t, { ...WHERE, data: before.data });
+  const { pending } = (await api("GET", `/runs/${id}`)).body;
+  assert.deepEqual(pending.questions ?? [], [{ question: "Where are you?", multiSelect: false }]);
+  const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+  assert.ok(!JSON.stringify(rows).includes('"wants":"location"'), JSON.stringify(rows));
+  const answer = (given) => api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...given }], question_asked_at: pending.asked_at });
+  assert.equal((await answer({ given: place })).status, 422);
+  assert.equal((await answer({ text: "In Lisbon." })).status, 202);
 });
 
 test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {

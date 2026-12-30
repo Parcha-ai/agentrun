@@ -23,7 +23,8 @@
 // else hook_failed and the status) as its reason. Nothing is ever delivered here instead: a host that does not know
 // kind "message" answers 4xx (unknown_kind), and the event is skipped.
 // A run's own wake (run-wakes.ts) says so: made_by_run true, from the server's own row alone, and earlier_firing_ids, the
-// firings of it the host took and never delivered (run-wakes-host.ts, which also says how a wake's answer is read).
+// firings of it the host took and never delivered (run-wakes-host.ts, which also says how a wake's answer is read). A
+// lead's says what of its runs woke it as `news` too (wake-run.ts RunNews), so a host reads no line of the text.
 // A run's team (team.ts) says so: team { lead, name }, on a lead's start of a worker (agent_id's, input the task) and on
 // a message to one, there with from, "lead" or the worker that wrote it. It is the server's own row's alone, never a
 // request's. A message's input is the writer's words as they are: the host marks them as another agent's. A start's
@@ -45,6 +46,7 @@ import { fetch as undiciFetch } from "undici";
 import { answerOf, keyBytes, MIN_KEY_BYTES, SECRET_PREFIX, signedRequest } from "./standard-webhooks.js";
 import { type HostWake, hostWakeOf, takenWakeOf } from "./run-wakes-host.js";
 import { isObject, type Json } from "./validate.js";
+import type { RunNews } from "./wake-run.js";
 
 export const LAUNCH_HOOK_URL_ENV = "AGENTRUN_LAUNCH_HOOK_URL";
 export const LAUNCH_HOOK_SECRET_ENV = "AGENTRUN_LAUNCH_HOOK_SECRET";
@@ -73,7 +75,7 @@ export type LaunchHook = { readonly url: string; readonly secret: string; readon
 export type HookFiring = { source_kind?: "device"; firing_id: string; trigger_id: string; agent_id: string; revision_id: string | null; input: Json; fired_at: string; max_cost_usd: number | null; /** A lead's start of a worker: the lead's run, and the worker's name. */ team?: { lead: string; name: string } };
 /** What the host is sent for a message firing (the header's kind "message"): the run it is for, and the conversation it is
  *  an event of (null for a message_run firing). */
-export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[]; /** A message in a team: the lead's run, the worker it is for, and who wrote it, "lead" or a worker's name. */ team?: { lead: string; name: string; from: string } };
+export type HookMessage = { kind: "message"; firing_id: string; trigger_id: string; agent_id: string; run_id: string; conversation: string | null; input: Json; fired_at: string; /** The run it is for set this wake itself. */ made_by_run?: true; /** The wake's firings the host took and never delivered, oldest first; left out when there are none. */ earlier_firing_ids?: readonly string[]; /** A lead's wake: each thing of its runs that woke it, oldest first. */ news?: readonly RunNews[]; /** A message in a team: the lead's run, the worker it is for, and who wrote it, "lead" or a worker's name. */ team?: { lead: string; name: string; from: string } };
 
 /** A handed firing's cap: the lower of the lowest its hook told the host (`told`) and its target's now, so a target
  *  lowered after the hand lowers it and one raised after never raises it. A told null (the agent's default) takes the

@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
-import { liveLocationFrom } from "../dist/device-answers.js";
+import { liveLocationFrom, offeredTo } from "../dist/device-answers.js";
 import { ONE_PLACE, SHARED } from "../dist/device-kinds/location.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
@@ -1469,6 +1469,79 @@ test("who may not share is told the same by PUT and DELETE, whoever they are: of
   assert.deepEqual(words(await both(id, as("two", "ada")), id), none);
 });
 
+test("a message through another of the server's tokens is the person's own by their name and workspace alone, and sends or ends no sharing for that", { timeout: 60_000 }, async (t) => {
+  const tokens = ["one", "two", "free"].map((id) => ({ id, token: id.padEnd(48, "x") }));
+  const server = await serve(t, { ...ON, runner: false, apiOnly: true, tokens, workspaceTokens: ["one", "two"] });
+  const ask = async (method, path, [token, workspace, caller], body) => {
+    const headers = { authorization: `Bearer ${tokens.find(({ id }) => id === token).token}`, "content-type": "application/json", ...(workspace ? { "agentrun-workspace": workspace } : {}), ...(caller ? { "agentrun-caller": caller } : {}) };
+    const answer = await call(server.port, { method, path: `/v2${path}`, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: answer.status, body: answer.json };
+  };
+  const ada = ["one", "w1", "user:ada"];
+  await answered(ask("POST", "/agents", ada, agent("guide", { tools: ["ask_person"] })), 201);
+  for (const [writer, status, ended] of [
+    [ada, 202],
+    [["two", "w1", "user:ada"], 202],
+    // A token that names no workspace stands for the run's own.
+    [["free", undefined, "user:ada"], 202],
+    [["one", "w1", "user:bob"], 202, "message"],
+    [["two", "w1", "user:bob"], 202, "message"],
+    [["free", undefined, "user:bob"], 202, "message"],
+    [["two", "w1", "ada"], 202, "message"],
+    [["two", "w1"], 202, "message"],
+    [["free"], 202, "message"],
+    // In another workspace, or with a token that must name one and does not, nothing is written at all.
+    [["two", "w2", "user:ada"], 404],
+    [["free", "w2", "user:ada"], 404],
+    [["two", undefined, "user:ada"], 403],
+  ]) {
+    const what = JSON.stringify(writer);
+    const { run_id: id } = (await answered(ask("POST", "/agents/guide/runs", ada, { input: { content: "Hello." } }), 202)).body;
+    await begin(server.store, id, "token:one/user:ada", { ...gate(), live: true }, Date.now());
+    if (writer !== ada) for (const [method, body] of [["PUT", gate({ at: at(10) })], ["DELETE"]]) assert.equal((await ask(method, `/runs/${id}/location`, writer, body)).status, status === 403 ? 403 : 404, `${what}: ${method}`);
+    assert.equal((await ask("POST", `/runs/${id}/messages`, writer, { content: "Go on." })).status, status, what);
+    assert.deepEqual([(await server.store.settings.get(liveKey(id)))?.by, await server.store.settings.get(liveOverKey(id))], [ended ? undefined : "token:one/user:ada", ended], what);
+  }
+});
+
+test("a message refused for its workspace reaches the agent neither then nor later, and the sharing goes on to its own end", { timeout: 300_000 }, async (t) => {
+  const tokens = ["one", "two", "free"].map((id) => ({ id, token: id.padEnd(48, "x") }));
+  const server = await serve(t, { ...ON, apiOnly: true, tokens, workspaceTokens: ["one", "two"] });
+  const ask = async (method, path, [token, workspace, caller], body) => {
+    const headers = { authorization: `Bearer ${tokens.find(({ id }) => id === token).token}`, "content-type": "application/json", ...(workspace === undefined ? {} : { "agentrun-workspace": workspace }), "agentrun-caller": caller };
+    const answer = await call(server.port, { method, path: `/v2${path}`, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: answer.status, body: answer.json };
+  };
+  const ada = ["one", "w1", "user:ada"];
+  const api = (method, path, body) => ask(method, path, ada, body);
+  await answered(api("POST", "/agents", agent("guide", { tools: ["ask_person"] })), 201);
+  const steps = await mkdtemp(join(tmpdir(), "live-place-"));
+  const id = (await answered(api("POST", "/agents/guide/runs", { input: { content: JSON.stringify({ steps, questions: [live] }) } }), 202)).body.run_id;
+  await follow(api, id, ["input_required", "failed"]);
+  const { pending } = (await api("GET", `/runs/${id}`)).body;
+  await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...gate(), live: true } }], question_asked_at: pending.asked_at }), 202);
+  await until(() => access(`${steps}/called-1`).then(() => true, () => false), LONG_MS);
+  const kept = await server.store.settings.get(liveKey(id));
+  assert.equal(kept.by, "token:one/user:ada");
+  const refusedHere = [
+    [["two", "w2", "user:ada"], 404], [["free", "w2", "user:bob"], 404],
+    [["two", undefined, "user:ada"], 403],
+    [["one", "w 1", "user:ada"], 400], [["free", "w/1", "user:bob"], 400], [["two", "", "user:bob"], 400],
+  ];
+  for (const [index, [writer, status]] of refusedHere.entries()) {
+    assert.equal((await ask("POST", `/runs/${id}/messages`, writer, { content: `Word ${index}` })).status, status, JSON.stringify(writer));
+    // The whole row, so its hour and its quarter of an hour run on as they did.
+    assert.deepEqual(await server.store.settings.get(liveKey(id)), kept, JSON.stringify(writer));
+  }
+  const answer = async () => (await follow(api, id, ["completed", "failed"]), (await api("GET", `/runs/${id}`)).body.result?.final_answer);
+  await writeFile(`${steps}/1`, "words");
+  assert.equal(await answer(), "No word.");
+  await answered(ask("POST", `/runs/${id}/messages`, ["two", "w1", "user:ada"], { content: "Word 99" }), 202);
+  await until(() => access(`${steps}/called-2`).then(() => true, () => false), LONG_MS);
+  await writeFile(`${steps}/2`, "words");
+  assert.equal(await answer(), "Word 99");
+});
+
 test("a point is as fine as the question asked and the person gave, and no refusal repeats it", { timeout: 120_000 }, async (t) => {
   const { start, api } = await setup(t);
   const fine = { latitude: 52.516272, longitude: 13.377722 };
@@ -1566,5 +1639,8 @@ test("the setting is 1 or 0, and only with location; a launch keeps it beside lo
   assert.throws(() => liveLocationFrom("yes", ["location"]), /AGENTRUN_LIVE_LOCATION is "yes": it is 1 \(on\) or 0 \(off\)/);
   const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" } };
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["live_location", "location"] })?.deviceAnswers, ["location", "live_location"]);
-  assert.ok(!("deviceAnswers" in readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] })));
+  // One that names something of which nothing is left was offered nothing; only one that does not say leaves it to the server.
+  const none = readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] });
+  assert.deepEqual([none.deviceAnswers, offeredTo(["location", "live_location"], none.deviceAnswers)], [[], []]);
+  assert.ok(!("deviceAnswers" in readLaunchBody(launchBody(launch))));
 });

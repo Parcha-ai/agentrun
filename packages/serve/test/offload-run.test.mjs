@@ -301,6 +301,26 @@ test("files that changed while they were packed are said, and the command runs a
   }
 });
 
+// An ordinary `git status` meanwhile leaves tar at 0. A repository packed anew meanwhile can end tar with 2: a file of it
+// is gone before tar comes to it.
+test("git's history: one that changed while it was packed goes and is said once; one that could not be read stays behind, and is not called too large", async (t) => {
+  const changed = "Some files changed or went while they were copied.";
+  for (const [files, history, wants, git] of [[0, 0, [], true], [0, 1, [changed], true], [1, 1, [changed], true], [0, 2, ["Git's history could not be read whole, so git doesn't work there."], false]]) {
+    const one = world(t);
+    const exec = one.own.client.call;
+    one.own.client.call = async (method, params, options) => {
+      const ran = await exec(method, params, options);
+      if (method !== "exec.run" || !params.argv[2].includes("tree.names.gz")) return ran;
+      const lines = Buffer.from(ran.value.stdout, "base64").toString().trim().split("\n");
+      assert.equal(lines.length, 2);
+      return { ok: true, value: { ...ran.value, stdout: Buffer.from(lines.map((line, at) => line.replace(/\d+$/, String(at ? history : files))).join("\n")).toString("base64") } };
+    };
+    const said = await one.run({ command: "[ -d .git ] && echo with git || echo without" });
+    assert.deepEqual(said.text.split("\n").filter((line) => line === changed || line.startsWith("Git's history")), wants, said.text);
+    assert.match(said.text, git ? /with git$/ : /without$/);
+  }
+});
+
 test("what the runner holds of every call's copy has one limit: a call with no room waits for it, and gives it back before its command runs", async (t) => {
   assert.equal(OFFLOAD_HELD_BYTES, 256 * 1024 * 1024);
   const room = new CopyRoom(100);

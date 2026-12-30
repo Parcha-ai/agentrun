@@ -1501,6 +1501,7 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -1612,6 +1613,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1651,6 +1653,7 @@ export type QuestionAnswerCreate = {
     text?: string;
     note?: string;
   }>;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1700,6 +1703,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -2246,6 +2250,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    time_zone?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -2414,6 +2419,7 @@ export type Features = {
     public_url?: boolean;
   };
   launch_hook?: boolean;
+  launch_hook_news?: true;
   email?: {
     mode: "account" | "host";
   };
