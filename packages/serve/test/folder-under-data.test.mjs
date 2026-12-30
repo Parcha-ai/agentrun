@@ -2,7 +2,7 @@
 // reads, the copy a run starts with and the delete (workspace/local.ts `under`, copy-folder.ts); and the recordings an
 // earlier version kept beside it are taken to a place of their own (recordings-moved.ts).
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -132,6 +132,7 @@ test("recordings an earlier version kept beside a run's folder are moved once; a
   assert.deepEqual(lines, []);
   assert.equal(readFileSync(join(recordingsFolder(one.data, "helper", "r1"), "c1.mp4"), "utf8"), "video");
   assert.equal(existsSync(beside("r1")), false);
+  assert.equal(statSync(join(one.data, "recordings")).mode & 0o077, 0, "the server's user alone enters them");
   assert.equal(existsSync(recordingsFolder(one.data, "helper", "r2")), false);
   untouched(one.other);
   assert.ok(!recordingsFolder(one.data, "helper", "r1").startsWith(agentFolder(one.data, "helper")));
