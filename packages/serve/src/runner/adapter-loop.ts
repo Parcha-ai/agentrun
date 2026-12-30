@@ -154,7 +154,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
@@ -180,6 +180,7 @@ import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, sto
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
 import { AdmissionClosed, CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
@@ -446,6 +447,8 @@ export interface AdapterRunSpec {
     promised?(): void;
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
+    /** A notice that holds for the rest of this session: sent once to every joined terminal and to each that joins later. */
+    say?(words: string): void;
   };
   /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal or works on a machine's own disk):
    *  the runner looks at the run's background processes through them while one may run, and tells the model when one ends
@@ -1672,6 +1675,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
     // that keeps the idle bound from parking keeps the run.
     const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
+    const waitingNotice = (): string => {
+      const busy = attached.busy?.() === true;
+      const stays = attached.pauses === false || heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined;
+      const computer = heldNow !== undefined || computerNow !== undefined ? " If someone has taken over the computer, that has to end first." : "";
+      if (busy && stays) return `A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and every terminal on this run is closed.${computer}`;
+      if (busy) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
+      return `A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.${computer}`;
+    };
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
@@ -1693,6 +1704,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             markHold = undefined;
           }
           if (go) tell();
+          if (go && leftForNextTurn) attached.say?.(waitingNotice());
           // At rest once the turn's end and its hold are on their way to the record, a message placed since not waiting.
           rests("clients", go);
           return go;
@@ -2639,6 +2651,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           try {
             const answer = await theCap().before(request);
             staleReads = 0;
+            if (answer && "refuse" in answer && answer.figures?.freshStep0Usd !== undefined && answer.figures.freshNeedsUsd !== undefined) {
+              // A new claim reads the journal again. A late report or a stopped request can make its
+              // priced answers differ from the live events. Cover both readings of the same request.
+              const { freshStep0Usd: step0Usd, freshNeedsUsd: leastUsd, spentUsd, heldUsd = 0 } = answer.figures;
+              const { workNeedsUsd: _initial, ...figures } = answer.figures;
+              // The figure is only there to be read. When this second read fails, the refusal stands as it came, without
+              // it: the first reading alone may name too little.
+              const recovered = await capSessions.read(spec.session.key).then(pricedAnswers, () => undefined);
+              if (recovered === undefined) return { ...answer, figures };
+              const fresh = { leastUsd, step0Usd };
+              const typical = Math.max(typicalForWork(capNote.costs, fresh), typicalForWork(recovered, fresh));
+              const work = workNeedsFor(fresh, typical, spentUsd, heldUsd);
+              return { ...answer, figures: work === undefined ? figures : { ...figures, workNeedsUsd: work } };
+            }
             return answer;
           } catch (error) {
             if (spec.runCap.turnBudget && error instanceof FalCostLost) {
@@ -2836,13 +2862,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its booking's capRate), as the reserve's other figures (requestFigures) are.
         const claimRateOf = specNow?.runCap?.rateOf;
         const costRecords = claimRateOf ? ratedRecords(claimRecords, claimRateOf, specNow?.runCap?.servedBy) : claimRecords;
+        const pricedAnswers = (records: readonly SessionRecord[]) => records.flatMap((record) => {
+          if (record.kind !== RUNNER_RECORDS.turn) return [];
+          const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
+          const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
+          return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
+        });
         const capNote: { costs: number[]; restUsd: number | null; live?: true; lastFigures?: RequestFigures; lastModel?: string; lastEffort?: string; lastRate?: number } = {
-          costs: costRecords.flatMap((record) => {
-            if (record.kind !== RUNNER_RECORDS.turn) return [];
-            const data = (record.data ?? {}) as { turn?: number; usd?: unknown; cut?: unknown; unsent?: unknown; givenBack?: unknown; estimated?: unknown; stopped?: unknown; rule?: unknown };
-            const own = typeof data.usd === "number" && data.usd > 0 && !data.cut && !data.unsent && !data.givenBack && !data.stopped && data.rule !== "owed";
-            return own && (data.turn === undefined || !notOwn.has(data.turn)) ? [data.usd as number] : [];
-          }),
+          costs: pricedAnswers(costRecords),
           restUsd: await restOf(),
         };
         /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
@@ -3346,7 +3373,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const offered = deferred && !facts?.ownToolSearch;
         const metas = metaTools({
           shared: options.shared,
-          tools: () => [...own, ...native],
+          // A place is read by the model's own call alone: a script's answer would show it on the timeline.
+          tools: () => [...own, ...native].filter((one) => one.name !== LIVE_TOOL),
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: codemodeOffer,
           discovery: { search: offered, call: offered },
@@ -3759,6 +3787,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         knownOfCut = cutWordsOf(rootEntries ?? []);
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
+        // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
+        const [journalNow, commitTo] = [gate.journal, harness];
+        const tellPiStopped = async (conversation: Conversation, entries?: readonly EntryRecord[]) => {
+          const note = piStoppedAnswer(entries ?? await entriesOf(journalNow, conversation.id, context), deps.redact);
+          if (note) await commitTo.commit((tx) => tx.appendEntry(conversation.id, piComputerNote(note, now()) as never), context);
+        };
         // A turn an earlier claim left open goes on from here: pi's as its session opens, a CLI's at recover(). A stop or
         // cancel written while the run had no runner comes first, so none of that turn's calls or requests starts after
         // it. Not known (the store did not answer) is never read as none: the claim is handed back, for a later one to
@@ -3789,6 +3823,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const end = await interrupted("the turn its stop ends could not be cut");
               return deps.signal.aborted ? end : { state: "interrupted", uncut: true };
             }
+            // The old runner may have written pi's cut answer but lost its claim before the note. The untaken
+            // stop says who stopped it. Never reach back to an earlier answer if this request left none.
+            if (!record && !cut.cancel && rootEntries) {
+              const start = rootEntries.findLastIndex(({ kind }) => kind === REQUEST_STARTED || kind === "pi.user" || kind === KINDS.input || kind === KINDS.end);
+              await tellPiStopped(stopped, rootEntries.slice(start + 1));
+            }
             return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           }
           // A shutdown or a lost claim goes on to the open, as with no stop to read: once pi has its models, the release's
@@ -3817,12 +3857,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // pi takes the loss of a command into its turn in flight (tellBackground), and may have none to say it beside.
         const lostHere = record && spec.computerNote !== undefined ? (backgroundIn(rootEntries ?? [], true).lost ?? []) : [];
         computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...lostHere.map((one) => lostNote({ key: lostKey(one), command: one.command }, deps.redact)), ...stoppedAnswerIn(rootEntries ?? [])];
-        // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
-        const [journalNow, commitTo] = [gate.journal, harness];
-        const tellPiStopped = async (conversation: Conversation) => {
-          const note = piStoppedAnswer(await entriesOf(journalNow, conversation.id, context), deps.redact);
-          if (note) await commitTo.commit((tx) => tx.appendEntry(conversation.id, piComputerNote(note, now()) as never), context);
-        };
         // pi goes on with an open turn as its session opens, so its notes stand in the conversation before that. A pass that
         // runs no turn of the job's says none.
         const notesPlaced = new Set<number>();
@@ -5061,7 +5095,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // computer go as at the run's end, its row with it.
             if (keeping) parkedNow = "delivery";
             gate.seal(new Parked());
-            return { state: "parked", wakeAt, again: true };
+            return { state: "parked", wakeAt, again: true, sharesOn: true };
           }
         }
         // Before the job's end is kept, so a reader of the kept end is served its review (x-landed); writeEnd asks again

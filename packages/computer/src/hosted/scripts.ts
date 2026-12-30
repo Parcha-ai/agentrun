@@ -234,12 +234,14 @@ export const readUnstage = (copy: string): string[] => argvOf(READ_UNSTAGE_SCRIP
  * daemon's user ($0) fails the stage. The tar's file-size limit is `blocks` 512-byte blocks (ulimit -f in a POSIX sh:
  * dash, busybox, and bash run as sh), so a tree past it fails rather than filling the machine's /run. find's own status
  * comes back on fd 4, since a POSIX sh's pipeline answers only tar's. Any failure (a directory the user can't read, a
- * file of a directory changed while it was read, a path whose resolved name is not its own, find or tar missing, the
- * chmod or chown) removes the copy and fails the script, and the daemon's pull is read instead.
+ * path whose resolved name is not its own, find or tar missing, the chmod or chown) removes the copy and fails the
+ * script, and the daemon's pull is read instead.
  *
- * One file pulled by itself may change while tar reads it, as one a command is still writing does: tar then exits 1
- * with that one line, and its archive holds the file at the size it had when tar opened it, which is what the daemon's
- * pull gives too. That copy is kept. Any other words fail the stage: a file that shrank is padded with zeros.
+ * A file may change while tar reads it, as one a command is still writing does: tar then exits 1 with that one line, and
+ * its archive holds the file at the size it had when tar opened it, and what comes after it whole, which is what the
+ * daemon's pull gives too. That copy is kept. Any other words fail the stage: a file that shrank is padded with zeros.
+ * Of a directory, whose files may change by the hundred, tar is asked not to say it (--warning=no-file-changed): there
+ * an exit of 1 with no word at all is that alone, and a tar that does not know the option fails the stage.
  */
 const TREE_STAGE_SCRIPT = [
 	"# agentrun-computer: tree-stage",
@@ -247,7 +249,10 @@ const TREE_STAGE_SCRIPT = [
 	`exec $p sh -c 'umask 077; [ "$5" != "$0" ] && cd / && mkdir -p "\${3%/*}" && chown 0:0 "\${3%/*}" && chmod 0711 "\${3%/*}" && r=$(realpath -e -- "$2") || exit 1
 if [ -d "$r" ]; then
   f=$( { { setpriv --reuid="$0" --regid="$1" --clear-groups -- find "$r" -mindepth 1 \\( -type f -o -type d -o -type l \\) -printf "%P\\0"; echo $? >&4; } |
-    ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "$r" --null --no-recursion -T - --hard-dereference --format=pax -cf - ) >"$3"; } 4>&1 ) &&
+    { e=$( ( ulimit -f "$4" && exec setpriv --reuid="$0" --regid="$1" --clear-groups -- tar -C "$r" --null --no-recursion -T - --hard-dereference --warning=no-file-changed --format=pax -cf - ) 2>&1 >"$3" )
+      s=$?
+      [ -z "$e" ] || printf "%s\\n" "$e" >&2
+      [ "$s" = 0 ] || { [ "$s" = 1 ] && [ -z "$e" ]; }; }; } 4>&1 ) &&
   [ "$f" = 0 ]
 else
   [ -f "$r" ] && [ "\${r##*/}" = "\${2##*/}" ] || exit 1

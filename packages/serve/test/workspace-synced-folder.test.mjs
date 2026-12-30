@@ -749,6 +749,29 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     await three.release();
   });
 
+  it("links and modes the disk could not make itself are made in the first computer that mounts the folder, told once, and sync.json is emptied after; one where they can't be made does not start", async () => {
+    const meta = { modes: { "bin/run": 0o755 }, links: { go: "bin/run", "deep/er/out": "/etc/passwd" } };
+    const started = async (unmade, spoil = (client) => client) => {
+      const disk = new FakeArchilDisk();
+      disk.files.set(`${ROOT}/bin/run`, Buffer.from("#!/bin/sh\necho hi\n"));
+      disk.files.set(META, Buffer.from(JSON.stringify(meta)));
+      const workspace = archilWorkspace(disk, ROOT);
+      const computer = mounted(disk, ROOT);
+      const start = (await resolveComputer(MODAL, 2, KINDS, modalSide(spoil(computer)))).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => archilMount }), unmade });
+      return { disk, computer, start };
+    };
+    const told = [];
+    const { disk, computer, start } = await started(async () => void told.push(JSON.parse(text(disk.files.get(META)))));
+    const one = await start;
+    assert.deepEqual(told, [{ modes: {}, links: {} }]);
+    assert.deepEqual([(await stat(computer, "go")).target, (await stat(computer, "deep/er/out")).target], ["bin/run", "/etc/passwd"]);
+    await one.release();
+    const bad = await started(async () => void told.push("never"), (own) => ({ ...own, client: { call: async (method, params, options) => method === "exec.run" && params.argv[2]?.includes("ln -sfn") ? { ok: true, value: { exitCode: 1, stdout: "", stderr: "" } } : own.client.call(method, params, options), close() {} } }));
+    await assert.rejects(bad.start, /the links and modes of the files this run was started with could not be made/);
+    assert.equal(told.length, 1);
+    assert.deepEqual(JSON.parse(text(bad.disk.files.get(META))), meta, "kept for the next try");
+  });
+
   it("a run made on an Archil mount, claimed next where it syncs: the link an exec made and its 0755 file come back, recorded in sync.json at the Archil release, and the link's object leaves the disk", async () => {
     const disk = new FakeArchilDisk();
     const workspace = archilWorkspace(disk, ROOT);

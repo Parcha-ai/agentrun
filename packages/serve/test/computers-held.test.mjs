@@ -7,7 +7,7 @@
 // an operator's named images, a key that names another run, a release's reads) run over a fake of the routes the held
 // routes call (its Dispatch): GET /computers, POST /runs (honoring run_id and the key), GET /runs/{id}, cancel and release.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { builtImageName, defineProvider, entryOf, PROVIDERS, ROUTE_TABLE } from "@parcha/agentrun-computer";
 import { claimSeam, DAY_MS, heldServer, letGoSeen, memoryWalks, tableNow } from "./computers-held-fixture.mjs";
@@ -389,6 +389,45 @@ const STARTING = { status: "queued", computer: { held: { state: "starting" } } }
 const UP = { status: "queued", computer: { held: { state: "waiting", until: "2026-12-06T01:00:00.000Z" } } };
 const FAILED = { status: "failed", error: { code: "run_failed", message: "Faux dial could not start a desktop computer" }, computer: { held: { state: "released" } } };
 const refusedWith = (code) => (error) => (assert.equal(error.code, code, `${error.code}: ${error.message}`), true);
+
+for (const [seconds, through, expected] of [[180, false, 240], [1800, false, 1800], [undefined, false, 360], [180, true, 240]]) {
+  test(`a held phone with ${seconds ?? "the server default of 300"} seconds asks for ${expected} seconds through the ${through ? "server" : "runner"}`, async (t) => {
+    const { stores } = await import("./runner-support.mjs");
+    const { computerDepsFrom, localWorkspace } = await import("../dist/workspace/index.js");
+    const { launchBody } = await import("../dist/run-launch.js");
+    const { phoneCallsOf, writePhoneCalls } = await import("../dist/phone-calls.js");
+    const { startLearningRelay } = await import("../dist/learning-judge.js");
+    const { create } = await import("../../computer/dist/phone-harness.js");
+    const { fakePhoneHarness, KEY, PHONED_JAR, stubPhoned } = await import("../../computer/test/fake-phone-harness.mjs");
+    const provider = "phone-harness";
+    const routes = fakeRoutes({ now: () => new Date(Date.now() - 30_000), kind: "phone", ready: [provider], providers: async () => PROVIDERS, table: [], script: { [provider]: [UP] } });
+    const body = { kind: "phone", provider, ...(seconds === undefined ? {} : { limits: { max_seconds: seconds } }) };
+    const started = await heldComputersRoute("startHeldComputer", routes.call, { ...routes.deps({}), maxSeconds: seconds ?? 300 }, { body, query: new URLSearchParams() });
+    const id = started.body.id;
+    const { agentless, body: attempt } = routes.runs.get(id);
+    const { server, runners: [runner] } = await stores({ runners: 1, t });
+    const sealKey = randomBytes(32);
+    const fake = fakePhoneHarness({ startPhoned: () => stubPhoned({ answers: { "screen.shot": { size: 1, data: "AA==", eof: true } } }) });
+    if (through) {
+      const phone = phoneCallsOf({ store: server, keyOf: async () => KEY, sealKey, fetch: fake.fetch });
+      await writePhoneCalls(server.settings, true);
+      const relay = startLearningRelay({ settings: server.settings, phone, sealKey, pollMs: 10 });
+      t.after(() => relay.close());
+    }
+    await server.agents.create({ id: "phone-agent", name: "Phone" }, { id: "phone-rev", kind: "agentic", body: attempt.definition });
+    const hold = { minutes: 30, agent: false, cap: agentless.cap };
+    await server.runs.create({ id, agentId: "phone-agent", revisionId: "phone-rev" }, { body: launchBody({ input: { content: "" }, title: "Phone", place: { mode: "runner" }, hold }) });
+    const claim = await runner.claim(id, "runner", { leaseMs: 600_000 });
+    const { computerForClaim, computerDeps } = computerDepsFrom({
+      env: { PHONE_HARNESS_API_KEY: KEY }, store: runner, sealKey,
+      load: async (_, options) => create({ ...options, fetch: through ? options.fetch : fake.fetch, adb: fake.adb, now: fake.clock.now, sleep: fake.clock.sleep, phoned: PHONED_JAR }),
+    });
+    const answer = await computerForClaim({ runId: id, epoch: claim.epoch, revisionId: "phone-rev", claim }, runner,
+      { ...computerDeps, mode: 1, sealKey, workspace: localWorkspace(await scratch(t)) });
+    await answer.release();
+    assert.deepEqual(fake.requests().filter(one => one.method === "POST" && one.path === "/sessions").map(one => one.body.timeout_seconds), [expected]);
+  });
+}
 
 test("each pick gets its own start window, even past the usual walk deadline, and a timeout survives cancellation and replay", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });

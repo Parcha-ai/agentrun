@@ -1227,3 +1227,19 @@ test("a place given to a worker stays with its team, a worker started later too,
   t.mock.method(one.store().settings, "get", async (key) => { if (key.startsWith("run_holds_place:")) throw new Error("unreadable"); });
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });
+
+test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  assert.deepEqual([await offers(one.lead), await offers(asks)], [["location", "live_location"], ["location"]]);
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" };
+  const answer = (more) => one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { ...given, ...more } }], question_asked_at: pending.asked_at });
+  const refused = await answer({ live: true });
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given.live"], JSON.stringify(refused.body));
+  assert.equal((await answer({})).status, 202);
+  await one.is(asks);
+  assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);
+});

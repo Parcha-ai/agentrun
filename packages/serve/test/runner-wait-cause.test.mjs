@@ -93,8 +93,8 @@ async function runToPark(t, prior = []) {
 }
 
 const parking = [
-  ["expect", { state: "parked", summary: "Waiting for your reply" }],
-  ["stage", { state: "parked", summary: "Waiting for your reply" }],
+  ["expect", { state: "parked", sharesOn: true, summary: "Waiting for your reply" }],
+  ["stage", { state: "parked", sharesOn: true, summary: "Waiting for your reply" }],
   ["commit", '{"callId":"toolu_faux_1"}'],
   ["stored", 1],
 ];

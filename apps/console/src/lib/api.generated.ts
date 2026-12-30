@@ -58,6 +58,7 @@ export interface components {
           held_usd?: number;
           needs_usd?: number;
           fresh_needs_usd?: number;
+          work_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -259,6 +260,7 @@ export interface components {
       limits: boolean;
       ceiling?: boolean;
       pane_ceiling?: boolean;
+      allowances_used?: boolean;
       rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
@@ -467,6 +469,10 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    allowances_used?: {
+      provider: string;
+      usd: number | null;
+    }[];
     unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
@@ -877,6 +883,7 @@ export interface components {
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    files_from_run?: boolean;
     existing_computer?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
@@ -1394,6 +1401,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -1524,6 +1532,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -1737,6 +1746,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -1848,6 +1858,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    files_from_run?: string;
     model_access?: {
       kind: "host_login";
       provider: "claude" | "chatgpt" | "opencode";
@@ -2045,6 +2056,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -2245,6 +2257,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2492,6 +2505,7 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_input_described?: true;
     tool_result_cut?: {
       kept: number;
       whole: number;
@@ -3446,6 +3460,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -3605,6 +3620,16 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
     };
   };
   deleteWorkspaceDiskFile: {
@@ -5971,6 +5996,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -8263,6 +8289,7 @@ export interface operations {
           start_by?: string;
           catch_up?: true;
         } | null;
+        wake_held?: true;
         last_check?: {
           at: string;
           ok: boolean;
@@ -10989,6 +11016,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;

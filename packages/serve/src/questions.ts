@@ -1,8 +1,8 @@
-import { ASKS, type Asks, DEVICE_KINDS, type DeviceKind, type Given, kindSpec } from "./device-kinds/index.js";
+import { ASKS, type Asks, asksOf, DEVICE_KINDS, type DeviceKind, type Given, kindSpec, LIVE, type Offer } from "./device-kinds/index.js";
 import { invisible } from "./device-kinds/kind.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
-export { DEVICE_KINDS, type DeviceKind, type Given } from "./device-kinds/index.js";
+export { DEVICE_KINDS, type DeviceKind, type Given, type Offer } from "./device-kinds/index.js";
 export type Answer = { question: number; picked?: string[]; given?: Given; text?: string; note?: string };
 export type Choice = { label: string; description?: string; preview?: string; left_out?: ("description" | "preview")[] };
 export type Question = { question: string; header?: string; multiSelect: boolean; options?: Choice[]; wants?: DeviceKind } & Asks;
@@ -27,7 +27,7 @@ export const askParameters = {
 };
 
 /** askParameters where a question may ask for something from the person's device. */
-export function askParametersWith(kinds: readonly DeviceKind[]) {
+export function askParametersWith(kinds: readonly Offer[]) {
   if (!kinds.length) return askParameters;
   const parameters = structuredClone(askParameters) as { properties: { questions: { items: { properties: Record<string, unknown> } } } };
   const { properties } = parameters.properties.questions.items;
@@ -38,7 +38,7 @@ export function askParametersWith(kinds: readonly DeviceKind[]) {
     "They may answer in words, or say no.",
   ];
   properties.wants = { type: "string", enum: on, description: says.join(" ") };
-  for (const kind of on) Object.assign(properties, kindSpec(kind).asks?.tool);
+  for (const kind of on) Object.assign(properties, kindSpec(kind).asks?.tool, kinds.includes(LIVE) ? kindSpec(kind).live?.tool : undefined);
   return parameters;
 }
 
@@ -104,7 +104,7 @@ function inWords(q: Question) {
 
 /** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want.
  *  `again`: what comes back is read here once more. */
-export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly DeviceKind[] = [], again = false): Question[] {
+export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly Offer[] = [], again = false): Question[] {
   const questions: Question[] = [];
   const list = Array.isArray(args.questions) ? args.questions : [];
   for (const item of [{ question: args.question }, ...list]) {
@@ -126,8 +126,8 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
       ? choices(item.options, multiSelect, redact, again) : undefined;
     if (options) q.options = options;
-    else if (kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, { asks, whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asks ? asks.read(item, redact) : {};
+    else if (item.wants !== LIVE && kinds.includes(item.wants as DeviceKind)) {
+      const kind = item.wants as DeviceKind, { whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asksOf(kind, item, kinds, redact);
       if (read) Object.assign(q, { wants: kind }, read);
     }
     questions.push(q);
@@ -137,10 +137,10 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
 
 /** Why a question of `args` can't be asked: it wants something from the person's device and lacks what they would need to
  *  give it. The person would stand before a question with nothing to answer, or one whose answer nobody looked up. */
-export function unaskable(args: unknown, kinds: readonly DeviceKind[]): string | undefined {
+export function unaskable(args: unknown, kinds: readonly Offer[]): string | undefined {
   const list = record(args) && Array.isArray(args.questions) ? args.questions : [];
   for (const item of list) {
-    if (!record(item) || !kinds.includes(item.wants as DeviceKind)) continue;
+    if (!record(item) || item.wants === LIVE || !kinds.includes(item.wants as DeviceKind)) continue;
     const [q] = questionsOf({ questions: [item] }, undefined, kinds), { asks } = kindSpec(item.wants as DeviceKind), needs = asks?.needs;
     if (q && !q.options && needs && !asks!.read(item, words => words)) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
   }
@@ -149,7 +149,7 @@ export function unaskable(args: unknown, kinds: readonly DeviceKind[]): string |
 
 /** Pi validates before execute. Repair each entry separately so a malformed choice cannot reject
  *  its question. Leave the grouping of excess questions to execute, just as on the other harnesses. */
-export function prepareAsk(input: unknown, kinds: readonly DeviceKind[] = []) {
+export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
   if (!record(input)) return {};
   const plain = typeof input.question === "string" && input.question ? { question: input.question } : {};
   if (input.questions === undefined) return plain;

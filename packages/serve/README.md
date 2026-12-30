@@ -2281,6 +2281,10 @@ original format, the janitor skips unused disk cleanup, and deleting a run that 
 its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
 removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
 
+Deleting an agent leaves its folder, `agents/<agent>`, on its workspace's disk, and the log names both
+(`workspace_disk_agent_folder_kept`). Set `AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1` on the server to delete the folder
+with the agent; while a computer still holds it, or the disk can't be reached, the delete then answers 503 and is sent again.
+
 Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
 disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
 
@@ -3717,7 +3721,8 @@ follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
-- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. What the
+  main agent has read, a person's answer too, its sub-agents can know. The tool
   settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
   [on by default](#tools), named or not, until a setting turns one off.
 - **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the
@@ -5499,7 +5504,7 @@ A sleeping run holds no computer of its own: its folder is there when it wakes, 
 left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+console shows it as Resting, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 
@@ -7866,6 +7871,41 @@ is not exported (`409 not_exportable`), nor is any run of its team: each says `n
 that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
 the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
 
+Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
+`AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
+servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
+start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
+for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
+beside a server is. A runner started apart is not told, so its agents read none. The
+question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
+one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
+`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
+answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
+with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
+earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
+sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
+a newer one comes. A question or an approval in between ends nothing, and neither does a message of the person's own: a
+sharing goes on with it to the end of its hour. Sharing ends for good when the agent is done (its answer, a failure, a
+pause at its cap), with a stop or a cancel, when anybody but the person who shares writes to the run (another person, a
+trigger, a wake, a worker's news, a sender not known) and before the agent reads that, an hour after the answer, after
+15 minutes without a point, with `DELETE /v2/runs/{id}/location`, and with the run; only a new answer begins another.
+`"over"` comes with `ended_by`: `message` (another person wrote), `stop` (a stop, a cancel or the person's own
+`DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
+agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
+attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
+answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
+command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
+holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
+worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
+it runs in its code mode), that has [sub-agents of its harness's own](#codex-and-claude-code-sub-agents), or whose model
+requests go past the server (Cursor): there a question can ask for one place alone. On a server whose
+`AGENTRUN_SUBAGENTS_HARNESSES` names its harness, an agent that is to follow a person needs
+`subagents: {"enabled": false}`. The place in the answer itself stays in the run, as one given once does, and the
+model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
+files in the run's folder may hold what the tool answered.
+
 With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
 (experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with
 the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
@@ -9898,7 +9938,17 @@ refused request was not sent, so the cap holds, and a higher cap would send it. 
 its cap, what the cap counted as taken (spent, and held for requests still answering) and the least the refused request
 needs (a cap above their sum sends it), what a new run that carries the same input needs for it (`fresh_needs_usd`, never
 below `needs_usd`; absent when it is not known), the least cap that sends it, the raise it is offered, the refusal's words above,
-and when it came. `least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
+and when it came.
+
+To resume with room for a tool call, add `work_needs_usd` to `spent_usd` and `held_usd`. Also allow for any computer
+hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request,
+a typical step and the answer kept back each count it. The figure assumes the same uncached input and minimum output as
+`fresh_needs_usd`. At that cost, the request goes without a wrap-up note and its first tool call passes the wrap-up gate
+whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so
+the gate may still refuse the call. A paid tool also needs room for its own charge. The figure is never below
+`fresh_needs_usd` and is absent when unknown, for a paid call's refusal and on a plan.
+
+`least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
 cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the
 cap, so a `PATCH` with it (below) resumes the run; it is absent with the other figures. The figures come from the refusal's own start mark, so a

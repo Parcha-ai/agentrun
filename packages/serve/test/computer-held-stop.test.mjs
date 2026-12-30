@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openSqliteStore, sealRunLaunch } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -24,6 +24,7 @@ const { claimComputer } = await import("../dist/workspace/index.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { heldField, heldRoute } = await import("../dist/computer-held-routes.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { attachMessage, RUN_OVER } = await import("../dist/runner/codex-run-front.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 
@@ -65,9 +66,12 @@ async function heldRun(t, launchDesktop = FAUX.launch) {
   let letGo;
   const open = new Promise((resolve) => (letGo = resolve));
   // The run's model gateway on loopback: its first request waits until the test's end.
+  const asks = [];
   const gw = createServer(async (req, res) => {
-    for await (const _ of req);
+    let sent = "";
+    for await (const chunk of req) sent += chunk;
     if (req.method === "POST") {
+      asks.push({ key: req.headers.authorization, sent });
       arrived();
       await open;
     }
@@ -90,16 +94,17 @@ async function heldRun(t, launchDesktop = FAUX.launch) {
 
   const held = async () => (await heldField(server, RUN, FAST))?.state;
   const route = (name, body = {}) => heldRoute(name, RUN, body, server, FAST);
-  return { server, held, route, asked };
+  return { server, held, route, asked, asks, letGo: () => letGo(), origin: new URL(env.AGENT_MODEL_BASE_URL).origin };
 }
 
 /** A held opencode run on the faux desktop, started by its owner, its agent working (the model's first request held). */
 async function heldAndWorking(t) {
-  const { server, held, route, asked } = await heldRun(t);
+  const { asked, ...run } = await heldRun(t);
+  const { server, held, route } = run;
   await until(async () => (await held()) === "waiting", "the desktop is up and held");
   assert.deepEqual(await route("startRun"), { held: { state: "started" } });
   await asked;
-  return { server, held, route };
+  return run;
 }
 
 const finalRow = (server) => until(async () => {
@@ -123,6 +128,24 @@ test("a CLI harness: a person's stop of a held run ends its agent and keeps the 
   assert.deepEqual([row.state, row.outcome], ["stopped", "stopped"], JSON.stringify(row));
   const stop = (await server.commands(RUN, 0)).find((one) => one.kind === "stop");
   assert.ok(stop.takenAt !== null && stop.refused === null, `the stop's row is taken by the end: ${JSON.stringify(stop)}`);
+});
+
+test("a CLI harness: a message typed in a terminal while a stopped run keeps its computer is refused and written nowhere; sent to the run with a key, it waits for the release and is then one turn, on that key", { timeout: 120_000 }, async (t) => {
+  const { server, held, route, asks, letGo, origin } = await heldAndWorking(t);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await held()) === "ended", "the hold keeps the computer after the stop");
+  letGo();
+  const before = [asks.length, (await server.commands(RUN, 0)).length];
+  await assert.rejects(attachMessage(server, SEAL_KEY, RUN, "Water the heron.", "typed-1", async () => {}, undefined, undefined, undefined, false, true), (error) => error.message === RUN_OVER && error.envelope.error.details.reason === "mode_not_expected");
+  assert.deepEqual([asks.length, (await server.commands(RUN, 0)).length], before, "nothing is written");
+  await sendCommand(server, RUN, { kind: "steer", body: { text: "Water the heron." } }, { launchSealed: () => sealRunLaunch(SEAL_KEY, RUN, { model: { origin, key: "the-next-key" } }) });
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual([asks.length, (await server.runs.get(RUN)).state], [before[0], "running"], "no turn while the computer is held");
+  await route("releaseRunComputer");
+  const turns = () => asks.slice(before[0]).filter((ask) => ask.sent.includes("Water the heron."));
+  await until(() => turns().length > 0, "the message's turn");
+  await until(async () => (await server.runs.get(RUN)).state !== "running", "that turn's end");
+  assert.deepEqual(turns().map((ask) => ask.key), ["Bearer the-next-key"]);
 });
 
 test("a CLI harness: a stop that comes while a held run's computer is still coming up ends the run stopped and lets the computer go, never waiting for a release", { timeout: 120_000 }, async (t) => {

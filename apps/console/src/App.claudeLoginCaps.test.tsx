@@ -20,6 +20,9 @@ const KEYS = { keys: [servedKey({ id: "anthropic", kind: "model", label: "Anthro
 const OFF = { state: "off", place: "agentrun", command: "claude auth login", can_start: false, folder: "/data/claude-login", machine: { folder: "/u/p/.claude", source: "default" } };
 
 // `shown` is what the page shows once capabilities are read and applied; the test waits for it, then looks.
+// A file's first draw of the whole app can outlast waitFor's default 1 s on a busy machine. The test's own limit stays
+// well above the wait's, so a page that never comes fails on the wait's assertion.
+const PAGE_MS = 10_000, TEST_MS = 20_000;
 async function open(capabilities: () => Response, shown: (host: HTMLElement) => boolean) {
   const asked: string[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
@@ -36,13 +39,13 @@ async function open(capabilities: () => Response, shown: (host: HTMLElement) => 
   const host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   act(() => root!.render(createElement(App)));
-  await vi.waitFor(async () => { await act(async () => {}); expect(shown(host)).toBe(true); });
+  await vi.waitFor(async () => { await act(async () => {}); expect(shown(host)).toBe(true); }, { timeout: PAGE_MS });
   return { host, logins: () => asked.filter((path) => path === "/v2/settings/claude-login").length, row: () => host.querySelector(`[aria-label="${LOGIN_ROW}"]`) };
 }
 
 const loginRow = (host: HTMLElement) => host.querySelector(`[aria-label="${LOGIN_ROW}"]`) !== null;
 
-describe("Settings → API Keys asks capabilities before Claude Code's login", () => {
+describe("Settings → API Keys asks capabilities before Claude Code's login", { timeout: TEST_MS }, () => {
   it("claude_login false: no request and no row", async () => {
     // Read capabilities offer the Keys page in Settings' list: the row has had them by then, and asked nothing.
     const page = await open(() => json(200, { ...CAPS, features: { ...CAPS.features, claude_login: false } }), (host) => host.querySelector('a[href="#/settings/keys"]') !== null);

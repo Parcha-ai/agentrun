@@ -37,6 +37,9 @@ const SKIP = (() => {
 	if (!open(tmpdir())) return `the temp directory ${tmpdir()} is closed to other users`;
 	return false;
 })();
+/** The kill row's own: a sudo that grants some commands without a password may not grant this one, and the stage would then
+ *  sit blocked for good. */
+const KILL_SKIP = SKIP || (!root && !works("sudo", ["-n", "kill", "-0", "1"]) ? "no passwordless sudo for kill" : false);
 
 /** argv run as root: directly where the tests are root, else through sudo -n. */
 const asRoot = (argv, options = {}) => execFileSync(root ? argv[0] : "sudo", root ? argv.slice(1) : ["-n", ...argv], options);
@@ -219,6 +222,75 @@ test("tree-stage fails, and leaves nothing, where find fails part way though tar
 	assert.deepEqual(listed(dir), [], "nothing left");
 });
 
+/** The stage of `path` run with its copy read slowly: `meanwhile` runs while tar is part way through the first big file.
+ *  Its exit code, its stderr, and the bytes it wrote. */
+async function stagedWhile(path, meanwhile) {
+	const dir = copies();
+	const copy = join(dir, "copy");
+	execFileSync("mkfifo", [copy]);
+	const reader = root ? spawn("cat", ["--", copy]) : spawn("sudo", ["-n", "cat", "--", copy]);
+	const chunks = [];
+	const staged = run(treeStage(uid, gid, path, copy, 256 * 1024 * 2));
+	const read = new Promise((done) => reader.stdout.on("end", done));
+	await new Promise((begun) => reader.stdout.once("data", (chunk) => {
+		chunks.push(chunk);
+		reader.stdout.pause();
+		begun();
+	}));
+	// tar is blocked on a full pipe now, with most of the file still unread.
+	await new Promise((done) => setTimeout(done, 200));
+	meanwhile();
+	reader.stdout.on("data", (chunk) => chunks.push(chunk)).resume();
+	const { code, err } = await staged;
+	await read;
+	return { code, err, bytes: Buffer.concat(chunks) };
+}
+
+test("tree-stage of a directory keeps a tar some of whose files were written to while it was read: of each the bytes of the size it had, and every other entry whole", { skip: SKIP }, async () => {
+	const tree = join(work, `grown-${++n}`);
+	mkdirSync(tree);
+	const first = Buffer.alloc(8 * 1024 * 1024, "first ");
+	writeFileSync(join(tree, "a.log"), first);
+	writeFileSync(join(tree, "d.log"), first);
+	for (const name of ["b.txt", "c.txt"]) writeFileSync(join(tree, name), `${name}\n`);
+	// Whichever tar reads first is part way read, and written to; the other is written to for as long as the stage runs.
+	const writer = spawn("sh", ["-c", 'while :; do printf more >> "$1"; printf more >> "$2"; done', "sh", join(tree, "a.log"), join(tree, "d.log")], { stdio: "ignore" });
+	const ended = new Promise((done) => writer.on("close", done));
+	const { code, err, bytes } = await stagedWhile(tree, () => {}).finally(() => writer.kill("SIGKILL"));
+	await ended;
+	assert.equal(code, 0, err);
+	assert.equal(err, "");
+	const archive = join(work, `grown-${n}.tar`);
+	writeFileSync(archive, bytes);
+	for (const name of ["a.log", "d.log"]) {
+		const held = asRoot(["tar", "-xOf", archive, "--", name], { maxBuffer: 64 * 1024 * 1024 });
+		assert.ok(held.length >= first.length && held.length < statSync(join(tree, name)).size, `${name}: written to after its header`);
+		assert.equal(Buffer.compare(held, readFileSync(join(tree, name)).subarray(0, held.length)), 0, `${name}: as it stood at its header`);
+	}
+	for (const name of ["b.txt", "c.txt"]) assert.equal(asRoot(["tar", "-xOf", archive, "--", name], { encoding: "utf8" }), `${name}\n`, "nothing after it is shifted");
+});
+
+test("tree-stage fails where a file shrank while it was read, and says so", { skip: SKIP }, async () => {
+	const tree = join(work, `shrunk-${++n}`);
+	mkdirSync(tree);
+	writeFileSync(join(tree, "a.log"), Buffer.alloc(8 * 1024 * 1024, 1));
+	const { code, err } = await stagedWhile(tree, () => truncateSync(join(tree, "a.log"), 10));
+	assert.notEqual(code, 0);
+	assert.match(err, /shrank by/);
+});
+
+test("tree-stage fails, and leaves nothing, with a tar that does not know the warning option", { skip: SKIP }, async () => {
+	const bin = join(work, `bin-${++n}`);
+	mkdirSync(bin);
+	writeFileSync(join(bin, "tar"), '#!/bin/sh\nfor a in "$@"; do case $a in --warning*) echo "tar: unrecognized option $a" >&2; exit 1;; esac; done\nexec /usr/bin/tar "$@"\n', { mode: 0o755 });
+	const dir = copies();
+	const argv = treeStage(uid, gid, treeOf(), join(dir, "copy"), 256 * 1024 * 2);
+	const env = ["env", `PATH=${bin}:/usr/sbin:/usr/bin:/sbin:/bin`];
+	const { code } = await run(root ? [...env, ...argv] : ["sudo", "-n", ...env, ...argv]);
+	assert.notEqual(code, 0);
+	assert.deepEqual(listed(dir), [], "nothing left");
+});
+
 /** The pids under pid (its children, theirs, and so on), from /proc. */
 function descendants(pid) {
 	const parent = new Map();
@@ -239,7 +311,7 @@ function descendants(pid) {
 	return found;
 }
 
-test("a tree-stage killed while its copy is still being written leaves nothing past read-unstage of its copy", { skip: SKIP }, async () => {
+test("a tree-stage killed while its copy is still being written leaves nothing past read-unstage of its copy", { skip: KILL_SKIP }, async () => {
 	const tree = treeOf();
 	const dir = copies();
 	const copy = join(dir, "copy");

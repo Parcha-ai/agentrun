@@ -270,6 +270,23 @@ for (const [name, program] of Object.entries(PROGRAMS)) {
     assert.ok(raised.booking.spentUsd() <= spent + 1);
   });
 
+  test(`${name}: the process gone before a bill was in the record: the next request is bounded by its bytes, never under its bill`, async (t) => {
+    const store = memorySessionStore();
+    const first = await processOf(t, program, store);
+    const history = await threeRequests(program, first);
+    await first.close();
+    const unbilled = memorySessionStore();
+    const billing = [RUNNER_RECORDS.request, RUNNER_RECORDS.turn];
+    await (await unbilled.open('s1')).append((await store.read('s1')).filter(({ kind }) => !billing.includes(kind)).map(({ kind, data }) => ({ kind, data })));
+    const later = await processOf(t, program, unbilled);
+    const answer = await later.send(replaced(program, history));
+    assert.equal(answer.status, 200, answer.text);
+    assert.deepEqual(later.bounds.map(({ by }) => by), ['bytes']);
+    const { billed } = (await booked(unbilled)).at(-1);
+    const paid = billed.input + billed.cacheRead + (billed.cacheWrite ?? 0);
+    assert.ok(later.asks[0].inputTokensMax >= paid, `bound ${later.asks[0].inputTokensMax} under billed ${paid}`);
+  });
+
   test(`${name}: an earlier message, a tool or the model changed: the request keeps its byte bound`, async (t) => {
     const store = memorySessionStore();
     const first = await processOf(t, program, store);
@@ -363,6 +380,14 @@ for (const [name, { style, api, program, proxy }] of Object.entries(HOSTED)) {
     await first.session.send(PROMPT);
     const events = () => fakeEvents(first.agent);
     for (let tries = 0; !events().some((e) => e.type === 'hang') && tries < 800; tries++) await new Promise((resolve) => setTimeout(resolve, 25));
+    // Until the record holds the session as it stands after the call: one that died earlier loads a step further back, and
+    // its first request goes by its bytes.
+    const saved = async () => {
+      const kinds = (await store.read('s1')).map(({ kind }) => kind);
+      return kinds.includes('kernel.blob') && kinds.lastIndexOf('kernel.end') > kinds.lastIndexOf('kernel.blob');
+    };
+    for (let tries = 0; !(await saved()) && tries < 800; tries++) await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(await saved(), 'the session was never saved');
     first.stop(new Error('the runner died'));
     await first.session.turnEnd().catch(() => undefined);
     const second = await claimOn(t, dir, store, [ask, call, ask, { say: 'done' }])();

@@ -21,6 +21,9 @@
 //                                     its id and, with placement enabled, its region, or none yet
 //   POST   /v2/workspace/disk         EXPERIMENTAL: that disk made when there is none, and laid out (wt/, repos/,
 //                                     desk/AGENTS.md, agents/<agent>/AGENTS.md), keeping every file already there
+//   DELETE /v2/workspace/disk         EXPERIMENTAL: that disk deleted at Archil and then forgotten, with no agent left in
+//                                     the workspace, no live run on it and no computer holding a folder of it. `removed`
+//                                     is in every 200; Archil off with no disk stored is one
 //   GET    /v2/workspace/disk/files   EXPERIMENTAL: its files (workspace-disk-files.ts), read anywhere on it, and
 //   GET|PUT|DELETE .../files/{path}   written or deleted under desk/ and agents/<agent>/ alone; the dispatch serves them over
 //                                     workspaceDiskFiles
@@ -32,9 +35,11 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, sharedLaunchDiskWords, storeAgentDisk, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, deletesAgentFolders, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storedDiskRow, workspaceDiskKey, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
+import { errLine } from "./line-out.js";
+import { logLine } from "./log-line.js";
 import { registerNotSecretWrite, registerSecretPage, registerSecretWrite, secretName } from "./secret-writes.js";
 import { type LaunchDisk, readLaunchBody } from "./run-launch.js";
 import { putSealedKey, removeSealedKey } from "./server-keys.js";
@@ -46,18 +51,19 @@ import { uuidv7 } from "./ids.js";
 import { copyAgentFolder, type CopiedFile, type NotCopied, readOnly, reserveImportAgent } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
-import { deleteDisk, getDisk, listOneDisk } from "./workspace/archil-disks.js";
+import { deleteDisk, diskNamed, getDisk, listOneDisk } from "./workspace/archil-disks.js";
+import { listDelegations } from "./workspace/folder-takeover.js";
 import { archilWorkspace, spillFolderOf } from "./workspace/archil.js";
 import { agentDirName } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
-import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, ensureWorkspaceDisk, WORKSPACE_FOLDERS, WorkspaceDiskRefused, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { agentFolderKey, agentInstructionsKey, DESK_INSTRUCTIONS, ensureWorkspaceDisk, WORKSPACE_FOLDERS, WorkspaceDiskRefused, workspaceDiskDeletingWords, workspaceDiskNameOf, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import type { Workspace } from "./workspace/workspace.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
 /** The routes, by their operation names. */
-export const ARCHIL_ROUTES: ReadonlySet<string> = new Set(["getWorkspaceArchil", "putWorkspaceArchil", "deleteWorkspaceArchil", "testWorkspaceArchil", "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk"]);
+export const ARCHIL_ROUTES: ReadonlySet<string> = new Set(["getWorkspaceArchil", "putWorkspaceArchil", "deleteWorkspaceArchil", "testWorkspaceArchil", "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "deleteWorkspaceDisk"]);
 
 /** The key the owner gives, by the name the API takes, and the sealed-key row it is kept in. */
 const KEYS: readonly { readonly name: string; readonly row: string }[] = [{ name: ARCHIL_API_KEY_ENV, row: ARCHIL_API_KEY_ROW }];
@@ -78,6 +84,7 @@ const IMPORT_RUNS_MAX = 1000;
 
 registerNotSecretWrite("importWorkspaceDiskFolder", "An import copies an agent's files between disks and reads the saved key: no secret is written.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
+registerNotSecretWrite("deleteWorkspaceDisk", "Deleting the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 
 /** The account key as its one SecretMeta: named "workspace:archil", set by ARCHIL_API_KEY or its sealed row. */
 const SECRET = { secret: secretName("workspace", "archil"), env: ARCHIL_API_KEY_ENV, row: ARCHIL_API_KEY_ROW };
@@ -101,6 +108,14 @@ export type RemovingAgent = { readonly id: string; readonly archived: boolean; r
 /** The states of a run that may still mount its disk: every one but the final ones. */
 const LIVE: readonly RunState[] = ["queued", "running", "parked"];
 
+/** How long Archil is asked, after a workspace disk's delete, whether the disk is gone. */
+const GONE_MS = 10_000;
+/** How long a workspace disk's delete takes to answer at most: the wait for its turn and every call to Archil. */
+const ANSWER_MS = 35_000;
+
+/** What DELETE /v2/workspace/disk answers. */
+type DeletedWorkspaceDisk = { readonly on: boolean; readonly workspace_disk: null; readonly removed: { readonly disk_id: string } | null };
+
 /** How many live runs, of any agent, are on agent `agentId`'s disk `diskId`: a run whose launch names that disk (a run of
  *  another agent may name it in its archil_disk), or a run of the agent whose launch names none (its claim takes the
  *  agent's disk). A live run whose launch can't be read is counted: the disk is kept while a run might be on it. */
@@ -120,9 +135,9 @@ export interface ArchilRoutesOptions {
   readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
-  /** Another control plane than the region's, and its fetch, and another maker of a disk's file API than archilDisk:
-   *  a test's fakes. */
-  readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch; readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk };
+  /** Another control plane than the region's, and its fetch, another maker of a disk's file API than archilDisk, and
+   *  other waits than GONE_MS and ANSWER_MS: a test's fakes. */
+  readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch; readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk; readonly goneMs?: number; readonly answerMs?: number };
   /** The server's environment: an ARCHIL_API_KEY variable overrides the saved key, and ARCHIL_SETTINGS_ENV the saved
    *  settings (source "env"). */
   readonly env?: KeyEnv;
@@ -138,8 +153,22 @@ const statusOf = (error: unknown): number | undefined => {
 
 export function createArchilRoutes(options: ArchilRoutesOptions) {
   const { store, sealKey, env = {} } = options;
-  /** Each agent's disk removal in flight, settled either way: the next one of that agent waits for it. */
-  const removals = new Map<string, Promise<void>>();
+  /** Each agent's disk removal, and each workspace's disk ensure or delete, in flight, settled either way: the next
+   *  one of that agent or workspace waits for it. */
+  const turns = new Map<string, Promise<void>>();
+
+  function inTurn<T>(key: string, call: () => Promise<T>): Promise<T> {
+    const turn = (turns.get(key) ?? Promise.resolve()).then(call);
+    const settled = turn.then(
+      () => undefined,
+      () => undefined,
+    );
+    turns.set(key, settled);
+    void settled.then(() => {
+      if (turns.get(key) === settled) turns.delete(key);
+    });
+    return turn;
+  }
 
   async function view(): Promise<ArchilView> {
     const settings = await loadArchilSettings(store, env);
@@ -239,17 +268,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  One agent's removals are taken in turn, and each changes the agent's stored row only while it still names the disk
    *  that removal is deleting, so a disk a run stored since is never forgotten. */
   function removeAgentDisk(agent: RemovingAgent, signal?: AbortSignal): Promise<AgentArchilView & { removed: { disk_id: string } | null }> {
-    const before = removals.get(agent.id) ?? Promise.resolve();
-    const turn = before.then(() => removeAgentDiskNow(agent, signal));
-    const settled = turn.then(
-      () => undefined,
-      () => undefined,
-    );
-    removals.set(agent.id, settled);
-    void settled.then(() => {
-      if (removals.get(agent.id) === settled) removals.delete(agent.id);
-    });
-    return turn;
+    return inTurn(agent.id, () => removeAgentDiskNow(agent, signal));
   }
 
   /** The disk row put back as the agent's, when it is still this removal's (marked removing, naming `diskId`). */
@@ -307,6 +326,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const { signal, unseen = false, launch } = scope;
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps run folders on its own disk (Mode 1): a run names an Archil disk only in Archil mode (PUT /v2/workspace/archil).", fix: "Remove archil_disk." }]);
+    // The caller's own workspace disk, while DELETE /v2/workspace/disk has it marked, takes no run.
+    if (launch && !unseen && await workspaceOfDisk(store, diskId) === (launch.workspace ?? null) && (await workspaceDiskOf(store, launch.workspace ?? null, settings.region))?.removing) {
+      throw new ApiError("agent_not_runnable", workspaceDiskDeletingWords(diskId));
+    }
     const region = await launchDiskRegion(diskId, settings.region, scope);
     let on: ArchilAccount["control"];
     try {
@@ -367,20 +390,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
     // With a single account, purge the run and legacy learning in their original order, each with its
     // own account lookup and failure message. A refused cleanup can be retried on the next DELETE.
-    async function remove(what: string, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
-      const settings = await loadArchilSettings(store, env);
-      if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
-      const account = await accountFor(settings, await folderRegion(settings.region), `${what} can't be deleted`);
-      const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
-      // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
-      const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
-      try {
-        await action(on);
-      } catch (error) {
-        if (await diskGone(account.control, diskId)) return;
-        throw new ApiError("upstream_failed", `${what} is not deleted there yet: ${describe(error).split(account.control.key()).join("[the key]")}`);
-      }
-    }
+    const remove = (what: string, action: (on: (root: string) => Workspace) => Promise<void>) => removeOnDisk(what, diskId, folderRegion, action);
     const what = `The run ${runId}'s folder on the Archil disk ${diskId}, ${whose === "agent" ? "its agent's own" : "which its launch named"},`;
     await remove(what, async (on) => {
       await on(`agents/${dir}/runs`).remove(runId, { recursive: true, force: true });
@@ -403,6 +413,42 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
+  /** Delete agents/<agent> and everything under it on a workspace's disk: `named` (a run's launch recorded it), else the
+   *  disk of the agent's workspace, when it has one. A computer that still holds a folder in it is never forced off: the
+   *  delete is refused, as an unreachable disk's is, and the next DELETE finishes it. Only on a server set to
+   *  (deletesAgentFolders): else nothing asks the disk, the folder stays and the log names it. Answers whether the server
+   *  is set to. */
+  async function removeAgentFolder(agentId: string, named?: Pick<LaunchDisk, "diskId" | "region">): Promise<boolean> {
+    const deletes = deletesAgentFolders(env);
+    const settings = await loadArchilSettings(store, env);
+    const disk = named ?? await workspaceDiskOf(store, (await store.agents.workspace(agentId)) ?? null, settings?.region, archilRegionsEnabled(env));
+    if (disk === undefined) return deletes;
+    if (!deletes) {
+      errLine(logLine("workspace_disk_agent_folder_kept", { agent: agentId, disk: disk.diskId }));
+      return false;
+    }
+    await removeOnDisk(`The agent ${agentId}'s folder on its workspace's Archil disk ${disk.diskId}`, disk.diskId, async (defaultRegion) => disk.region ?? defaultRegion,
+      (on) => on("agents").remove(agentDirName(agentId), { recursive: true, force: true }));
+    return true;
+  }
+
+  /** Runs `action` over disk `diskId`'s file API, `what` naming what it deletes there. A disk Archil confirms is gone needs
+   *  no more work; Archil off or a missing key is 503, any other failure 424. */
+  async function removeOnDisk(what: string, diskId: string, regionOf: (defaultRegion: string) => Promise<string>, action: (on: (root: string) => Workspace) => Promise<void>): Promise<void> {
+    const settings = await loadArchilSettings(store, env);
+    if (settings === undefined) throw new ApiError("unavailable", `${what} is not deleted yet: Archil is off on this server, so it can't be reached. Turn Archil on again (PUT /v2/workspace/archil)`);
+    const account = await accountFor(settings, await regionOf(settings.region), `${what} can't be deleted`);
+    const disk = (options.control?.makeDisk ?? archilDisk)({ disk: diskId, region: account.region, s3BaseUrl: account.s3Url, key: account.control.key });
+    // A hold another client has on a path (a computer's mount) is waited on this long, not a run's 60 s.
+    const on = (root: string) => archilWorkspace(disk, root, { queueMs: 5_000 });
+    try {
+      await action(on);
+    } catch (error) {
+      if (await diskGone(account.control, diskId)) return;
+      throw new ApiError("upstream_failed", `${what} is not deleted there yet: ${describe(error).split(account.control.key()).join("[the key]")}`);
+    }
+  }
+
   /** Before learning moved to the store, a run on a caller's disk wrote its correction and exec spill here. */
   async function removeLearningFolder(agent: Workspace): Promise<void> {
     for (const name of ["learning", spillFolderOf("learning")]) await agent.remove(name, { recursive: true, force: true });
@@ -411,9 +457,9 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   /** Whether Archil's control plane says disk `diskId` is gone: its read answers that the account has no such disk (404,
    *  getDisk's undefined) or reads it as deleted. Only Archil's word counts: a read that fails (not reached, a 5xx, the key
    *  refused) says nothing, so the disk is taken as still there. */
-  async function diskGone(control: ArchilAccount["control"], diskId: string): Promise<boolean> {
+  async function diskGone(control: ArchilAccount["control"], diskId: string, signal?: AbortSignal): Promise<boolean> {
     try {
-      const disk = await getDisk(control, diskId);
+      const disk = await getDisk(control, diskId, signal ? { signal } : {});
       return disk === undefined || disk.status === "deleted";
     } catch {
       return false;
@@ -440,6 +486,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const settings = await loadArchilSettings(store, env);
     const disk = settings && await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
     if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).", { details: { reason: "no_workspace_disk" } });
+    if (disk.removing) throw new ApiError("unavailable", workspaceDiskDeletingWords(disk.diskId));
     const account = await accountFor(settings, disk.region, "The workspace's Archil disk can't be read");
     const files = (options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: disk.region, s3BaseUrl: account.s3Url, key: account.control.key });
     return (root) => archilWorkspace(files, root, { region: disk.region });
@@ -462,10 +509,132 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       });
     } catch (error) {
       const words = describe(error).split(account.control.key()).join("[the key]");
-      if (error instanceof WorkspaceDiskRefused && error.limit) throw new ApiError("precondition_failed", words);
+      if (error instanceof WorkspaceDiskRefused && (error.limit || error.deleting)) throw new ApiError("precondition_failed", words);
       throw new ApiError("upstream_failed", words);
     }
     return { ...(await workspaceDiskView(workspace, agents)), made: ensured.made, created: ensured.created };
+  }
+
+  /** A refused delete's mark taken off, while the row still names `diskId` and no delete of it was sent. A row this
+   *  delete `added` for a disk found by its name is removed, so the refusal changes nothing. */
+  async function unmarkWorkspaceDisk(key: string, diskId: string, added: boolean): Promise<void> {
+    const now = await store.settings.get(key) as Record<string, unknown> | null | undefined;
+    if (now?.diskId !== diskId || now.removing !== true || now.deleteSent === true) return;
+    if (added) return void await store.settings.removeIf(key, now);
+    const { removing: _, ...kept } = now;
+    await store.settings.replaceIf(key, now, kept);
+  }
+
+  /** The workspace's disk row, marked `removing`, with its disk. A create cut off before its row was stored leaves a
+   *  disk under the workspace's name, in the region an ensure makes it or in the default one: it is stored here, marked
+   *  (`added`). Undefined when there is neither a row nor such a disk. */
+  async function markWorkspaceDisk(workspace: string | null, settings: ArchilSettings, signal?: AbortSignal) {
+    const key = workspaceDiskKey(workspace);
+    const scope = { kind: "workspace", id: workspace } as const;
+    let added = false;
+    for (;;) {
+      const row = await storedDiskRow(store, key, scope, settings.region, archilRegionsEnabled(env));
+      if (row) {
+        const marked: Record<string, unknown> = { ...row.value as Record<string, unknown>, removing: true };
+        if (!await store.settings.replaceIf(key, row.value, marked)) continue;
+        return { key, disk: row.disk, marked, added };
+      }
+      if (added) throw new ApiError("unavailable", `The settings row ${key} names no Archil disk that can be read.`);
+      const name = workspaceDiskNameOf(await serverIdOf(store), workspace);
+      for (const region of new Set([placedDiskRegion("workspace", undefined, settings, env), settings.region])) {
+        const account = await accountFor(settings, region, "The workspace's Archil disk can't be looked for");
+        const found = await diskNamed(account.control, name, signal ? { signal } : {}).catch((error: unknown) => {
+          throw new ApiError("upstream_failed", `Archil could not be asked for the workspace's disk ${name}: ${describe(error).split(account.control.key()).join("[the key]")}`);
+        });
+        if (found === undefined || found.status === "deleted") continue;
+        await store.settings.putIfAbsent(key, { diskId: found.id, region, scope, pending: true, removing: true });
+        added = true;
+        break;
+      }
+      if (!added) return undefined;
+    }
+  }
+
+  /** The request's workspace's own disk deleted at Archil, then forgotten (DELETE /v2/workspace/disk). Its row is marked
+   *  `removing` before anything is checked (workspace-disk.ts: nothing uses a marked disk). Refused while the workspace
+   *  has any agent (`agents`), a live run is on the disk, or a computer holds a folder of it; a refusal takes the mark
+   *  off. `deleteSent` is written before Archil is asked to delete: from then on the mark stays until Archil itself
+   *  answers the disk is gone, and the next call goes on from there. */
+  async function deleteWorkspaceDiskNow(workspace: string | null, agents: (all: boolean) => Promise<readonly string[]>, signal: AbortSignal): Promise<DeletedWorkspaceDisk> {
+    const settings = await loadArchilSettings(store, env);
+    if (settings === undefined) {
+      // Nothing was ever made, so a caller that is cleaning up passes.
+      if (!await store.settings.get(workspaceDiskKey(workspace))) return { on: false, workspace_disk: null, removed: null };
+      throw new ApiError("precondition_failed", `A workspace disk is on Archil, and ${OFF}`);
+    }
+    const found = await markWorkspaceDisk(workspace, settings, signal);
+    if (found === undefined) return { on: true, workspace_disk: null, removed: null };
+    const { key, disk: { diskId, region }, marked, added } = found;
+    const context = { signal };
+    let account: Awaited<ReturnType<typeof accountFor>>;
+    let scrub: (error: unknown) => string;
+    /** Archil's word that the disk is gone already, after a delete sent earlier: nothing is left to check or keep. */
+    let gone = false;
+    /** When a delete of this disk was first sent. */
+    const since = typeof marked.deleteSentAt === "string" ? marked.deleteSentAt : new Date().toISOString();
+    try {
+      account = await accountFor(settings, region, `the workspace's disk ${diskId} can't be deleted`);
+      const { control } = account;
+      scrub = (error) => describe(error).split(control.key()).join("[the key]");
+      gone = marked.deleteSent === true && await diskGone(control, diskId, signal);
+      if (!gone) {
+        const ids = await agents(true);
+        if (ids.length > 0) throw new ApiError("precondition_failed", `the workspace has ${ids.length} agent${ids.length === 1 ? "" : "s"}, archived ones counted: delete ${ids.length === 1 ? "it" : "them"} first (DELETE /v2/agents/{id}), then delete its disk ${diskId}`);
+        // No agent's run is left to count by agent: the runs whose launch names the disk, or can't be read.
+        const live = await liveRunsOnDisk(store.runs, "", diskId);
+        if (live > 0) throw new ApiError("precondition_failed", `${live} live run${live === 1 ? " is" : "s are"} on the workspace's disk ${diskId}: stop ${live === 1 ? "it" : "them"} first`);
+        // Archil lists exclusive holds alone: a computer that mounted only a folder many share (--conditional) is not seen
+        // here. A run's computer is, by the agent's own folder, which it always holds. A mount without one needs its own check.
+        const held = await listDelegations(control, diskId, context).catch(async (error: unknown) => {
+          if (await diskGone(control, diskId, signal)) return [];
+          throw new ApiError("upstream_failed", `Archil could not be asked who holds a folder of the workspace's disk ${diskId}: ${scrub(error)}`);
+        });
+        if (held.some((one) => !one.isOrphaned)) throw new ApiError("precondition_failed", `a computer holds a folder of the workspace's disk ${diskId}: end its pane first`);
+        if (!await store.settings.replaceIf(key, marked, { ...marked, deleteSent: true, deleteSentAt: since })) throw new ApiError("unavailable", `The workspace's disk ${diskId} changed while it was checked: call the delete again.`);
+      }
+    } catch (error) {
+      await unmarkWorkspaceDisk(key, diskId, added);
+      throw error;
+    }
+    if (!gone) {
+      let refused: unknown;
+      await deleteDisk(account.control, diskId, context).catch((error: unknown) => { refused = error; });
+      const wait = options.control?.goneMs ?? GONE_MS;
+      const until = Date.now() + wait;
+      // A delete Archil refused, or did not answer, is asked about once: it may have been done all the same.
+      while (!await diskGone(account.control, diskId, AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, until - Date.now()))]))) {
+        if (refused !== undefined || signal.aborted || Date.now() >= until) {
+          // Nobody can use the disk or make another until it is gone, so each try that leaves it is in the log.
+          errLine(logLine("workspace_disk_delete_unconfirmed", { workspace: workspace ?? "none", disk: diskId, since, level: "warn" }), "warn");
+          throw new ApiError("upstream_failed", `The delete of the workspace's disk ${diskId} is not confirmed${refused === undefined ? "" : ` (${scrub(refused)})`}: it stays unused, so call the delete again.`);
+        }
+        await new Promise((done) => setTimeout(done, Math.min(500, wait / 4)));
+      }
+    }
+    const now = await store.settings.get(key) as { diskId?: unknown } | null | undefined;
+    if (now?.diskId === diskId) await store.settings.removeIf(key, now);
+    return { on: true, workspace_disk: null, removed: { disk_id: diskId } };
+  }
+
+  /** `deleteWorkspaceDiskNow` in the workspace's turn, answered within ANSWER_MS: its calls to Archil stop then, and a
+   *  delete still waiting for its turn then changes nothing. */
+  function deleteWorkspaceDisk(workspace: string | null, agents: (all: boolean) => Promise<readonly string[]>, signal?: AbortSignal): Promise<DeletedWorkspaceDisk> {
+    const limit = AbortSignal.timeout(options.control?.answerMs ?? ANSWER_MS);
+    const until = signal ? AbortSignal.any([signal, limit]) : limit;
+    return new Promise((resolve, reject) => {
+      const giveUp = (): void => reject(new ApiError("unavailable", "Another call for this workspace's disk is still running: call the delete again."));
+      until.addEventListener("abort", giveUp, { once: true });
+      inTurn(workspaceDiskKey(workspace), async () => {
+        until.removeEventListener("abort", giveUp);
+        until.throwIfAborted();
+        return deleteWorkspaceDiskNow(workspace, agents, until);
+      }).then(resolve, reject);
+    });
   }
 
   /** Agent `from_agent_id`'s folder on disk `from_disk` copied onto the request's workspace's own disk, into the folder
@@ -498,6 +667,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw new ApiError("precondition_failed", `An import is onto a workspace's Archil disk, and ${OFF}`);
     const target = await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
+    if (target?.removing) throw new ApiError("precondition_failed", workspaceDiskDeletingWords(target.diskId));
     if (target === undefined || target.pending) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
     if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
     const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
@@ -544,17 +714,20 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, workspaceDiskView, ensureWorkspaceDisk: ensureWorkspaceDiskNow, workspaceDiskFiles, importAgentFolder };
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeAgentFolder, workspaceDiskView,
+    ensureWorkspaceDisk: (workspace: string | null, agents: readonly string[], signal?: AbortSignal) => inTurn(workspaceDiskKey(workspace), () => ensureWorkspaceDiskNow(workspace, agents, signal)),
+    deleteWorkspaceDisk, workspaceDiskFiles, importAgentFolder };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;
 
 /** One of the owner's Archil routes at its handler: its answer (sent 200), or an ApiError (sent with its status). An
  *  agent's route takes the agent as the dispatch read it. */
-export async function archilRoute(routes: ArchilRoutes, name: string, request: { readonly body?: unknown; readonly signal?: AbortSignal; readonly agent?: RemovingAgent; readonly workspace?: { readonly name: string | null; readonly agents: () => Promise<readonly string[]> } }): Promise<unknown> {
-  if ((name === "getWorkspaceDisk" || name === "ensureWorkspaceDisk") && request.workspace === undefined) throw new ApiError("not_found", "no workspace");
+export async function archilRoute(routes: ArchilRoutes, name: string, request: { readonly body?: unknown; readonly signal?: AbortSignal; readonly agent?: RemovingAgent; readonly workspace?: { readonly name: string | null; readonly agents: (all?: boolean) => Promise<readonly string[]> } }): Promise<unknown> {
+  if ((name === "getWorkspaceDisk" || name === "ensureWorkspaceDisk" || name === "deleteWorkspaceDisk") && request.workspace === undefined) throw new ApiError("not_found", "no workspace");
   if (name === "getWorkspaceDisk") return routes.workspaceDiskView(request.workspace!.name, await request.workspace!.agents());
   if (name === "ensureWorkspaceDisk") return routes.ensureWorkspaceDisk(request.workspace!.name, await request.workspace!.agents(), request.signal);
+  if (name === "deleteWorkspaceDisk") return routes.deleteWorkspaceDisk(request.workspace!.name, request.workspace!.agents, request.signal);
   if (name === "getWorkspaceArchil") return routes.view();
   if (name === "putWorkspaceArchil") return routes.save(request.body);
   if (name === "deleteWorkspaceArchil") return routes.off();
