@@ -601,6 +601,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
+  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
+   *  (runner.ts lostEnded), and on no other end:
+   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  readonly runnerLost?: true;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
@@ -613,6 +617,9 @@ export interface EndData {
   readonly outcome?: "completed" | "escalated" | "stopped" | "cancelled";
   /** On a stop that is the host's own and no person's (goal-says.ts by_host): the run's goal stays (going-on.ts). */
   readonly byHost?: true;
+  /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
+   *  and nobody stopped it: a wake the run set on itself may open it (store/goal-row.ts opensAt). Absent: not known, so none. */
+  readonly brokeOff?: true;
   /** What the run cost, as its end knows it: null when unknown, which clears a cost an earlier end of the run stored (a
    *  follow-up's end). Absent: the stored cost is left as it is. */
   readonly costUsd?: number | null;

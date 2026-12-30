@@ -167,12 +167,16 @@ export interface EndRequest {
   readonly lastMessageId?: string;
 }
 
+/** The body of the stop or the cancel that `request` asks for. */
+const endBody = ({ key, byHost, byTeam }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) });
+
 /** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
  *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost, byTeam }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+  const { key, lastMessageId } = request;
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
@@ -189,7 +193,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) } }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: endBody(request) }, after.length ? { after } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
@@ -211,10 +215,10 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait),
-    // which judges that itself, since the wait may have begun after `moment` was read.
+    // A run that waits on its spent key, or whose turn broke off, is final, so no command reaches it: the store keeps the
+    // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
-      const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key }, after);
+      const kept = await store.runs.stopKeyWait(moment.id, endBody(request), after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;
       return { stopped: kept === true, atRest: true };
@@ -1856,10 +1860,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's model, resolved once, at start (the runner reads launch.model only). None for a held run whose model was
   // refused: resolving it would throw those words, and its claim takes the stand-in on its revision's model (computer-held.ts).
   // A computer held with no agent has no model to resolve either.
-  // On its host's ChatGPT login its model is the one its agent names, read from that name alone (planModelNamed): this
+  // On its host's ChatGPT or OpenCode Go login its model is the one its agent names, read from that name alone (planModelNamed): this
   // server's keys, gateway and own ChatGPT sign-in choose none for it.
   const modelAccess = modelAccessOf(body.model_access);
-  const model = modelRefused || internal ? undefined : modelAccess?.provider === "chatgpt" ? planModelNamed(rbody.model) : await deps.modelOf(entry, revision, pane);
+  const model = modelRefused || internal ? undefined : modelAccess && modelAccess.provider !== "claude" ? planModelNamed(modelAccess.provider, rbody.model) : await deps.modelOf(entry, revision, pane);
   // The run's Archil disk, chosen now and kept in its launch (run-launch.ts archilDisk): the one the body names (a disk per
   // customer), else its agent's when it has one; with neither, its claim makes the agent's.
   if (named !== undefined && !deps.launchDiskOf) throw invalid([{ field: "archil_disk", reason: "not_allowed", message: "This server keeps no run on an Archil disk." }]);
@@ -1913,7 +1917,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // A model login its host supplies (RunCreate `model_access`, model-access.ts): its body's fields were checked with the
   // rest; here what the run became, before anything is written. On a Claude login its model is pinned to Anthropic's own
   // Claude model, one the gateway names included, so no request of it is ever routed to the gateway (provider.ts
-  // providerFor); on a ChatGPT login it is the plan's model its agent names.
+  // providerFor); on a ChatGPT or OpenCode Go login it is the plan's model its agent names.
   if (modelAccess) {
     const mode = native ? "native run" : trigger ? "trigger's run" : mediaProgram ? "media program" : agentless ? "computer held with no agent" : hold !== undefined ? "held run" : pane !== undefined ? "pane" : undefined;
     const accessIssues = modelAccessRunIssues({ provider: modelAccess.provider, kind: revision.kind, harness: harnessOfBody(revision.body), model, ownModelKey: ownModelKey === true, mode, learns: learning !== undefined, tools: tooling?.tools ?? [] }, MODEL_PROVIDER);

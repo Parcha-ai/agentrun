@@ -26,7 +26,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
+import { brokeOff, holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1682,6 +1682,15 @@ class SqliteStore implements Store, LeaseStore {
 
     // The triggers a run set for itself, by the server's own mark: an agent called "wake" is none. Parsed only where the text names it.
     const ownWakes = `SELECT id FROM triggers WHERE CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
+    const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
+    // A run with no workspace of its own is its agent's (Runs.workspace).
+    const workspaceOf = (run: string) => `COALESCE(${run}.workspace, (SELECT agents.workspace FROM agents WHERE agents.id = ${run}.agent_id), '')`;
+    // The runs (w) that a lead's (l) start rows (t) started in its workspace: what proves a worker (team-proof.ts workerOf).
+    // Read as ownWakes reads its own: a target holds what an agent wrote, and one of another run's must fail no list.
+    const inTeam = (path: string[]) => `CASE WHEN t.target LIKE '%"team"%' THEN ${d.jsonText(readableJson(d, "t.target"), path)} END`;
+    const startLead = inTeam(["team", "lead"]);
+    const startedRuns = `FROM triggers t JOIN trigger_firings f ON f.trigger_id = t.id JOIN run_origins o ON o.key = f.key JOIN runs w ON w.id = o.run_id JOIN runs l ON l.id = ${startLead}
+      WHERE ${inTeam(["kind"])} = 'start_run' AND w.purged_at IS NULL AND ${workspaceOf("w")} = ${workspaceOf("l")}`;
     this.triggers = {
       get: async (id) => {
         const row = await db.get<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE id = ?`, id);
@@ -1690,6 +1699,16 @@ class SqliteStore implements Store, LeaseStore {
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
       all: async (about) =>
         (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers${about === undefined ? "" : " WHERE target LIKE ?"} ORDER BY created_at, id`, ...(about === undefined ? [] : [`%${about}%`]))).map(triggerOf),
+      workersOf: async (leads) => {
+        if (leads.length === 0) return new Map();
+        const rows = await db.all<{ lead: string; workers: number | string }>(`SELECT ${startLead} AS lead, COUNT(DISTINCT t.id) AS workers ${startedRuns} AND ${startLead} IN (${marks(leads)}) GROUP BY ${startLead}`, ...leads);
+        return new Map(rows.map((row) => [row.lead, Number(row.workers)]));
+      },
+      leadsOf: async (runs, starts) => {
+        if (starts.length === 0) return new Map();
+        const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${inTeam(["team", "name"])} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
+        return new Map(rows.map(({ id, lead, name }) => [id, { lead, name }]));
+      },
       due: async (until, most, after) =>
         (await db.all<TriggerRecord>(
           `SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE enabled = 1 AND next_at <= ?${after ? " AND (next_at > ? OR (next_at = ? AND id > ?))" : ""} ORDER BY next_at, id LIMIT ?`,
@@ -1863,6 +1882,7 @@ class SqliteStore implements Store, LeaseStore {
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
+      opensEnd: async (id, runId) => (await opensAt(db, id, runId)) !== undefined,
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
@@ -2901,9 +2921,10 @@ class SqliteStore implements Store, LeaseStore {
         return await db.transaction(async (tx) => {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
-          // The run under way again reads as moved; any other that waits on no key has nothing to keep a stop on.
+          // The run under way again reads as moved; any other that waits on no key, and that no wake of its own may open, has
+          // nothing to keep a stop on.
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
-          if (!(await waitsOnKey(tx, d, runId))) return false;
+          if (!(await waitsOnKey(tx, d, runId)) && !(await brokeOff(tx, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
           if (await stopHeld(tx, runId)) return true;
           const written = now();

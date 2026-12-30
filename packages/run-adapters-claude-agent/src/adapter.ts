@@ -104,7 +104,7 @@ export const CLAUDE_AGENT_ID = "claude-agent";
 
 /** The pinned CLI's sha256, per platform package, where it is recorded; any other platform is checked by its version. */
 export const CLAUDE_AGENT_DIGESTS: Readonly<Record<string, string>> = Object.freeze({
-  "linux-x64": "74c5538dddbdbacc701f55ada9b49f5b28790929678fcefe7e2e0c0331e48eb2",
+  "linux-x64": "b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5",
 });
 
 /** A tool name the Agent SDK's in-process MCP server takes (the CLI calls it `mcp__hands__<name>`). */
@@ -455,7 +455,7 @@ const withoutDateLine = (line: TranscriptLine, dated: ReadonlyMap<string, string
   return line;
 };
 
-/** Root keywords the pinned CLI (2.1.355) drops a tool for, with no word to the model or the host: measured, a root
+/** Root keywords the pinned CLI (2.1.358) drops a tool for, with no word to the model or the host: measured, a root
  *  `{ "type": "object", "anyOf": [...] }` (or allOf, oneOf) never reaches the model while the session's other tools do. */
 const CLI_DROPS_ROOT = ["anyOf", "allOf", "oneOf"] as const;
 
@@ -640,8 +640,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         // The transcript mirrored into the session's records is cut as its model requests are (the host's cut), on a
         // person's login too, whose requests the proxy never sees.
         ...(io.models.cutRequest ? { cut: (text: string) => io.models.cutRequest!(text) } : {}),
+        ...(io.models.cutRecords ? { cutRecords: <T>(records: readonly T[]) => io.models.cutRecords!(records) } : {}),
         // The host's gate, asked about each host-tool call and each WebSearch before it is written or run.
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
+        ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
       });
 
@@ -839,11 +841,11 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
           // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
-          // the text is no person's (attach.ts). One placed before is new, the runner's still told as its.
+          // the text is no person's (attach.ts). One placed before is sent under a new id that names the first (attach.ts sentAs).
           const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
           const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
-          const placed = kept !== undefined && drive.state().submissions.some((one) => one.id === kept);
-          const id = kept === undefined || (placed && !runners) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
+          const placed = hub !== undefined && sent?.id !== undefined && drive.state().submissions.some((one) => one.id === sent.id);
+          const id = placed ? `${sent!.id}:${randomUUID()}` : (kept ?? randomUUID());
           await drive.submit({ id, kind: "prompt", text });
           // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
           kick();
@@ -884,6 +886,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           }
         },
         holds: (id) => holdsSubmission(drive.state(), id),
+        async lost(id) {
+          if (turning() || session.state !== "idle") return false;
+          const folded = drive.state();
+          if (!folded.effectOrder.some((e) => e.name === "place" && e.placed.includes(id))) return false;
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          return lostPrompts(folded, [id], transcript).length > 0;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;

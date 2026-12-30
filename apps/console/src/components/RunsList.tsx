@@ -11,6 +11,7 @@ import { missedWakeOf, missedWords, sleepWords, wakeOf } from "@/lib/wake";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Banner } from "@/components/ui/banner";
 import type { RunsFilter } from "@/lib/client";
+import { workersCount, workersWords } from "@/lib/team";
 import { cost, runEnded, when, runTitle } from "@/lib/format";
 import { STATUSES } from "@/lib/run-status";
 import type { Problem } from "@/lib/problem";
@@ -107,6 +108,7 @@ function RunsTable({ runs, agentName, onOpen }: { runs: Run[]; agentName: (id: s
               <button type="button" className="flex items-start gap-1 text-left" onClick={(e) => { e.stopPropagation(); onOpen(r.run_id); }}>
                 <span className="line-clamp-2">{runTitle(r)}</span><ArrowUpRight className="mt-0.5 size-3 shrink-0 text-muted-foreground" aria-hidden />
               </button>
+              {workersCount(r) > 0 && <span className="mt-1 block text-small text-muted-foreground">Leads {workersWords(workersCount(r))}</span>}
               {r.review && <span className="mt-1 block text-small text-warning-text">{r.review.reason}</span>}
               {wakeOf(r) && <span className="mt-1 line-clamp-2 break-words text-small text-muted-foreground">{sleepWords(wakeOf(r)!)}</span>}
               {missedWakeOf(r) && <span className="mt-1 line-clamp-2 break-words text-small text-warning-text">{missedWords(missedWakeOf(r)!)}</span>}

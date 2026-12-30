@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { deployment, health, TOKEN, until } from "./fixtures/deployment-pg.mjs";
-import { freePort } from "./fixtures/handoff-harness.mjs";
+import { freePort } from "./fixtures/ports.mjs";
 import { phoneWorld } from "./fixtures/phone-world.mjs";
 import { publishedCli } from "./fixtures/published-engine.mjs";
 import { postgresOnly } from "./store-target.mjs";
@@ -34,14 +34,15 @@ async function world(t, { onAnswer, earlier, key = false } = {}) {
   const d = await deployment(t, SHARED);
   await d.migrate();
   const server = async (name) => {
+    const env = { ...(await phones.env(name)), AGENTRUN_PHONE_CALLS: "1" };
     const port = await freePort();
-    return d.spawned(name, port, ["--data", join(d.root, name), "--port", String(port), "--no-runner"], { ...(await phones.env(name)), AGENTRUN_PHONE_CALLS: "1" });
+    return d.spawned(name, port, ["--data", join(d.root, name), "--port", String(port), "--no-runner"], env);
   };
   const [a, b] = [await server("a"), await server("b")];
-  for (const one of [a, b]) await until(`server ${one.name} serving`, async () => (await health(one.port).catch(() => undefined))?.body.status === "ok");
+  for (const one of [a, b]) await until(`server ${one.name} serving`, async () => (await health(one.port).catch(() => undefined))?.body.status === "ok", { server: one });
   const run = async (name, holds, cli) => {
     const made = d.spawned(name, undefined, ["runner", "--data", join(d.root, name), "--name", name], await phones.env(name, { key: holds }), cli);
-    await until(`runner ${name} ready`, () => made.said(new RegExp(`^Runner ${name} ready: `)));
+    await until(`runner ${name} ready`, () => made.said(new RegExp(`^Runner ${name} ready: `)), { server: made });
     return made;
   };
   const r1 = await run("r1", key, earlier);

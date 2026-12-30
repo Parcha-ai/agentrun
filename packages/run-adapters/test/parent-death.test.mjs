@@ -441,7 +441,7 @@ test("the process to pin under the shim is the shim's child, the command it runs
   assert.equal(processOf(child).ppid, shim.pid, "the shim's child");
   // Found as soon as it shows, maybe before its exec; the same process runs the command once it has exec'd.
   const deadline = Date.now() + 10_000;
-  while (!processOf(child).argv.includes(STUBBORN[1]) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  while (processOf(child).argv.slice(1, 3).join('\0') !== STUBBORN.join('\0') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(processOf(child).argv.slice(1, 3), STUBBORN, 'it runs the command');
   process.kill(-shim.pid, 'SIGKILL');
   await ended;
