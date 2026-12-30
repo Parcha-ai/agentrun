@@ -37,7 +37,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, type PlanLimit } from "@parcha/agentrun-kernel";
-import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesInputOverhead, responsesInputAfter, responsesInputAfterMark, responsesInputMark, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, fitResponsesBody, fitResponsesResults, limitResponsesOutput, lastObjectOf, NATIVE_SEARCH_USD, responsesBrokenRow, responsesEnd, responsesFiltered, o200kLoad, o200kModel, ProxyRefusal, responsesCachedAfter, responsesCachedAfterRecord, responsesInputOverhead, responsesInputAfter, responsesInputAfterMark, responsesInputMark, responsesLocalInputTokens, responsesContentBytes, responsesContentTokens, responsesEffort, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesSealedIn, type ModelProxyOptions, type SealedAnswer, type SealedTally, type ProviderPolicy, type StoppedInputCounter, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 
 export const CODEX_RESPONSES_ROUTES: readonly ProxyRoute[] = Object.freeze([
   { method: "GET", path: "/", local: 404 },
@@ -744,6 +744,7 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       inputAfterMark: responsesInputAfterMark,
       // What of it OpenAI is expected to read from its cache: the earlier request's whole input, in OpenAI's steps.
       cachedAfter: responsesCachedAfter,
+      cachedAfterRecord: responsesCachedAfterRecord,
       // A follow-up's earlier input is read back from the cache almost whole, in a new process too.
       cachedAcrossTurns: 0.99,
       // A stop behind a LiteLLM gateway, whose stream gives its input only at its end: its input as the provider counts it.

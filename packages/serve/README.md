@@ -7905,11 +7905,11 @@ before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_F
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
 A start and a message can say in which time zone the person writes (`time_zone`, `America/New_York`;
-`features.messages.time_zone`). When it is another day there than the day the run's agent is told, the agent reads their
-words with one sentence after them that names their day, and from then on with each later message of the run that names a
-zone, so "tomorrow" is theirs. The server keeps the day, never the zone. No timeline row, share or export has the
-sentence, and nothing is learned from it. The day is reckoned as the request arrives. A zone the server does not know is
-passed over.
+`features.messages.time_zone`). Where the agent would take another day for theirs as it gets the words, it reads them
+with one sentence after them that names the day they were written on, so "tomorrow" is theirs, also when the words waited
+past midnight. It does so too where that day is another than the one of the words before. The server keeps the day, never
+the zone. No timeline row, share or export has the sentence, and nothing is learned from it. The day is reckoned as the
+request arrives. A zone the server does not know is passed over.
 
 A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
 agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
@@ -8276,7 +8276,7 @@ a tree that is not whole is installed again. Until it is installed, capabilities
 install: the shipped `package.json` and `package-lock.json` copied into a fresh `<data>/harnesses/<harness>.new`, `npm ci
 --ignore-scripts --include=optional` there, then that directory put in place of `<data>/harnesses/<harness>` (made
 writable first: the server leaves its install read-only). A server that stops
-mid-install stops its npm (SIGTERM). `opencode` needs `opencode-ai@1.19.5` installed beside the server (an exact optional peer of
+mid-install stops its npm (SIGTERM). `opencode` needs `opencode-ai@1.19.6` installed beside the server (an exact optional peer of
 it), and its model goes where codex's does: the gateway at `AGENT_MODEL_BASE_URL`, or
 OpenAI with `OPENAI_API_KEY`, on the Responses API. The packages and pins are checked once, at the start
 (`event=harness_offers why=start`): a harness
@@ -8728,7 +8728,9 @@ route. Use `needs_person` for unarchived runs waiting for input, broken turns, p
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
 The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
-a short or empty page. Cursors are bound to scope, agent, revision and label.
+a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
+With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
+ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
 orders overlapping observations across scopes. A run's summary is built once per change of the run and

@@ -447,6 +447,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let turnBegan;
   const turnTook = new Set();
   let lastTurnEnd;
+  // The message a history gave as the open turn's start, and the messages whose turns are over, by their ids: none of
+  // those is the start of a turn a later history finds open.
+  let openedBy;
+  const over = new Set();
   const timestampMs = (value) => {
     if (typeof value !== "string") return undefined;
     const ms = Date.parse(value);
@@ -694,6 +698,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         const waited = turnBegan === undefined ? 0 : now - Math.max(turnBegan, lastTurnEnd ?? 0);
         if (shown.duration_ms > 0 && waited > shown.duration_ms) shown = { ...shown, duration_ms: waited };
         lastTurnEnd = now;
+        // Where no answer named a message, the turn that ended is the one of the history's last.
+        for (const id of turnTook.size ? turnTook : [openedBy]) if (id) over.add(id);
+        openedBy = undefined;
         turnBegan = undefined;
         turnTook.clear();
       }
@@ -773,9 +780,13 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // Still in the turn it was in when the connection was lost: that one began when it did.
       const same = frame.open === true && turnBegan !== undefined && (!lastUser || turnTook.has(lastUser.uuid));
       if (!same) {
-        turnBegan = frame.open === true ? (typedAt.get(lastUser?.uuid) ?? timestampMs(lastUser?.timestamp)) : undefined;
+        // With the last message's turn over, the one now open began with a message that is still to come: the answer that
+        // names it says when.
+        openedBy = frame.open === true && !over.has(lastUser?.uuid) ? lastUser?.uuid : undefined;
+        turnBegan = openedBy ? (typedAt.get(openedBy) ?? timestampMs(lastUser.timestamp)) : undefined;
         turnTook.clear();
       }
+      if (frame.open === false && lastUser?.uuid) over.add(lastUser.uuid);
       joined = frame.open === true;
       started = true;
       paused = false;
