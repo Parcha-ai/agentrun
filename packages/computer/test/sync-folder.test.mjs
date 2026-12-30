@@ -1554,21 +1554,41 @@ test("before anything is deleted, one of what a listing has no more is asked for
 	assert.deepEqual([asked, written(sink, "remove").sort()], [["/workspace/d"], ["d", "d/a", "d/in", "d/in/b"]]);
 });
 
-test("a saved folder a link stands for now is not asked for through the link: its files are deleted, whatever the link leads to, by a sync that took the sink's own list too", async () => {
-	for (const held of [undefined, [["d", "dir"], ["d/a", "file"]], [["d/a", "file"]]]) {
-		const { state, sink, client, sync } = overCap([dir("d"), file("d/a")]);
+test("a saved folder a link stands for now is not asked for through the link: its files are deleted, whatever the link leads to, by a sync that took the sink's own list too, however deep they are", async () => {
+	for (const [at, held] of [
+		["d/a", undefined],
+		["d/a", [["d", "dir"], ["d/a", "file"]]],
+		["d/a", [["d/a", "file"]]],
+		["d/in/a", undefined],
+		["d/in/a", [["d", "dir"], ["d/in", "dir"], ["d/in/a", "file"]]],
+		["d/in/a", [["d/in/a", "file"]]],
+	]) {
+		const { state, sink, client, sync } = overCap([dir("d"), ...(at === "d/a" ? [] : [dir("d/in")]), file(at)]);
 		if (held === undefined) assert.equal((await sync.baseline()).ok, true);
 		else sync.adopt(held, { modes: {}, links: {} });
 		const { call } = client;
 		const asked = [];
 		client.call = (method, params) => {
 			if (method === "files.stat") asked.push(params.path);
-			return method === "files.stat" && params.path === "/workspace/d/a" ? { ok: true, value: file("d/a") } : call(method, params);
+			return method === "files.stat" && params.path.startsWith("/workspace/d/") ? { ok: true, value: file(at) } : call(method, params);
 		};
 		state.entries = [link("d", "other"), dir("other"), file("other/a")];
 		assert.equal((await sync.sync()).ok, true);
-		assert.deepEqual([asked, written(sink), written(sink, "remove").includes("d/a")], [[], ["other/a"], true], JSON.stringify(held));
+		assert.deepEqual([asked, written(sink), written(sink, "remove").includes(at)], [[], ["other/a"], true], JSON.stringify([at, held]));
 		assert.deepEqual(sink.calls.at(-1), ["meta", { modes: {}, links: { d: "other" } }]);
+	}
+});
+
+test("a saved file whose folder is in no list, neither the sink's nor the computer's, is asked for before it is deleted", async () => {
+	for (const at of ["x", "x/y"]) for (const [answer, gone] of [[DENIED, false], [{ ok: true, value: file(`${at}/b`) }, false], [NOT_THERE, true]]) {
+		const { state, sink, client, sync } = overCap([file("k")]);
+		sync.adopt([["k", "file"], [`${at}/a`, "file"], [`${at}/b`, "file"]], { modes: {}, links: {} });
+		const { call } = client;
+		const asked = [];
+		client.call = (method, params) => (method === "files.stat" ? (asked.push(params.path), answer) : call(method, params));
+		state.entries = [file("k")];
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([asked, written(sink), written(sink, "remove").sort()], [[`/workspace/${at}/b`], ["k"], gone ? [`${at}/a`, `${at}/b`] : []]);
 	}
 });
 

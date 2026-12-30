@@ -1293,15 +1293,26 @@ export class FolderSync {
 	}
 
 	/** Whether `removed`, the saved paths `listing` has no more, are gone. A folder shut while it was listed leaves its last
-	 *  names out of a listing that is not empty, so before any is deleted one of them is asked for in each directory that is
-	 *  there still, the synced folder among them: the last in a listing's order, by the bytes of its name. A directory gone
-	 *  whole is asked for once, by its own path; one a link or a file stands for now is gone, whatever the link leads to. Gone: not_found, or not_dir, or an entry the folder doesn't keep (a socket). One that is there, or that is
-	 *  answered `denied`, is not gone; a call that failed any other way is the answer. */
+	 *  names out of a listing that is not empty, so before any is deleted one of them is asked for in each folder that lost
+	 *  some: the last in a listing's order, by the bytes of its name. A directory gone whole is asked for once, by its own path;
+	 *  one the sink names no entry for (adopt) by a path it held. What was saved under one that a link or a file stands for now
+	 *  is gone, whatever the link leads to, and is not asked for. Gone: not_found, or not_dir, or an entry the folder doesn't
+	 *  keep (a socket). One that is there, or that is answered `denied`, is not gone; a call that failed any other way is the
+	 *  answer. */
 	async #goneFrom(removed: readonly string[], listing: ReadonlyMap<string, FileEntry>, signal?: AbortSignal): Promise<Result<boolean>> {
+		const going = new Set(removed);
+		/** Whether the nearest listed entry above `path` is no directory. */
+		const replaced = (path: string) => {
+			for (let dir = parentOf(path); dir !== ""; dir = parentOf(dir)) {
+				const above = listing.get(dir);
+				if (above !== undefined) return above.type !== "dir";
+			}
+			return false;
+		};
 		const last = new Map<string, string>();
 		for (const path of removed) {
 			const dir = parentOf(path);
-			if (dir !== "" && listing.get(dir)?.type !== "dir") continue;
+			if (going.has(dir) || replaced(path)) continue;
 			const before = last.get(dir);
 			if (before === undefined || Buffer.compare(Buffer.from(before), Buffer.from(path)) < 0) last.set(dir, path);
 		}
