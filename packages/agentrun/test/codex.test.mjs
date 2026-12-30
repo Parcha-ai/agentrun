@@ -13,7 +13,7 @@ import { dirname, join, relative } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
-import { cli, longCache, scratch as scratchOf } from "./support.mjs";
+import { cli, longCache, onTerminal, scratch as scratchOf } from "./support.mjs";
 import { messagePost, startingSignals } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 
@@ -72,7 +72,7 @@ function scratch(name, codexConfig) {
     mkdirSync(join(dir, ".codex"));
     writeFileSync(join(dir, ".codex", "config.toml"), codexConfig);
   }
-  return { dir, env };
+  return { dir, env: onTerminal(env) };
 }
 
 const TOKEN = "cli-test-token-0123456789";
@@ -104,7 +104,7 @@ c.on("data", (d) => {
 /** A Codex agent's definition as the server answers it: Codex's harness on a sandbox. */
 const CODEX_SANDBOX = { harness: "codex", computer: { kind: "sandbox", provider: "e2b" } };
 
-async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce, onCreate } = {}) {
+async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", startingReads = 0, thread, runEndedAfterMs, readsHangAfterEnd = false, readsHangAfterAttach = false, definition = CODEX_SANDBOX, agentRead, finished, refused, refuseClose, resetMidBody, cancelAnswer, refusedFrames, closeAfterFrame = false, existing = false, runStatus = "queued", refusalEndsRun = true, cancelHangs = false, reattachRefused, otherMessages = 0, timelineFn, readDelayMs = 0, timelineDelayMs = 0, pauseMissed, pausedAfterMs, refusedOncePaused = false, slowOncePaused = false, limitedOnce, onCreate, capabilities } = {}) {
   const seen = { creates: [], upgrades: [], other: [], probes: 0, reads: 0, firstProbe: undefined, attachedAt: undefined, sessions: [], agentReads: 0, messages: [] };
   // Reads of the run held unanswered (readsHangAfterEnd), let go at the test's end.
   const held = [];
@@ -115,6 +115,8 @@ async function standIn(t, { readyAfter = 2, readyAtMs, agent = "coder", starting
     let body = "";
     for await (const chunk of req) body += chunk;
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return res.writeHead(401).end();
+    // What the server says it can do, when a test gives it; else no such route.
+    if (req.method === "GET" && req.url === "/v2/capabilities" && capabilities) return (seen.capabilityReads = (seen.capabilityReads ?? 0) + 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(capabilities));
     // The agent named, read before its run (codex.mjs): Codex's harness on a sandbox unless a test says otherwise.
     if (req.method === "GET" && req.url === `/v2/agents/${agent}` && agentRead) return (seen.agentReads += 1), res.writeHead(agentRead.status, { "content-type": agentRead.type ?? "application/json" }).end(agentRead.body);
     if (req.method === "GET" && req.url === `/v2/agents/${agent}`) return (seen.agentReads += 1), res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ agent_id: agent, definition }));
@@ -2015,7 +2017,7 @@ test("a codex of another version: the pinned one runs from the cache; a package 
   assert.match(refused.err, /your codex is 0\.170\.0 and the session runs 0\.180\.0/);
   assert.match(refused.err, /is not the pinned one/);
   assert.deepEqual(asked, [`/@openai/codex/-/codex-${CODEX_VERSION}-${platform}.tgz`]);
-  assert.deepEqual(seen.requests, [], "no run started for a TUI that cannot run");
+  assert.deepEqual(seen.requests, ["GET /v2/agents/coder"], "no run started for a TUI that cannot run");
   assert.deepEqual(readdirSync(join(dir, ".cache", "agentrun", "codex")), [], "nothing of it kept");
   assert.deepEqual(readFileSync(join(bin, "codex")), before, "the person's own codex untouched");
 
@@ -2752,4 +2754,108 @@ test("a woken run's Codex keeps the folder and the screen the first was given, a
   assert.deepEqual(wakeArgs(["-C", "/workspace/a", "-m", "gpt-x", "resume", "01a2"]), ["-C", "/workspace/a", "resume", "--last"]);
   assert.deepEqual(wakeArgs(["--", "--no-alt-screen"]), ["resume", "--last"]);
   assert.deepEqual(wakeArgs([]), ["resume", "--last"]);
+});
+
+/** A start on a stand-in with a Codex that has to be fetched: `asked` is what the registry was asked for. */
+async function unfetched(t, name, options = {}) {
+  const { dir, env } = scratch(name);
+  const bin = ownCodex(dir, "0.170.0");
+  const { asked, url } = await fakeRegistry(t, "not the pinned package");
+  const { seen, base } = await standIn(t, options);
+  const run = (args, more = {}) => cli({ ...env, AGENTRUN_API_KEY: TOKEN, PATH: `${bin}:${env.PATH}`, npm_config_registry: url, ...more }, ["codex", ...args, "--base-url", base], { cwd: dir });
+  return { asked, seen, base, run, env };
+}
+
+test("agentrun codex off a terminal (stdin, stdout or both) is refused in one sentence: nothing asked of the server, nothing fetched, no run", { timeout: 60_000 }, async (t) => {
+  const { asked, seen, base, run } = await unfetched(t, "codex-no-terminal");
+  for (const off of ["stdin", "stdout", "both"]) {
+    const tty = off === "both" ? [] : [off === "stdin" ? "stdout" : "stdin"];
+    const preload = `data:text/javascript,${encodeURIComponent(tty.map((stream) => `process.${stream}.isTTY=true`).join(";"))}`;
+    const out = await run(["--agent", "coder", "--task", "fix it"], { NODE_OPTIONS: `--import=${preload}` });
+    assert.equal(out.code, 2, `${off}: ${out.err}`);
+    assert.equal(out.err, `agentrun codex: a terminal is needed (stdin and stdout), so no run was started; without one, start a run with \`agentrun runs start AGENT_ID --body '{"input":{"content":"TASK"}}' --base-url ${base}\`.\n`);
+    const named = await run(["--run", "run-7", "--task", "fix it"], { NODE_OPTIONS: `--import=${preload}` });
+    assert.equal(named.code, 2, `${off}: ${named.err}`);
+    assert.equal(named.err, `agentrun codex: a terminal is needed (stdin and stdout), so no run was started and nothing was sent; without one, send the run a message with \`agentrun runs message run-7 --content TEXT --base-url ${base}\`.\n`);
+  }
+  assert.deepEqual([asked, seen.agentReads, seen.creates, seen.messages, seen.upgrades, seen.other], [[], 0, [], [], [], []]);
+});
+
+test("resume and fork on a new run are refused, before anything is fetched or asked; after --, or on a run named with --run, they go to Codex", { timeout: 60_000 }, async (t) => {
+  const { asked, seen, base, run } = await unfetched(t, "codex-resume-new");
+  for (const word of ["resume", "fork"]) {
+    const out = await run(["--agent", "coder", word, "--", "--all"]);
+    assert.equal(out.code, 2, out.err);
+    assert.equal(out.err, `agentrun codex: ${word} would start a new run whose list holds only that run, so no run was started; to go back to a run use \`agentrun codex --run RUN_ID --base-url ${base}\` (\`agentrun runs list --base-url ${base}\` lists yours).\n`);
+  }
+  assert.deepEqual([asked, seen.agentReads, seen.creates, seen.upgrades, seen.other], [[], 0, [], [], []]);
+  const { dir, env } = scratch("codex-resume-passed");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const passed = await standIn(t, { readyAfter: 0 });
+  const saw = join(dir, "saw.json");
+  const go = (args) => cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: saw }, ["codex", "--base-url", passed.base, "--codex", codex, ...args], { cwd: dir });
+  for (const [args, given] of [
+    [["--agent", "coder", "--", "resume"], ["resume"]],
+    [["--agent", "coder", "fix the resume"], ["fix the resume"]],
+    [["--run", "run-7", "fork"], ["fork"]],
+  ]) {
+    const out = await go(args);
+    assert.equal(out.code, 0, `${args.join(" ")}: ${out.err}`);
+    assert.deepEqual(JSON.parse(readFileSync(saw, "utf8")).args.slice(4), given);
+  }
+});
+
+test("a cap below the least the server states is refused before anything is fetched or started: the flag, the amount, no run", { timeout: 60_000 }, async (t) => {
+  const { asked, seen, run } = await unfetched(t, "codex-least-cap", { capabilities: { limits: { max_cost_usd: { min: 0.5 } } } });
+  const out = await run(["--agent", "coder", "--max-cost-usd", "0.1"]);
+  assert.equal(out.code, 2, out.err);
+  assert.equal(out.err, "agentrun codex: --max-cost-usd 0.1 is below this server's least cap of $0.50, so no run was started.\n");
+  assert.deepEqual([asked, seen.capabilityReads, seen.creates, seen.upgrades], [[], 1, [], []]);
+});
+
+test("an agent that does not exist is said before anything is fetched", { timeout: 60_000 }, async (t) => {
+  const { asked, seen, run } = await unfetched(t, "codex-unknown-agent", { agentRead: { status: 404, body: JSON.stringify({ error: { code: "not_found", message: "no agent coder" } }) } });
+  const out = await run(["--agent", "coder"]);
+  assert.equal(out.code, 1, out.err);
+  assert.match(out.err, /^agentrun codex: there is no agent coder on this server, so no run was started\./);
+  assert.deepEqual([asked, seen.creates], [[], []]);
+});
+
+test("a cap at the least, or a server that states no least, starts as before", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-cap-ok");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  for (const capabilities of [{ limits: { max_cost_usd: { min: 0.5 } } }, { limits: { max_cost_usd: null } }, undefined]) {
+    const { seen, base } = await standIn(t, { readyAfter: 0, capabilities });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--max-cost-usd", "0.5", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 0, out.err);
+    assert.deepEqual(seen.creates, [{ input: { content: "" }, max_cost_usd: 0.5 }]);
+  }
+});
+
+test("the server's refusal of a cap is said with --max-cost-usd and its amount, without the error code or the API field", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-cap-refused");
+  const codex = join(dir, "codex");
+  writeFileSync(codex, FAKE_CODEX);
+  chmodSync(codex, 0o755);
+  const field = "max_cost_usd is at least $0.50 at this effort";
+  const short = "This run's budget for model requests ($0.10) cannot pay for one request. Give the run at least $0.25 for model requests.";
+  for (const [error, said] of [
+    [{ code: "input_invalid", message: field, fields: [{ field: "max_cost_usd", reason: "invalid", message: field }] }, "--max-cost-usd is at least $0.50 at this effort."],
+    [{ code: "input_invalid", message: short, fields: [{ field: "max_cost_usd", reason: "invalid", message: short }], details: { reason: "model_budget_short", least_usd: 0.25 } }, `${short} Set --max-cost-usd 0.25 or more.`],
+  ]) {
+    const { base } = await standIn(t, { onCreate: (entry, { json }) => json(422, { error }) });
+    const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, ["codex", "--agent", "coder", "--max-cost-usd", "0.1", "--base-url", base, "--codex", codex], { cwd: dir });
+    assert.equal(out.code, 1, out.err);
+    assert.equal(out.err.trimEnd().split("\n").at(-1), `agentrun codex: the run was not started: ${said}`);
+    assert.doesNotMatch(out.err, /input_invalid|max_cost_usd/);
+  }
+});
+
+test("agentrun codex --help says the server has a least cap", async () => {
+  const { env } = scratch("codex-help-cap");
+  assert.match((await cli(env, ["codex", "--help"])).out, /--max-cost-usd USD\s+the run's cap; the server has a least cap/);
 });
