@@ -88,6 +88,15 @@ test("every metered computer provider says whether its create answers the size i
   assert.deepEqual(computers.filter((entry) => entry.sized !== true).map((entry) => entry.id).sort(), ["boxd", "cloudflare", "morph", "smolcloud", "sprites", "vercel"]);
 });
 
+test("a provider that gives an agent no kind has no price row, whatever a setting says", async (t) => {
+  const { PROVIDERS } = await import("@parcha/agentrun-computer");
+  const none = PROVIDERS.filter((entry) => entry.kinds.length === 0).map((entry) => entry.id);
+  assert.deepEqual(none, ["archil-browser"], "a browser that needs a list, which no agent setting can give");
+  const body = await pricesOf(t, { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_ARCHIL_BROWSER: "0.00002" });
+  assert.deepEqual(body.compute.filter((row) => none.includes(row.provider)), []);
+  assert.deepEqual(body.browser.filter((row) => none.includes(row.provider)), []);
+});
+
 test("Archil's compute has list prices, $0.055 a vCPU-hour and $0.020 a GiB-hour, read per second; a setting wins; its disk is unpriced", async (t) => {
   const { decimalOf } = await import("../dist/prices.js");
   const listed = await pricesOf(t, {});

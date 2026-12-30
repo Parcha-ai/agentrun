@@ -422,10 +422,10 @@ const syncCap = mount(
 	async (t) => {
 		const { copy, client } = await synced(t, "mount-sync-cap");
 		const grown = await client.call("exec.run", { argv: ["dd", "if=/dev/null", "of=big.bin", "bs=1", "count=0", `seek=${SYNC_MAX_BYTES + 1}`], cwd: WORKSPACE, timeoutMs: 120_000 });
-		t.assert(!grown.ok, `exec.run that made a file of ${SYNC_MAX_BYTES + 1} bytes answered as if the folder were synced`);
-		if (grown.ok) return;
-		t.equal(grown.error.code, "limit", `the failure's code (${grown.error.message})`);
-		t.equal(grown.error.message, `exec.run ran, but the run's folder could not be made durable: the run's folder holds ${SYNC_MAX_BYTES + 1} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`, "the failure's words");
+		t.assert(grown.ok, `exec.run that made a file of ${SYNC_MAX_BYTES + 1} bytes: ${grown.ok ? "" : grown.error.message}`);
+		if (!grown.ok) return;
+		const { note } = grown.value as { note?: string };
+		t.assert((note ?? "").startsWith(`the run's folder holds ${SYNC_MAX_BYTES + 1} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds, so this is not saved: `), `the answer says what is not saved (${note})`);
 		t.deepEqual(copy.writes, [], "what reached the runner's copy");
 	},
 	{ needs: SYNC_NEEDS, timeoutMs: 600_000 },

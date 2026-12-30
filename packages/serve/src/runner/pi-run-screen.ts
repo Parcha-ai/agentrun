@@ -87,6 +87,6 @@ export const PI_SCREEN: ScreenRules = {
 };
 
 /** pi's screen out (frameOut by PI_SCREEN). */
-export const piFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string): string | undefined => frameOut(frame, PI_SCREEN, redact, withheld);
+export const piFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string, held?: () => readonly string[]): string | undefined => frameOut(frame, PI_SCREEN, redact, withheld, held);
 /** pi's screen in (frameIn by PI_SCREEN). */
 export const piFrameIn = (data: unknown, binary: boolean): FrameIn => frameIn(data, binary, PI_SCREEN);

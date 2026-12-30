@@ -23,7 +23,8 @@ import type { TranscriptEntry } from './host/process.js';
  */
 
 export interface TranscriptSink {
-  message(entry: TranscriptEntry): void;
+  /** `of`: the id of the model's message that an assistant entry's text begins in, when it has one. */
+  message(entry: TranscriptEntry, of?: string): void;
   live(event: unknown): void;
 }
 
@@ -94,6 +95,8 @@ type SdkMessage = { type: string; subtype?: string; parent_tool_use_id?: string 
 
 export class TranscriptBuilder {
   private said = '';
+  /** The id of the message `said` begins in. */
+  private saidIn: string | undefined;
   private readonly written = new Set<string>();
   private readonly waiters = new Map<string, (() => void)[]>();
   /** Each call the model made, by its id: its name as the model gave it and its input. */
@@ -230,7 +233,7 @@ export class TranscriptBuilder {
   endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
     if (end.status === 'interrupted') this.cut(true);
     else this.sayHeld();
-    if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
+    if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said }, this.saidIn);
     this.said = '';
     const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
     this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut });
@@ -258,6 +261,7 @@ export class TranscriptBuilder {
 
   /** A text block of an `assistant` message (`id` its id): in the turn's text, and said live unless it streamed. */
   private say(id: string | undefined, text: string, synthetic = false): void {
+    if (!this.said) this.saidIn = id;
     this.said = this.said ? `${this.said}\n\n${text}` : text;
     this.sayUnstreamed(id, text, synthetic);
   }
@@ -273,7 +277,7 @@ export class TranscriptBuilder {
   goOn(result: unknown): void {
     this.dropEcho(result);
     this.sayHeld();
-    if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said });
+    if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said }, this.saidIn);
     this.said = '';
   }
 
@@ -339,7 +343,7 @@ export class TranscriptBuilder {
     this.saying = false;
     this.whole = undefined;
     this.partial = '';
-    this.sink.message({ type: 'message', role: 'assistant', text: this.said, toolCalls: [{ id, name }] });
+    this.sink.message({ type: 'message', role: 'assistant', text: this.said, toolCalls: [{ id, name }] }, this.saidIn);
     this.said = '';
     for (const w of this.waiters.get(id) ?? []) w();
     this.waiters.delete(id);

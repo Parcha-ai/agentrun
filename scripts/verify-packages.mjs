@@ -213,7 +213,8 @@ const usedEndpoints = new Set();
 // binaries from a published package by that record. Its ./mount subpath is what a host reads the mount rule from. The Docker
 // provider binds dist/docker and package.json into each egress proxy container, which runs the egress files with Node alone.
 // dist/box-image.js imports box/recipe.mjs at run time, to name the published box image Agent37 registers.
-// The listed browser's image is built from this package too, its compiled programs included (packages/computer/browser/recipe.mjs).
+// dist/browser-image.js imports browser/recipe.mjs so too, for the listed browser's image, which is built from this package,
+// its compiled programs included.
 const daemonMachines = { amd64: 0x3e, arm64: 0xb7 };
 const egressCode = ['egress-main.js', 'egress-proxy.js', 'egress-table.js'];
 const creationManifest = await json(join(root, 'packages/serve/skills/agentrun-create/manifest.json'));

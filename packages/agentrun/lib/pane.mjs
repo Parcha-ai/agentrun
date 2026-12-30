@@ -1504,9 +1504,15 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
         progress?.stop();
         if (ended) return GOES_ON.has(over) && kept(), ended(over);
         const back = `agentrun ${name} --run ${runId}${flags}`;
-        if (joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY) {
-          const answer = typeof run.result?.final_answer === "string" ? terminalSafe(run.result.final_answer).trim() : "";
-          io.stderr.write(`${answer ? `${answer}\n\n` : ""}agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
+        const prompt = joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY;
+        if (prompt && typeof run.result?.final_answer === "string") {
+          const answer = terminalSafe(run.result.final_answer).trim();
+          if (answer) io.stderr.write(`${answer}\n\n`);
+        }
+        const reason = typeof run.review?.reason === "string" && spoken(run.review.reason);
+        if (reason) io.stderr.write(`agentrun ${name}: ${reason}\n`);
+        if (prompt) {
+          io.stderr.write(`agentrun ${name}: run ${runId} has ended (${over}). Your next message goes on with it:\n`);
           const content = await typedHere(io);
           if (content) {
             sent = await sendNext({ cli, target, io, name, what: "your message", runId, flags, content, known: true });

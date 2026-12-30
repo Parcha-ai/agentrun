@@ -227,6 +227,9 @@ const local = (provider: ProviderEntry): boolean => provider.mounts.includes("bi
 export function createComputerRoutes(options: ComputerRoutesOptions) {
   const { store, sealKey, kinds, factories, keyTable = KEY_TABLE, tools, env = {}, answers = daemonUp, hostWhy = {} } = options;
   const providerOf = (id: string) => kinds.PROVIDERS.find((one) => one.id === id);
+  /** A provider Settings lists: one that gives an agent some kind. One that gives none (descriptor.ts unserved) has no
+   *  card, so its keys are not saved, tested or chosen here, as an unknown provider's are not. */
+  const listedOf = (id: string) => kinds.PROVIDERS.find((one) => one.id === id && one.kinds.length > 0);
   const hostOf = (provider: ProviderEntry): string | undefined => (Object.hasOwn(hostWhy, provider.id) ? hostWhy[provider.id] : undefined);
   const modeNow = async (): Promise<FolderMode> => (typeof options.mode === "function" ? options.mode() : options.mode);
   const settingsNow = async (): Promise<ProviderSettings> => (typeof options.settings === "function" ? options.settings() : (options.settings ?? {}));
@@ -338,7 +341,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
    *  the provider declares are taken, and nothing is saved when any is refused. The answer is the provider's view: names
    *  and whether each is saved, never a value. Undefined for a provider this server does not have. */
   async function saveKeys(providerId: string, body: Readonly<Record<string, unknown>>): Promise<ProviderView | undefined> {
-    const provider = providerOf(providerId);
+    const provider = listedOf(providerId);
     if (!provider) return undefined;
     const declared = new Set(provider.keys.map((key) => key.name));
     const refused = Object.entries(body).flatMap(([name, value]) =>
@@ -374,7 +377,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
    *  passes serve's one redactor (key-refusal.ts redacted) over the keys this test used: a vendor's error can quote a key
    *  in a form testConnection's plain cut misses (base64 in an Authorization header, JSON-escaped, percent-encoded). */
   async function test(providerId: string, signal?: AbortSignal): Promise<TestView | undefined> {
-    const provider = providerOf(providerId);
+    const provider = listedOf(providerId);
     if (!provider) return undefined;
     // A dial provider on a server whose runner runs apart: its account would pass here, in the server's process, while
     // every run's create refuses at the runner. No key fixes that, so it is said first, with no vendor call.
@@ -400,7 +403,7 @@ export function createComputerRoutes(options: ComputerRoutesOptions) {
    *  not saved, an account with none). Its words pass the redactor as the test's do. Undefined for a provider this server
    *  does not have. */
   async function choices(providerId: string, signal?: AbortSignal): Promise<{ choices: KeyChoicesView[] } | undefined> {
-    const provider = providerOf(providerId);
+    const provider = listedOf(providerId);
     if (!provider) return undefined;
     const keys = await keysOf(provider);
     const settings = await settingsNow();

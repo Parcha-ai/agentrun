@@ -312,7 +312,7 @@ test("an answer the server did not seal for this ask (one written into the store
 
 async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   withEnv(t, { ANTHROPIC_API_KEY: "not-a-secret" }, ["AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
-  const { server, data, runnerData, host, markers, rows, dir } = await relayed(t);
+  const { server, store, data, runnerData, host, markers, rows, dir } = await relayed(t);
   const api = client(server.baseUrl, server.token);
   assert.equal((await whenFree(() => api("POST", "/agents", agent("coder", { harness: "claude-agent", model: "anthropic/claude-haiku-5-5", tools })))).status, 201);
   const made = await whenFree(() => api("POST", "/agents/coder/runs", { input: { content: "Do the task." }, ...start }));
@@ -327,7 +327,7 @@ async function loginRun(t, connection, tools = [], start = {}, kept = {}) {
   } finally {
     await db.close();
   }
-  return { api, runId, data, runnerData, host, markers, rows, dir };
+  return { api, store, runId, data, runnerData, host, markers, rows, dir };
 }
 
 test("the runner rejects an external login test URL and any override in production", () => {
@@ -1194,3 +1194,24 @@ test("on a runner that jails its scripts, a run on its host's login runs them in
   withEnv(t, { AGENTRUN_SCRIPT_JAIL: "required", AGENTRUN_SCRIPT_JAIL_PATH: JAIL });
   for (const answer of await scriptedRun(t)) assert.match(answer, /\b42\b/);
 });
+
+for (const [what, options, code] of [
+  ["its plan's limit", LIMITED, "model_login_plan_limit"],
+  ["a refused token", {}, "model_login_token_refused"],
+]) {
+  const opens = code === "model_login_plan_limit";
+  test(`a run whose turn ended at ${what}: ${opens ? "a wake it set itself may open it, and its read says when it comes" : "no wake of its own may"}`, { timeout: 240_000, skip: noPinnedCli }, async (t) => {
+    withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+    const refuses = [];
+    let calls = 0;
+    const run = await refusedRun(t, "conn-ok", refuses, { ...options, tools: ["wake"], reply: () => {
+      if (calls++) return { text: "done" };
+      refuses.push("a", "b"); // Every login is refused from the next request on.
+      return { tool: { name: "mcp__hands__wake", input: { action: "set", reason: "Look again.", in_s: 36_000 } } };
+    } });
+    await stoppedByLogin(run, run.view, code);
+    const [wake] = (await run.store.triggers.list("coder")).filter(({ target }) => target.run_id === run.runId);
+    assert.equal(typeof run.view.wake?.at, opens ? "string" : "undefined");
+    assert.equal(await run.store.triggers.opensEnd(wake.id, run.runId), opens);
+  });
+}

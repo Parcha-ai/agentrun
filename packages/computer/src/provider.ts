@@ -843,6 +843,11 @@ export interface ComputerProvider {
 	 */
 	credit?(context?: CallContext): Promise<Result<{ cents: number }>>;
 	/**
+	 * Whether the vendor says that the computer `ref`, released before, is gone: one read, which spends nothing. For a
+	 * vendor that answers a delete before the computer has ended, whose list() leaves a released one out at once.
+	 */
+	gone?(ref: ComputerRef, context?: CallContext): Promise<Result<boolean>>;
+	/**
 	 * The values Settings offers for a key a person picks rather than types (its descriptor key's `picked`), by the
 	 * create() option it fills, read from the vendor with the provider's other keys and never making a computer: Orgo's
 	 * workspaces, each its id and its name. ok with each value and its words; an error in words where there is none to

@@ -111,6 +111,8 @@ export interface ComputersDeps {
   readonly boxAllow?: "none" | readonly string[];
   readonly explicitNetwork?: boolean;
   readonly heldUsageFor?: (runId: string) => Promise<Agentless["heldUsage"]>;
+  /** The network rule run `runId`'s launch was made with (Agentless.startedWith); undefined where it names none. */
+  readonly startedWith?: (runId: string) => Promise<Agentless["startedWith"]>;
   readonly launchNetwork?: (runId: string) => Promise<NetworkPolicy | undefined>;
   readonly capacityProvider?: CapacityProvider;
   readonly capacityDeadline?: number;
@@ -920,9 +922,9 @@ const capAtOf = (labels: Record<string, string> | undefined): number | undefined
   return seconds === undefined || first === undefined ? undefined : uuidv7Ms(first) + seconds * 1000;
 };
 /** An attempt's create as a computer held with no agent (Call.agentless), with its walk's cap. */
-const agentlessOf = (labels: Record<string, string>, heldUsage?: Agentless["heldUsage"]): Agentless => {
+const agentlessOf = (labels: Record<string, string>, heldUsage?: Agentless["heldUsage"], startedWith?: Agentless["startedWith"]): Agentless => {
   const at = capAtOf(labels);
-  return { ...(heldUsage ? { heldUsage } : {}), ...(at === undefined ? {} : { cap: { at, seconds: maxSecondsOf(labels)! } }) };
+  return { ...(heldUsage ? { heldUsage } : {}), ...(startedWith ? { startedWith } : {}), ...(at === undefined ? {} : { cap: { at, seconds: maxSecondsOf(labels)! } }) };
 };
 
 /** An attempt's labels: its walk's (`walk`), and the size it gets (WALK.sized) where one is known. */
@@ -1428,7 +1430,7 @@ async function moveOn(call: Dispatch, deps: ComputersDeps, walk: Walk, n: number
     if (before?.closing) return stepOf(call, deps, first, replay);
     if (before?.stopped) return endStep(call, deps, walk, replay, "stopped");
     if (late(deps, walk)) return endStep(call, deps, walk, replay, "late", record);
-    const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}, await deps.heldUsageFor?.(first)) });
+    const created = await call({ method: "POST", path: "/runs", body: attemptBody(walk.kind, next, attempt.setting, had.held?.minutes, attemptId(first, n), attemptLabels(walk.first.labels ?? {}, attempt.got)), agentless: agentlessOf(walk.first.labels ?? {}, await deps.heldUsageFor?.(first), await deps.startedWith?.(first)) });
     // Its refusal as the route gave it (the run's cap, the token): the attempts before it were let go, nothing left, and
     // the walk over: a later read finds its last attempt let go. 409 run_exists: another reader made it first, the same run.
     if (created.status >= 400 && !(created.status === 409 && codeOf(created) === "run_exists")) {

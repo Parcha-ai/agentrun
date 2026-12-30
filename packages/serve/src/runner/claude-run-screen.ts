@@ -15,7 +15,8 @@
 // by this one code, so pi's terminal UI on a pi run (the same envelope, pi's shapes inside) is screened as Claude's is.
 import { claudeCapWords } from "./cap-terminal.js";
 import type { AttachableSession, AttachDoor } from "./codex-run-front.js";
-import { liveAnswer } from "./live-answer.js";
+import { liveBlocks } from "./live-answer.js";
+import { coveredAcross, messageRecords } from "./redact.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 
 type Frame = Record<string, unknown>;
@@ -164,9 +165,13 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
 
 /** A frame of the hub's as a client is sent it (its text), or undefined (dropped): a history, a message, or an ack,
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
- *  redactor left no longer JSON. */
-export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string): string | undefined {
-  const lined = (message: Frame): Frame => rules.lines?.(message, redact) ?? message;
+ *  redactor left no longer JSON. `held`: the values `redact` cuts, each covered also where a message says it over several
+ *  of its text blocks (coveredAcross), which its JSON never holds as one text. */
+export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string) => string, withheld: string, held?: () => readonly string[]): string | undefined {
+  const lined = (message: Frame): Frame => {
+    const covered = held ? coveredAcross(message, held) : message;
+    return rules.lines?.(covered, redact) ?? covered;
+  };
   if (Array.isArray(frame.history) && typeof frame.open === "boolean") {
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
@@ -205,7 +210,7 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
 }
 
 /** Claude's screen out (frameOut by CLAUDE_SCREEN). */
-export const claudeFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string): string | undefined => frameOut(frame, CLAUDE_SCREEN, redact, withheld);
+export const claudeFrameOut = (frame: Frame, redact: (text: string) => string, withheld: string, held?: () => readonly string[]): string | undefined => frameOut(frame, CLAUDE_SCREEN, redact, withheld, held);
 
 /** What a client sent, as its hub takes it by `rules` (ScreenRules.take): `{event, ack}` with its ack (when it has one)
  *  a client's id; undefined (dropped) for anything that is no such object. */
@@ -225,33 +230,34 @@ export function frameIn(data: unknown, binary: boolean, rules: ScreenRules): Fra
  *  control request; `refused` with the ack to answer for an event the hub takes none of. */
 export const claudeFrameIn = (data: unknown, binary: boolean): FrameIn => frameIn(data, binary, CLAUDE_SCREEN);
 
-/** The pieces of the answer being written, as one client is sent them: each of its blocks of text is a text of its own
- *  (liveAnswer), and what is held back at a block's end is dropped, as the whole message follows. A clear drops the
+/** The pieces of the answer being written, as one client is sent them: each of its blocks of text as it may be shown
+ *  by now (liveBlocks); what is held back of the last one is dropped, as the whole message follows. A clear drops the
  *  answer's held-back text and goes through only when a piece of that answer was already sent. */
-function pieces(redact: (text: string) => string, held: () => readonly string[]): (piece: unknown) => string | undefined {
+function pieces(redact: (text: string) => string, held: () => readonly string[]): { sent(piece: unknown): string[]; whole(message: unknown): void } {
   let id = "";
   let sent = false;
-  let blocks = new Map<number, (piece: string) => string>();
-  return (piece) => {
-    if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id)) return undefined;
+  let shown = liveBlocks(redact, held);
+  /** A message went out whole: the pieces of its blocks so far are over. */
+  const whole = (message: unknown): void => {
+    if (id && isObject(message) && isObject(message.message) && message.message.id === id) shown.whole();
+  };
+  const pieceOut = (piece: unknown): string[] => {
+    if (!isObject(piece) || typeof piece.id !== "string" || !ACK.test(piece.id)) return [];
     if (piece.clear === true) {
-      if (id !== piece.id) return undefined;
+      if (id !== piece.id) return [];
       const had = sent;
       id = "";
       sent = false;
-      blocks = new Map();
-      return had ? JSON.stringify({ live: { id: piece.id, clear: true } }) : undefined;
+      shown = liveBlocks(redact, held);
+      return had ? [JSON.stringify({ live: { id: piece.id, clear: true } })] : [];
     }
-    if (typeof piece.at !== "number" || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return undefined;
-    const { at } = piece;
-    if (id !== piece.id) (id = piece.id), (sent = false), (blocks = new Map());
-    let shown = blocks.get(at);
-    if (!shown) (shown = liveAnswer(redact, held)), blocks.set(at, shown);
-    const text = shown(piece.text);
-    if (!text) return undefined;
-    sent = true;
-    return JSON.stringify({ live: { id, at, text } });
+    if (typeof piece.at !== "number" || !Number.isSafeInteger(piece.at) || typeof piece.text !== "string") return [];
+    if (id !== piece.id) (id = piece.id), (sent = false), (shown = liveBlocks(redact, held));
+    const out = shown.more(piece.at, piece.text);
+    if (out.length) sent = true;
+    return out.map(({ at, text }) => JSON.stringify({ live: { id, at, text } }));
   };
+  return { sent: pieceOut, whole };
 }
 
 export interface ClaudeClientOptions {
@@ -287,18 +293,28 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
   const sent = (frame: Frame, text: string | undefined) => {
     if (text === undefined) return void opts.log?.(`${rules.name}: a frame the screen does not allow was dropped`);
     if (typeof frame.ack === "string") waiting.delete(frame.ack);
+    piece?.whole(frame.message);
     opts.send(text);
   };
   const queue = frameQueue({ redact: opts.redact, ahead: opts.ahead, max: opts.sendMax, over: opts.over, log: opts.log });
   const piece = opts.held ? pieces(opts.redact, opts.held) : undefined;
+  // A message in several records (Claude Code's) is read as one, in the order the hub sends them: in the history all of
+  // it, then from what went before.
+  const records = opts.held ? messageRecords(opts.held) : undefined;
+  const joined = (frame: Frame): Frame => {
+    if (!records) return frame;
+    if (Array.isArray(frame.history)) return { ...frame, history: records(frame.history) };
+    return isObject(frame.message) ? { ...frame, message: records([frame.message])[0] } : frame;
+  };
   const attached = opts.session.attach({
-    send: (frame) => {
+    send: (given) => {
+      const frame = joined(given);
       const chars = JSON.stringify(frame).length;
       if ("live" in frame) {
-        const live = () => { const text = piece?.(frame.live); if (text !== undefined) opts.send(text); };
+        const live = () => { for (const text of piece?.sent(frame.live) ?? []) opts.send(text); };
         return queue.waits(chars) ? queue.add(chars, async () => live()) : live();
       }
-      const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld);
+      const out = (redact: ClaudeClientOptions["redact"]) => frameOut(frame, rules, redact, opts.withheld, opts.held);
       if (!queue.waits(chars)) return sent(frame, out(opts.redact));
       queue.add(chars, async () => sent(frame, await queue.cut(chars, out)));
     },

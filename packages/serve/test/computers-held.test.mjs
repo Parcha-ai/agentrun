@@ -1871,17 +1871,30 @@ test("network visibility on discovery, start and read comes from the held launch
   const expected = { mode: "allow", managed_by: "server", hosts: ["*.example.org", "pypi.org"] };
   const offers = await server.api("GET", "/computers/providers?kind=desktop");
   assert.deepEqual(offers.body.picks.map(one => one.network), [expected, expected]);
-  const held = await server.api("POST", "/computers/held", { kind: "desktop" });
+  const held = await server.api("POST", "/computers/held", { kind: "desktop", provider: "faux-dial" });
   assert.equal(held.status, 201, JSON.stringify(held.body));
   assert.deepEqual(held.body.network, expected);
   await server.stop();
   process.env.AGENTRUN_BOX_ALLOW = "none";
-  const restarted = await boot();
-  const now = await restarted.api("GET", "/computers/providers?kind=desktop");
-  assert.deepEqual(now.body.picks.map(one => one.network.mode), ["none", "none"]);
   const path = "/computers/held/" + held.body.id;
-  const read = await restarted.api("GET", path);
-  assert.deepEqual(read.body.network, expected);
+  // Read the saved launch before the new runner can mark the original hold lost.
+  const resume = Promise.withResolvers();
+  const claim = seam.computerForClaim;
+  seam.computerForClaim = async (...args) => {
+    await resume.promise;
+    return claim(...args);
+  };
+  const restarted = await boot();
+  try {
+    const now = await restarted.api("GET", "/computers/providers?kind=desktop");
+    assert.deepEqual(now.body.picks.map(one => one.network.mode), ["none", "none"]);
+    const read = await restarted.api("GET", path);
+    assert.equal(read.status, 200, JSON.stringify(read.body));
+    assert.equal(read.body.id, held.body.id);
+    assert.deepEqual(read.body.network, expected);
+  } finally {
+    resume.resolve();
+  }
   await restarted.api("DELETE", path);
 });
 
