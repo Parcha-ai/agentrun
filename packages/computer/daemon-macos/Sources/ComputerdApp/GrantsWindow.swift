@@ -42,7 +42,7 @@ final class GrantsWindow: NSObject, NSWindowDelegate {
 		stack.spacing = 18
 		stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 22, right: 24)
 		heading.font = .boldSystemFont(ofSize: 15)
-		heading.stringValue = "Drag Computerd into each list"
+		heading.stringValue = "Drag this icon into each list"
 		stack.addArrangedSubview(heading)
 		for pane in board.panes {
 			let tile = GrantTile(pane: pane) { [weak self] anchor in self?.choose(anchor) }
@@ -57,17 +57,8 @@ final class GrantsWindow: NSObject, NSWindowDelegate {
 				let mark = NSImageView()
 				mark.widthAnchor.constraint(equalToConstant: 16).isActive = true
 				mark.heightAnchor.constraint(equalToConstant: 16).isActive = true
-				let what = NSTextField(labelWithString: grant)
-				let why = NSTextField(labelWithString: Permissions.Grant(rawValue: grant).map { "to \($0.purpose)" } ?? "")
-				why.textColor = .secondaryLabelColor
-				why.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-				let words = NSStackView(views: [what, why])
-				words.orientation = .vertical
-				words.alignment = .leading
-				words.spacing = 1
-				let row = NSStackView(views: [mark, words])
+				let row = NSStackView(views: [mark, NSTextField(labelWithString: Permissions.Grant(rawValue: grant)?.purpose ?? grant)])
 				row.orientation = .horizontal
-				row.alignment = .top
 				row.spacing = 8
 				list.addArrangedSubview(row)
 				rows.append((grant, mark))
@@ -77,6 +68,7 @@ final class GrantsWindow: NSObject, NSWindowDelegate {
 			section.alignment = .centerY
 			section.spacing = 16
 			stack.addArrangedSubview(section)
+			section.trailingAnchor.constraint(lessThanOrEqualTo: stack.trailingAnchor, constant: -24).isActive = true
 		}
 		window.contentView = stack
 		window.setContentSize(stack.fittingSize)
@@ -115,7 +107,7 @@ final class GrantsWindow: NSObject, NSWindowDelegate {
 	func render() {
 		for row in rows {
 			let granted = board.isGranted(row.grant)
-			row.mark.image = NSImage(systemSymbolName: granted ? "checkmark.circle.fill" : "circle", accessibilityDescription: granted ? "granted" : "not granted")
+			row.mark.image = NSImage(systemSymbolName: granted ? "checkmark.circle.fill" : "circle", accessibilityDescription: granted ? "Allowed" : "Not yet")
 			row.mark.contentTintColor = granted ? .systemGreen : .tertiaryLabelColor
 		}
 		for tile in tiles { tile.enabled = !board.isGranted(tile.pane) }
@@ -138,7 +130,7 @@ final class GrantsWindow: NSObject, NSWindowDelegate {
 	func finish() {
 		timer?.invalidate()
 		timer = nil
-		heading.stringValue = "Computerd has every grant"
+		heading.stringValue = "All of it is allowed"
 		DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
 			guard let self, self.window.isVisible else { return }
 			self.onDone()

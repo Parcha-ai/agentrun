@@ -8,32 +8,32 @@ const runState = (status: Parameters<typeof view>[0], state: Parameters<typeof v
 // The labels follow serve's contract table (statusOf); the actions follow its guards for messages, stop and cancel.
 describe("runState", () => {
   it("names the six statuses and keeps stopped, waiting and cancelled apart", () => {
-    expect(runState("queued", "working", "agentic")).toMatchObject({ label: "Queued", tone: "active", live: true });
+    expect(runState("queued", "working", "agentic")).toMatchObject({ cause: "queued", label: "Working", tone: "active", live: true });
     expect(runState("working", "working", "agentic")).toMatchObject({ label: "Working", tone: "active", live: true });
-    expect(runState("completed", "idle", "agentic")).toMatchObject({ label: "Completed", tone: "success", live: false });
-    expect(runState("failed", "idle", "agentic")).toMatchObject({ label: "Failed", tone: "error", live: false });
-    expect(runState("cancelled", "idle", "agentic")).toMatchObject({ label: "Cancelled", tone: "muted", live: false });
-    expect(runState("input_required", "waiting", "agentic")).toMatchObject({ label: "Input required", tone: "warning", needsYou: true });
-    expect(runState("input_required", "idle", "agentic")).toMatchObject({ label: "Stopped", tone: "warning", needsYou: true });
+    expect(runState("completed", "idle", "agentic")).toMatchObject({ label: "Resting", tone: "muted", live: false });
+    expect(runState("failed", "idle", "agentic")).toMatchObject({ label: "Needs you", tone: "error", live: false });
+    expect(runState("cancelled", "idle", "agentic")).toMatchObject({ cause: "cancelled", label: "Resting", tone: "muted", live: false });
+    expect(runState("input_required", "waiting", "agentic")).toMatchObject({ label: "Needs you", tone: "warning", needsYou: true });
+    expect(runState("input_required", "idle", "agentic")).toMatchObject({ label: "Resting", tone: "muted", needsYou: true });
   });
 
-  it("reads a run that ended escalated (failed, its error's code escalated) as Escalated, never Failed", () => {
-    expect(view("failed", "idle", "agentic", ON, true, { code: "escalated" })).toMatchObject({ label: "Escalated", tone: "warning", final: true, live: false });
-    expect(view("failed", "idle", "workflow", ON, true, { code: "escalated" }).label).toBe("Escalated");
-    for (const error of [null, undefined, { code: "run_failed" }, { code: "spend_cap_reached" }]) expect(view("failed", "idle", "agentic", ON, true, error)).toMatchObject({ label: "Failed", tone: "error" });
-    expect(view("completed", "idle", "agentic", ON, true, { code: "escalated" }).label, "only a failed run").toBe("Completed");
+  it("reads a run that ended escalated (failed, its error's code escalated) apart from one that failed", () => {
+    expect(view("failed", "idle", "agentic", ON, true, { code: "escalated" })).toMatchObject({ cause: "escalated", label: "Needs you", tone: "warning", final: true, live: false });
+    expect(view("failed", "idle", "workflow", ON, true, { code: "escalated" }).cause).toBe("escalated");
+    for (const error of [null, undefined, { code: "run_failed" }, { code: "spend_cap_reached" }]) expect(view("failed", "idle", "agentic", ON, true, error)).toMatchObject({ cause: "failed", label: "Needs you", tone: "error" });
+    expect(view("completed", "idle", "agentic", ON, true, { code: "escalated" }).cause, "only a failed run").toBe("ended");
   });
 
-  it("reads a queued run whose desktop or phone is starting as Starting, never Queued; a queued run with none stays Queued", () => {
+  it("tells a queued run whose desktop or phone is starting from one that waits for a place", () => {
     for (const kind of ["desktop", "phone"] as const) {
-      expect(view("queued", "working", "agentic", ON, true, null, undefined, { kind, state: "starting" })).toMatchObject({ label: "Starting", tone: "active", live: true, canMessage: true, messageMode: "steer" });
+      expect(view("queued", "working", "agentic", ON, true, null, undefined, { kind, state: "starting" })).toMatchObject({ cause: "starting", label: "Working", tone: "active", live: true, canMessage: true, messageMode: "steer" });
     }
-    expect(view("queued", "working", "agentic", ON, true, null, undefined, undefined).label).toBe("Queued");
+    expect(view("queued", "working", "agentic", ON, true, null, undefined, undefined).cause).toBe("queued");
     expect(view("working", "working", "agentic", ON, true, null, undefined, { kind: "phone", state: "ready" }).label).toBe("Working");
   });
 
   it("reads working with no live turn as between turns, still live: a pane between its person's turns, or a run its server relaunches", () => {
-    expect(runState("working", "idle", "agentic")).toMatchObject({ label: "Between turns", tone: "active", live: true, needsYou: false });
+    expect(runState("working", "idle", "agentic")).toMatchObject({ label: "Resting", tone: "muted", live: true, needsYou: false });
     expect(runState("working", "working", "agentic").label).toBe("Working");
     expect(runState("working", "idle", "workflow").label, "a workflow run takes no turns").toBe("Working");
   });

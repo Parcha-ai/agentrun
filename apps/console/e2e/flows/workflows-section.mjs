@@ -10,7 +10,7 @@ import { check } from "../harness.mjs";
 const NAME = "Invoice check";
 const INSTRUCTIONS = "Check the invoice's total against its lines, and put what you found in `answer`.";
 /** The run states a run ends in, as the run page labels them (lib/runState.ts). */
-const ENDED = /^(Completed|Failed|Cancelled|Escalated|Needs review)$/;
+const ENDED = /^(Resting|Needs you)$/;
 
 const workflowsSection = {
   name: "workflows-section",
@@ -120,7 +120,7 @@ const workflowsSection = {
     await label.waitFor({ timeout: 45_000 });
     const ended = await api("GET", `/runs/${encodeURIComponent(runId)}`);
     const shown = (await label.textContent())?.trim();
-    check(shown === "Failed" && ended.body.status === "failed", `the run's page reads ${shown} and the run is ${ended.body.status}: the faux model's run of the blank workflow ends failed`);
+    check(shown === "Needs you" && ended.body.status === "failed", `the run's page reads ${shown} and the run is ${ended.body.status}: the faux model's run of the blank workflow ends failed`);
     // Failed for that reason, and no other (an input refused, a workflow that did not load, a server error). The input and
     // the revision the run started on are checked above, in the start's own body.
     const why = ended.body.error;

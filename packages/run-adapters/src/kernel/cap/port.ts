@@ -8,7 +8,7 @@ import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, 
 import { CapRefused } from "./errors.js";
 import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
-import { allowanceRefusal, CAP_REFUSAL_CODE, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
+import { allowanceRefusal, CAP_REFUSAL_CODE, KEY_RAISE_AWAITED, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare, RequestAlone } from "../../types.js";
 import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
 
@@ -494,7 +494,7 @@ function keyJudged(sized: ModelCapRequest, capped: ReturnType<typeof capRule.jud
     const p = grows ? priced(capped.outputTokensMax === undefined ? sized : { ...sized, outputAsked: capped.outputTokensMax }) : undefined;
     const needsUsd = error.figures?.needsUsd ?? (p ? p.cost(p.least) : undefined);
     if (grows && needsUsd !== undefined && Number.isFinite(needsUsd)) {
-      throw new CapRefused(`${words}. It goes on once its host raises the run's budgets.`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: keyRaise(grows.capUsd, key, needsUsd) } });
+      throw new CapRefused(`${words}. ${KEY_RAISE_AWAITED}`, { forGood: false, spentUsd: grows.spentUsd, figures: { spentUsd: grows.spentUsd, heldUsd: grows.heldUsd, needsUsd, leastCapUsd: keyRaise(grows.capUsd, key, needsUsd) } });
     }
     throw new CapRefused(`${words}, and raising the run's cap does not add to it.`, { forGood: true, spentUsd: key.spentUsd });
   }

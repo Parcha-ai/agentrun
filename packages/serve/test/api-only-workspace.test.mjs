@@ -21,6 +21,7 @@ import { schemaProblems } from "./schema-support.mjs";
 import { answerFlow, call, scratch, serve, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { wakeTarget } from "../dist/run-wakes.js";
 import { readLaunchBody } from "../dist/run-launch.js";
 import { runDiskOf } from "../dist/workspace/run-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -28,7 +29,7 @@ import { fakeClock, until } from "./trigger-support.mjs";
 
 const { WORKSPACE_ROUTES, servedScoped } = await import("../dist/api-only.js");
 const { ROUTES } = await import("../dist/server.js");
-const { migrate, openPostgresStore, openSqliteStore, migrationsIn, runnerOn, StoreAwaitsServer } = await import("../dist/store/index.js");
+const { migrate, openStore, openPostgresStore, openSqliteStore, migrationsIn, runnerOn, StoreAwaitsServer } = await import("../dist/store/index.js");
 const { SCHEMA_VERSION } = await import("../dist/store/schema.js");
 const { workspaceTokensFrom } = await import("../dist/workspace-scope.js");
 /** An agent's home files route (`/agents/{id}/home/files`); a file in it is this plus `/<name>`. */
@@ -237,6 +238,7 @@ const TABLE = {
   // make and layout, are tested in workspace-disk.test.mjs.
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
+  deleteWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
   importWorkspaceDiskFolder: { apart: "workspace-disk-import.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
   // A host's sealed model logins, each on its own workspace's disk alone.
@@ -1074,9 +1076,11 @@ async function serverStoreOnTarget() {
   });
 }
 
-test("a scoped request's Agent Factory pages (scope=active, scope=review) hold its workspace's runs alone, paged within it", { timeout: 120_000 }, async (t) => {
+test("a scoped request's Agent Factory pages (scope=active, scope=review, scope=needs_person) hold its workspace's runs alone, paged within it", { timeout: 120_000 }, async (t) => {
   await serverStoreOnTarget();
-  const server = await scopedServer(t);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  let host;
+  const server = await scopedServer(t, { openStore: async options => (host = await openStore(options)) });
   assert.equal((await server.store.schemaState()).version, onPostgres ? Math.max(...migrationsIn().map((one) => one.version)) : SCHEMA_VERSION, "the server's store is this run's: Postgres or SQLite");
   const definition = (name) => ({ definition: { version: 1, name, instructions: "Answer.", skills: [], tools: [] } });
   const a1 = (await inW1(server, "POST", "/v2/agents", { body: definition("W1 agent") })).body.agent_id;
@@ -1105,6 +1109,8 @@ test("a scoped request's Agent Factory pages (scope=active, scope=review) hold i
   assert.deepEqual(await ids(inW1, "/v2/runs?scope=review"), new Set([w1Review]));
   assert.deepEqual(await ids(inW2, "/v2/runs?scope=active"), new Set([w2Active]));
   assert.deepEqual(await ids(inW2, "/v2/runs?scope=review"), new Set([w2Review]));
+  assert.deepEqual(await ids(inW1, "/v2/runs?scope=needs_person&limit=1"), new Set([w1Review]));
+  assert.deepEqual(await ids(inW2, "/v2/runs?scope=needs_person"), new Set([w2Review]));
   assert.deepEqual(await ids(inW1, `/v2/agents/${a1}/runs?scope=active`), new Set([w1Active, w1Unscoped]));
   // A page of one, then the next by its cursor: W1's two active runs and no more, none of W2's filling a page.
   const paged = [];
@@ -1118,6 +1124,19 @@ test("a scoped request's Agent Factory pages (scope=active, scope=review) hold i
   // The operator's unscoped token reads every workspace's, as before.
   assert.deepEqual(await ids(unscoped, "/v2/runs?scope=active"), new Set([w1Active, w1Unscoped, w2Active]));
   assert.deepEqual(await ids(unscoped, "/v2/runs?scope=review"), new Set([w1Review, w2Review]));
+
+  // Both completed runs have unreadable wakes. Only the request's workspace may be named.
+  for (const [agentId, run] of [[a1, w1Active], [a2, w2Active]]) {
+    const claim = await server.store.claim(run, "runner-test", { leaseMs: 60_000 });
+    await server.store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: Date.now() });
+    await server.store.triggers.create({
+      id: "wake-" + run, agentId, name: "wake", enabled: false, source: { kind: "schedule", at: new Date().toISOString() },
+      target: wakeTarget(run, { by: "run", reason: "Check again." }), nextAt: null, catchupWindowS: 3600,
+    });
+  }
+  t.mock.method(host.triggers, "firings", async () => { throw new Error("unavailable"); });
+  assert.deepEqual((await page(inW1, "/v2/runs?scope=needs_person")).wake_unreadable, [w1Active]);
+  assert.deepEqual((await page(inW2, "/v2/runs?scope=needs_person")).wake_unreadable, [w2Active]);
 });
 
 test("a scoped status list never shows another workspace's running run whose listing is behind", { timeout: 120_000 }, async (t) => {

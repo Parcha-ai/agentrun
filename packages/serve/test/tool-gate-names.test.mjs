@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { BACKGROUND_TOOLS } from "@parcha/agentrun-kernel/kernel";
 import { BROWSER_TOOL_NAMES } from "@parcha/pi-browser";
 import { wireName } from "../dist/catalog.js";
+import { LIVE_TOOL } from "../dist/device-kinds/index.js";
 import { hostToolNames, isTableTool } from "../dist/tool-list.js";
 import * as gate from "../dist/tool-gate.js";
 import { permissionsOf, SERVE_OWN_TOOLS } from "../dist/tool-plane.js";
@@ -20,8 +21,8 @@ const isKey = (key) => typeof key === "string" && (isTableTool(key) || SERVE_OWN
 /** A monid endpoint as the gate is asked about it: by its catalog name, on every harness. */
 const MONID = "monid:faux/person/enrich";
 /** A host tool's settings key: its own name, or for a legacy name the capability the tool plane folds it into; a
- *  background tool is held to bash's. */
-const folded = (name) => (BACKGROUND_TOOLS.includes(name) ? "bash" : name);
+ *  background tool is held to bash's, and the reading of a place the person shares to ask_person's. */
+const folded = (name) => (BACKGROUND_TOOLS.includes(name) ? "bash" : name === LIVE_TOOL ? "ask_person" : name);
 
 /** Every name a call reaches the gate by, on each harness, and the key it must map to. */
 const NAMES = {
@@ -91,6 +92,17 @@ test("read_skill_file, codex's and OpenCode's own read of a skill's file, is hel
     const { decided, policy } = await decideOn(t, harness, undefined, "read_skill_file", SKILL_READ);
     assert.equal(policy, "allow", `${harness}: allowed, as read is`);
     assert.equal(decided, "allow", `${harness}: it runs, with no approval asked`);
+  }
+});
+
+test("person_location runs with no approval asked, and is refused when ask_person is denied", async (t) => {
+  for (const harness of ["claude-agent", "codex", "opencode", "pi"]) {
+    const { decided, policy } = await decideOn(t, harness, undefined, "person_location", {});
+    assert.deepEqual([policy, decided], ["allow", "allow"], harness);
+    // Nor does what holds a name nothing maps, or a wildcard, reach it: no one to approve, every server's tools denied.
+    const strict = runnerGate({ harness, approvers: false, settings: { "mcp:srv/*": { permission: "deny" }, "monid:faux/*": { permission: "deny" } } });
+    assert.equal(await strict.decide("person_location", {}), "allow", harness);
+    assert.deepEqual((await decideOn(t, harness, { ask_person: { permission: "deny" } }, "person_location", {})).decided, { deny: deniedText("ask_person") }, harness);
   }
 });
 

@@ -57,9 +57,10 @@ type Running = { id: string; command: string; startedAt: number };
  *  runs and an end only waits to be told, `read` the keys whose end a tool's answer told the model (for this process's
  *  looks: the answer's `endsRead` says the same to the run's record),
  *  `stopped` the keys a person's stop sent its signal to while they ran,
+ *  `unsaid` the lost ones no tool's answer has named (backgroundLossSaid),
  *  `listeners` who looks, each with whether the run now stays open to tell an end. */
-const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; stopped: Set<string>; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
-const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), stopped: new Set(), alive: [], lost: [], listeners: new Map() }).get(processes)!;
+const watched = new WeakMap<Processes, { armed: boolean; revision: number; quiet?: number; read: Set<string>; stopped: Set<string>; unsaid: Pick<BackgroundEnd, "id" | "key">[]; alive: Running[]; lost: BackgroundEnd[]; listeners: Map<() => void, () => string | undefined> }>();
+const watchOf = (processes: Processes) => watched.get(processes) ?? watched.set(processes, { armed: false, revision: 0, read: new Set(), stopped: new Set(), unsaid: [], alive: [], lost: [], listeners: new Map() }).get(processes)!;
 /** A start or a signal through the tools: whoever watches the run's processes looks now, not at its next turn of the clock. */
 const changed = (processes: Processes) => watchOf(processes).listeners.forEach((_, listen) => listen());
 
@@ -440,6 +441,21 @@ export function backgroundWatched(hands: Hands, now = Date.now()): boolean {
   return watch?.armed === true && (watch.quiet === undefined || now - watch.quiet < UNTOLD_HOLD_MS);
 }
 
+/** The commands lost with their computer that no tool's answer has named yet, as a line for the answer that goes to the
+ *  model next, with their keys (HostTool's `endsRead`): read in its turn, the loss asks no turn after it. `unread`: whether
+ *  the model has yet to be sent the loss `key` names (a look may have taken it for the next turn already). Each is handed
+ *  out once; one the model did not read after all (its turn failed, or its answer was cut) is told as any end is. No command
+ *  in it: the model knows the process by its number. */
+export function backgroundLossSaid(hands: Hands, unread: (key: string) => boolean): { readonly text: string; readonly keys: readonly string[] } | undefined {
+  const watch = hands.processes && watched.get(hands.processes);
+  const lost = watch?.unsaid.splice(0).filter(({ key }) => unread(key)) ?? [];
+  if (!lost.length) return undefined;
+  return {
+    text: after(`Started before the computer was lost, and ended with it: background process ${lost.map(({ id }) => id).join(", ")}. Output outside the run's folder is gone. A process started since may have the same number.`),
+    keys: lost.map(({ key }) => key),
+  };
+}
+
 /** The background processes the last look found running (id and command, as given): the one answer to "which are alive",
  *  kept by the look, never listed again for it. */
 export function backgroundAlive(hands: Hands): readonly { readonly id: string; readonly command: string }[] {
@@ -470,6 +486,10 @@ export function armBackground(hands: Hands, stopped: Iterable<string> = []): voi
  *  the log, which is no empty one. `stopped`: a person's stop ended it. */
 export type BackgroundEnd = { readonly lost?: true; readonly stopped?: true; readonly key: string; readonly id: string; readonly command: string; readonly how: string; readonly ranMs: number; readonly before: string; readonly tail: string | undefined; readonly capped?: true; readonly log: string };
 const keyOf = (info: ProcessInfo) => `${idIn(info)}@${info.startedAt}`;
+/** The key of a command that stopped with its computer, from its start as the record or the last look has it. */
+export const lostKey = ({ id, startedAt }: Pick<Running, "id" | "startedAt">): string => `${id}@lost-${startedAt}`;
+/** Whether a key is that of a command that stopped with its computer. */
+export const isLostKey = (key: string): boolean => key.includes("@lost-");
 /** A confirmed loss ends the last look's commands and any started since. On a replacement claim the
  *  journal supplies the starts instead. Keep the ends until the same look that tells exits sees them told. */
 export function backgroundLost(hands: Hands, recorded?: readonly Running[]): void {
@@ -477,8 +497,10 @@ export function backgroundLost(hands: Hands, recorded?: readonly Running[]): voi
   const watch = watchOf(hands.processes);
   const now = Date.now();
   for (const { id, command, startedAt } of recorded ?? watch.alive) {
-    watch.lost.push({ lost: true, key: `${id}@lost-${startedAt}`, id, command, how: "its computer was lost",
+    const key = lostKey({ id, startedAt });
+    watch.lost.push({ lost: true, key, id, command, how: "its computer was lost",
       ranMs: Math.max(0, now - startedAt), before: "", tail: undefined, log: logOf(id) });
+    watch.unsaid.push({ id, key });
   }
   watch.revision++; // discard a list still in flight on the old computer
   watch.alive = [];

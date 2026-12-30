@@ -1,5 +1,5 @@
 // Out of the person's calendar and into it: when they are free, never what is in it; and an entry they put in themselves.
-import { type DeviceKindSpec, isTime, unknownField } from "./kind.js";
+import { type DeviceKindSpec, invisible, isTime, unknownField } from "./kind.js";
 
 type Json = Record<string, unknown>;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -70,37 +70,51 @@ export const free_times: DeviceKindSpec<FreeAsks> = {
   stays: "when a person is free",
 };
 
+/** A day and an hour without an offset, by the clock of the person's device, to the second; undefined: it is none. */
+const clockTime = (value: unknown): string | undefined => {
+  const full = typeof value === "string" && value.length === 16 ? `${value}:00` : value;
+  return typeof full === "string" && full.length === 19 && isTime(`${full}Z`) ? full : undefined;
+};
+
 export type EntryAsks = { title?: string; start?: string; end?: string; place?: string; all_day?: true };
 const MOST = 200;
-/** It stands on the person's card as one line and reads as it is written. */
-const oneLine = (value: unknown): value is string => typeof value === "string" && value.trim() !== "" && value.length <= MOST && !/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(value);
+/** It stands on the person's card as one line, without the signs nobody sees, as the question's words do. Undefined: it is no such line. */
+const oneLine = (value: unknown): string | undefined => {
+  if (typeof value !== "string" || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)) return undefined;
+  const line = value.replace(invisible, "");
+  return line.trim() !== "" && line.length <= MOST ? line : undefined;
+};
 
 export const calendar_entry: DeviceKindSpec<EntryAsks> = {
   tool: "calendar_entry proposes one entry for their calendar: set title, start and end, and place if there is one. They see it, may change it, and add it themselves; you learn that it was added, not what they changed. "
-    + "Use it once a time is settled, never to ask whether a time suits them.",
+    + "Use it once a time is settled, never to ask whether a time suits them. "
+    + "Write start and end as the person's own clock shows them, without an offset: 12:30 is T12:30:00, also when you have the time from their free times. Give an offset only for a time you know in another zone; never guess theirs.",
   asks: {
-    needs: `calendar_entry needs a title of one line, ${MOST} characters at most, and start and end with their offset, like 2027-01-04T15:00:00+01:00, the end not before the start; with all_day two days.`,
+    needs: `calendar_entry needs a title of one line, ${MOST} characters at most, and start and end by the person's own clock, like 2027-01-04T12:30:00, or both with an offset for a time in another zone, the end not before the start; with all_day two days.`,
     tool: {
       title: when("With wants calendar_entry: the entry's title, one line."),
-      start: when("With wants calendar_entry: its start with the offset, like 2027-01-04T15:00:00+01:00; a day like 2027-01-04 with all_day."), end: when("With wants calendar_entry: its end, written as start; with all_day the last day."),
+      start: when("With wants calendar_entry: its start by the person's own clock, without an offset, like 2027-01-04T12:30:00; with one, like 2027-01-04T15:00:00+01:00, only for a time you know in another zone; a day like 2027-01-04 with all_day."), end: when("With wants calendar_entry: its end, written as start is; with all_day the last day."),
       place: when("With wants calendar_entry: where, one line."), all_day: { type: "boolean", description: "With wants calendar_entry: whole days." },
     },
     served: {
-      title: when("The proposed entry's title."), start: when("Its start, a moment; a day where `all_day`."), end: when("Its end, a moment; where `all_day` the last day."),
+      title: when("The proposed entry's title."), start: when("Its start: without an offset by the clock of the person's device, never UTC; with one a moment; a day where `all_day`."), end: when("Its end, written as `start` is; where `all_day` the last day."),
       place: when("Where it is."), all_day: { const: true, description: "Whole days." },
     },
     read: ({ title, start, end, place, all_day }, redact) => {
-      const good = all_day === true ? isDay(start) && isDay(end) && start <= end : isTime(start) && isTime(end) && Date.parse(start) <= Date.parse(end);
+      const from = clockTime(start), to = clockTime(end);
+      const good = all_day === true ? isDay(start) && isDay(end) && start <= end : from && to ? from <= to : isTime(start) && isTime(end) && Date.parse(start) <= Date.parse(end);
       // As with a choice's label: a covered title would be another entry, so there is none to add; a covered place is left out.
-      const whole = (value: unknown): value is string => oneLine(value) && redact(value) === value;
-      return good && whole(title) ? { title, start: start as string, end: end as string, ...(whole(place) && { place }), ...(all_day === true && { all_day }) } : undefined;
+      const whole = (value: unknown) => { const line = oneLine(value); return line !== undefined && redact(line) === line ? line : undefined; };
+      const name = whole(title), where = whole(place);
+      return good && name !== undefined ? { title: name, start: from ?? (start as string), end: to ?? (end as string), ...(where !== undefined && { place: where }), ...(all_day === true && { all_day }) } : undefined;
     },
   },
+  whole: true,
   mark: "added",
   given: {
     type: "object", additionalProperties: false, required: ["added"], properties: { added: { const: true } },
     description: "For `calendar_entry`: the person says they added the entry. What stands in their calendar isn't told, and they may have changed it.",
   },
   check: (given, asks) => unknownField(given, ["added"]) ?? (asks.title === undefined ? { field: "", reason: "not_allowed" } : undefined) ?? (given.added === undefined ? { field: "added", reason: "missing" } : given.added !== true ? { field: "added", reason: "wrong_type" } : undefined),
-  line: (_, { title }) => `they say they added "${title}" to their calendar; they may have changed it first`,
+  line: (_, { title }) => `you proposed "${title}" and they say they added it to their calendar. They may have changed its day, hour or place first, and what stands there now isn't known: say that they added it, not when or where it stands`,
 };

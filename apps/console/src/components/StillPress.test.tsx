@@ -10,7 +10,7 @@ import { RunDetail } from "./RunDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-let root: Root, clock: number, resized: (el: Element) => void, tall: number, scrolled: number, pushed: number;
+let root: Root, clock: number, resized: (el: Element) => void, tall: number, scrolled: number, pushed: number, inside: number;
 const onApprove = vi.fn(async (..._: unknown[]) => null);
 const asks = (run: string, id = `${run}-1`) => madeRun(run, { status: "input_required", state: "waiting", pending: { kind: "approval", id, tool: "email_send", args_preview: "{}", requested_at: "2026-11-18T10:39:00Z" } } as Partial<Run>);
 const show = (...asking: Run[]) => act(async () => root.render(<NeedsYouStrip asking={asking} failed={[]} live={[]} agentName={(id) => id} onAnswer={async () => null} onApprove={onApprove} onRunAgain={async () => ({ started: [], problem: null })} onStop={async () => null} />));
@@ -21,12 +21,12 @@ const tap = async (el: Element) => { await down(el); await click(el); };
 const allowed = () => onApprove.mock.calls.map((c) => c.slice(0, 3));
 
 beforeEach(async () => {
-  clock = 10_000; tall = 200; scrolled = pushed = 0; onApprove.mockClear();
+  clock = 10_000; tall = 200; scrolled = pushed = inside = 0; onApprove.mockClear();
   vi.spyOn(performance, "now").mockImplementation(() => clock);
-  // Cards one under another, the first `tall`, the others 200 high.
+  // Cards one under another, the first `tall`, the others 200 high, each with its buttons `inside` below its corner.
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-    const at = this.dataset.still ? [...document.querySelectorAll("[data-still]")].indexOf(this) : 0;
-    return new DOMRect(0, (at ? tall + (at - 1) * 200 : 0) + pushed - scrolled, 300, at ? 200 : tall);
+    const at = Math.max(0, [...document.querySelectorAll("[data-still]")].indexOf(this.closest("[data-still]")!));
+    return new DOMRect(0, (at ? tall + (at - 1) * 200 : 0) + pushed + (this.dataset.still ? 0 : inside) - scrolled, 300, at ? 200 : tall);
   });
   vi.stubGlobal("ResizeObserver", class { seen = new Set<Element>(); constructor(read: () => void) { resized = (el) => { if (this.seen.has(el)) read(); }; } observe(el: Element) { this.seen.add(el); } unobserve() {} disconnect() {} });
   root = createRoot(document.body.appendChild(document.createElement("div")));
@@ -66,6 +66,24 @@ describe("a press on a card that just moved", () => {
     act(() => resized(document.querySelector('[data-run="one"]')!));
     await tap(allow("two"));
     expect(allowed()).toEqual([]);
+    await tap(allow("one"));
+    expect(allowed()).toEqual([["one", "one-1", "allow"]]);
+  });
+  it("holds an answer that moved inside its card, whose corner stayed", async () => {
+    inside = 28;
+    act(() => resized(document.querySelector('[data-run="one"]')!));
+    await tap(allow("one"));
+    expect(allowed()).toEqual([]);
+    clock += 499;
+    await tap(allow("one"));
+    expect(allowed()).toEqual([]);
+    clock += 1;
+    await tap(allow("one"));
+    expect(allowed()).toEqual([["one", "one-1", "allow"]]);
+  });
+  it("lets a press through on a card that only grew below its buttons", async () => {
+    tall = 300;
+    act(() => resized(document.querySelector('[data-run="one"]')!));
     await tap(allow("one"));
     expect(allowed()).toEqual([["one", "one-1", "allow"]]);
   });

@@ -6,6 +6,7 @@
 // commit error is final). A patch of the run row (state, cost, metrics, ended_at) staged before a commit lands in that
 // same transaction, so a run's end and its last journal commit are one commit; a command it takes lands with its effect
 // (taken_at, exactly once). `close` leaves the store's connection open: the store owns it.
+import { type Ended, endsLive, forgetsRead, TURN_OVER } from "../live-place-keys.js";
 import { requireTimeSample, indexBrowser } from "../time-evidence.js";
 import { createHash } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
@@ -51,7 +52,6 @@ import { lightMaxOf, lightRecord } from "./light-record.js";
 import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
-import { holdGoalRow, writeEndWake } from "../goal-row.js";
 import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, nameUnanswered, refuseLeftovers } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
@@ -489,7 +489,7 @@ export class RunStorage implements Journal {
     }
     for (const take of staged.take ?? []) this.#takes.set(take.command, { effect: Number(take.effect), answer: take.answer === undefined ? null : JSON.stringify(take.answer) });
     // A stage that names a run patch or rows replaces the ones staged before; one that only takes leaves them.
-    if (staged.run !== undefined || staged.also !== undefined) this.#staged = { ...(staged.run !== undefined ? { run: staged.run } : {}), ...(staged.also !== undefined ? { also: staged.also } : {}), effect: Number(staged.effect), ...(staged.wake !== undefined ? { wake: staged.wake } : {}) };
+    if (staged.run !== undefined || staged.also !== undefined) this.#staged = { ...(staged.run !== undefined ? { run: staged.run } : {}), ...(staged.also !== undefined ? { also: staged.also } : {}), effect: Number(staged.effect) };
   }
 
   /**
@@ -540,8 +540,6 @@ export class RunStorage implements Journal {
       // Sent together, then awaited in this order (on Postgres one round trip with the BEGIN before them, its pipeline
       // running them in order): the row's lock, the journal's key lock, the fence, the namespace, and the first batch's
       // checks. Every decision is still made from its own read's answer before any write of the commit is sent.
-      // An end that carries a wake takes that wake's locks before all these, in the order every write of a trigger takes them.
-      if (staged?.wake) await holdGoalRow(tx, this.#dialect, this.#runId);
       const rowLock = ahead(staged?.run?.state !== undefined ? this.#dialect.lockRow(tx, "runs", "id", this.#runId, "update") : tx.run(`SELECT 1 FROM runs WHERE id = ?${this.#dialect.shareLock}`, this.#runId));
       // The journal's ids and seqs are read and moved on by one commit of the run at a time (the run's journal key, never
       // its row, so a renew stays free): two commits in flight never take one seq.
@@ -570,6 +568,7 @@ export class RunStorage implements Journal {
       let next = Number(metadata.next_seq);
       // The commit's writes: on Postgres sent with the COMMIT behind them, never awaited one by one (writesOf).
       const writer = writesOf(tx);
+      let over: Ended | undefined;
       for (const [index, writes] of batches.entries()) {
         let documentActions: Map<number, DocumentAction>;
         let read: CheckReads;
@@ -598,6 +597,7 @@ export class RunStorage implements Journal {
         for (const write of writes) {
           if (write.type !== "entry") continue;
           const { kind, data } = write.value;
+          if (Number(write.value.conversationId) === 1) over ??= TURN_OVER.get(kind);
           if (Number(write.value.conversationId) === 1 && kind.startsWith("agentrun.browser")) {
             await indexBrowser(writer, this.#dialect, this.#runId, Number(write.value.id), this.#now());
           }
@@ -627,6 +627,9 @@ export class RunStorage implements Journal {
         // What the run's list shows may have moved with what this commit stored (a turn, an ask, a request's cost): its
         // listing is behind from this commit on (store/schema.ts RUN_LISTING_COLUMNS), in this commit's transaction.
         await writer.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", this.#runId);
+        // The work is over, and with it what the person shared for it (live-place.ts), in this same commit: after
+        // the run's row (live-place-keys.ts).
+        if (over) await writer.run(...endsLive(this.#runId, over));
         // The run patch's fenced UPDATE (0 rows: Fenced), then its rows (store/sqlite/run-patch.ts, as runs.update writes
         // them), then the takes.
         const now = this.#now();
@@ -638,6 +641,7 @@ export class RunStorage implements Journal {
             throw new CommandTaken(this.#runId, commandId);
           }
         }
+        if (taking.length > 0) await tx.run(...forgetsRead(this.#runId, taking));
         // A run patch that made the run final: its other untaken rows are refused in this commit, after its own takes.
         // A person's message that came while it was ending opens a completed run again instead (refuseLeftovers).
         if (patching && staged?.run) {
@@ -658,8 +662,6 @@ export class RunStorage implements Journal {
             }
           }
         }
-        // Last: the run as this commit leaves it says whether there is an end to open.
-        if (patching && staged?.wake) await writeEndWake(tx, this.#runId, staged.wake, now);
         // A take staged while this commit was on its way, and taken by it: the commit is durable after all.
         if (lazy && (patching || taking.length > 0) && this.#dialect.name === "postgres") await tx.run("SET LOCAL synchronous_commit = on");
       }

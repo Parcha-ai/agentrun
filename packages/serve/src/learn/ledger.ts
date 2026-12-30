@@ -174,6 +174,13 @@ export function lookBackSettledOf(proposal: unknown, rowUsd: number | null, epoc
   return settled;
 }
 
+/** Whether run end `epoch` is a later one than the end that kept `proposal`, as a pending look-back's stamp says it
+ *  (`look_back_epoch`, lookBackSettledOf): the row's cost then holds a follow-up's spend. False with no stamp to tell by. */
+const endedSince = (proposal: unknown, epoch: number | undefined): boolean => {
+  const kept = objectOf(proposal);
+  return kept.look_back_pending === true && kept.look_back_epoch !== undefined && epoch !== undefined && Number(kept.look_back_epoch) !== epoch;
+};
+
 /** A round's job its end-of-run step left pending (`job_pending`: a request of the job still out past the step's wait,
  *  runner/reflect-hook.ts, which kept the compile turn's own figure from the journal) once the run's cost at that round's
  *  end (`rowUsd`) is known: that cost less the turn's, the round kept with it settled and the mark gone. The round's
@@ -241,8 +248,9 @@ export function record(end: RunEnd): { row: LedgerRow; spend: SpendRow[]; settle
   const asAnswered = looked ? looked.job_cost_usd : rowUsd;
   const back = looked ? looked.look_back_usd : 0;
   // What the row holds past the answer and its look-back is a later turn's spend, unknown once the row's cost is; with the
-  // look-back's cost unknown the two can't be told apart, and the job is what it had cost when it answered.
-  const job = !looked || asAnswered === null || back === null ? asAnswered : rowUsd === null ? null : Math.max(asAnswered, rowUsd - back);
+  // look-back's cost unknown the two can't be told apart, and the job is what it had cost when it answered, or unknown once
+  // a follow-up that kept no round of its own ended the run again (endedSince).
+  const job = looked && back === null && endedSince(newest?.proposal, end.epoch) ? null : !looked || asAnswered === null || back === null ? asAnswered : rowUsd === null ? null : Math.max(asAnswered, rowUsd - back);
   const audited = metrics.path === "audit" || end.auditOf !== undefined;
   // The one by-hand rule (the window's read and Learning.byHandBefore read the row's path, each leaving a workflow
   // revision's runs out): a run whose end named no path is the agent's when its launch does not learn; one that learns

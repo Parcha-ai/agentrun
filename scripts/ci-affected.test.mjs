@@ -85,6 +85,28 @@ test('a script, a workflow or a root manifest runs the tests that import or name
   }
 });
 
+test('a change to a file that prices, starts, books or caps a call runs the tests REACHES names for it, however long they take', () => {
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const sets = testAffected.readTestSets(root), packages = testAffected.readPackages(root);
+  const source = execFileSync('git', ['ls-files', 'packages/serve/src'], { cwd: root, encoding: 'utf8' }).split('\n').filter((path) => path.endsWith('.ts'));
+  for (const { paths, files } of testAffected.REACHES) {
+    // Each name the pattern spells out is a file here.
+    for (const name of paths.source.matchAll(/(?<=[(|:])[a-z][a-z-]*(?=[|)])/g)) assert.ok(source.some((path) => paths.test(path) && path.endsWith(`/${name[0]}.ts`)), `${name[0]} is no file of serve's source`);
+    const result = affectedTests(root, source.filter((path) => paths.test(path)), { sets, packages });
+    assert.deepEqual(result.warnings, []);
+    for (const file of files) assert.ok(result.near.has(`packages/serve/${file}`) && !result.slow.includes(`packages/serve/${file}`), file);
+  }
+});
+
+test('a source file of serve named for a price, a rate, a cost, a cap, a charge or a booking is in REACHES', () => {
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const source = execFileSync('git', ['ls-files', 'packages/serve/src'], { cwd: root, encoding: 'utf8' }).split('\n').filter((path) => path.endsWith('.ts'));
+  // Words that only hold one of those.
+  const money = (path) => /price|rate|cost|cap|charge|book/.test(path.split('/').at(-1).replace(/capture|capacity|capability|migrate/g, ''));
+  assert.ok(source.filter(money).length > 10);
+  assert.deepEqual(source.filter((path) => money(path) && !testAffected.REACHES.some(({ paths }) => paths.test(path))), [], 'add it to REACHES in scripts/test-affected.mjs');
+});
+
 test('a test file over the limit is left to the queue and named, unless the pull request changes it', (t) => {
   const root = fixture(t);
   const slow = 'packages/a/test/one.test.mjs';

@@ -14,10 +14,11 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { wakeAtPause } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -25,7 +26,8 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { RUN_ENDED } from "../dist/runner/codex-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
@@ -282,6 +284,25 @@ async function dialClaude(t, front, headers = {}) {
   await until(() => got.some((frame) => Array.isArray(frame.history)), "its history first");
   return { ws, got, send: (frame) => ws.send(JSON.stringify(frame)) };
 }
+
+test("a message the door has as the run ends is answered before its client's line closes, for a moment at most", async (t) => {
+  for (const [answers, waits] of [[true, 100], [false, 1_000]]) {
+    let answer;
+    const { front, turns } = await claudeFront(t, { submit: () => new Promise((_, reject) => (answer = () => reject(Object.assign(new Error(RUN_OVER), { envelope: { error: { code: "precondition_failed" } } })))) });
+    const client = await dialClaude(t, front);
+    const closed = once(client.ws, "close");
+    client.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "go on" } }, ack: "a1" });
+    await until(() => turns.length === 1, "at the door, held there");
+    const from = Date.now();
+    const over = front.close(RUN_ENDED);
+    if (answers) setTimeout(answer, 100);
+    assert.deepEqual([(await closed)[0], String((await closed)[1])], [RUN_ENDED.code, RUN_ENDED.reason]);
+    await over;
+    assert.ok(Date.now() - from >= waits - 20, `closed after ${Date.now() - from} ms`);
+    assert.deepEqual(client.got.filter((frame) => frame.ack === "a1").map((frame) => [frame.error?.message, frame.error?.data]), answers ? [[RUN_OVER, { error: { code: "precondition_failed" } }]] : []);
+    answer();
+  }
+});
 
 test("an Esc while the door holds a Claude client's turn goes again once the door fails that turn in words that say it may have reached the run; never after a refusal", async (t) => {
   for (const [failure, again] of [[new Error(DOOR_FAILED), true], [new Error("agentrun: the run was cancelled"), false]]) {
@@ -562,15 +583,16 @@ test("a run's `pane` still takes Codex's alone: a Claude pane is refused at crea
 // `again`, through Claude's screen, the hub and the door to the store.
 
 /** A run claimed and working on a server with no runner, and terminals on it: `dial(caller)` attaches one, whose
- *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls. */
-async function terminals(t, { wrap = (store) => store } = {}) {
+ *  `say(id, words, again)` answers with that turn's ack. `store` is the door's: a test may step in between its calls.
+ *  `ownKey`: the run spends on a model key its caller handed it. */
+async function terminals(t, { wrap = (store) => store, ownKey } = {}) {
   const { made, store, key } = await routeServer(t);
   const claim = await made("run-again", "claude");
   const door = wrap(store);
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false, used: () => false });
   const front = await startRunFront({
     session: { attach: (client, one) => hub.join(client, one) },
-    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again), interrupt: async () => {} },
+    door: { submit: (words, id, caller, again) => attachMessage(door, key, "run-again", words, id, async () => {}, caller, undefined, undefined, again, ownKey), interrupt: async () => {} },
     listen: { bind: "127.0.0.1" },
     redact,
     screen: "claude",
@@ -623,6 +645,61 @@ test("a message sent as the connection closes is sent once more after it is back
   assert.deepEqual([await at.written(), await at.state()], [[], "ended"]);
   assert.equal((await tui.say(randomUUID(), "go on")).error, undefined);
   assert.notEqual(await at.state(), "ended", "a first sending opens it");
+});
+
+/** A turn's answer on a run that is over: its words, and the refusal a POST of it as a steer would get. */
+const overAs = ({ error }) => [error?.message, error?.data?.error?.code, error?.data?.error?.details];
+const OVER = [RUN_OVER, "precondition_failed", { reason: "mode_not_expected", mode: "follow_up" }];
+
+test("a run on a model key of its caller's: a terminal's message never opens it once it has ended", async (t) => {
+  let end = false;
+  const at = await terminals(t, { ownKey: true, wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (end) await at.store.runs.update(at.claim, { state: "ended" });
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  const taken = randomUUID();
+  assert.equal((await tui.say(taken, "while it works")).error, undefined);
+  await at.store.take(at.claim, (await at.store.commands("run-again", 0)).at(-1).id);
+  end = true; // The run ends as the message's row is about to be written.
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "as it ends")), OVER);
+  end = false;
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "after its end")), OVER);
+  assert.deepEqual([await at.written(), await at.state()], [[[taken, "while it works"]], "ended"]);
+});
+
+test("a run on a model key of its caller's: a terminal's message never opens it once a stop is asked", async (t) => {
+  let stop = false;
+  const at = await terminals(t, { ownKey: true, wrap: (store) => stepped(store, "command", (command) => async (...args) => {
+    if (stop) await at.store.command("run-again", { kind: "stop" });
+    stop = false;
+    return command(...args);
+  }) });
+  const tui = await at.dial();
+  const waiting = randomUUID();
+  assert.equal((await tui.say(waiting, "before the stop")).error, undefined);
+  stop = true; // The stop is asked as the message's row is about to be written, and stands untaken.
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "as it is stopped")), OVER);
+  assert.deepEqual(overAs(await tui.say(randomUUID(), "while it stops")), OVER);
+  assert.deepEqual([await at.written(), await at.state()], [[[waiting, "before the stop"]], "running"]);
+  // The one no turn took before the stop does not open the run again either: it is refused, and its sender told.
+  await at.store.runs.update(at.claim, { state: "stopped", outcome: "stopped" });
+  assert.equal(await at.state(), "stopped");
+  assert.deepEqual((await at.store.refusedMessages("run-again")).map((row) => [row.body.message_id, row.refused]), [[waiting, "the run was stopped before this message was taken, so it did not run: send it again"]]);
+});
+
+test("a message sent as a steer again under its key after a stop is asked: the first one's answer if that was written, else a refusal, nothing written", async (t) => {
+  const { made, store, server } = await routeServer(t);
+  await made("run-keyed", "claude");
+  const send = (key) => server.api("POST", "/runs/run-keyed/messages", { content: "And this.", expect_mode: "steer" }, { "AgentRun-Workspace": team, "Idempotency-Key": key });
+  const first = await send("k-1");
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  await store.command("run-keyed", { kind: "stop" });
+  const again = await send("k-1");
+  assert.deepEqual([again.status, again.body], [202, first.body]);
+  const other = await send("k-2");
+  assert.deepEqual([other.status, other.body.error?.details], [412, { reason: "mode_not_expected", mode: "follow_up" }], JSON.stringify(other.body));
+  assert.deepEqual((await store.commands("run-keyed", 0)).map((row) => [row.kind, row.body?.text]), [["steer", "And this."], ["stop", undefined]]);
 });
 
 test("a message sent as the connection closes is sent once more after it is back (3)", async (t) => {
@@ -736,6 +813,8 @@ async function attachClaude(t, url, token, runId, more = {}) {
 }
 const results = (client) => client.got.filter((f) => f.message?.type === "result").length;
 const said = (client, type, words) => client.got.some((f) => f.message?.type === type && JSON.stringify(f.message).includes(words));
+/** Whether the CLI's own record, as the session keeps it, holds the message of these words (what it only queued aside). */
+const writtenDown = async (store, id, words) => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.start" && data.name === "journal" && (data.input.streams.claude?.entries ?? []).some(({ data: line }) => line?.type !== "queue-operation" && JSON.stringify(line ?? null).includes(words)));
 
 // Short enough that rows not checking the 30 s default do not sit on it, long enough for a close and reconnect under load.
 const SHORT_ATTACH_GRACE_MS = 3_000;
@@ -920,7 +999,7 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 
   // A message typed while a turn runs waits in the CLI until its next step. An Esc before that stops the turn, not the
   // message: it is the next turn, on the same open run, so what the run holds (its background commands) lives on.
-  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read," : ""} is the run's next turn, once, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  for (const twice of [false, true]) test(`${where}: a message typed mid-turn and not read yet when the TUI's Esc comes${twice ? ", and a second Esc before it is read: it stands stopped, never sent, and the next message carries it" : " is the run's next turn, once"}, and the run never ends`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
     let release;
     const held = new Promise((resolve) => (release = resolve));
     const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("typed before the Esc") ? { text: "Claude read it." } : { hold: held, then: { text: "too late" } }) });
@@ -934,7 +1013,8 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
     tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: "start working" } }, ack: "a1" });
     await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
-    const typed = randomUUID();
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
+    const [typed, next] = [randomUUID(), randomUUID()];
     tui.send({ event: { type: "user", uuid: typed, message: { role: "user", content: "typed before the Esc" } }, ack: "a2" });
     await until(() => tui.got.some((f) => f.ack === "a2"), "the message taken by the run", 60_000);
     // Taken is stored; the runner places it in the turn in flight a moment later. Only then is it what this test is about.
@@ -947,17 +1027,56 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
       await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
       await until(() => written(({ kind, data }) => kind === "kernel.start" && data.name === "covers" && data.input.ids.includes(typed)), "the message's turn starting", 60_000);
       tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
+      await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle" && (await api("GET", `/runs/${id}/timeline`)).body.rows.some((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")), "the message on the run's record, the run between turns", 60_000);
+      assert.ok(!fake.messages().some((asked) => JSON.stringify(asked.messages).includes("typed before the Esc")), "its model is never asked for it");
+      tui.send({ event: { type: "user", uuid: next, message: { role: "user", content: "and now this" } }, ack: "a3" });
     }
     await until(() => said(tui, "assistant", "Claude read it.") && results(tui) >= 2, "the message's own turn", 120_000);
     await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
     assert.equal(JSON.stringify(await store.agentAttaches.of(id)), attaches, "the same session all along: the run never ended");
     const last = JSON.stringify(fake.messages().at(-1).messages);
     assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("start working")], [1, true], "sent once, in the same conversation");
+    // Stopped before its CLI had it, the next message carries it; stopped once its CLI had written it down, it stands there.
     const shown = tui.got.filter((f) => JSON.stringify(f.message ?? {}).includes("typed before the Esc"));
-    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid]), [["user", typed]], "drawn once, as the prompt the person typed");
+    assert.deepEqual(shown.map((f) => [f.message.type, f.message.uuid, JSON.stringify(f.message).includes("stopped before any work on it began")]), [["user", typed, false], ...(twice && shown.length > 1 ? [["user", next, true]] : [])], "drawn once, as the prompt the person typed, and before the next message's words where that carries it, told as stopped");
     const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
     assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
     assert.ok(!said(tui, "assistant", "too late"), "nothing of the stopped turn after its Esc");
+    await tui.close();
+  });
+
+  test(`${where}: a message typed mid-turn, the TUI's Esc, and a second one once the model reads it: it stands as read, and the next message neither carries it nor calls it stopped`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    const fake = await fakeAnthropic({ reply: (request) => (request.text.includes("and now this") ? { text: "Claude goes on." } : { hold: held, then: { text: "too late" } }) });
+    t.after(() => (release(), fake.close()));
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    const say = (words, ack) => tui.send({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content: words } }, ack });
+    const esc = (request_id) => tui.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+    const asks = (words) => fake.messages().filter((asked) => JSON.stringify(asked.messages).includes(words));
+    say("start working", "a1");
+    await until(() => fake.messages().length > 0, "the turn's first request, held", 120_000);
+    await until(() => writtenDown(store, id, "start working"), "its message in the CLI's own record", 60_000);
+    say("typed before the Esc", "a2");
+    await until(async () => (await journalEntries(store.readJournal(id), BACKGROUND_CONTEXT)).some(({ kind, data }) => kind === "kernel.submission" && data.kind === "steer"), "the message in the turn in flight", 60_000);
+    esc("esc-1");
+    await until(() => asks("typed before the Esc").length > 0, "the model reads the message", 120_000);
+    // The CLI writes a message down beside its request. Stopped before that, the message is the next one's to carry.
+    await until(() => writtenDown(store, id, "typed before the Esc"), "the message in the CLI's own record", 60_000);
+    esc("esc-2");
+    await until(async () => results(tui) >= 2 && (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    say("and now this", "a3");
+    await until(() => said(tui, "assistant", "Claude goes on."), "the next message answered", 120_000);
+    const last = JSON.stringify(asks("and now this").at(-1).messages);
+    assert.deepEqual([last.split("typed before the Esc").length - 1, last.includes("stopped before any work on it began")], [1, false], "in the conversation once, as read");
+    const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
+    assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")).length, 1, "once on the timeline");
     await tui.close();
   });
 }
@@ -1065,11 +1184,13 @@ test("the runner's own words reach a client as a notice, live and in the history
 
 test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
   const redact = (text) => text;
-  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: `API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90${CAP_FINAL}` }] } };
   const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
   const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
   const forGood = { ...refusal, message: { ...refusal.message, content: [{ type: "text", text: "API Error: 400 spend_cap_reached: Not sent: the next model request's model has no price here, so the run's cap of $0.53 cannot be kept: the run is out of budget." }] } };
+  const final = { ...forGood, message: { ...forGood.message, content: [{ type: "text", text: `${forGood.message.content[0].text}${CAP_FINAL}` }] } };
+  assert.equal(text(claudeFrameOut({ message: final }, redact, "w")), "The run's cap stopped this request.");
   assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
@@ -1083,6 +1204,15 @@ test("a request refused because the run parked is shown to a Claude terminal as 
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
   assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
+test("a run stopped for good for another reason than its cap is shown to a Claude terminal as stopped, never the cap's doing, live and in the history", () => {
+  const redact = (text) => text;
+  const words = `API Error: 400 refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}`;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const said = "The run stopped before this request was sent.";
+  assert.equal(JSON.parse(claudeFrameOut({ message: refusal }, redact, "w")).message.message.content[0].text, said);
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [refusal], open: false }, redact, "w")).history.map((one) => one.message.content[0].text), [said]);
 });
 
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
@@ -1217,35 +1347,14 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
 });
 
-// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
-test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  let standing;
-  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
-  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
-  // a wake still standing then would bring back a run its person has just stopped.
-  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
-  assert.equal(run.fake.messages().length, requests);
-  await standing.gone();
-});
-
-test("a claude-agent run the server keeps going, stopped right after its first message: the model is not asked, no wake is set, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  const run = await idleClaude(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } });
+test("a claude-agent run with the tool wake, stopped right after its first message: the model is not asked, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const run = await idleClaude(t, {}, { tools: ["wake"] });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   assert.equal(run.fake.messages().length, 0, "the model is not asked");
-  assert.deepEqual(wakes.filter((wake) => wake?.set), [], "no wake is set");
   assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
   await until(() => run.askedWith("after esc") === 1, "the next message on the model", 120_000);
   await run.paused();
@@ -1518,7 +1627,7 @@ for (const late of [false, true]) {
 }
 
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "set a wake");

@@ -132,6 +132,22 @@ describe("AgentPage overview and run workspace", () => {
     expect(heading.contains(overview.querySelector("[data-agent-details]"))).toBe(false);
   });
 
+  it("says of each run why it stands as its word says, and no cost of one that waits to begin", async () => {
+    const [first] = runsOf("invoice-checker");
+    const none = { usd: 0, basis: "estimate", charge_state: null, cap_usd: null } as Run["cost"];
+    const of = (run_id: string, over: Partial<Run>) => ({ ...first!, run_id, result: null, error: null, review: null, pending: undefined, ...over }) as Run;
+    const page = await open(agentFixture("invoice-checker"), { runs: [
+      of("r-cancelled", { status: "cancelled", state: "idle" }), of("r-queued", { status: "queued", state: "working", ended_at: null, cost: none }),
+      of("r-paused", { kind: "workflow", status: "paused", state: "idle", ended_at: null }), of("r-done", { status: "completed", state: "idle" }),
+    ] });
+    const [cancelled, queued, paused, done] = page.rows().map((row) => row.textContent ?? "");
+    expect(cancelled).toContain("It was cancelled.");
+    expect(queued).toContain("It hasn't begun yet.");
+    expect(queued).not.toContain("$0");
+    expect(paused).toContain("No new step starts until somebody resumes it.");
+    expect(done).not.toContain("It was");
+  });
+
   it("keeps the agent overview beside a scoped runs table, with the run box over it and no transcript", async () => {
     const page = await open(agentFixture("invoice-checker"));
     expect(page.host.querySelector('aside[aria-label="Agent overview"] h1')?.textContent).toBe("Invoice checker");
@@ -426,7 +442,7 @@ describe("AgentPage freshness and pagination", () => {
     await page.focus();
     expect(page.rows().map((row) => row.querySelector("a")?.getAttribute("href"))).toEqual([7, 6, 5, 4, 3, 2].map((id) => `#/runs/run-${id}`));
     expect(cursors).toEqual([null, "2", "4"]);
-    expect(page.rows().find((row) => row.querySelector('a[href="#/runs/run-4"]'))?.textContent).toContain("Completed");
+    expect(page.rows().find((row) => row.querySelector('a[href="#/runs/run-4"]'))?.textContent).toContain("Resting");
     expect([...page.host.querySelectorAll('[aria-label="Live jobs"] a')].map((link) => link.getAttribute("href"))).toEqual(["#/runs/run-3"]);
     await page.click("Load more");
     expect(cursors.at(-1)).toBe("6");
@@ -498,7 +514,7 @@ describe("AgentPage freshness and pagination", () => {
       expect(page.rows().map((row) => row.querySelector("a")?.getAttribute("href"))).toEqual([20, 19, 18, 16].map((id) => `#/runs/run-${id}`));
       expect(page.host.querySelector('[role="alert"]')).toBeNull();
     }
-    expect(page.rows()[2].textContent).toContain("Completed");
+    expect(page.rows()[2].textContent).toContain("Resting");
     expect([...page.host.querySelectorAll('[aria-label="Live jobs"] a')].map((link) => link.getAttribute("href"))).not.toContain("#/runs/run-17");
     await page.click("Load more");
     expect(cursors.at(-1)).toBe("4");

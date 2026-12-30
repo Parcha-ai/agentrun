@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { faceCells } from "@/components/Face";
-import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
+import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, STATE_WORDS, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, teamWaits, tileSize, withStarts, workersCount } from "./team";
 import { madeRow, madeRun, madeStart, madeTeam } from "./team.fixture";
 import type { Run } from "./v2";
 
@@ -12,6 +12,27 @@ describe("a run's team", () => {
     const all = [t.done, t.asleep, t.working, t.failed, t.asks];
     expect(all.map(teamState)).toEqual(["done", "asleep", "working", "failed", "needs_you"]);
     expect(inOrder(all).map((r) => r.run_id)).toEqual(["run-refund-copy", "run-tax-rounding", "run-cart-totals", "run-currency-switch", "run-address-form"]);
+  });
+  it("counts a worker whose turn broke off or failed as asleep while a wake of its own opens it again", () => {
+    const { asleep, failed } = madeTeam();
+    expect(teamState({ ...failed, wake: asleep.wake })).toBe("asleep");
+    expect(teamState({ ...asleep, status: "input_required", pending: { kind: "stopped", broke_off: true } } as typeof asleep)).toBe("asleep");
+  });
+  it("puts a worker that no wake opens any more among those that need somebody", () => {
+    const { asleep } = madeTeam(), wake_missed = { at: "2026-11-18T06:02:03Z", reason: "The run failed: no wake goes on with it." };
+    expect(teamState({ ...asleep, wake_missed })).toBe("asleep");
+    expect(STATE_WORDS[teamState({ ...asleep, wake: undefined, wake_missed })]).toBe("Needs you");
+  });
+  it("counts the workers that wait for their person only while no other is at work, starting or asleep", () => {
+    const t = madeTeam();
+    const waits = (pending: object) => ({ ...t.done, status: "input_required", pending }) as unknown as typeof t.done;
+    const all = [{ kind: "approval", id: "a", tool: "bash" }, { kind: "browser" }, { kind: "computer" }, { kind: "budget" }, { kind: "model_key_spent" }, { kind: "stopped", reason: "plan_limit_reached" }].map(waits);
+    expect(teamWaits([t.done, t.failed, ...all])).toBe(6);
+    expect(teamWaits([t.done, waits({ kind: "question", question: "Which?" }), waits({ kind: "stopped" }), waits({ kind: "stopped", by_team: true })])).toBe(0);
+    for (const busy of [t.working, t.asleep]) expect(teamWaits([...all, busy])).toBe(0);
+    const start = { id: "s", name: "two", agent_id: "a", why: null };
+    expect(teamWaits(all, [{ ...start, state: "starting" }])).toBe(0);
+    expect(teamWaits(all, [{ ...start, state: "not_started" }])).toBe(6);
   });
   it("leaves the open worker in its place when the others move", () => {
     expect(keepPlace(["c", "a", "b"], ["a", "b", "c"], ["b"])).toEqual(["c", "b", "a"]);
@@ -52,6 +73,16 @@ describe("a run's team", () => {
       ["refused", "not_started", "No computer was free."], ["soon", "starting", null], ["again", "starting", null], ["removed", "not_started", "It was stopped before it started."]]);
     const t = madeTeam(), states = new Map([t.failed, t.working].map((r) => [r.run_id, teamState(r)]));
     expect(withStarts([...states.keys()], states, startsOf(rows.slice(0, 2), "lead"))).toEqual(["run-tax-rounding", "start-refused", "run-cart-totals", "start-soon"]);
+  });
+  it.each([
+    [{ reason: "agent_archived", detail: "The agent is archived." }, "Its agent was archived before it could start."],
+    [{ reason: "turned_off_by_person" }, "A person stopped it before it started."],
+  ] as const)("keeps the earlier reason $reason when the team stops", (before, why) => {
+    const disabled = { at: "2026-11-18T10:01:00Z", reason: "team_stopped", detail: "Its lead stopped it.", before: { at: "2026-11-18T10:00:00Z", ...before } };
+    // The stop skips a firing that is still due, in its own words.
+    const skipped = { status: "skipped", reason: "Its lead stopped it, or was stopped.", error: null };
+    const rows = [madeStart("stock", null, { disabled }), madeStart("due", null, { disabled, last_firing: skipped }), madeStart("sales", "No computer was free.", { disabled })];
+    expect(startsOf(rows, "lead").map((s) => s.why)).toEqual([why, why, "No computer was free."]);
   });
   it("says a worker's task in the words its lead gave it, not the title its start gave the run", () => {
     const run = madeRun("r", { title: "Schedule worker 9b74", team: { lead: "lead", name: "slug" } } as Partial<Run>);

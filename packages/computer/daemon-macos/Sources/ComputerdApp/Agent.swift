@@ -83,11 +83,10 @@ enum Agent {
 		return failed("launchctl bootstrap \(domain) \(plistPath) failed (\(last.status)): \(last.output)")
 	}
 
-	/// Boots the job out and deletes its plist: Computerd no longer runs at login.
-	static func remove() {
+	/// Boots the job out: launchd leaves it alone until the next sign-in, or until the program is opened.
+	static func unload() {
+		log("quit: the LaunchAgent goes until the next sign-in")
 		launchctl(["bootout", "\(domain)/\(label)"])
-		try? FileManager.default.removeItem(atPath: plistPath)
-		log("the LaunchAgent is removed")
 	}
 
 	/// Logs why the agent could not be set up, and answers it.
@@ -96,9 +95,6 @@ enum Agent {
 		return words
 	}
 
-	static var state: String {
-		guard FileManager.default.fileExists(atPath: plistPath) else { return "Not installed" }
-		return loaded ? "Running, and starts at login" : "Installed, not running"
-	}
+	static var starts: Bool { FileManager.default.fileExists(atPath: plistPath) && loaded }
 }
 #endif

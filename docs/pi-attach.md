@@ -27,11 +27,27 @@ The frames are Claude's envelope with pi's own shapes inside; the hub's header s
 (`packages/serve/src/runner/adapters/pi-attach.ts`). Once, first: `{history, open, model?, truncated?, error?}`, the
 conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
 `agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
-`background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger
-looks the same as one's own. While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
-`{live: {id, at, text}}` deltas to the clients present when the answer began (never thinking or tool input), cleared
+`background`, the run's background commands (below).
+
+In both history and live `message_end` events, the hub keeps the `user` role, including on record-backed runs.
+For a trigger (including a wake) or the server, the hub adds `origin: "trigger"` or `origin: "server"` from the
+host's input entry. It sends no other attribution details. Older clients can ignore the field. A person's message
+and a message sent with an API key have no such field.
+While a message waits for its turn, `queue_update` shows it without its origin.
+
+`agentrun pi` shows the full text of these inputs in dim type under "agentrun: this came in through a trigger:"
+or "agentrun: the server wrote this:". They stay out of the person's message boxes and up-arrow history.
+They never confirm delivery of a person's message with the same words.
+
+While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
+`{live: {id, at, text}}` deltas (never thinking or tool input), cleared
 with `{live: {id, clear: true}}` on retry, reset, or settle without a final message, and replaced by the whole redacted
-message at `message_end`. A client that joins mid-answer waits for `message_end`. Record-backed runs (Grok, Muse) send
+message at `message_end`. A client that joins mid-answer is sent, right after its
+`history`, each text block's text so far as one piece, then the same pieces as every other client; the front screens
+them from the start of each block. If the answer ends before that history is read, the client is sent the whole message
+alone. A client whose waiting frames pass the hub's bound while its history is read is told the conversation could not be
+read, and is sent no more pieces of the answer being written. An answer already under way when the hub starts (a run
+another runner took up) is not streamed. Record-backed runs (Grok, Muse) send
 no `{live}` frames.
 
 ## The door
@@ -101,6 +117,10 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
   open too: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
   rejoins once the session is back. A single line typed while reconnecting waits and goes in once the run is back (or
   goes back to the editor if the run is waiting on a question or an approval).
+
+If a run ends or pauses again between reads while the terminal stays parked, a new final answer appears once
+under the dim line "agentrun: the run went on meanwhile and answered:". An answer to a message sent here
+appears without that line.
 
 ## Coming back to a question
 

@@ -2,7 +2,8 @@
 // agentrun-serve: the Agentrun v2 API on this machine, over the agent store in a data directory.
 // First: the secrets the launcher hands over, read and its pipe closed before anything else runs (secrets.ts). It loads
 // nothing but node:fs and node:os.
-import { secret } from "./secrets.js";
+import { handedSecret, secret } from "./secrets.js";
+import { holdOpenRouterData } from "./openrouter-data.js";
 import { ON_DATA_WITH_SERVER } from "./template-eval-words.js";
 // Then, before anything loads node:sqlite, the filter for its ExperimentalWarning (quiet-sqlite-warning.ts).
 import "./quiet-sqlite-warning.js";
@@ -21,7 +22,7 @@ import { crashExit, flushFaults, SENTRY_FLUSH_MS, sentryCheck, sentryOn } from "
 import { type ApiToken, parseTokens } from "./api-token.js";
 import type { LearningMode } from "./learning.js";
 import type { Serve, ServeOptions } from "./server.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, EXISTING_COMPUTER_TOKENS_ENV, NO_COST_WORDS_ENV, OWNED_COMPUTERS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, runGoesOnFrom, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, DIAL_HANDOVER_ENV, EXISTING_COMPUTER_TOKENS_ENV, KEEP_UNSAVED_ENV, NO_COST_WORDS_ENV, OWNED_COMPUTERS_ENV, PHONE_CALLS_ENV, pageGuardFrom, resultGuardFrom, RUN_KEYS_ENV, RUN_TEAMS_ENV, RUN_WAKES_ENV, SHARE_HOST_ENV, SHARED_STORE_ENV, switchFrom, WEB_JEV_OFF_ENV, webResultGuardFrom, WORKSPACE_MCP_PUBLIC_HTTPS_ENV } from "./env-switch.js";
 import { WORKSPACE_TOKENS_ENV, workspaceTokenIds } from "./workspace-scope.js";
 import { harnessModulesOf, harnessRecipesOf } from "./harness-table.js";
 import { hookOrigin, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, launchHookFrom } from "./trigger-launch-hook.js";
@@ -44,6 +45,14 @@ surviveClosedPipes();
 // Every outbound call through the proxy HTTPS_PROXY or HTTP_PROXY names, NO_PROXY's hosts and loopback direct
 // (env-proxy.ts): for every command, before anything calls out. Neither set, nothing changes.
 installEnvProxy();
+// Held before any command sends a request (openrouter-data.ts). A word AGENTRUN_OPENROUTER_DATA does not take stops the
+// start, the server's included.
+try {
+	holdOpenRouterData(process.env, handedSecret);
+} catch (error) {
+	console.error(`agentrun-serve: ${(error as Error).message}`);
+	process.exit(2);
+}
 
 const USAGE = `usage: agentrun-serve [--data DIR] [--listen ADDR] [--port N] [--open] [--faux MODULE] [--faux-browser MODULE] [--faux-jev MODULE] [--faux-parallel MODULE] [--faux-openrouter MODULE] [--faux-github] [--allow-host NAME ...] [--max-runs N] [--drain-timeout D] [--documents DIR] [--learning on|off] [--no-runner] [--share-host] [--harness-module MODULE ...] [--harness-recipe FILE ...] [--harness-sign-in]
        agentrun-serve reset-password [--data DIR]
@@ -756,10 +765,10 @@ if (process.argv[2] === "eval-template") {
     shareHost = values["share-host"] === true || switchFrom(SHARE_HOST_ENV);
     switchFrom(WEB_JEV_OFF_ENV);
     switchFrom(RUN_WAKES_ENV);
-    runGoesOnFrom();
     switchFrom(RUN_TEAMS_ENV);
     switchFrom(DIAL_HANDOVER_ENV);
     switchFrom(OWNED_COMPUTERS_ENV);
+    switchFrom(KEEP_UNSAVED_ENV);
     pageGuardFrom(process.env);
     resultGuardFrom(process.env);
     webResultGuardFrom(process.env);

@@ -18,14 +18,29 @@ stand-in session with the CLI's own recorded output:
 - It shows that the session works, and sends Esc on, once an answer has begun or the person sent a message at rest. So the
   hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
+- After an Esc it sends no other on until it has seen that turn end, and the run says so only once the turn is over. So when
+  a message typed there waits behind the turn, the shim tells the TUI at once that the turn ended and gives it the start of
+  an answer again: the next Esc is that message's. The TUI draws the waiting message at that end, so an answer that is being
+  written is drawn as stopped before it; of one that ends whole all the same the rest follows. A message that has no turn
+  2 seconds after the stopped one ended is shown at work no longer.
+- It shows nothing of an Esc the run refused, and sends no other on. So the shim gives the TUI the refusal's words, an end
+  and the start of an answer: the next Esc is of the same thing, the turn or the waiting message. Where the line is lost
+  before the run has answered an Esc, the terminal says so once it is back, if a turn runs then or a message waited.
+- It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
+  turn runs, the shim ends the page before the first call still running, and before one that ran beside it and is done.
+  They, and what came after them, go over the stream, where the TUI draws them as they are.
 - It takes that sign away when one of its own dialogs (`/help`, `/diff`) closes, and says nothing of it. So while a turn
   works, the shim gives it the start of an answer again every 2 seconds, with nothing in it and nothing sent to the run.
   A turn works from a `live` frame (its start, or a piece of its answer) until its result or the connection's loss: none
-  is given between turns, while the run waits on a question or an approval, or once it is paused or has ended. None is
-  given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
+  is given between turns, while the run waits on a question or an approval, or once it is paused or has ended. None of
+  these is given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
   waits for the person while it runs (the browser's hand-over) is part of its turn.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
-  shim renames the run's tools for display only. The journal and the console keep their real names.
+  shim renames the run's tools for display only. For Write, WebFetch and WebSearch it also builds the native
+  `tool_use_result` so the terminal draws the written lines, the page's size and status, and the search summary. Tools
+  with no native name keep their line of text followed by the call under the run's name, and any host tool's answer
+  (other than Bash and Read) whose first line is a JSON object with `ok: false` is drawn as an error under it. The
+  journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
 - A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
@@ -57,9 +72,13 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   joins in its middle is sent it whole. Never a call's input or the model's thinking as it is written, never a
   system message of the CLI's (it names the runner's folders and config; that it summarised the conversation, or
   could not, is said in a notice of the harness's own words), never a sub-agent's message: the sub-agents
-  at work are in the list of tasks, beside the background commands. A turn that ends with no
+  at work are in the list of tasks, beside the background commands. Every joined terminal gets one notice when a
+  background sub-agent finishes, fails or is stopped. The terminal shows a foreground agent's end under its call.
+  A turn that ends with no
   result from the CLI (a stop, a CLI that could not be started again, a turn that failed before its first message)
   ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
+  Stopping a turn also stops agents still working, including those started earlier. The list clears those agents
+  before the result, then one notice names up to five and counts the rest. Ask the agent to resume any you still want.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
@@ -73,9 +92,11 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   A stop asks the model for no turn: it is told once, beside the person's next message, that they stopped the command, or
   reads it in the answer of its own background tools before that. The stop is on the run's record, so a later claim says
   the same. When the command ended by itself first (or ended with a code of its own after the signal), the model is told
-  that end as any other, and the terminal reads that it had ended already. A sub-agent in the same list, and any id the
-  run has no command under, is refused in one sentence. With a door that has no `stopTask`, the terminal is told to ask
-  the agent.
+  that end as any other, and the terminal reads that it had ended already. For a command the run does not know, the
+  terminal gets a refusal. With no `stopTask` on the door it is told to ask the agent to stop the command.
+  On a sub-agent in the same list, `x` sends its id to the active CLI through the SDK's `stopTask`, even with no
+  command stop on the door. Only a currently listed agent can be stopped this way. The terminal gets an answer
+  once the CLI accepts the stop, or the error if it fails. The main conversation can go on.
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the
@@ -111,6 +132,16 @@ message, a `control_request`, or (later, for the run's asks) a `control_response
 message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
 is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
 as a first one is, and it does not open a run that has ended.
+
+A run whose start or a message brought a model key of its own is opened again only by a message that brings the next key.
+Once such a run has ended, or a stop of it is asked, a client's `user` message is refused and nothing is written: the
+error's `data` is the one a message sent with `expect_mode` `steer` gets (`details.reason` is `mode_not_expected`). The
+shim keeps the words and sends them as the run's next message once the connection has closed (see "An open terminal and a
+run with no session"). Where it still stands 8 seconds later (a long last save, or a computer its owner holds), the shim
+sends them then, once, and says what came of it: that the message is in and goes on once the run has stopped, or the
+server's reason why it is not. Several go one at a time, in the order they were typed, and none behind one that did not
+go in. A message the run took and its stop left unread is in `refused_messages`, and the shim
+says so once.
 
 ## Step 2: the host (`packages/serve`)
 
@@ -182,6 +213,12 @@ message's own id as its Idempotency-Key, and the terminal dials until the run's 
 question (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has
 gone on meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run that
 failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+
+A question with choices opens Claude Code's own picker (a `can_use_tool` request for `AskUserQuestion`, which the run never
+sees). What is picked, and the person's own words, go in as the message's `answers`; Esc goes back to typing, and so does an
+answer the run refused. After a pick the server gave no answer to, the picker opens again, and the same pick is still one
+answer. The picker closes when the run goes on without this terminal. It draws no previews: what the agent shows of its
+choices stands above it, in the conversation. A question without choices, or two with the same words, are asked in words.
 
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
 bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,

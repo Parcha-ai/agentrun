@@ -8,7 +8,7 @@ import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { waitingWords } from "@/lib/learning";
 import { ago, choicesOf, failureCount, failureGroups } from "@/lib/needs";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
-import { NO_MESSAGES, runState } from "@/lib/runState";
+import { NO_MESSAGES, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { pausedWords } from "@/components/NeedsYou";
@@ -18,7 +18,7 @@ import { askOf } from "@/lib/computerAsk";
 import type { BudgetPending, ComputerAsk, HandBackOutcome, PendingApproval, Run } from "@/lib/v2";
 
 export type NeedsYouProps = {
-  /** Runs waiting on a person's answer (`input_required`, with their `pending`: a question, or a tool call's approval). */
+  /** Open runs that need a person (lib/needs `needsPerson`): they ask something, or don't go on by themselves. */
   asking: readonly Run[];
   /** The failed runs of the last 24 h; imported history is left out, and identical failures are said once. */
   failed: readonly Run[];
@@ -31,7 +31,7 @@ export type NeedsYouProps = {
   learning?: readonly { agent_id: string; name: string; pending: number }[];
   agentName: (id: string) => string;
   /** Sends an answer to the run; resolves with the refusal to show, or null once it went. */
-  onAnswer: (runId: string, text: string) => Promise<string | null>;
+  onAnswer: (runId: string, text: string, askedAt?: string) => Promise<string | null>;
   /** Answers a run's tool call that waits for the owner's approval (`pending.id`); resolves with the refusal to show, in
    *  words, or null once it went. Without it, an approval links to its run. */
   onApprove?: (runId: string, approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => Promise<string | null>;
@@ -170,7 +170,20 @@ function Asking({ run, ask, agentName, at, onHandBack }: { run: Run; ask: Comput
 
 function Question(props: { run: Run; agentName: string; at: number; onAnswer: NeedsYouProps["onAnswer"] }) {
   // A run paused at its spend cap is no question: it says why, and takes no answer until its cap is raised.
-  return props.run.pending?.kind === "budget" ? <Paused run={props.run} pending={props.run.pending} agentName={props.agentName} /> : <Asked {...props} />;
+  if (props.run.pending?.kind === "budget") return <Paused run={props.run} pending={props.run.pending} agentName={props.agentName} />;
+  return props.run.pending?.kind === "question" ? <Asked {...props} /> : <Stuck run={props.run} agentName={props.agentName} />;
+}
+
+/** A run that asks nothing and still doesn't go on by itself: why, and the way to it. */
+function Stuck({ run, agentName }: { run: Run; agentName: string }) {
+  const red = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).tone === "error";
+  return (
+    <li data-run={run.run_id} className={cn("min-w-0 border p-4", red ? "border-destructive/50" : "border-warning/50 bg-warning/5")}>
+      <Head run={run} agentName={agentName} red={red} />
+      <p className={cn("mt-2 break-words text-prose leading-snug", red && "text-destructive-text")}>{stateWords(run) ?? "It waits for you."}</p>
+      <p className="mt-3 font-mono text-small text-muted-foreground"><a href={runHref(run.run_id)} className="underline-offset-4 hover:underline">open the run</a></p>
+    </li>
+  );
 }
 
 function Paused({ run, pending, agentName }: { run: Run; pending: BudgetPending; agentName: string }) {
@@ -189,10 +202,10 @@ function Paused({ run, pending, agentName }: { run: Run; pending: BudgetPending;
 }
 
 /** A waiting run's line: its agent, its title (a link to the run) and when it asked. */
-function Head({ run, agentName, since }: { run: Run; agentName: string; since?: string }) {
+function Head({ run, agentName, since, red }: { run: Run; agentName: string; since?: string; red?: boolean }) {
   return (
     <p className="flex min-w-0 items-center gap-2 text-body">
-      <span className="size-2 shrink-0 bg-warning" aria-hidden />
+      <span className={cn("size-2 shrink-0", red ? "bg-destructive" : "bg-warning")} aria-hidden />
       <span className="shrink-0 font-mono text-small">{agentName}</span>
       <a href={runHref(run.run_id)} className="-my-1 min-w-0 truncate py-1 text-muted-foreground hover:text-foreground">{runTitle(run)}</a>
       {since && <span className="ml-auto shrink-0 font-mono text-small text-muted-foreground">{since}</span>}
@@ -213,7 +226,7 @@ function Asked({ run, agentName, at, onAnswer }: { run: Run; agentName: string; 
     const answer = text.trim();
     if (!answer || busy) return;
     setBusy(true); setProblem(null);
-    const p = await onAnswer(run.run_id, answer);
+    const p = await onAnswer(run.run_id, answer, pending?.asked_at);
     setBusy(false);
     if (p) setProblem(p); else setSent(answer);
   };
@@ -272,7 +285,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
   // The square, the time and the button keep to the first line: opening the list of runs grows the row downwards and
   // moves none of them (centred on the whole row, they slid down as it opened).
   return (
-    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
+    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0 max-sm:gap-y-3" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
       {/* A line box of the first line's own text (an empty one: a zero-width space), the square centred in it. */}
       <span className="flex shrink-0 items-center text-lead" aria-hidden data-failed-mark>{"\u200b"}<span className="size-2 bg-destructive" /></span>
       <div className="min-w-0 flex-1">
@@ -288,7 +301,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
         )}
         {problem && <p className="mt-1 font-mono text-small text-destructive-text" role="alert">{problem}</p>}
       </div>
-      <span className="flex shrink-0 items-center gap-4" data-failed-actions>
+      <span className="flex shrink-0 items-center gap-4 max-sm:basis-full max-sm:justify-between max-sm:pl-6" data-failed-actions>
         <span className="font-mono text-small text-muted-foreground">{ago(first.ended_at ?? first.created_at, at)} ago</span>
         {startedNote}
         <Button type="button" size="sm" disabled={busy} onClick={() => void again()}>{one ? "Run again" : "Run all again"}</Button>

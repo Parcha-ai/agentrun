@@ -29,8 +29,9 @@ const files = given.length ? given : every;
 if (!files.length) { console.error(`no ${chromeMode ? "real-Chrome " : ""}test files found`); process.exit(1); }
 if (process.argv.includes("--list")) { console.log(files.join("\n")); process.exit(0); }
 if (chromeMode && !process.env.CHROME_PATH) { console.error("test:chrome needs CHROME_PATH, the Chrome for Testing binary to drive"); process.exit(1); }
+// CI_SHARD_LEFT_OPEN_MS, set beside it by CI's shard, ends a test file still open that long after its last test, as a failure.
 // A test does not get the folder: one that runs a test runner itself keeps nothing in it.
-const { AGENTRUN_TEST_RESULTS: folder, ...inherited } = process.env;
+const { AGENTRUN_TEST_RESULTS: folder, CI_SHARD_LEFT_OPEN_MS: leftOpenMs, ...inherited } = process.env;
 const env = chromeMode ? { ...inherited, AGENTRUN_REQUIRE_LOCAL_CHROME: "1" } : inherited;
 // The package's own test/preload.mjs, when it has one, is imported into each test file's process, as the harness's runner does: it gives a file
 // a short private TMPDIR (Chrome aborts a singleton socket path past 107 bytes) and fails a file that leaves a process or a directory behind.
@@ -39,11 +40,13 @@ const wanted = flagAt >= 0 ? process.argv[flagAt + 1] : process.env.TEST_CONCURR
 if (wanted !== undefined && wanted !== "" && !/^[1-9]\d*$/.test(wanted)) { console.error(`--concurrency / TEST_CONCURRENCY must be a positive integer, got "${wanted}"`); process.exit(2); }
 const concurrency = wanted ? [`--test-concurrency=${wanted}`] : [];
 // CI's own runner and its reader, loaded for CI alone.
-const [{ reporterFlags }, { describeResults, readResults }] = folder
+const [{ leftOpenFlag, reporterFlags }, { describeResults, readResults }] = folder
   ? await Promise.all(["test-run.mjs", "test-run-results.mjs"].map((name) => import(`../../serve/scripts/${name}`))) : [{}, {}];
 const kept = folder && resolve(folder, "results.ndjson");
 if (kept) { mkdirSync(dirname(kept), { recursive: true }); writeFileSync(kept, ""); }
-const run = spawnSync(process.execPath, [...preload, "--test", ...concurrency, ...(kept ? reporterFlags("stdout", kept) : []), ...files], { cwd: ROOT, stdio: "inherit", env });
+// Before the preload: node runs no root hook after one that throws, as the preload's check does.
+const leftOpen = kept && leftOpenMs ? [leftOpenFlag(leftOpenMs)] : [];
+const run = spawnSync(process.execPath, [...leftOpen, ...preload, "--test", ...concurrency, ...(kept ? reporterFlags("stdout", kept) : []), ...files], { cwd: ROOT, stdio: "inherit", env });
 let status = run.status ?? 1;
 if (kept) {
   const paths = files.map((file) => join(ROOT, file)), read = readResults(readFileSync(kept, "utf8"), paths);

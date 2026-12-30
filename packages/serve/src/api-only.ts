@@ -11,7 +11,7 @@ import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
 import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
-import type { Route } from "./http-routes.js";
+import { isLiveRoute, type Route } from "./http-routes.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import { WORKSPACE_NAME } from "./workspace-scope.js";
 
@@ -103,7 +103,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   ...SCRIPT_ROUTES,
   "createRun", "createInlineRun", "createMediaRun", "getComputerDaemon",
   "getRunComputer", "takeOverRunComputer", "handBackRunComputer", "createRunComputerViewer",
-  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
+  "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "deleteWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
   "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "getRunChanges", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
@@ -300,7 +300,7 @@ export function servedApiOnly(routes: readonly Route[], method: string | undefin
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && (COMPUTER_LIVE.test(raw) || FILE_CONTENT.test(raw))) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
-  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
+  const served = (name: string) => API_ONLY_ROUTES.has(name) || isLiveRoute(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
 }
 
@@ -365,7 +365,7 @@ export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",
   "createOwnedPairing", "listOwnedComputers", "getOwnedComputer", "deleteOwnedComputer", "withdrawOwnedComputers",
-  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "listComputers", "listRunningComputers",
+  "getAgentArchil", "deleteAgentArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "deleteWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin", "listComputers", "listRunningComputers",
   "getAgentPackage", "getRevisionSkills", "validateWorkflow", "listHomeFiles", "readHomeFile", "deleteHomeFile",
   "getAgentLearning", "listLearningLog", "readLearningFile", "getRunLearning",
   "importTemplate", "applyTemplate", "getTemplate", "getTemplateSample", "listTemplates", "deleteTemplate", "listMarketplaceTemplates",
@@ -392,6 +392,6 @@ export function servedScoped(routes: readonly Route[], method: string | undefine
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && FILE_CONTENT.test(raw)) return "served";
   const matched = routes.filter((route) => route.method === asked && route.pattern.test(path));
-  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name))) return "served";
+  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name) || isLiveRoute(route.name))) return "served";
   return matched.length || COMPUTER_LIVE.test(raw) ? "not_scoped" : "none";
 }

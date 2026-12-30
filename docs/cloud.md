@@ -5,6 +5,9 @@ billing included. This page says what Cloud serves today: its harnesses, built-i
 commands, and which commands run only on a server of your own. The section between the markers below is generated
 from Cloud's own public answers, so it says what Cloud said on the date it names.
 
+Those are the answers anyone gets, signed out. Your workspace's own list of harnesses can be longer: signed in,
+`agentrun server capabilities` lists the harnesses it can use, with each one's default model and the models it runs.
+
 ## Sign in
 
 Create an account in the [console](https://console.agentrun.ai/). If you don't have the `agentrun` command yet, install
@@ -125,7 +128,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 203 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 204 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -154,7 +157,7 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `capabilities`: get-capacity, get-live
 - `cli-learning`: complete, enroll, events, get, list, revoke, start
 - `connectors`: complete-remote-command, enroll-remote-connector, grant-source-sync, import-remote-history, import-remote-target, list-remote-connectors, poll-remote-connector, publish-source-sync, register-remote-connector, remote-command-events, revoke-remote-connector, source-sync-failure
-- `fs`: cat, disk, ls, rm, setup, write
+- `fs`: cat, delete-disk, disk, ls, rm, setup, write
 - `harness-keys`: list
 - `home`: write
 - `learning`: corrections, cost, replay, reset, retire, workflow-revisions, write-corrections

@@ -13,9 +13,9 @@
 //     default context is small, so every request names it: options.num_ctx, the model's trained context up to 64k
 //     (OLLAMA_NUM_CTX), and the model's window here is that same number.
 // Listing never stalls a caller: one short deadline for the whole listing, no redirects, and a down, hung or refused Ollama
-// throws nothing. Each address's answer is kept (OLLAMA_TTL_MS) and refreshed behind the caller; a failed ask is no
-// answer: the models kept before it stay (none for a refused one: that Ollama is down), and are asked again at the next
-// call (listOllama).
+// throws nothing. Each address's answer is kept and refreshed behind the caller: one with models for OLLAMA_TTL_MS, one
+// with none for OLLAMA_EMPTY_TTL_MS. A failed ask is no answer: the models kept before it stay (none for a refused one:
+// that Ollama is down), and are asked again at the next call (listOllama).
 import { AsyncLocalStorage } from "node:async_hooks";
 import { calculateCost, collapseSystemMessages, createAssistantMessageEventStream, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions, type StreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { transformMessages } from "@earendil-works/pi-ai/api/transform-messages";
@@ -32,9 +32,11 @@ export const OLLAMA_NUM_CTX = 65_536;
 /** How long a listing may take, all of it: a stuck Ollama costs a caller this only where nothing is kept for its address
  *  (ollamaModels); after that it is asked behind its callers. */
 export const OLLAMA_LIST_TIMEOUT_MS = 2_000;
-/** How long an address's listing is kept before it is asked again (behind the caller, which takes the kept one). A
- *  failed ask is never kept fresh (listOllama). */
+/** How long an address's listing with models is kept before it is asked again (behind the caller, which takes the kept
+ *  one). A failed ask is never kept fresh (listOllama). */
 export const OLLAMA_TTL_MS = 30_000;
+/** OLLAMA_TTL_MS for a listing with no models (ollamaModels): short, so an Ollama's first model is soon seen. */
+export const OLLAMA_EMPTY_TTL_MS = 3_000;
 /** Ollama's port, where OLLAMA_HOST names none and no scheme. */
 export const OLLAMA_PORT = "11434";
 const ZERO = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const;
@@ -183,7 +185,8 @@ async function shownOf(ask: ReturnType<typeof askerOf>, name: string): Promise<O
  * The models the Ollama `env` names has, asked now: its tags (/api/tags), each one's capabilities and trained context
  * (/api/show), in the order Ollama lists them. All of it within `timeoutMs`, with no redirect followed; nothing is thrown.
  * A model /api/show refuses is left out and the others kept; so is a cloud model (remote_host or remote_model, in either
- * answer). The answer is kept for its address (ollamaModels, ollamaKept), fresh for OLLAMA_TTL_MS. A failed ask (a
+ * answer). The answer is kept for its address (ollamaModels, ollamaKept), fresh for OLLAMA_TTL_MS, or for
+ * OLLAMA_EMPTY_TTL_MS where it has no models. A failed ask (a
  * hung Ollama, an /api/tags of the wrong shape, or the deadline passing before every /api/show answered) is no listing:
  * the address keeps the models it had (none kept, what this ask got), stale at once, so the next caller takes them and
  * asks again behind it. A refused connection is an Ollama that is down: its address keeps none, stale too. `fetch`: a
@@ -241,13 +244,14 @@ export async function ollamaShown(env: NodeJS.ProcessEnv, tag: string, { fetch: 
   return fresh ?? shownOf(askerOf(base, send, AbortSignal.timeout(timeoutMs)), tag);
 }
 
-/** The models the Ollama `env` names has: its address's kept listing while fresh; a stale one at once, asked again behind
- *  the caller; none kept, asked now (listOllama). One listing per address at a time. */
+/** The models the Ollama `env` names has: its address's kept listing while fresh (OLLAMA_TTL_MS, or OLLAMA_EMPTY_TTL_MS
+ *  for one with no models); a stale one at once, asked again behind the caller; none kept, asked now (listOllama). One
+ *  listing per address at a time. */
 export async function ollamaModels(env: NodeJS.ProcessEnv): Promise<readonly OllamaListed[]> {
   const base = baseOf(env);
   if (base === undefined) return [];
   const known = kept.get(base);
-  if (known && now() - known.at < OLLAMA_TTL_MS) return known.models;
+  if (known && now() - known.at < (known.models.length ? OLLAMA_TTL_MS : OLLAMA_EMPTY_TTL_MS)) return known.models;
   let listing = asking.get(base);
   if (!listing) {
     const mine: Promise<readonly OllamaListed[]> = listOllama(env).finally(() => { if (asking.get(base) === mine) asking.delete(base); });

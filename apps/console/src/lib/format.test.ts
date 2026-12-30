@@ -39,6 +39,17 @@ describe("costOfCap", () => {
 
 // An unknown cost is never $0: the contract says "Null while unknown. A client shows null as unknown, never as $0."
 describe("cost", () => {
+  it("says nothing of a run that waits to begin and spent nothing yet, and all that is known of one that did", () => {
+    const none = { usd: null, basis: "estimate", charge_state: null, cap_usd: null } as const;
+    expect(cost(none, { queued: true })).toBe("");
+    expect(costOfCap(none, 1, { queued: true })).toBe("cap $1.00");
+    // The server says 0 of a run that made no request yet.
+    expect(cost({ ...none, usd: 0 }, { queued: true })).toBe("");
+    expect(cost({ ...none, usd: 0, free: true }, { queued: true })).toBe(cost({ ...none, usd: 0, free: true }));
+    expect(cost({ ...none, usd: 0 })).toMatch(/^\$0/);
+    expect(cost({ ...none, usd: 0.5 }, { queued: true })).toBe(cost({ ...none, usd: 0.5 }));
+    expect(cost({ ...none, unknown: "booking_unread" }, { queued: true })).toBe("Unknown · cost not read");
+  });
   it("reads a missing cost or a null usd as Unknown, never a zero", () => {
     expect(cost(null)).toBe("Unknown");
     expect(cost(undefined)).toBe("Unknown");

@@ -341,6 +341,16 @@ describe("MissionControl, the counts as links and the latest runs in full", () =
       expect(html, label).toMatch(new RegExp(`<a[^>]*href="${href.replace(/[?]/g, "\\?")}"[^>]*>(?:(?!</a>).)*${label}`));
     }
   });
+  it("says of each latest run why it stands as its word says", () => {
+    const cancelled = { ...view.recent[0]!, run_id: "run-c", status: "cancelled" as const, result: null }, waits = { ...view.recent[1]!, run_id: "run-q", status: "queued" as const };
+    const html = render({ ...view, recent: [cancelled, waits] }).replaceAll("&#x27;", "'");
+    expect(html).toContain("It was cancelled.");
+    expect(html).toContain("It hasn't begun yet.");
+    // On a phone too, which shows no hover: each sentence stands on a line of its own that no width hides.
+    const lines = [...new DOMParser().parseFromString(html, "text/html").querySelectorAll("li a span.line-clamp-2")];
+    expect(lines.map((e) => e.textContent)).toEqual(["It was cancelled.", "It hasn't begun yet."]);
+    for (const line of lines) expect(line.closest(".hidden")).toBeNull();
+  });
   it("says the cost once, in the range's analytics, never again among the counts", () => {
     const html = render(view, scope);
     expect(html).not.toContain("Total cost");
