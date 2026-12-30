@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -359,7 +359,7 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	// ENTRYPOINT cleared: an image whose own entrypoint is a program (python, a vLLM server) would run the command as its
 	// arguments and end the sandbox (live 12-08: cgr.dev/chainguard/python, ENTRYPOINT /usr/bin/python, shut down at the
 	// daemon's upload).
-	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/root", "WORKDIR /work", "ENTRYPOINT []"]);
 	const params = rec.params();
 	assert.equal(params.runtime, "vm");
 	assert.equal(params.gpu, undefined);
@@ -381,6 +381,30 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	assert.deepEqual(Object.keys(tags).sort(), ["agentrun.computer", "agentrun.computer.deadline", "agentrun.computer.image", "agentrun.computer.name", "team"]);
 	assert.ok(init.includes("--max-deadline"), "init still holds the most its deadline may reach");
 	assert.ok(!rec.names().includes("sandboxes.fromId"), "nothing was made, so nothing is read back");
+});
+
+test("a command, git and npm have the computer's own HOME, never the image's: with root's as the layer sets it now, and with /work as a computer made before that has it", async () => {
+	const { provider, rec } = setup();
+	// A request id of its own: the names after it stay what they were, and the labels' row below stands at the byte.
+	await provider.create(SPEC, { requestId: "req-modal-home" });
+	const { command } = rec.params();
+	for (const [name, imageHome] of [["now", "root"], ["before", "home"]]) {
+		const at = join(dir, `home-${name}`);
+		const home = join(at, "home");
+		const daemon = join(at, "computerd");
+		for (const each of [home, join(at, "root")]) mkdirSync(each, { recursive: true });
+		// In computerd's place, a program with the environment init has, which init's programs get their HOME from.
+		writeFileSync(daemon, '#!/bin/sh\nset -e\necho "$HOME"\npwd\ngit config --global row.of test\nnpm config set fund=false\nnpm config get userconfig\n', { mode: 0o755 });
+		writeFileSync(`${daemon}.installed`, command[8]);
+		// The command the sandbox was created with, its daemon and its home the two in this test's own folder.
+		const argv = command.map((arg, i) => (i === 4 ? daemon : i === 6 ? home : arg));
+		const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: process.env.PATH, HOME: join(at, imageHome) }, encoding: "utf8" });
+		assert.equal(ran.status, 0, ran.stderr);
+		assert.deepEqual(ran.stdout.trim().split("\n"), [home, home, join(home, ".npmrc")], name);
+		assert.match(readFileSync(join(home, ".gitconfig"), "utf8"), /of = test/);
+		assert.match(readFileSync(join(home, ".npmrc"), "utf8"), /fund=false/);
+		assert.deepEqual([".gitconfig", ".npmrc"].filter((file) => existsSync(join(at, "root", file))), []);
+	}
 });
 
 test("create: a spec's sizes and user map onto Modal's fields and init's --user", async () => {
@@ -451,7 +475,7 @@ test("create with volumes: each named volume looked up with createIfMissing (v2 
 		const { provider, rec } = setup();
 		await create(provider, { ...SPEC, image: "python:3.12-slim", volumes: { "/mnt/models": "agentrun-probe-vol-a" } });
 		assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["python:3.12-slim"]);
-		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/root", "WORKDIR /work", "ENTRYPOINT []"]);
 		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" } });
 	}
 	const { provider, rec } = setup();
