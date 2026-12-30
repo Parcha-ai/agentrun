@@ -500,10 +500,13 @@ export class ClaudeAttachHub implements AttachTap {
     this.cut = true;
   }
 
-  /** The host holds the session on that question: each client is told it, and each that joins while it is held. */
-  questionHeld(): void {
-    this.held = {};
-    for (const client of this.live) this.ask(client);
+  /** The host holds the session on that question: each client is told it, and each that joins while it is held, once
+   *  `recorded` settles (a read of the run finds the question from then on). */
+  questionHeld(recorded?: Promise<unknown>): void {
+    const held = (this.held = {});
+    void Promise.resolve(recorded).then(() => {
+      if (this.held === held) for (const client of this.live) this.ask(client);
+    });
   }
 
   /** Tells one client the held question as its door reads it, unless a turn has begun meanwhile. */
