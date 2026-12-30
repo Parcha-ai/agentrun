@@ -3177,6 +3177,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
             ...((await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
+            ...(deps.serverFacts?.().livePlaces === true ? { livePlaces: true as const } : {}),
             ...(launch.modelAccess && options.testModelLoginBaseUrl ? { testModelLoginBaseUrl: options.testModelLoginBaseUrl } : {}),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),

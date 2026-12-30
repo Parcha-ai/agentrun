@@ -87,6 +87,7 @@ import { claimReserve, type ContainerMemory, containerMemory, memoryEventFiles, 
 import { oomScoreOf, runOomScore } from "./oom-score.js";
 import { reseededLaunchOf, roundWaitMsOf, runnerShown } from "./learning-reseed.js";
 import type { ServesOthersFacts } from "../serves-others.js";
+import { DEVICE_ANSWERS_ENV, deviceAnswersFrom, LIVE_LOCATION_ENV, liveLocationFrom } from "../device-answers.js";
 import { listedHarnesses } from "../harness-allow.js";
 import { serveVersion } from "../otel/tracer.js";
 
@@ -229,6 +230,9 @@ export function besideRunEnv(env: NodeJS.ProcessEnv, switches: NodeJS.ProcessEnv
  *  journal, the seal key and the model route. `booted`: the seal key startRunnerProcess booted against the store (else
  *  this process's, as it was handed or booted). Refused in words with no seal key. */
 export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv = process.env, booted?: Buffer, isolation?: RunIsolation, dial?: RunnerDial, paired?: PairedRelay, name?: string): RunnerParts {
+  // Whether its server lets a person share where they are while the agent works, as this process's own environment says it,
+  // read as the server reads its own: one the server would not start with refuses the runner's start.
+  const livePlaces = liveLocationFrom(env[LIVE_LOCATION_ENV], deviceAnswersFrom(env[DEVICE_ANSWERS_ENV]));
   const sealKey = booted ?? sealKeyIn(secret(SEAL_KEY_ENV) ?? env[SEAL_KEY_ENV], "a runner's secrets", { Refused: RunnerRefused, none: "start the runner through the server's launcher, which hands it over" });
   const runs = runEnv(env);
   // The run's computer at its claim, composed once (runnerComputers): none for the runner's place, a box's computer by the
@@ -258,7 +262,7 @@ export function runnerLoop(store: Store, dataDir: string, env: NodeJS.ProcessEnv
     ...(loopback ? { mcpLoopback: true, mcpOwn: loopback.own, mcpOwnOf: () => serverOwn(store) } : {}),
     // Whom its server serves (runnerFacts), for the harnesses its claims take and claude-agent's skills: told nothing of
     // whom its server serves, it counts as serving others whatever its environment says.
-    serverFacts: () => runnerFacts(env),
+    serverFacts: () => ({ ...runnerFacts(env), livePlaces }),
     // The sections the server generates into every pane's instructions (pane-instructions.ts): two sources declaring one
     // section refuse the runner's start here.
     instructionSections: paneSectionSources(store.settings),

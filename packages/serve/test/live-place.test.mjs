@@ -19,6 +19,9 @@ import { callerProof } from "../dist/run-caller.js";
 import { attachCheck, attachMessage, attachWrote } from "../dist/runner/codex-run-front.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { timelineOf } from "../dist/timeline/index.js";
+import { withoutFaux } from "../dist/model.js";
+import { ofStore, runnerLoop, startRunnerProcess } from "../dist/runner/main.js";
+import { fauxEnvOf } from "../dist/server.js";
 import { askPersonWith } from "../dist/tools.js";
 import { momentOverStore } from "../dist/store-view.js";
 import { CommandRaced, openStore } from "../dist/store/index.js";
@@ -824,6 +827,70 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
   await over(put({ at: at(5_000) }), "done");
   assert.equal(await kept(), undefined);
+});
+
+/** A runner started apart, each of its runs a process of its own, as runner/main.ts makes one: all it is told of its server
+ *  is `told`, in its own environment. */
+async function apart(t, { data, store }, told) {
+  const { AGENTRUN_DEVICE_ANSWERS: _kinds, AGENTRUN_LIVE_LOCATION: _live, ...given } = withoutFaux(process.env);
+  const env = { ...given, ...fauxEnvOf({ faux }), ...told };
+  const runner = await startRunnerProcess({ dataDir: data, name: "runner-apart", env, createLoop: ofStore((store, sealKey) => runnerLoop(store, data, env, sealKey, { kind: "process", why: "a test's runner" })), warn: () => {} });
+  t.after(() => runner.close());
+  // A checkout's own version may be older than what a server asks of a runner apart before it takes an answer.
+  const { seenAt: _, ...row } = (await store.runners.list()).find((one) => one.runner === "runner-apart");
+  await store.runners.put({ ...row, version: "1.0.0" });
+}
+const TOLD = { AGENTRUN_DEVICE_ANSWERS: "location", AGENTRUN_LIVE_LOCATION: "1" };
+
+test("a runner started apart asks for a place as it changes, and reads one, only where its own environment says that its server offers it", { timeout: 180_000 }, async (t) => {
+  await t.test("told", async (t) => {
+    const { api, data, start, store } = await setup(t, { ...ON, runner: false });
+    await apart(t, { data, store }, TOLD);
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    await on(run.put({ latitude: 52.51, at: at(60_000) }));
+    await run.step("look");
+    await run.step("told");
+    await follow(api, run.id, ["completed"]);
+    assert.equal((await run.view()).result.final_answer, "Just now.");
+  });
+  await t.test("not told", async (t) => {
+    const { api, data, start, store } = await setup(t, { ...ON, runner: false });
+    await apart(t, { data, store }, {});
+    const run = await start(live);
+    await run.step("look");
+    await run.step("Bye.");
+    await follow(api, run.id, ["completed", "input_required", "failed"]);
+    assert.equal((await run.view()).status, "completed");
+    const { rows } = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
+    assert.ok(!rows.some((row) => row.kind === "waiting"));
+    const results = rows.filter((row) => row.kind === "tool_result");
+    assert.deepEqual(results.map((row) => [row.tool_name, row.tool_status]), [["ask_person", "failed"], ["person_location", "failed"]]);
+    assert.match(JSON.stringify(results[0]), /Nobody was asked: .* Ask again without live, for one place\./);
+    await nothing(store, run);
+  });
+  assert.throws(() => runnerLoop({}, "/nowhere", { AGENTRUN_LIVE_LOCATION: "1" }, Buffer.alloc(32)), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
+});
+
+test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
+  // Started while the server had it on, and taken by no runner until it is off.
+  const { data, start, stop } = await setup(t, { ...ON, runner: false });
+  const run = await start(live);
+  await stop();
+  const { api, store } = await serve(t, { ...ON, liveLocation: undefined, data, runner: false });
+  await apart(t, { data, store }, TOLD);
+  await follow(api, run.id, ["input_required", "failed"]);
+  const { pending } = (await api("GET", `/runs/${run.id}`)).body;
+  assert.deepEqual(pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const send = (given) => api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  refused(await send({ ...gate(), live: true }), "answers[0].given", "not_allowed");
+  await answered(send(gate()), 202);
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.result.final_answer, "Not known.");
+  for (const name of [liveKey, liveByKey, liveOverKey]) assert.equal(await store.settings.get(name(run.id)), undefined);
 });
 
 test("a server that does not offer it looks each minute for good: a place shared through another one after a look that found none goes too", async (t) => {
