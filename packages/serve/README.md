@@ -5610,7 +5610,8 @@ On a server with a launch hook its host is asked before each one is made, signed
 "max_seconds"}`, what the server doesn't know left out. It answers 200 with `{"verdict": "allow"}`, a yes for that one
 computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
 within the hook's time, is no computer. Once the computer is gone the host is told, once:
-`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider"}`. A server that was lost tells nothing,
+`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
+the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
