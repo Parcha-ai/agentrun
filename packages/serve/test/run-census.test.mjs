@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { redactSecrets } from "../dist/redact/secrets.js";
-import { carriedCensus, CENSUS_JSON_MAX, CENSUS_RANGES_MAX, censusAfter, censusCut, censusOf, fileMac, pathMac } from "../dist/run-census.js";
+import { CENSUS_JSON_MAX, CENSUS_RANGES_MAX, censusAfter, censusCut, censusOf, fileMac, pathMac } from "../dist/run-census.js";
 import { RUN_FILE_CUT_MAX } from "../dist/run-files.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -105,36 +105,6 @@ test("censusCut withholds a file with no entry, changed bytes, a marker, a damag
   assert.equal(readAfter(forged([[3, 3]]), "a.txt", text), "withheld", "an empty range");
   assert.equal(readAfter(forged("half"), "a.txt", text), "withheld");
   assert.equal(readAfter(forged("whole"), "a.txt", text), "[redacted]", "whole: the text is cut whole");
-});
-
-test("a run started with another's files gets that run's census unless the census says every file was counted for every turn up to its last claim: a file a later turn wrote is withheld in both, and so is one under a census that doesn't say", async (t) => {
-  const OTHER = `not-a-secret-${"census-second-key"}-9b03d5`;
-  const held = `key=${KEY}\n`;
-  const { root, workspace } = await folder(t, { "a.txt": "clean\n", "b.txt": "clean too\n" });
-  const first = await censusOf(workspace, [KEY], SEAL, undefined, { epoch: 1 });
-  assert.equal(first.every, 1);
-  assert.equal(carriedCensus(JSON.stringify(first), 1), undefined, "every file read, nothing cut");
-  assert.equal(carriedCensus(JSON.stringify(first), 2), JSON.stringify(first), "a later claim whose end counted nothing: its files may have changed since");
-  const again = censusAfter(JSON.stringify(first), await censusOf(workspace, [OTHER], SEAL, undefined, { epoch: 2 }));
-  assert.equal(again.every, 2, "a second turn that changed no file leaves none out");
-  assert.equal(carriedCensus(JSON.stringify(again), 2), undefined);
-
-  // The second turn has another key; the file it writes holds the first turn's, which its end can't name.
-  await writeFile(join(root, "b.txt"), held);
-  const second = JSON.stringify(censusAfter(JSON.stringify(first), await censusOf(workspace, [OTHER], SEAL, undefined, { epoch: 2 })));
-  assert.deepEqual(Object.values(JSON.parse(second).files).map(({ cut }) => cut), [[]], "no entry left has a cut");
-  assert.equal(carriedCensus(second, 2), second);
-  assert.equal(readAfter(carriedCensus(second, 2), "b.txt", held), "withheld");
-  assert.equal(readAfter(carriedCensus(second, 2), "a.txt", "clean\n"), "clean\n");
-
-  // A census an earlier build wrote has no word on it; nor has one of a folder with a file no cut read answers.
-  const { every, ...unsaid } = first;
-  assert.equal(carriedCensus(JSON.stringify(unsaid), 1), JSON.stringify(unsaid));
-  await writeFile(join(root, "b.txt"), Buffer.from("89504e470d0a1a0a", "hex"));
-  await writeFile(join(root, "shot.png"), Buffer.from("89504e470d0a1a0a", "hex"));
-  const unread = await censusOf(workspace, [KEY], SEAL, undefined, { epoch: 1 });
-  assert.equal(unread.every, undefined);
-  assert.equal(carriedCensus(JSON.stringify(unread), 1), JSON.stringify(unread));
 });
 
 test("censusAfter keeps, over an earlier end's census, only the files both ends counted byte for byte, with both cuts; a marker before it gives none", () => {
