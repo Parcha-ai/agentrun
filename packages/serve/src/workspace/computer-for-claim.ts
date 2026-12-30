@@ -95,7 +95,7 @@ import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { NetworkRefused } from "../computer-network.js";
 import { harnessOfBody } from "../harness.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, shellPlaceOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { ClaimRelease, type Reservation } from "./claim-release.js";
@@ -375,6 +375,9 @@ export interface ComputerForClaimDeps {
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
   readonly turnedOff?: string;
+  /** The caller runs nothing where this claim gives it no computer (a pane's box, pane-loop.ts): no shell of its run
+   *  goes elsewhere, so a deny turns its computer off under egress "none" too. */
+  readonly commandsHereOnly?: true;
   /** Asks the server's host for a machine it made that a run needs and that does not run (existing-for-claim.ts). Absent:
    *  there is no host to ask. */
   readonly askComputer?: ComputerAsk;
@@ -3586,8 +3589,13 @@ export async function computerForClaim(
     }
   };
   if (kept?.region !== undefined && kept.region !== regionOf(kept.provider, kept.folder)) await endKeptNow(kept.region);
+  // A run with no network (egress "none") keeps its computer where, without it, its shell would be Archil's serverless
+  // exec, which has a network (shellPlaceOf): a deny still refuses the computer's own tools (RunGate.turnOff). Not for a
+  // caller with no shell elsewhere (commandsHereOnly; noFolder, a held computer's), nor for a turnedOff of "computer",
+  // which is no kind: that claim only lets a kept computer go (kept-folder.ts lettingKeptGo's callers).
+  const keepsShell = launch.egress === RUN_EGRESS_NONE && deps.turnedOff !== "computer" && deps.commandsHereOnly !== true && deps.noFolder !== true && shellPlaceOf(false, deps.mode, deps.noExec) === "local";
   // The run's computer turned off by an earlier claim's deny: none is started, and the one a park kept goes now.
-  if (deps.turnedOff) {
+  if (deps.turnedOff && !keepsShell) {
     deps.onComputerNote?.(computerStillOffWords(deps.turnedOff));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
@@ -3626,7 +3634,7 @@ export async function computerForClaim(
   }
   // A computer every tool of which is set to deny (tool-gate.ts computerDenied) serves the run nothing: none is started,
   // nothing is rented or checked, and the run goes on without it, its timeline saying why.
-  const denied = setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
+  const denied = !keepsShell && setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
   if (denied) {
     deps.onSandbox?.(denial("computer_denied"));
     deps.onComputerNote?.(computerDeniedWords(denied));

@@ -643,7 +643,7 @@ const NONE = { egress: "none" };
  *  (computerDepsFrom), and a stand-in in place of the vendor's provider that declares `network` and keeps each spec it was
  *  asked to make and each request sent to it. A sandbox is made as the run's first call of it makes it. `exec`: what the
  *  computer runs for exec.run, told the spec it was made with. `readBack`: the mount the computer reports. */
-async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, computer: setting, network = ["none", "open", "allow"], kind = "linux", exec, readBack, workspace } = {}) {
+async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, computer: setting, network = ["none", "open", "allow"], kind = "linux", exec, readBack, workspace, more = {}, of = {} } = {}) {
   const dir = await scratch(t);
   const [folder, disk] = [join(dir, "computer"), join(dir, "run")];
   await mkdir(folder);
@@ -669,7 +669,7 @@ async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, compute
   const run = await store.runs.get(runId);
   const { place } = await launchOf(store, runId);
   const claim = async () => {
-    const answer = await computerForClaim({ runId, epoch, agentId: run.agentId, revisionId: run.revisionId, place, ...(setting ? { computer: setting } : {}) }, store, { ...computerDeps, mode, workspace: workspace ?? localWorkspace(disk), sealKey });
+    const answer = await computerForClaim({ runId, epoch, agentId: run.agentId, revisionId: run.revisionId, place, ...(setting ? { computer: setting } : {}), ...of }, store, { ...computerDeps, mode, workspace: workspace ?? localWorkspace(disk), sealKey, ...more });
     if (answer.computer?.lazy) await bookedIn({ call: "toolu_0", pause: async () => {} }, () => answer.computer.lazy.make());
     return answer;
   };
@@ -789,6 +789,36 @@ test("an agent with no computer starts with egress \"none\" where it has no shel
   const disk = await serve(t, { runner: false, faux: undefined, accounts: true, openSetup: true });
   assert.equal((await disk.api("POST", "/agents", agent("bare", { tools: ["read", "write"] }))).status, 201);
   refusedStartOf(await disk.api("POST", "/agents/bare/runs", { input, ...NONE }), /Archil's serverless exec/, /egress "none"/);
+});
+
+test("a run with egress \"none\" keeps its offline computer where a deny would have moved its shell to Archil's serverless exec; a claim that runs nothing elsewhere starts none, as before", { timeout: 120_000 }, async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  const saved = await api("POST", "/agents", agent("screened", { ...desk, tools: ["read"] }));
+  assert.equal(saved.status, 201, JSON.stringify(saved.body));
+  const ids = {};
+  for (const [name, extra] of [["offline", NONE], ["plain", {}]]) {
+    const run = await api("POST", "/agents/screened/runs", { input, ...extra });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    ids[name] = run.body.run_id;
+  }
+  const deny = { permission: "deny" };
+  const turnedOff = { more: { turnedOff: "desktop" } };
+  const allDenied = { of: { toolSettings: { desktop: deny, read: deny } } };
+  const made = async (runId, options) => {
+    const { record, claim } = await claimOf(t, store, runId, {
+      workspace: archilWorkspace(new FakeArchilDisk(), runKey("screened", runId)), computer: { kind: "desktop", provider: "modal" }, env: { MODAL_TOKEN_ID: "not-a-secret", MODAL_TOKEN_SECRET: "not-a-secret" },
+      mode: 2, epoch: 0, kind: "desktop", readBack: { kind: "sync", epoch: 0 }, ...options, more: { mountDisk: () => "dsk-0000000000000001", ...options.more },
+    });
+    await (await claim()).release();
+    return record.created.map((spec) => spec.network);
+  };
+  for (const [row, options] of [["a later claim, a screen tool denied", turnedOff], ["every tool of it denied", allDenied]]) {
+    assert.deepEqual(await made(ids.offline, options), ["none"], row);
+    assert.deepEqual(await made(ids.plain, options), [], `${row}: a run that asked for nothing`);
+    assert.deepEqual(await made(ids.offline, { ...options, mode: 1, workspace: undefined }), [], `${row}: no shell without the computer`);
+    assert.deepEqual(await made(ids.offline, { ...options, more: { ...options.more, commandsHereOnly: true } }), [], `${row}: a pane's box`);
+  }
+  assert.deepEqual(await made(ids.offline, { more: { turnedOff: "computer" } }), [], "the claim that only lets a kept computer go");
 });
 
 test("a harness that runs programs of its own on this server is refused egress \"none\"; one whose own tools are off here is not", { timeout: 120_000 }, async (t) => {
