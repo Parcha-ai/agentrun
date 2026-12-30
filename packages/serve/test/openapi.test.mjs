@@ -270,7 +270,9 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
       assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
+      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-2).schema);
+      assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-2).schema.enum);
       const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");
@@ -377,9 +379,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.deepEqual(Object.keys(changes), ["description", "parameters", "responses"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       // endonce/1: sent once under a key, and refused once a message newer than the one it names has arrived.
-      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id",
-        // A host's own stop says so; a cancel has no such word.
-        ...(op.operationId === "stopRun" ? ["by_host"] : [])]);
+      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id"]);
       assert.ok(op.parameters.every((p) => !p.required), "a call that sends none of them is as it was");
       const { 409: _409, 412: _412, 422: _422, ...answers } = op.responses;
       assert.deepEqual(answers, original.responses, "the contract's answers, and the key's and the message's refusals");

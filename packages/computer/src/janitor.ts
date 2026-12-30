@@ -1,6 +1,6 @@
 // The janitor: ends computers whose deadline has passed, for a provider whose vendor does not end them itself; and, on a
 // takeover, the run's computers of an older claim.
-import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
+import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
 import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
 import { type ComputerError, fail, failAs, ok, type Result } from "./result.js";
 
@@ -176,10 +176,10 @@ export interface ReleasedOlder {
 	leftovers: string[];
 }
 
-/** A computer with no server label is legacy. A labelled one can only be released by the named server. */
+/** Whether a run's computer is `serverId`'s to release: only one labelled with it. One with no server label names no
+ *  server, so it is no server's: only a caller with no id of its own takes it. */
 export function runServerMatches(labels: Record<string, string> | undefined, serverId: string | undefined): boolean {
-	const marked = labels?.[RUN_SERVER_LABEL];
-	return marked === undefined || marked === serverId;
+	return labels?.[RUN_SERVER_LABEL] === serverId;
 }
 
 /**
@@ -226,6 +226,8 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	for (const info of listed.value) {
 		const { ref, labels } = info;
 		if (labels?.[RUN_LABEL] !== run || !matchesScope(labels)) continue;
+		// One with a role of its own beside the run's computer holds no folder of the run's: whoever made it lets it go.
+		if (labels[RUN_ROLE_LABEL] !== undefined) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		const starting = info.state === "starting";

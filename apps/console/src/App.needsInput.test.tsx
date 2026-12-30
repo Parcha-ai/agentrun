@@ -58,7 +58,7 @@ describe("Mission Control's Needs input", () => {
     // Needs you lists the one question, and nothing of the stopped run.
     expect(host.querySelectorAll('input[aria-label^="Answer "]').length).toBe(1);
     const stopped = [...(section(host, "Recent runs")?.querySelectorAll("li") ?? [])].find((li) => li.textContent?.includes("Write five files"));
-    expect(stopped?.textContent).toContain("Stopped");
+    expect(stopped?.textContent).toContain("Resting");
     expect(stopped?.textContent).toContain("send a message to continue");
   });
 

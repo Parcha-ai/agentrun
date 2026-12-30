@@ -105,7 +105,9 @@ export function moreThan({ lead, worker, settings }: Rights): string[] {
   const everyRepo = heldRepo === undefined && launch?.github === "operator" && ((held !== undefined && held.kind !== "none") || shellNamed(mine.tools));
   if (theirs.repo !== undefined && !everyRepo && canonical(theirs.repo) !== canonical(appRepo ?? null)) more.add("GitHub access you lack (repo)");
   const [myAgents, theirAgents] = [launch?.subagents?.enabled ?? mine.subagents?.enabled, theirs.subagents?.enabled];
-  if ((myAgents === false && theirAgents !== false) || (myAgents === undefined && theirAgents === true)) more.add("sub-agents of its own");
+  // Where the lead's start alone turned them off, the worker's start does too (team-rows.ts), so it has none either.
+  const offAtStart = launch?.subagents?.enabled === false && mine.subagents?.enabled !== false;
+  if ((myAgents === false && theirAgents !== false && !offAtStart) || (myAgents === undefined && theirAgents === true)) more.add("sub-agents of its own");
   for (const provider of worker.signIns) more.add(`a saved sign-in (${provider})`);
   // A model not named is the server's default, which may be another, on another key.
   if (mine.model !== undefined && theirs.model === undefined) more.add("it names no model, so it runs on this server's default, which can't be compared with yours");

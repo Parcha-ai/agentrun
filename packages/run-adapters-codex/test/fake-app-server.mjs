@@ -278,7 +278,7 @@ async function stream(text, onPiece) {
  * `FAKE_CODEX_MODEL=responses`: the turn is the provider's model's, as Codex's is. Each step sends the thread's history (its
  * `response_item` payloads, in order) and its dynamic tools to the provider's `/responses`, then does what the answer says: a
  * `function_call` calls that dynamic tool (its line, `item/tool/call`, its output; several in one answer, each in turn) and
- * asks the model again; text is said and ends the turn. A resumed thread's history is the rollout it resumed, so the model picks up where it was.
+ * asks the model again; text is said and ends the turn, unless a steer came while the request was out. A resumed thread's history is the rollout it resumed, so the model picks up where it was.
  */
 /** Codex's stream retries (its `stream_max_retries` default), and what modelTurn returns for a turn interrupted between them. */
 const STREAM_RETRIES = 5;
@@ -287,6 +287,8 @@ const INTERRUPTED = Symbol('interrupted');
 async function modelTurn(turnId) {
   let retries = 0;
   for (;;) {
+    // This request holds every steer recorded so far.
+    active?.steers.splice(0);
     const input = thread.lines.filter((l) => l.type === 'response_item').map((l) => l.payload);
     const tools = thread.dynamicTools.map((t) => ({ type: 'function', name: t.name, description: t.description ?? '', parameters: t.inputSchema ?? { type: 'object', properties: {} } }));
     // With `FAKE_CODEX_CUT=drop` a `turn/interrupt` mid-answer drops the request, as Codex does: the turn ends there, and no
@@ -396,6 +398,8 @@ async function modelTurn(turnId) {
     write('event_msg', { type: 'item_completed', thread_id: thread.id, turn_id: turnId, item: { type: 'AgentMessage', id: itemId, content: [{ type: 'Text', text }] } });
     write('response_item', { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
     notify('item/completed', { threadId: thread.id, turnId, item: { type: 'agentMessage', id: itemId, text } });
+    // As Codex does, a turn whose last answer a steer came beside asks once more, with the steer.
+    if (active?.steers.length && !active.interrupted) continue;
     return text;
   }
 }

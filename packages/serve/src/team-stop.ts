@@ -7,13 +7,15 @@ import { offReason, WAKE_RESTS, wakeOf } from "./run-wakes.js";
 import type { Store, TriggerRow } from "./store/index.js";
 import { type Labels, workerOf, type WorkerStore } from "./team-proof.js";
 import { startRowId, TEAM_STOPPED, teamGrant, teamOf, WORKER_LABEL, WORKERS_STOP_WITH_LEAD } from "./team.js";
+import { isObject } from "./validate.js";
 import { STARTED_BY } from "./wake-run.js";
 
-/** The wakes of run `runId` put to rest, as a person's stop does (triggers.ts restWakes), from either process. */
+/** The wakes of run `runId` put to rest, as a person's stop does (triggers.ts restWakes), from either process. One a
+ *  person turns off or removes meanwhile keeps that word. */
 async function restWakes(store: Store, agentId: string, runId: string, detail: string, now: number): Promise<void> {
   for (const row of await store.triggers.list(agentId)) {
     if (!wakeOf(row.target) || (row.target as { run_id?: unknown }).run_id !== runId || row.disabled !== null) continue;
-    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } });
+    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: null });
     for (const firing of await store.triggers.pending(row.id)) if (firing.status === "due") await store.triggers.settle(row.id, firing.key, { status: "skipped", reason: detail });
   }
 }
@@ -27,7 +29,11 @@ export async function endWorker(store: Store, lead: string, name: string, now: n
   const detail = "Its lead stopped it, or was stopped.";
   for (const row of rows ?? (await teamRows(store, lead))) {
     if (teamOf(row.target)!.name !== name) continue;
-    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: TEAM_STOPPED, detail } });
+    // Keep the stop visible to the runner and to unarchive. A repeated stop carries the original reason forward.
+    const off = !row.enabled && isObject(row.disabled) ? row.disabled : undefined;
+    const before = off?.reason === TEAM_STOPPED ? off.before : off;
+    const disabled = { at: new Date(now).toISOString(), reason: TEAM_STOPPED, detail, ...(before ? { before } : {}) };
+    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled });
     for (const firing of await store.triggers.pending(row.id)) if (firing.status === "due") await store.triggers.settle(row.id, firing.key, { status: "skipped", reason: detail });
   }
   for (const run of await store.runs.list({ labels: { [STARTED_BY]: lead, [WORKER_LABEL]: name } })) {

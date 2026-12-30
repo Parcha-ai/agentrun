@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { answerText } from "../dist/question-answers.js";
 import { pendingOf } from "../dist/run-view.js";
+import { prepareAsk, questionsOf } from "../dist/questions.js";
 import { askPerson } from "../dist/tools.js";
 
 const options = [{ label: "Move" }, { label: "Stay" }];
@@ -12,7 +13,7 @@ const bad = async (change) => (await ask({ ...one, ...change }))[0];
 test("1. a plain ask keeps its result", async () => {
   assert.deepEqual(await askPerson.execute({ question: "Where?" }), {
     details: { question: "Where?" }, control: { terminate: true },
-    output: [{ type: "text", text: "Asked the person: Where?. Waiting for their answer." }],
+    output: [{ type: "text", text: "Asked the person: Where? Waiting for their answer." }],
   });
 });
 
@@ -84,7 +85,7 @@ test("3. ask_person takes either form, ignores answers and keeps the first four 
   assert.equal(result.control.terminate, true);
   assert.deepEqual(result.details.questions, [
     { question: "First?", multiSelect: false }, ...[one, one].map(q => ({ ...q, multiSelect: false })),
-    { ...one, question: "Where?\nWhere?", multiSelect: false },
+    { question: "Where?\nWhere?", multiSelect: false },
   ]);
   assert.deepEqual(await bad({ options: [...options, { label: "Other" }] }), { ...one, multiSelect: false });
 });
@@ -102,6 +103,31 @@ test("3. a broken list leaves the question, a bad optional field goes alone", as
   assert.deepEqual(cleaned, { header: "ab", question: "ab", options: [{ label: "A", description: "a\nb", preview: "a\nb" }, options[1]], multiSelect: false });
 });
 
+test("words on two lines, or on both sides of a tab, stay apart in a question and its header, by one space", async () => {
+  for (const [question, shown] of [
+    ["Pay these?\n10\n20 euros", "Pay these? 10 20 euros"], ["Send it to:\r\n\r\nAda\u2028Ben\n", "Send it to: Ada Ben"], ["\tBoxes: \t 10", "Boxes: 10"],
+    ["Two  spaces stay", "Two  spaces stay"], ["Pay 1\u200b0 euros?", "Pay 10 euros?"], ["Pay\n\u200b\n10", "Pay 10"],
+  ]) {
+    // A harness reads them once, pi twice: what it was given, and what came of that.
+    const read = prepareAsk({ questions: [{ ...one, question, header: "To\nwhom", options: [{ label: "A", description: "one\ttwo\n\tthree" }, options[1]] }] });
+    for (const input of [read, { questions: [{ ...one, question, header: "To\nwhom", options: [{ label: "A", description: "one\ttwo\n\tthree" }, options[1]] }] }]) {
+      const [q] = questionsOf(input);
+      assert.deepEqual([q.question, q.header, q.options[0].description], [shown, "To whom", "one two\nthree"]);
+    }
+  }
+  const long = (n) => questionsOf({ questions: [{ ...one, question: `${"x".repeat(n)}\ny`, options }] })[0];
+  assert.deepEqual([long(1_998).options?.length, long(1_999).options], [2, undefined]);
+});
+
+test("a held value written over two lines stays covered, in one reading and in two", () => {
+  const redact = text => text.replaceAll("held-answer-123", "[hidden]"), split = "Use held-answer\n-123 now?\nYes";
+  const raw = { questions: [{ question: split, header: "held-answer\t-123", options: [{ label: "A", description: "held-answer\t-123" }, { label: "B" }] }] };
+  for (const input of [raw, prepareAsk(raw)]) {
+    const shown = JSON.stringify(questionsOf(input, redact));
+    assert.ok(!shown.includes("-123") && shown.includes("[hidden]"), shown);
+  }
+});
+
 test("11. dropped fields and a shared limit, last preview first", async () => {
   for (const [multiSelect, description, preview, left_out] of [
     [true, "ok", "x", ["preview"]], [false, 1, 2, ["description", "preview"]],
@@ -114,4 +140,16 @@ test("11. dropped fields and a shared limit, last preview first", async () => {
   const big = { ...one, options: options.map(o => ({ ...o, preview: "x".repeat(8000) })) };
   const all = await ask(big, big, big, big);
   assert.deepEqual(all.flatMap(q => q.options.map(o => o.preview?.length ?? o.left_out)), [8000,8000,8000,8000,8000,["preview"],["preview"],["preview"]]);
+});
+
+test("a fourth question that a fifth was added to offers no choices: one press would answer two", () => {
+  const ask = (question, more) => ({ question, multiSelect: false, options: [{ label: "Green" }, { label: "Blue" }], ...more });
+  const four = ["Lid?", "Box?", "Label?", "Ribbon?"].map((question) => ask(question));
+  assert.deepEqual(questionsOf({ questions: four }).map((q) => q.options?.length), [2, 2, 2, 2]);
+  for (const more of [[ask("Bag?")], [{ question: "Bag?" }], [ask("Bag?", { multiSelect: true }), ask("Card?")]]) for (const args of [{ questions: [...four, ...more] }, prepareAsk({ questions: [...four, ...more] })]) {
+    const read = questionsOf(args);
+    assert.deepEqual(read.map((q) => q.options?.length), [2, 2, 2, undefined]);
+    // Both are read, and answered in words.
+    assert.equal(read[3].question, ["Ribbon?", ...more.map((q) => q.question)].join("\n"));
+  }
 });

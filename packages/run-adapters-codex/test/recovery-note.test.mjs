@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { INTERRUPTED_TEXT, openDrive } from '@parcha/agentrun-kernel/kernel';
-import { placeSubmissions, recoveryNote, toolBridge } from '@parcha/agentrun-kernel/process';
+import { NativeJournal, placeSubmissions, recoveryNote, settleUnread, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { repairOutput } from '../dist/harness.js';
 import { codeMode, NESTED_STREAM, SHOWN_STREAM } from '../dist/code-mode.js';
@@ -199,4 +199,37 @@ test("a turn's recovery note counts the completed calls whose output the thread 
   const fresh = await told([]);
   assert.equal(fresh.split('\n').filter((l) => l.startsWith('- ')).length, 9);
   assert.doesNotMatch(fresh, /above/);
+});
+
+test("a turn a person stopped: a thread started after the stop is told of it once, however it was started; the thread it ran on is not; a process lost later in that turn is told on both", async () => {
+  for (const later of [true, false]) {
+    const store = memorySessionStore();
+    const open = async () => openDrive({ writer: await store.open('stopped'), signal: new AbortController().signal });
+    const first = await open();
+    const start = async (drive, threadId) => {
+      const journal = new NativeJournal(drive);
+      journal.append('codex.thread', { threadId, path: `${threadId}.jsonl` });
+      await journal.flush();
+    };
+    await start(first, 't1');
+    await first.submit({ id: 's1', kind: 'prompt', text: 'Pay the invoice.' });
+    await placeSubmissions(first, first.pending());
+    await toolBridge(first, [tool('pay', 'never', async () => ({ text: 'paid' }))], { live: false }).call('pay', {}, 'c5');
+    assert.equal(await settleUnread(first, []), false);
+    // A terminal joined before the next message: its drive started the new thread, so that message's drive resumes it.
+    if (later) await start(first, 't2');
+    const thread = later ? 't2' : 't1';
+    const told = [];
+    const mode = (drive) => codeMode({ ctx: drive, machine: {}, journal: new NativeJournal(drive), logged: new Set(), synced: async () => {}, bridge: { get: () => undefined }, log() {}, lines: [], rpc: () => ({ request: async (method, params) => { if (method === 'thread/inject_items') told.push(params.items[0].content[0].text); return {}; } }), guard: (p) => p, threadId: () => thread, tries: 1 });
+    const next = await open();
+    await next.submit({ id: 's2', kind: 'prompt', text: 'Stop there.' });
+    for (let i = 0; i < 2; i += 1) assert.equal(await mode(next).resumeTurn(recoveryNote(next.state()), []), 'Stop there.');
+    assert.deepEqual(told.map((text) => /\[\w+\]/.exec(text)[0]), later ? ['[Stopped]'] : []);
+    if (later) assert.match(told[0], /- pay, call c5: completed/);
+    await placeSubmissions(next, next.pending());
+    const lost = await open();
+    await mode(lost).resumeTurn(recoveryNote(lost.state()), []);
+    assert.match(told.at(-1), /\[Recovery\][^]*carry on with the task/);
+    assert.equal(told.length, later ? 2 : 1);
+  }
 });

@@ -67,6 +67,26 @@ test('every joined client gets harness words at notice level and runner messages
   }
 });
 
+test('a kept notice (said with keep) reaches every live and joining client once, every client that joins later once, and a second kept notice is ignored', async () => {
+  const hub = hubOn();
+  const live = client();
+  const joining = client();
+  hub.join(live, door());
+  await tick();
+  hub.join(joining, door());
+  const first = 'A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.';
+  hub.said(first, { keep: true });
+  hub.said('A second notice that must not go out.', { keep: true });
+  await tick();
+  const later = client();
+  hub.join(later, door());
+  await tick();
+  const noticesOf = ({ frames }) => frames.map((f) => f.message).filter((m) => m?.type === 'system' && m?.subtype === 'informational').map((m) => [m.level, m.content]);
+  for (const one of [live, joining, later]) {
+    assert.deepEqual(noticesOf(one), [['notice', first]]);
+  }
+});
+
 test('a client that joins is sent the turn as the SDK\'s messages, read from the transcript: no attachment, queue or cost line', async () => {
   const hub = hubOn();
   const one = client();
@@ -1409,7 +1429,7 @@ const ASKED = [
 ];
 
 test('a stopped call result line is handed to the terminal as interrupted, leaving the transcript line unchanged', () => {
-  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL]) {
+  for (const text of [STOPPED_CALL, STOPPED_BEGUN_CALL, `${STOPPED_BEGUN_CALL}\nIts own calls: mail completed`]) {
     const line = resultLine(ASKED, CALL, { text, isError: true });
     const before = structuredClone(line);
     const shown = lineMessage(line, () => undefined);
@@ -1564,5 +1584,98 @@ test('lineMessage passes a valid timestamp on for every kind of line it shows, a
       const plain = lineMessage(without, fromRunner);
       assert.equal('timestamp' in plain, false, `${label} with ${String(bad)}`);
     }
+  }
+});
+
+for (const commands of [true, false]) {
+  test(`stop_task awaits only the listed agent's stop, with command stops ${commands ? 'enabled' : 'disabled'}`, async () => {
+    const hub = hubOn();
+    const one = client();
+    const asked = [], sent = [];
+    const pending = Promise.withResolvers();
+    hub.stopAgent = (id) => (asked.push(id), asked.length === 1 ? pending.promise : Promise.reject(new Error('agent already stopped')));
+    const attached = hub.join(one, { ...door(), ...(commands ? { stopTask: async (id) => sent.push(id) } : {}) });
+    await tick();
+    const stop = (id) => asks(attached, id, { subtype: 'stop_task', task_id: 'a1' });
+    const answers = () => one.frames.map((f) => f.message?.response).filter(Boolean);
+    hub.child({ id: 'a1', state: 'running' });
+    stop('first');
+    await tick();
+    assert.deepEqual([asked, answers()], [['a1'], []]);
+    pending.resolve();
+    await tick();
+    assert.deepEqual(answers(), [{ subtype: 'success', request_id: 'first' }]);
+    stop('again');
+    await tick();
+    assert.deepEqual(answers().at(-1), refused('again', 'agentrun: agent already stopped'));
+    hub.child({ id: 'a1', state: 'idle' });
+    stop('late');
+    await tick();
+    assert.deepEqual(answers().at(-1), refused('late', commands ? 'agentrun: this run has no such background command' : 'agentrun: ask the agent to stop it'));
+    assert.deepEqual([asked, sent], [['a1', 'a1'], []]);
+  });
+}
+
+test('turnEnded clears the list before the result and names the remaining agents once afterwards', async () => {
+  const hub = hubOn();
+  const clients = [client(true), client(true)];
+  for (const one of clients) hub.join(one, door());
+  await tick();
+  hub.turnStarted();
+  hub.child({ id: 'done', state: 'running' });
+  hub.child({ id: 'done', state: 'idle' });
+  hub.child({ id: 'a', title: 'First\nagent', state: 'running' });
+  hub.child({ id: 'b', title: 'B'.repeat(90), state: 'running' });
+  for (const one of clients) one.frames.length = 0;
+  hub.turnEnded();
+  hub.turnEnded();
+  for (const one of clients) {
+    assert.deepEqual(one.frames.map(({ message }) => message.subtype), ['background_tasks_changed', 'error_during_execution', 'informational']);
+    assert.deepEqual(one.frames[0].message.tasks, []);
+    assert.equal(one.frames[2].message.content, `These agents were stopped with the turn: "First agent", "${'B'.repeat(80)}". Ask for them to go on if you still want them.`);
+  }
+  const later = client(true);
+  hub.join(later, door());
+  await tick();
+  assert.deepEqual(later.frames.at(-1).message.tasks, []);
+  for (const ids of [['a'], [...'abcdefg']]) {
+    hub.turnStarted();
+    for (const id of ids) hub.child({ id, state: 'running' });
+    hub.turnEnded();
+    assert.equal(later.frames.at(-1).message.content, ids.length === 1
+      ? 'The agent "a" was stopped with the turn. Ask for it to go on if you still want it.'
+      : 'These agents were stopped with the turn: "a", "b", "c", "d", "e" and 2 more. Ask for them to go on if you still want them.');
+  }
+});
+
+test('get_workspace_diff answers only its client and never holds up a stop', async () => {
+  const hub = hubOn();
+  const [one, other] = [client(), client()];
+  const pending = Promise.withResolvers();
+  const open = { ...door(), diff: () => pending.promise };
+  const attached = hub.join(one, open);
+  hub.join(other, door());
+  await tick();
+  asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+  asks(attached, 's1', { subtype: 'interrupt' });
+  await tick();
+  assert.deepEqual(open.calls, [['interrupt']]);
+  assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 's1' }]);
+  const diff = { source: { kind: 'working-tree' }, hunks: [] };
+  pending.resolve(diff);
+  await tick();
+  assert.deepEqual(responses(one)[1], { subtype: 'success', request_id: 'd1', response: { diff } });
+  assert.deepEqual(responses(other), []);
+});
+
+test('get_workspace_diff tells a run with no checkout from a read that failed', async () => {
+  const failed = async () => { throw new Error('failed'); };
+  for (const [diff, noDiffReason] of [[undefined, 'no-repository'], [async () => undefined, 'no-repository'], [failed, 'diff-failed']]) {
+    const one = client();
+    const attached = hubOn().join(one, { ...door(), diff });
+    await tick();
+    asks(attached, 'd1', { subtype: 'get_workspace_diff' });
+    await tick();
+    assert.deepEqual(responses(one), [{ subtype: 'success', request_id: 'd1', response: { diff: null, noDiffReason } }]);
   }
 });

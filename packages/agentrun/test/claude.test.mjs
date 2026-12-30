@@ -16,6 +16,7 @@ import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeT
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
+import { terminalEnds } from "./pane-support.mjs";
 import { cli, refusedPort, scratch } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
@@ -66,6 +67,14 @@ const typedNow = (again) => {
   ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: again ? "typed-2" : "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => (once && (typedNow(true)), process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))));
   if (!once) sent();
 };
+// FAKE_PICKS: the answers given to each of Claude Code's own pickers the shim opens.
+if (process.env.FAKE_PICKS) {
+  const picked = new Set();
+  setInterval(() => {
+    const ids = existsSync(process.env.FAKE_READS) ? [...readFileSync(process.env.FAKE_READS, "utf8").matchAll(/"request_id":"([^"]+)","request":\{"subtype":"can_use_tool"/g)] : [];
+    for (const [, id] of ids) if (!picked.has(id) && picked.add(id)) ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: { answers: JSON.parse(process.env.FAKE_PICKS) } } } } }] }), () => {});
+  }, 100);
+}
 const after = process.env.FAKE_SENDS_AFTER;
 if (process.env.FAKE_SENDS && !after) setTimeout(() => typedNow(), 500);
 else if (process.env.FAKE_SENDS) {
@@ -700,6 +709,26 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   assert.match(ended, /this run's budget is spent/);
 });
 
+test("a run that asks with choices while its session is gone: what is picked in Claude Code's own picker goes to the run as the answer to that question", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-away-picks");
+  const asked_at = "2026-01-01T00:00:00.000Z";
+  const questions = [{ question: "Which color?", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }];
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, messageAnswers: [{ status: 502, message: "bad gateway" }], endsWith: { status: "input_required", pending: { kind: "question", question: "Which color? [Red, Green]", asked_at, questions } } });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_PICKS: JSON.stringify({ "Which color?": "Green" }), FAKE_STAY_MS: "50000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length > 1, 45_000);
+  const [{ key, ...message }, second] = seen.messages;
+  assert.deepEqual(second, { key, ...message }, "the first got no answer: the picker came back, and the same pick is the same message");
+  assert.match(readFileSync(reads, "utf8"), /agentrun: the server did not answer, and may have what you picked\. If the question opens again, pick again: it is still one answer/);
+  assert.deepEqual(message, { answers: [{ question: 0, picked: ["Green"] }], question_asked_at: asked_at });
+  assert.match(key, /^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(readFileSync(reads, "utf8"), /the run asks you/);
+  job.kill("SIGTERM");
+  await closed;
+});
+
 test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {
   const { dir, claude, env } = setUp("claude-away-elsewhere");
   // A page is in the order its rows changed in, each with its place (`seq`) in the run.
@@ -956,6 +985,17 @@ test("a call a stop cut is drawn as interrupted once the run reads idle or stopp
     await closed;
   };
   await Promise.all([attached("idle"), attached("working"), attached("waiting", "input_required"), attached("working", "working", { status: "completed", state: "idle" }), attached("working", "stopped", { status: "input_required", state: "idle", pending: { kind: "stopped" } })]);
+});
+
+terminalEnds("claude", "Claude Code", async (t, run, watch) => {
+  const { dir, claude, env } = setUp("claude-last");
+  // A normal close without the end marker lets a completed or stopped run close instead of waiting for input.
+  const reason = run?.status === "failed" || !run ? "the run ended" : "";
+  const { base } = await standIn(t, watch ? { first: run } : {
+    closeWith: { code: 1000, reason, afterMs: 300 }, endsWith: run, runAnswers: run ? [] : Array(100).fill(403),
+  });
+  const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  return { ...out, base };
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

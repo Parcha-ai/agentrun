@@ -218,9 +218,9 @@ const CASES = [
     run: "running", fates: { w1: "waiting" },
   },
   {
-    name: "only a message that never reopens is refused as before when no other message opens the run",
+    name: "a message that never reopens is withdrawn too when no other message opens the run, for the stop left it unread",
     steps: [...FIRST_TURN, { reopen: "m1" }, { claim: true }, { steer: "n1", body: { reopens: false } }, { stop: "s1" }, { end: STOPPED, take: ["s1"] }],
-    run: "stopped", fates: { m1: "withdrawn", n1: "refused" },
+    run: "stopped", fates: { m1: "withdrawn", n1: "withdrawn" },
   },
 ];
 

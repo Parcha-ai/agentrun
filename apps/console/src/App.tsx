@@ -79,7 +79,8 @@ import { createConnection } from "@/lib/connection";
 import type { ChatGPTView } from "@/lib/v2";
 import { appendRuns, keeper, keepersByRun, sendOnce, uuid } from "@/lib/idempotency";
 import { waitingOf } from "@/lib/learning";
-import { asksPerson, FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, pollSettled, rerunBody } from "@/lib/needs";
+import { FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, needsPerson, pollSettled, rerunBody } from "@/lib/needs";
+import { wakeOf } from "@/lib/wake";
 import { placesOf } from "@/lib/place";
 import { type Problem, problem } from "@/lib/problem";
 import { type Template, templatePick, tryTemplate } from "@/lib/templates";
@@ -776,7 +777,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         if (reads[2]?.status === "fulfilled") setLiveRead(true);
         setNeeds((prev) => {
           const { needs: next } = mergeNeeds(prev, reads);
-          return { asking: next.asking.filter(asksPerson), failed: next.failed.filter((r) => Date.parse(r.ended_at ?? r.created_at) > day), live: next.live };
+          return { asking: next.asking.filter(needsPerson), failed: next.failed.filter((r) => !wakeOf(r) && Date.parse(r.ended_at ?? r.created_at) > day), live: next.live };
         });
       });
     // Never two reads at once: the next starts 10 s after the last has settled, so an older one can't land last.
@@ -787,8 +788,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   const answerKeys = useRef(keepersByRun()).current;
   // After an action the strip reads again in a moment, so an answered question or a run started again leaves it.
   const later = () => setTimeout(() => setNeedsTry((n) => n + 1), 2500);
-  const answer = async (runId: string, text: string) => {
-    try { await sendOnce(answerKeys(runId), runId, text, v2.sendMessage); later(); return null; } catch (e) { return problemOf(e); }
+  const answer = async (runId: string, text: string, askedAt?: string) => {
+    try { await sendOnce(answerKeys(runId), runId, text, v2.sendMessage, askedAt); later(); return null; } catch (e) { return problemOf(e); }
   };
   // A run is started again with the input and files its read serves (a list's run carries none), its effort and its
   // spend cap. Each start keeps its key until it lands, so a retry after a lost answer is the same start; the runs that

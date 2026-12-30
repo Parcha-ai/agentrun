@@ -544,13 +544,15 @@ for (const [listed, launch, handed] of [
   ["codex", { subagents: { enabled: false } }, undefined],
   ["codex", { subagents: { max_threads: 2 } }, { maxThreads: 2, maxDepth: 1 }],
   ["codex", { subagentsDefault: { enabled: false } }, undefined],
+  // Started while the operator let its harness have none, so it has none since.
+  ["codex", { subagents: { enabled: true }, subagentsOffered: undefined }, undefined],
 ]) {
   test(`with sub-agents listed for ${listed === undefined ? "nothing" : JSON.stringify(listed)} and ${JSON.stringify(launch)}, a run's adapter is handed ${JSON.stringify(handed) ?? "none"}`, async (t) => {
     const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "subagents-table-")), "table.mjs");
     t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
     writeFileSync(table, `export const entries = () => ({ codex: { adapter: async (env, needs) => { throw new Error("handed " + JSON.stringify(needs.subagents ?? null)); } } });\n`);
     await assert.rejects(
-      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch, prepare: (data) => linkHarnesses(data) }),
+      specOn(t, "codex", { env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, ...(listed === undefined ? {} : { AGENTRUN_SUBAGENTS_HARNESSES: listed }) }, launch: { subagentsOffered: true, ...launch }, prepare: (data) => linkHarnesses(data) }),
       (error) => error.message === `handed ${JSON.stringify(handed ?? null)}` || assert.fail(error),
     );
   });
@@ -565,7 +567,7 @@ for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(
   const box = sandboxForClaim();
   let data;
   const failed = await specOn(t, "codex", {
-    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
+    env: { NODE_TEST_CONTEXT: "child-v8", AGENTRUN_HARNESS_TABLE: table, AGENTRUN_SUBAGENTS_HARNESSES: "codex" }, launch: { subagentsOffered: true }, prepare: (dir) => ((data = dir), linkHarnesses(dir)),
     deps: { computerForClaim: async (...args) => ({ ...(await box.forClaim(...args)), ...(replaced ? { replaced } : {}) }) },
   }).then(() => assert.fail("handed nothing"), (error) => error.message);
   assert.match(failed, /^handed /);
@@ -588,6 +590,45 @@ test("a codex run on auto is handed agentrun's own web_search in its session's t
   assert.equal(search.length, 1, `one web_search in the session's tools: ${built.session.tools.map((tool) => tool.name).join(", ")}`);
   const { WEB_SEARCH_DESCRIPTION } = await import("@parcha/agentrun-web");
   assert.equal(search[0].description, WEB_SEARCH_DESCRIPTION, "agentrun's own web_search, its description the web package's, not the model provider's search");
+});
+
+test("a place that changes is read by the model's own call alone: in Codex's own code mode, beside sub-agents and on Cursor there is no tool for it, and a question that asks for it is not asked", async (t) => {
+  const openai = (modelId) => ({ provider: "openai", modelId });
+  // Cursor's entry and facts, its adapter a stand-in: nothing is installed or started.
+  const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-table-")), "table.mjs");
+  t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
+  writeFileSync(table, 'export const entries = () => ({ cursor: { adapter: async () => ({ id: "cursor", check: () => [] }) } });');
+  for (const [what, harness, model, follows, { told = true, ...more } = {}] of [
+    ["alone", "codex", openai("gpt-5.4-mini"), true],
+    ["on a runner not told that its server offers it", "codex", openai("gpt-5.4-mini"), false, { told: false }],
+    ["in its code mode", "codex", openai("gpt-6-sol"), false],
+    ["beside sub-agents", "codex", openai("gpt-5.4-mini"), false, { subagentsOffered: true }],
+    ["past the server", "cursor", { provider: "cursor", modelId: "default" }, false],
+  ]) await t.test(what, async (t) => {
+    const { spec: built } = await specOn(t, harness, {
+      model, env: { AGENTRUN_SUBAGENTS_HARNESSES: "codex", AGENTRUN_HARNESS_TABLE: table, NODE_TEST_CONTEXT: "child-v8" }, body: { tools: ["ask_person"] },
+      launch: { deviceAnswers: ["location", "live_location"], ...more }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ ...OWN_MACHINE(), livePlaces: told }) },
+    });
+    const [ask, place] = ["ask_person", "person_location"].map((name) => built.session.tools.find((tool) => tool.name === name));
+    const { wants, live } = ask.inputSchema.properties.questions.items.properties;
+    assert.deepEqual([place !== undefined, live !== undefined, wants.enum], [follows, follows, ["location"]]);
+    const asks = (more) => ask.call({ questions: [{ question: "Where are you?", wants: "location", ...more }] }, { callId: `ask-${Object.keys(more)}`, signal: new AbortController().signal });
+    const followed = await asks({ live: true });
+    assert.equal(followed.isError === true, !follows, followed.text);
+    assert.match(followed.text, follows ? /^Asked the person/ : /^Nobody was asked: .* Ask again without live, for one place\.$/);
+    assert.match((await asks({})).text, /^Asked the person/);
+  });
+});
+
+test("a run started while its server offered it reads a place only where its runner is told that the server offers it now", async (t) => {
+  const { held } = await import("../dist/runner/held.js");
+  const { liveRows } = await import("../dist/live-place.js");
+  for (const livePlaces of [true, false, undefined]) await t.test(`livePlaces ${livePlaces}`, async (t) => {
+    const { store } = await specOn(t, "codex", { ownProcess: true, model: { provider: "openai", modelId: "gpt-5.4-mini" }, body: { tools: ["ask_person"] }, launch: { deviceAnswers: ["location", "live_location"] }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ livePlaces }) } });
+    const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date().toISOString(), live: true };
+    for (const [key, value] of Object.entries(await liveRows(store, RUN, "token:a", given, Date.now()))) if (value !== undefined) await store.settings.put(key, value);
+    assert.match(await held().personLocation(), livePlaces ? /latitude 52\.52/ : /^The person no longer shares where they are/);
+  });
 });
 
 test("a claude-agent run whose answer misses its output schema is asked once more in the same session, in the server's words, and ends on the corrected answer", { timeout: 180_000 }, async (t) => {
@@ -1298,7 +1339,7 @@ test("a claude-agent sub-agent sent on after the computer was replaced shows its
   );
   await server.runs.create(
     { id: RUN, agentId: "agent-1", revisionId: "rev-1" },
-    { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-haiku-5-5" } } },
+    { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness: "claude-agent", subagents_offered: true, model: { provider: "anthropic", modelId: "claude-haiku-5-5" } } },
   );
   await server.flush?.();
 

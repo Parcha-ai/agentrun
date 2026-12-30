@@ -201,3 +201,20 @@ test("a nested call given a signal of its own runs on it: one already aborted ne
   assert.equal((await bridge.call('outer', {}, 'c7')).text, 'outer went on');
   assert.ok(!log.includes('whole'), `the nested call's work never ran on the outer call's signal alone: ${JSON.stringify(log)}`);
 });
+
+for (const endsAlone of [true, false]) {
+  test(`a nesting call cut by its own signal ${endsAlone ? 'ends alone with an error where its bridge says so: the drive goes on' : 'halts the drive elsewhere'}`, async () => {
+    const halted = [];
+    const drive = await openDrive({ writer: await memorySessionStore().open('nesting-cut'), signal: new AbortController().signal, halt: (reason) => void halted.push(reason) });
+    const own = new AbortController();
+    const outer = {
+      name: 'outer', description: 'Waits for its signal.', inputSchema: { type: 'object' }, replay: 'safe', nests: true,
+      execute: (_args, io) => new Promise((_, reject) => { io.signal.addEventListener('abort', () => reject(io.signal.reason), { once: true }); own.abort(new Error('stopped')); }),
+    };
+    const call = toolBridge(drive, [payTool([]), outer], endsAlone ? { endsAlone } : {}).call('outer', {}, 'cut', own.signal);
+    if (endsAlone) assert.deepEqual(await call, { text: 'stopped', isError: true });
+    else await assert.rejects(call, /stopped/);
+    assert.equal(halted.length, endsAlone ? 0 : 1);
+    assert.equal(drive.signal.aborted, !endsAlone);
+  });
+}

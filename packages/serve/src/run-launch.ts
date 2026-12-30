@@ -1,6 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
-import { deviceKindsOf } from "./device-answers.js";
-import type { DeviceKind } from "./questions.js";
+import { offersOf } from "./device-answers.js";
+import type { Offer } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -27,7 +27,7 @@ import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.j
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { hostScopeOf, type HostScope } from "./host-scope.js";
-import { goalOnLaunch, type GoalOnLaunch } from "./goal-says.js";
+import { type HostCap, hostCapOf } from "./host-cap.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
@@ -63,9 +63,17 @@ function storedFeatures(value: unknown): value is RunFeatures {
     (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
 }
 
+/** An earlier run as a launch names it (RunLaunch.filesFromRun). `missing`: its last files, or those of the run its own
+ *  came from, may be missing from its folder (earlier-run.ts). */
+export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true };
+const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
+  const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
+  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
+};
+
 export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -92,9 +100,6 @@ export interface RunLaunch {
   readonly model?: { readonly provider: string; readonly modelId: string };
   readonly effort?: string;
   readonly maxCostUsd?: number;
-  /** What its host says of the run for a server that keeps it going (going-on.ts; RunCreate `goal`). `hostKey`: its model
-   *  key is the host's, made for its own gateway, so another model may be asked on it. */
-  readonly goal?: GoalOnLaunch;
   /** The run's budgets as its start named them (run-limits.ts), which add up to `maxCostUsd`; absent for a run started
    *  without them. A raise's are on its command row (limitsNowOf). */
   readonly limits?: RunLimits;
@@ -133,10 +138,16 @@ export interface RunLaunch {
   /** The server's sub-agents default when the run started (subagents-setting.ts serverSubagents): what a claim resolves the
    *  run's and its revision's setting over, so a runner configured apart from the server follows the server's word. */
   readonly subagentsDefault?: SubagentsSetting;
+  /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
+   *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
+  readonly subagentsOffered?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+   *  A raise's is on its command row. */
+  readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
   /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
@@ -166,6 +177,9 @@ export interface RunLaunch {
   /** The machine somebody else made that the run works on, in place of any computer of its agent's
    *  (workspace/existing-for-claim.ts): every claim of the run opens it. A launch whose field can't be read is none. */
   readonly existingComputer?: ExistingMachine;
+  /** The earlier run whose whole folder this one starts with (RunCreate `files_from_run`, earlier-run.ts), and that run's
+   *  epoch as it had ended then. */
+  readonly filesFromRun?: FilesFromRun;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -399,7 +413,6 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.onModelKeySpent ? { on_model_key_spent: launch.onModelKeySpent } : {}),
     ...(launch.ownKey ? { own_key: true } : {}),
     ...(launch.capPricing ? { cap_pricing: launch.capPricing } : {}),
-    ...(launch.goal ? { goal: { ...(launch.goal.hostKey ? { host_key: true } : {}), ...(launch.goal.byHost ? { by_host: true } : {}) } } : {}),
     ...(launch.github ? { github: launch.github } : {}),
     ...(launch.modelAccess ? { model_access: modelAccessBody(launch.modelAccess) } : {}),
     ...(launch.modelAccessMoved ? { model_access_moved: modelAccessMovedBody(launch.modelAccessMoved) } : {}),
@@ -407,7 +420,9 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.revisionMoves ? { revision_moves: revisionMovesBody(launch.revisionMoves) } : {}),
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
+    ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
+    ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
     ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
@@ -418,6 +433,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
+    ...(launch.filesFromRun ? { files_from_run: { ...launch.filesFromRun } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -494,7 +510,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
-  const deviceAnswers = deviceKindsOf(stored.device_answers);
+  const deviceAnswers = offersOf(stored.device_answers);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -508,6 +524,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   // Unread, the run would go on in its agent's own computer, or in none.
   const existingComputer = existingComputerOf(stored.existing_computer);
   if (stored.existing_computer !== undefined && !existingComputer) return undefined;
+  // Unread, the run would start on an empty folder.
+  const filesFromRun = filesFromRunOf(stored.files_from_run);
+  if (stored.files_from_run !== undefined && !filesFromRun) return undefined;
   const boxAllow = readBoxAllow(stored.box_allow);
   const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
@@ -556,7 +575,6 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.on_model_key_spent === "wait" ? { onModelKeySpent: "wait" as const } : {}),
     ...(stored.own_key === true ? { ownKey: true as const } : {}),
     ...(stored.cap_pricing === "expected" ? { capPricing: "expected" as const } : {}),
-    ...goalOnLaunch(stored.goal),
     ...(stored.github === "operator" ? { github: "operator" as const } : {}),
     ...(modelAccess ? { modelAccess } : {}),
     ...(readModelAccessMoved(stored.model_access_moved) ? { modelAccessMoved: readModelAccessMoved(stored.model_access_moved)! } : {}),
@@ -564,7 +582,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(revisionMoves ? { revisionMoves } : {}),
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
+    ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
+    ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
     ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),
@@ -576,6 +596,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
+    ...(filesFromRun ? { filesFromRun } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

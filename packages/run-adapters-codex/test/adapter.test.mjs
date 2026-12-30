@@ -88,6 +88,31 @@ test('a DSL agent node runs on Codex: the host tool, then submit, through the pr
   assert.deepEqual(records.filter((r) => r.kind === RUNNER_RECORDS.turn).map((r) => r.data.usd), p.seen.map(() => 15 / 1e6));
 });
 
+test('the tools offered to the model are noted by name as the provider was sent them, once while they stay the same', async () => {
+  const sent = [];
+  const calls = [['lookup', '{"q":"x"}'], ['submit', '{"value":{"answer":"found"}}']];
+  const fetch = async (_url, init) => {
+    const { tools } = JSON.parse(init.body);
+    const [name, args] = calls[Math.min(sent.length, calls.length - 1)];
+    sent.push(tools.map((tool) => tool.name).sort());
+    const events = [
+      { type: 'response.output_item.done', item: { type: 'function_call', name, arguments: args, call_id: `call_${sent.length}` } },
+      { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } },
+    ];
+    return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: { q: { type: 'string' } } }, replay: 'safe', call: async () => ({ text: 'found' }) };
+  const { adapter: codex } = adapter([], { fetch, standInEnv: { FAKE_CODEX_MODEL: 'responses' } });
+  const store = memorySessionStore();
+  const result = await runWorkflow(doc(agent({ tools: ['lookup'] })), {}, { runNode: createHarnessRunner(codex, { store, tools: [lookup] }) });
+
+  assert.equal(result.status, 'complete', JSON.stringify(result.error ?? null));
+  assert.ok(sent.length >= 2);
+  assert.deepEqual(sent, sent.map(() => ['lookup', 'submit']));
+  const noted = (await store.read(store.keys()[0])).filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.offered);
+  assert.deepEqual(noted, sent.map((names, at) => (at === 0 ? names : undefined)));
+});
+
 test("a stop while a stopped turn's recovery opens its session again stops that turn too, and it can be recovered after", async () => {
   const dir = scratch();
   const file = join(dir, 'script.json');

@@ -7,7 +7,7 @@
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
 import { COMPUTER_NOTE } from "../../timeline/index.js";
 import { KINDS } from "../journal-kinds.js";
-import { backgroundIn, idOfKey, lasted, type StoppedData } from "./background-ended.js";
+import { backgroundIn, commandLine, idOfKey, lasted, type StoppedData } from "./background-ended.js";
 
 /** What this pass's spec says of the run's computer (adapter-loop.ts HarnessRunSpec). */
 export interface ComputerNotesOf {
@@ -17,12 +17,17 @@ export interface ComputerNotesOf {
 }
 
 /** One note: its words as the model reads them, and which it is (the replaced computer's has no field; a stopped command's
- *  names its key; a stopped answer's, the entry that says it was stopped). */
-export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly answer?: number }
+ *  names its key, as one lost with its computer does; a stopped answer's, the entry that says it was stopped). */
+export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly lost?: string; readonly answer?: number }
 
 /** A person's stop of a background command: the person knows of it, so it asks no turn of its own. */
 export const stoppedNote = ({ key, ranMs }: StoppedData): ComputerNote =>
   ({ words: `${SERVER_NOTE_LABEL}background process ${idOfKey(key)} was stopped by the person at the terminal. It ran ${lasted(ranMs)}.`, stopped: key });
+
+/** A background command that stopped with its computer: said beside the message that says the computer was replaced, so it
+ *  asks no turn of its own, which would answer it after the job's answer. */
+export const lostNote = ({ key, command }: { readonly key: string; readonly command: string }, redact: (text: string) => string): ComputerNote =>
+  ({ words: `${SERVER_NOTE_LABEL}background process ${idOfKey(key)} ended: its computer was lost. Command: ${commandLine(command, redact).replace(MARKS, "&lt;")}. Its output outside the run's folder is gone.`, lost: key });
 
 interface Row { readonly id?: number; readonly kind: string; readonly data?: unknown; readonly model?: readonly unknown[] }
 interface NoteData { readonly words?: unknown; readonly reach?: unknown; readonly files?: unknown; readonly placed?: unknown; readonly answered?: unknown; readonly answer?: unknown }
@@ -117,9 +122,9 @@ export function dueComputerNotes(spec: ComputerNotesOf, entries: readonly Row[])
 
 /** The server's row for `note`, now in the conversation; `answered`: the model had spoken to it before the row was written.
  *  A stopped answer's row has no words, so the Timeline shows none: the person has read that answer. */
-export const computerNoteRow = ({ words, reach, files, stopped, answer }: ComputerNote, answered = false) => ({
+export const computerNoteRow = ({ words, reach, files, stopped, lost, answer }: ComputerNote, answered = false) => ({
   kind: COMPUTER_NOTE,
-  data: { ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}) },
+  data: { ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}), ...(lost ? { lost } : {}) },
 });
 
 /** pi's row for `note`: the row and the user message its model reads, in one entry. */

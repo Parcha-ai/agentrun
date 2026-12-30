@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, endReason, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -266,10 +266,11 @@ export const CLAUDE = {
         // A page has its rows as they changed: their place in the run is `seq`.
         return [...saidRows.values()].sort((a, b) => a.seq - b.seq);
       };
-      // Why the run has no session, by its read; `{}` while its next one isn't up yet, or no answer came. A run this
-      // terminal may not read, or that is gone, has none to wait for.
+      // Why the run has no session, by its read; `{}` while its next one isn't up yet, `{ unread }` when no answer
+      // came. A run this terminal may not read, or that is gone, has none to wait for.
       const awayOf = async ({ answer: run, refused } = {}) => {
         if ([401, 403, 404].includes(refused?.status)) return { over: true };
+        if (!run) return { unread: true };
         const cap = atCap(run, runId, targetFlags(values), "send your message here");
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
@@ -280,17 +281,18 @@ export const CLAUDE = {
           // A stop is told from the next one by the last thing said before it.
           return { ended: status, end: run.ended_at ?? talk?.at(-1)?.id, movedAt: movedAt(run), answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk };
         }
-        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
+        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
       const post = async (content, key, was) => {
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...(typeof content === "string" ? { content } : content), ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
         // The run is past the question the person saw: these words never answer another.
         if (said?.refused?.status === 412) return { moved: true };
         const later = notYet(said?.refused);
         if (said?.refused?.status < 500 || later) return { refused: printable(said.refused.message), ...later };
-        return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };
+        const again = typeof content === "string" ? "your message: send the same words again, and it is still one message" : "what you picked. If the question opens again, pick again: it is still one answer";
+        return { refused: `the server did not answer, and may have ${again}`, unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };
       };
       shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state: async () => awayOf(await readNow()), post, started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {
@@ -346,7 +348,7 @@ export const CLAUDE = {
       if (shim.paused && wokenOf(answer) && !(status && shim.ended && movedAt(answer) === shim.movedAt)) shim.woken();
       if (!answer || exited || closed || ended) return;
       // A message typed here that the run refused after it had it is said in the TUI, or once the TUI is gone if the run ended.
-      if (status && !GOES_ON.has(status)) return (ended = { status, refused: answer.refused_messages }), close();
+      if (status && !GOES_ON.has(status)) return (ended = { status, run: answer }), close();
       for (const line of shim.refusedHere(answer.refused_messages)) shim.note(`agentrun: ${line}`);
       // A completed run cut no call: one with no result here ran, and its end never reached this terminal.
       if (answer.state === "idle" && status !== "completed") shim.rested();
@@ -405,13 +407,13 @@ export const CLAUDE = {
     let read = (closed || (!ended && (shim.typedHere || shim.paused))) && (await endRead());
     for (const until = Date.now() + END_WRITTEN_MS; runEnded && !endOf(read) && !atCap(read, runId, "") && Date.now() < until; read = (await endRead()) ?? read) await sleep(250);
     const waits = atCap(read, runId, targetFlags(values));
-    for (const line of shim.refusedHere(ended?.refused ?? read?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
+    for (const line of shim.refusedHere((ended?.run ?? read)?.refused_messages)) io.stderr.write(`${say}: ${line}\n`);
     if (!waits) {
       const status = endOf(read);
-      if (status || runEnded) ended = { status };
+      if (status || runEnded) ended = { status, run: read };
     }
     if (ended) {
-      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${goOn(ended.status, back)}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${ended.status ? ` (${ended.status})` : ""}: its Claude Code session with it${endReason(ended.run)}${goOn(ended.status, back)}\n`);
       sayKept();
       return 0;
     }

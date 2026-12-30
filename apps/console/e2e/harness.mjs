@@ -356,6 +356,29 @@ export async function signedIn(page) {
   await page.waitForFunction(() => !document.querySelector('input[type="password"]'));
 }
 
+/** Waits until `card` (a locator) has stood in one place for longer than the half second the console asks of an answer
+ *  before it takes a press (src/lib/still.ts): a person reads a card first, a flow would press it as it appears. */
+export async function stood(card) {
+  await card.evaluate((el) => new Promise((done) => {
+    let place = "", since = 0;
+    const look = () => {
+      const { left, top } = el.getBoundingClientRect(), now = performance.now();
+      if (place !== `${left} ${top}`) { place = `${left} ${top}`; since = now; }
+      if (now - since > 600) done(); else setTimeout(look, 50);
+    };
+    look();
+  }));
+}
+
+/** Run `id` as the API reads it once it has ended, or after 15 s as it is. A page says Resting from the end of a turn, a
+ *  moment before the run itself has ended. */
+export async function endedRun(api, id) {
+  for (const from = Date.now(); ; await new Promise((done) => setTimeout(done, 50))) {
+    const run = await api("GET", `/runs/${encodeURIComponent(id)}`);
+    if (["completed", "failed", "cancelled"].includes(run.body.status) || Date.now() - from > 15_000) return run;
+  }
+}
+
 /** Throws with `what` unless `ok`. */
 export function check(ok, what) {
   if (!ok) throw new Error(what);

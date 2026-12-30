@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { liveRegistration } from "../dist/live-place-tool.js";
 import { metaTools } from "../dist/runner/meta-tools.js";
 import { subagentTool } from "../dist/runner/subagent.js";
 import { onMachineOf, refusedOnMachine, TOOL_LIST } from "../dist/tool-list.js";
@@ -150,6 +151,11 @@ const APART = {
     const answer = await tool.execute({ prompt: "Say so.", tools: ["read"] }, api, ctx);
     assert.equal(answer.output[0].text, "the child's answer");
   },
+  // Its answer comes from the runner's store (live-place.test.mjs), never from a file.
+  person_location: async () => {
+    const answer = await liveRegistration().execute({}, {}, ctx);
+    assert.match(answer.output[0].text, /^person_location: a place is read on the runner/);
+  },
   llm: async (host) => {
     const run = hiding(host.asked, ["work", "workspace"], { signal, env: {}, redact: (text) => text, complete: async () => ({ text: "completed" }) });
     assert.deepEqual(await TOOLS.llm.effect({ prompt: "Say so." }, run), { text: "completed" });
@@ -191,7 +197,7 @@ test("each tool that runs apart from the machine never asks for the run's files"
 
 test("the tools such a run is not offered, by name: a new one is refused only when someone says so here", () => {
   assert.deepEqual(refusedOnMachine(Object.keys(TOOL_LIST)).sort(), [
-    "browser", "calendar_events", "codemode", "email_draft", "email_file", "email_read", "email_search", "email_send", "fal", "learned_workflow", "pdf_pages", "team", "wake", "web_save",
+    "browser", "calendar_events", "codemode", "email_draft", "email_file", "email_read", "email_search", "email_send", "fal", "learned_workflow", "offload", "pdf_pages", "team", "wake", "web_save",
   ]);
   assert.deepEqual(refusedOnMachine(["read", "mcp__crm__lookup", "browser"]), ["browser"], "an MCP server's tool has no row, and is not refused by it");
 });

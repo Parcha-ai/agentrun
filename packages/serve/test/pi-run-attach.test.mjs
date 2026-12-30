@@ -18,7 +18,7 @@ import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
-import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { wakeAtPause } from "./goes-on-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, FAST_BEATS, follow, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
@@ -883,20 +883,6 @@ test("a pi client's turn reaches the door under an id the hub makes, never one t
   assert.equal(new Set(turns.map((turn) => turn.id)).size, turns.length, "each turn under an id of its own");
 });
 
-// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
-test("a pi run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const served = await sandboxServe(t, { envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
-  const { api, url, token, store } = served;
-  const id = await blankRun(api, store, "goer");
-  const tui = await attachPi(t, url, token, id);
-  tui.send({ event: { type: "prompt", message: "Take your time" }, ack: "a1" });
-  await until(() => transcript(tui).includes("user: Take your time"), "the turn going", 60_000);
-  const standing = await wakesStanding(served, "goer", id);
-  tui.send({ event: { type: "abort" }, ack: "a2" });
-  await paused(api, id);
-  await standing.gone();
-});
 
 test("pi screen: live clear drops held-back tail and is forwarded only after a piece of that id was sent; malformed clears dropped; without held no pieces go", () => {
   const sent = [];
@@ -1064,7 +1050,7 @@ test("pi front streams live assistant text ahead of message_end for present clie
   await until(() => first.got.some((f) => f.live?.text) && second.got.some((f) => f.live?.text), "live pieces for both present clients");
   assert.equal(first.got.some((f) => f.message?.type === "message_end" && f.message.message?.role === "assistant"), false, "pieces arrive ahead of message_end");
 
-  // Join a late client mid-stream: must get NO pieces for turn 0.
+  // Join a late client mid-stream, halfway through the split secret: it is sent turn 0's text so far, screened.
   const late = await dialPi(t, front);
   releaseMid();
   await pemReady;
@@ -1088,13 +1074,16 @@ test("pi front streams live assistant text ahead of message_end for present clie
     assert.equal(liveWire.includes("tool-input-secret"), false, `${label}: tool input never in live`);
   }
 
-  // First and second got live pieces for BOTH answers; late got live pieces ONLY for the second answer.
+  // All three got live pieces for BOTH answers; late's of turn 0 from the block's beginning.
   const firstIds = [...new Set(first.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   const secondIds = [...new Set(second.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   const lateIds = [...new Set(late.got.filter((f) => f.live?.text).map((f) => f.live.id))];
   assert.equal(firstIds.length, 2, `first saw both streamed turns: ${JSON.stringify(firstIds)}`);
   assert.deepEqual(secondIds, firstIds, "second saw the same two streamed turns");
-  assert.deepEqual(lateIds, [firstIds[1]], "late joiner saw no pieces for turn 0 and got pieces for turn 1");
+  assert.deepEqual(lateIds, firstIds, "the late joiner saw both streamed turns");
+  const lateTurn0 = late.got.filter((f) => f.live?.id === firstIds[0] && f.live.text).map((f) => f.live.text).join("");
+  assert.ok(lateTurn0.startsWith(`${pad}whole=[redacted] `), "from the block's beginning, its held value covered");
+  assert.ok(lateTurn0.includes("split=[redacted] "), "the value the join fell in is covered");
   const turn0Live = first.got.filter((f) => f.live?.id === firstIds[0] && f.live.text).map((f) => f.live.text).join("");
   assert.ok(turn0Live.includes("[redacted]"), "redacted marker appeared in live text");
 });
@@ -1162,7 +1151,7 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a pi run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
   const file = join(mkdtempSync(join(tmpdir(), "pi-wakes-")), "requests");
   t.after(() => rmSync(join(file, ".."), { recursive: true, force: true }));
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", [REQUESTS_ENV]: file });
   const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(lost ? { attachIdleMs: IDLE } : PAUSE_BOUNDS) } });
   await releasedRunners(served);
   const id = await blankRun(served.api, served.store, "goer");

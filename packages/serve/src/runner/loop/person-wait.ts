@@ -11,6 +11,9 @@ import type { TurnEnd } from "./turn-messages.js";
 /** What a CLI's request held at a cut turn (TurnCut) is refused with: the turn ended at the person's question. */
 const TURN_CUT_AT_QUESTION = "the turn ended at its question to the person";
 
+/** What a session with clients on it hears of its turn's question (run-adapters-codex CodexAttachSession). */
+type QuestionSession = { cutAtQuestion?(): Promise<void>; questionHeld?(): void };
+
 /** A CLI's turn cut at a turn-ending host tool's call (ask_person; timeline endsTurn). pi ends its turn on the tool's
  *  control.terminate; a CLI hands the tool's answer to its model and goes on. So once the call's end is on the record
  *  (arm), the CLI's next request of its main model is held, never admitted or booked, and asks for the cut: the CLI has
@@ -183,7 +186,7 @@ export function createPersonWait(live: {
     live.closeParkAdmission(theGate);
     const ended = await openEndedBeforePark?.(on, conversation, theGate);
     if (ended) return ended;
-    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", summary: ASK_PERSON_WAITING } });
+    const parkedAt = theGate.expect(writesEntry(KINDS.personAsked, (entry) => entry.callId === callId), { run: { state: "parked", sharesOn: true, summary: ASK_PERSON_WAITING } });
     parkedAt.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(conversation.id, { kind: KINDS.personAsked, data: { callId } }), live.context);
     await parkedAt;
@@ -219,6 +222,10 @@ export function createPersonWait(live: {
     }
     live.askCut.cutting = true;
     const settling = (async () => {
+      // A session with clients is told the stop is the question's, not a person's (a Codex session's hub).
+      // No await where it is not one: any other session's stop begins before the held request is refused.
+      const asking = theSession as QuestionSession;
+      if (asking.cutAtQuestion) await asking.cutAtQuestion();
       const stopped = theSession.interrupt().catch(() => {});
       live.askCut.done();
       await stopped;
@@ -299,6 +306,8 @@ export function createPersonWait(live: {
       endWait(mine);
       return parkingOnAsk();
     }
+    // No park, so no socket closes: a session with clients tells them the question.
+    if (!mine.sent) (theSession as QuestionSession).questionHeld?.();
     // The wait's start, once, in the journal, with the row's waiting summary (the server tells run.needs_input by it).
     if (wait.since === undefined && !mine.sent) {
       const shown = theGate.expect(writesEntry(KINDS.personAsked, (data) => holdsQuestion(data, callId)), { run: { summary: ASK_PERSON_WAITING } });

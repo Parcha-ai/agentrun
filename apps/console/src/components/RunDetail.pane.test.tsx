@@ -41,6 +41,29 @@ describe("RunDetail, a pane run's messages", () => {
     }
   });
 
+  it("says of a session at rest where it goes on, never that it was stopped or that a message goes on with it", () => {
+    const rests = { ...pane("idle"), status: "input_required", pending: null } as Run;
+    for (const tab of ["timeline", "report"] as const) {
+      const shown = page(rests, f.page.rows, tab);
+      expect(shown).toContain("Its session goes on once somebody attaches to it in Codex.");
+      expect(shown).not.toMatch(/was stopped|Stopped before|Write to it/);
+    }
+    const retired = page({ ...rests, pane: "pi" } as Run, f.page.rows, "timeline");
+    expect(retired).toContain("Its session rests.");
+    expect(retired).not.toMatch(/was stopped|Write to it|attach/);
+  });
+
+  it.each([
+    ["paused at its cap", { state: "waiting", pending: { kind: "budget", cap_usd: 1, said: "Its cap is reached.", at: "2026-11-05T17:09:00Z" } }, "Paused at its spend cap"],
+    ["whose turn broke off", { state: "idle", pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } }, "The model stopped answering."],
+    ["whose model login is used up", { state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached", message: "The plan is used up." } }, "The plan is used up."],
+  ])("never says that a session rests that needs somebody: one %s", (_, over, why) => {
+    const shown = page({ ...pane("idle"), status: "input_required", ...over } as Run, f.page.rows, "report");
+    expect(shown).toContain("Needs you");
+    expect(shown).toContain(why);
+    expect(shown).not.toMatch(/Resting|waits for your next message/);
+  });
+
   it("still offers the box on a run that is no pane", () => {
     expect(page({ ...f.run, status: "completed" } as Run, f.page.rows, "timeline")).toContain("Ask a follow-up");
   });
@@ -49,9 +72,9 @@ describe("RunDetail, a pane run's messages", () => {
 // Between its person's turns (working, idle) a pane starts nothing: its empty timeline and its Report say so, with no
 // spinner, never "The run is starting".
 describe("RunDetail, a pane run with nothing on its timeline yet", () => {
-  it("reads Between turns while idle", () => {
+  it("reads Resting while idle", () => {
     const shown = page(pane("idle"), [], "timeline");
-    expect(shown).toContain("Between turns");
+    expect(shown).toContain("Resting");
     expect(shown).toContain("The session waits for you in Codex.");
     expect(shown).toContain("Steps appear here a few seconds after Codex takes them.");
     expect(shown).not.toContain("The run is starting");
@@ -63,7 +86,7 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
     expect(shown).not.toContain("The run is starting");
   });
 
-  it("says Between turns on the Report tab, not Writing the answer", () => {
+  it("says Resting on the Report tab, not Writing the answer", () => {
     const shown = page(pane("idle"), [], "report");
     expect(shown).toContain("The session waits for your next message in Codex.");
     expect(shown).not.toContain("Writing the answer");
@@ -77,15 +100,15 @@ describe("RunDetail, a pane run with nothing on its timeline yet", () => {
 // Once its CLI's conversation is on the timeline, the foot below the last step says the same: a pane between turns is not
 // working, so no "Working" spinner under its steps.
 describe("RunDetail, a pane run with steps on its timeline", () => {
-  it("reads Between turns below the steps while idle", () => {
+  it("reads Resting below the steps while idle", () => {
     const shown = page(pane("idle"), f.page.rows, "timeline");
-    expect(shown).toContain("Between turns");
+    expect(shown).toContain("Resting");
     expect(shown).toContain("The session waits for you in Codex.");
     expect(shown).not.toContain("Steps appear as the agent takes them.");
   });
 
   it("draws no spinner in the foot while idle, and one mid-turn", () => {
-    expect(foot(markup(pane("idle"), f.page.rows, "timeline"), "Between turns")).not.toContain("animate-spin");
+    expect(foot(markup(pane("idle"), f.page.rows, "timeline"), "Resting")).not.toContain("animate-spin");
     expect(foot(markup(pane("working"), f.page.rows, "timeline"), "Working in Codex")).toContain("animate-spin");
   });
 
@@ -102,7 +125,7 @@ describe("RunDetail, a pane run with steps on its timeline", () => {
   it("leaves a live run that is no pane as it was", () => {
     const shown = page({ ...f.run, status: "working", state: "working", result: null, ended_at: null } as Run, f.page.rows, "timeline");
     expect(shown).toContain("Steps appear as the agent takes them.");
-    expect(shown).not.toContain("Between turns");
+    expect(shown).not.toContain("Resting");
   });
 });
 

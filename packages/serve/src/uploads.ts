@@ -418,8 +418,8 @@ export class Uploads {
    *  order. Each copy is a new file written whole by the Workspace, never a link to the upload; a link on the way fails
    *  the copy (ESCAPE), and nothing is written through it. `bytesOf`: where each file's bytes are read (its upload's own,
    *  or the run's hold of them, `held`). */
-  async copyInto(work: Workspace | string, files: readonly UploadedFile[], bytesOf: (file: UploadedFile) => string = (file) => join(this.root, file.file_id, BYTES)): Promise<void> {
-    await copyFilesInto(workspaceAt(work), files, (file) => readFile(bytesOf(file)));
+  async copyInto(work: Workspace | string, files: readonly UploadedFile[], bytesOf: (file: UploadedFile) => string = (file) => join(this.root, file.file_id, BYTES), taken?: Pick<Workspace, "list">): Promise<void> {
+    await copyFilesInto(workspaceAt(work), files, (file) => readFile(bytesOf(file)), taken ? { taken } : {});
   }
 
   /** At a run's start, before its row is written: each of its files (`ids`, ready) held for it under
@@ -458,6 +458,13 @@ export class Uploads {
       files: ids.map((id) => held.get(id) ?? now.get(id)!),
       bytesOf: (file) => (held.has(file.file_id) ? join(dir, `${file.file_id}.${BYTES}`) : join(this.root, file.file_id, BYTES)),
     };
+  }
+
+  /** Whether run `runId` still holds every one of `ids`: its claim's copy of them is not finished, since the hold is let go
+   *  after the last (copyRunFiles). One let go in part had them all copied. */
+  async holdsAll(runId: string, ids: readonly string[]): Promise<boolean> {
+    const names = new Set(await readdir(join(this.root, HELD_DIR, runId)).catch(() => [] as string[]));
+    return ids.every((id) => names.has(`${id}.json`) && names.has(`${id}.${BYTES}`));
   }
 
   /** Lets go of run `runId`'s hold: once its files are in its workspace, or when it ends without them (released). */
@@ -611,10 +618,11 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  replaces, so a later one lands the same bytes). `ready`: what the first write waits for (the workspace's `inputs/`
  *  being made, on a remote disk) while the names are chosen; it rejecting is the copy failing. With it, each folder a
  *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. `dir`:
- *  the folder they go in, `inputs/` by default. Answers where each file went, in `files`' order. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void> } = {}): Promise<string[]> {
+ *  the folder they go in, `inputs/` by default. `taken`: another folder whose names are taken too (one whose files come
+ *  into this one later). Answers where each file went, in `files`' order. */
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR, taken }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void>; readonly taken?: Pick<Workspace, "list"> } = {}): Promise<string[]> {
   await uploadTestHooks.beforeCopy?.(workspace);
-  const names = takenNames(workspace);
+  const names = takenNames(workspace, taken);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
   const top = await names(root);
   if (root === INPUTS_DIR && !top.has(MESSAGE_FILE)) top.set(MESSAGE_FILE, "file");
@@ -766,16 +774,20 @@ export async function placeRunInputs(data: string, runId: string, workspace: Wor
 
 /** At a run's claim: its uploaded files (`ids`, the launch's file_ids) copied into its work/inputs/ once, from its hold
  *  (Uploads.hold), and the hold let go. A resumed claim finds inputs/ there and copies nothing, so the copy's suffixes
- *  never duplicate a file across claims. A copy that fails throws in notCopied's words: the run ends failed, saying why.
- *  How many files it copied: none on a claim that found inputs/ there. */
-export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[]): Promise<number> {
+ *  never duplicate a file across claims. With the hold still whole (Uploads.holdsAll), inputs/ is what a claim that ended
+ *  midway left, or a folder the run came with: the files not there yet are copied, and none is written over. A copy that
+ *  fails throws in notCopied's words: the run ends failed, saying why. How many files it copied: none on a claim that
+ *  found them all there. `taken`: copyFilesInto's. */
+export async function copyRunFiles(data: string, runId: string, workspace: Workspace, ids: readonly string[], taken?: Pick<Workspace, "list">): Promise<number> {
   const uploads = new Uploads(join(data, UPLOADS_DIR));
   const there = await workspace.list(INPUTS_DIR).then(() => true, () => false);
   let copied = 0;
-  if (!there) {
+  const unfinished = there && (await uploads.holdsAll(runId, ids));
+  if (!there || unfinished) {
     try {
-      const { files, bytesOf } = await uploads.heldFiles(runId, ids);
-      await uploads.copyInto(workspace, files, bytesOf);
+      const { files: held, bytesOf } = await uploads.heldFiles(runId, ids);
+      const files = unfinished ? await notThere(workspace, held, bytesOf, taken) : held;
+      await uploads.copyInto(workspace, files, bytesOf, taken);
       copied = files.length;
     } catch (error) {
       // The run ends failed on this: its hold goes with it.
@@ -788,22 +800,66 @@ export async function copyRunFiles(data: string, runId: string, workspace: Works
   return copied;
 }
 
+/** Those of `files` that inputs/ does not hold yet: neither at their own path nor at a suffix of its name that a copy may
+ *  have given them (copyFilesInto), each file there standing for one of them. */
+async function notThere(workspace: Workspace, files: readonly UploadedFile[], bytesOf: (file: UploadedFile) => string, taken?: Pick<Workspace, "list">): Promise<UploadedFile[]> {
+  const names = takenNames(workspace, taken);
+  const missing: UploadedFile[] = [];
+  const found = new Set<string>();
+  const holds = async (file: UploadedFile): Promise<boolean> => {
+    const segments = file.path.split("/");
+    const name = segments.pop()!;
+    const dir = [INPUTS_DIR, ...segments].join("/");
+    const there = await names(dir);
+    const bytes = await readFile(bytesOf(file));
+    for (let n = 1; ; n++) {
+      const at = suffixed(name, n);
+      const path = `${dir}/${at}`;
+      if (!there.has(at) && path !== `${INPUTS_DIR}/${MESSAGE_FILE}`) return false;
+      if (found.has(path) || !(await holdsBytes(workspace, path, bytes))) continue;
+      found.add(path);
+      return true;
+    }
+  };
+  for (const file of files) if (!(await holds(file))) missing.push(file);
+  return missing;
+}
+
+/** Whether `path` is a file of exactly `bytes`, read a piece at a time: nothing there, or no file there, is a no. */
+async function holdsBytes(workspace: Workspace, path: string, bytes: Uint8Array): Promise<boolean> {
+  try {
+    for (let offset = 0; ; ) {
+      // One byte past the end, so a longer file shows.
+      const piece = await workspace.read(path, { offset, length: Math.min(CONTENT_PIECE, bytes.length + 1 - offset) });
+      if (Buffer.compare(piece, bytes.subarray(offset, offset + piece.length)) !== 0) return false;
+      if (piece.length === 0) return offset === bytes.length;
+      offset += piece.length;
+      if (offset > bytes.length) return false;
+    }
+  } catch (error) {
+    if (isWorkspaceError(error, "NOT_FOUND") || isWorkspaceError(error, "REFUSED")) return false;
+    throw error;
+  }
+}
+
 type Kind = Entry["kind"];
 
 /** The names in each folder of `workspace`, by its path, each read once from its listing (none for a folder not there
  *  yet, and for one the caller says is new, which is not listed) and kept up to date with what the copy takes. */
-function takenNames(workspace: Workspace): (dir: string, isNew?: boolean) => Promise<Map<string, Kind>> {
+function takenNames(workspace: Pick<Workspace, "list">, also?: Pick<Workspace, "list">): (dir: string, isNew?: boolean) => Promise<Map<string, Kind>> {
   const folders = new Map<string, Promise<Map<string, Kind>>>();
   return (dir, isNew = false) => {
     let names = folders.get(dir);
     if (!names) {
-      names = isNew ? Promise.resolve(new Map<string, Kind>()) : workspace.list(dir).then(
+      const listed = (from: Pick<Workspace, "list">) => from.list(dir).then(
         (entries) => new Map(entries.map((entry) => [entry.name, entry.kind])),
         (error: unknown) => {
           if (isWorkspaceError(error, "NOT_FOUND")) return new Map<string, Kind>();
           throw error;
         },
       );
+      names = isNew ? Promise.resolve(new Map<string, Kind>())
+        : also ? Promise.all([listed(also), listed(workspace)]).then(([theirs, ours]) => new Map([...theirs, ...ours])) : listed(workspace);
       folders.set(dir, names);
     }
     return names;

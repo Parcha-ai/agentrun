@@ -16,7 +16,7 @@ import xterm from "@xterm/headless";
 import { runLocal } from "../lib/cli.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PI, PI_MODEL } from "../lib/pi.mjs";
-import { checkout } from "./pane-support.mjs";
+import { checkout, terminalEnds } from "./pane-support.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pi-cli-test-token-0123456789";
@@ -90,7 +90,10 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
       if (onCreate) return onCreate(entry, { req, res, json, seen });
       return json(201, { run_id: "run-7", status: "queued" });
     }
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, reads?.(++seen.reads, seen) ?? run);
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") {
+      const read = reads?.(++seen.reads, seen);
+      return read === null ? json(503, { error: { message: "read refused" } }) : json(200, read ?? run);
+    }
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) {
       const after = Number(new URL(req.url, "http://x").searchParams.get("after"));
       if (timeline) return timeline(after, { json, res });
@@ -133,6 +136,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     if (closeWith && seen.upgrades.length > 1 && !(closeOnce && closes++)) {
       setTimeout(() => {
         if (!socket.writable) return;
+        seen.closed = true;
         if (closeWith.code === 1006) return void socket.destroy();
         socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
       }, 300);
@@ -277,6 +281,15 @@ test("the server's close of the TUI's socket is said with its reason made inert,
   assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
   assert.match(ended.err(), /^  To go on with it: agentrun pi --run run-7 --base-url http:\S+$/m);
   assert.equal(over.seen.cancels, 0);
+});
+
+terminalEnds("pi", "pi", async (t, run, watch) => {
+  const { base } = await standIn(t, {
+    closeWith: watch ? undefined : { code: 1000, reason: "the run ended" },
+    reads: (_, seen) => watch || seen.closed ? run : undefined,
+  });
+  const command = pi(t, ["--run", "run-7", "--base-url", base]);
+  return { code: await within(command.code), err: command.err(), base };
 });
 
 test("a run with no session to dial again is read for why: one that waits for an approval keeps the TUI, which says so and attaches once it goes on; at its cap, the raise is said; ended, its end", { timeout: 60_000 }, async (t) => {
@@ -467,7 +480,7 @@ test("a first frame arriving after the first-frame bound on an open connection s
   assert.doesNotMatch(run.err(), /To attach again/);
 });
 
-const ENDED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const ENDED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 test("completed run while away keeps the terminal open with the notice once; next message is one POST with a key, rejoins once, and the same words later are a new message", { timeout: 60_000 }, async (t) => {
   let phase = "open";
@@ -516,6 +529,48 @@ test("completed run while away keeps the terminal open with the notice once; nex
   run.term.type("\r");
   await until(() => run.over() || stand.seen.messages.length === 2, "the second POST");
   assert.notEqual(stand.seen.messages[1].key, stand.seen.messages[0].key, "new Idempotency-Key for a new message");
+});
+
+test("paused run that then reads completed shows the notice once, Enter alone sends nothing, and a typed message goes out once", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    closeWith: PAUSED,
+    closeOnce: true,
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      return json(202, { message_id: `m-${stand.seen.messages.length}`, status: "queued" });
+    },
+    history: (_n, seen) => ({
+      history: [...HISTORY.history, ...seen.messages.map((m, i) => ({ role: "user", content: m.body.content, timestamp: i + 2 }))],
+      open: false,
+      model: PI_MODEL,
+    }),
+  });
+  stand.run.idle_paused = true;
+  const run = pi(t, ["--run", "run-7", "--base-url", stand.base]);
+  await saidPaused(run);
+
+  delete stand.run.idle_paused;
+  stand.run.status = "completed";
+  await until(async () => run.over() || (await run.term.screen()).replace(/\s+/g, " ").includes(ENDED_NOTICE), "the ended notice");
+  await sleep(900);
+  assert.equal(run.over(), false, run.err());
+  const screen = (await run.term.screen()).replace(/\s+/g, " ");
+  assert.equal(screen.split(ENDED_NOTICE).length - 1, 1, "notice said once");
+  assert.match(screen, /ended, send a message to continue/);
+
+  run.term.type("\r");
+  await sleep(300);
+  assert.equal(stand.seen.messages.length, 0, "Enter alone sends nothing");
+  assert.equal(stand.seen.upgrades.length, 2, "Enter alone does not wake");
+
+  run.term.type("pick up here");
+  run.term.type("\r");
+  await until(async () => run.over() || (stand.seen.messages.length === 1 && (await run.term.screen()).includes("pick up here")), "the continuation drawn");
+  await sleep(200);
+  assert.equal(stand.seen.messages.length, 1, "message goes out once");
+  assert.deepEqual(stand.seen.messages[0].body, { content: "pick up here" });
+  assert.ok(stand.seen.messages[0].key, "Idempotency-Key present");
+  assert.equal(stand.seen.ws.length, 0, "not sent again over WebSocket");
 });
 
 test("POST refused with 402 and 409 shows the server's words, keeps the text, and gives the next send a new key", { timeout: 60_000 }, async (t) => {
@@ -1405,5 +1460,53 @@ test("a line sent before the question shows goes back to the editor, and one lin
     assert.doesNotMatch(screen, /is sent once/, screen);
     assert.equal(await inEditor(run), "too soon");
     assert.deepEqual([stand.seen.messages, stand.seen.ws], [[], []], "nothing sent");
+  }
+});
+
+test("leaving with a stop waiting for reconnect names the command to stop the run", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    history: () => ({ ...HISTORY, open: true }),
+    answers: (n) => (n <= 2 ? undefined : 503),
+    closeWith: { code: 1006, reason: "" },
+    closeOnce: true,
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  await until(() => stand.seen.upgrades.length >= 3, "the reconnect dial");
+  run.term.type("\x1b");
+  await sleep(150);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(run.err(), /stop was not sent.*agentrun runs stop run-7/);
+  assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
+});
+
+for (const exit of ["quit", "quit at once", "ended", "ended at once", "close 1000"]) test(`a stop without an answer on exit: ${exit}`, { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    history: () => ({ ...HISTORY, open: true }),
+    answers: (n) => (n <= 2 ? undefined : 503),
+  });
+  const run = joined(t, stand, { watchMs: 100 });
+  await drawn(run);
+  run.term.type("\x1b");
+  await until(() => stand.seen.ws.length === 1, "stop sent");
+  const socket = [...stand.sockets].at(-1);
+  if (exit === "close 1000") socket.end(frame(8, Buffer.concat([Buffer.from([0x03, 0xe8]), Buffer.from("the run ended")])));
+  else {
+    if (!exit.endsWith("at once")) {
+      socket.destroy();
+      await until(async () => (await run.term.screen()).includes("The stop is sent once the run is back."), "waiting to retry");
+    }
+    if (exit.startsWith("ended")) stand.run.status = "cancelled";
+    else run.term.type("\x04");
+  }
+  assert.equal(await within(run.code), 0, run.err());
+  assert.doesNotMatch(run.err(), /the stop was not sent/);
+  if (exit.startsWith("quit")) {
+    assert.match(run.err(), /the run may not have got your stop/);
+    assert.ok(run.err().includes(`agentrun runs stop run-7 --base-url ${stand.base}\n`), run.err());
+  } else {
+    assert.match(run.err(), /run run-7 ended/);
+    assert.doesNotMatch(run.err(), /may not have got your stop|agentrun runs stop/);
   }
 });

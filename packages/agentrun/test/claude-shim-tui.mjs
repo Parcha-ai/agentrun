@@ -6,7 +6,8 @@
 // turn holding "refuse" is refused; an interrupt is answered; one holding "cut short" stays at its call, with no result, until
 // an interrupt ends it; one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
 // then names that one on its next answer. A step ["pause", ms] ends the attach as a paused run does,
-// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle. Prints
+// and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle;
+// ["ask"] has it wait on its questions, and ["answered"] waits for the answer to them. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
 import { execFileSync } from "node:child_process";
@@ -22,6 +23,7 @@ execFileSync("ip", ["link", "set", "lo", "up"]);
 const fixture = (name) => readFileSync(new URL(`./fixtures/claude-shim/${name}`, import.meta.url), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
 const history = fixture("history.jsonl");
 const live = fixture("live.jsonl");
+const [asked, answered] = history.slice(-3, -1);
 // Before the recorded last words, a file edit as the run's box tool takes it: the recorded bash call and result, renamed.
 history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   const message = structuredClone(recorded);
@@ -34,7 +36,24 @@ history.splice(-1, 0, ...history.slice(-3, -1).map((recorded) => {
   }
   return message;
 }));
+// Then a search and a download that was refused, as the run's web tools answer them.
+for (const [id, name, input, answer] of [
+  ["toolu_search1", "mcp__hands__web_search", { objective: "where the king lives", queries: ["capital of Norway"] }, { results: [{ title: "Oslo", url: "https://a.test/oslo", snippet: "a city" }] }],
+  ["toolu_save1", "mcp__hands__web_save", { url: "https://a.test/a.png" }, { ok: false, refused: "no room for it" }],
+]) {
+  const [call, result] = [structuredClone(asked), structuredClone(answered)];
+  call.uuid = randomUUID();
+  call.message.id = `msg_${id}`;
+  Object.assign(call.message.content[0], { id, name, input });
+  result.uuid = randomUUID();
+  Object.assign(result.message.content[0], { tool_use_id: id, content: [{ type: "text", text: JSON.stringify(answer) }] });
+  result.tool_use_result = result.message.content[0].content;
+  history.splice(-1, 0, call, result);
+}
 const got = [];
+// `effort`, the run's, is the launch's; `running` has the history end at a call still running;
+// `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest the shim's.
+const { effort, running, asks, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -70,12 +89,15 @@ front.on("upgrade", (req, sock) => {
   const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
   sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
-  send({ history, open: false });
+  // Joined while the turn's first call runs: it stays at it until an interrupt ends it.
+  if (running) cut = () => ((cut = undefined), send({ message: { ...fresh().at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
+  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false });
   // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
   hub.join({ send: ({ message }) => {
     if (message && message.subtype !== "background_tasks_changed") send({ message });
   } }, {});
+  gone = () => ((gone.done = true), sock.destroy());
   pause = () => sock.end(wsFrame(8, Buffer.concat([Buffer.from([1000 >> 8, 1000 & 0xff]), Buffer.from("the run is paused")])));
   const onText = async (text) => {
     const frame = JSON.parse(text);
@@ -135,7 +157,12 @@ front.on("upgrade", (req, sock) => {
   });
 });
 await new Promise((resolve) => front.listen(0, "127.0.0.1", resolve));
+let gone; // ends the session, and no other comes
+const posts = [];
+const state = async () => ({ asks: "the questions", id: "asked-1", at: "2026-01-01T00:00:00.000Z", questions: asks });
+const post = async (content) => (posts.push(content), { id: "answer-1" });
 const attach = async () => {
+  if (gone?.done) throw Object.assign(new Error("no session"), { status: 404 });
   await sleep(wakes);
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://127.0.0.1:${front.address().port}/attach`);
@@ -145,9 +172,7 @@ const attach = async () => {
 };
 
 const log = [];
-// `effort`, the run's, is the launch's; the rest the shim's.
-const { effort, ...options } = JSON.parse(optionsJson ?? "{}");
-const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, log: (line) => log.push(line), ...options });
+const shim = await startClaudeShim({ runId: "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d", attach, state, post, log: (line) => log.push(line), ...options });
 let closed;
 shim.closed.then((how) => (closed = how));
 // The person's own look is read from the row's scratch folder, never from the settings of whoever runs the tests. The TUI
@@ -169,6 +194,8 @@ try {
     if (kind === "pause") (wakes = arg), pause();
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
     if (kind === "rested") shim.rested();
+    if (kind === "ask") gone();
+    if (kind === "answered") for (const end = Date.now() + 10_000; !posts.length; await sleep(100)) if (Date.now() > end) throw new Error("no answer came");
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);
     if (kind === "cap") caps[arg] = pane();
@@ -205,5 +232,5 @@ const closedThen = closed;
 shim.close();
 launch.cleanup();
 front.close();
-process.stdout.write(`${JSON.stringify({ failed, caps, got, log, closed: closedThen })}\n`);
+process.stdout.write(`${JSON.stringify({ failed, caps, got, posts, log, closed: closedThen })}\n`);
 process.exit(0);

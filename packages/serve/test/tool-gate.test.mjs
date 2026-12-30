@@ -174,7 +174,9 @@ function ownRowsRead(own, outcome, at) {
 test("the gate's settings: ask offered where the kernel runs the approved call itself and for catalog tools; the owner's defaults; settings it takes, an MCP server's wildcard among them; web_search under ask and deny", () => {
   // ask_person is a host tool on the CLI harnesses too, and allow or deny there as on pi: approving a question to the person
   // would ask them twice.
-  for (const name of hostToolNames().filter((name) => name !== "ask_person")) assert.ok(permissionsOf(name).includes("ask"), `${name}: the kernel runs its approved call`);
+  // person_location comes with ask_person and is no setting: the person's own answer is what allows it.
+  assert.deepEqual(settingsIssues({ person_location: { permission: "allow" } }).map((i) => [i.field, i.reason]), [["person_location", "not_allowed"]]);
+  for (const name of hostToolNames().filter((name) => name !== "ask_person" && name !== "person_location")) assert.ok(permissionsOf(name).includes("ask"), `${name}: the kernel runs its approved call`);
   for (const name of ["browser", "ask_person", "pdf_pages", "llm"]) assert.deepEqual([...permissionsOf(name)], ["allow", "deny"], name);
   for (const name of [ENRICH, "mcp:srv/echo"]) assert.deepEqual([...permissionsOf(name)], ["allow", "ask", "deny"], name);
   for (const name of Object.keys(TOOLS).filter((name) => !isCatalog(name))) assert.ok(!isCatalog(name), name);
@@ -1153,6 +1155,9 @@ test("a stop or a cancel cuts an approved paid call in flight: monid is asked on
     assert.deepEqual(resumeRows(rows), [], `${end}: no resume`);
     assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text === "Ran."), `${end}: the result never reached the model`);
     assert.match(rows.find((row) => row.kind === "tool_approval_requested")?.summary ?? "", new RegExp(`^Withdrawn when the run was ${said}`), end);
+    const own = rows.filter((row) => row.kind === "tool_use" || row.kind === "tool_result");
+    assert.ok(own.length > 0 && !own.some((row) => /^Not run/.test(row.summary ?? "")), `${end}: the call ran, so no row says it did not: ${JSON.stringify(own.map((row) => [row.kind, row.summary, row.tool_status, row.interrupted]))}`);
+    assert.equal(own.find((row) => row.kind === "tool_result")?.interrupted, true, `${end}: its result row reads interrupted`);
   }
 });
 

@@ -729,6 +729,12 @@ export interface InputActionsResult {
 	done: number;
 	/** The action that failed, and why; absent when every action ran. */
 	failed?: { index: number; kind: DaemonErrorKind; message: string };
+	/**
+	 * What to check after the batch, in words. A Linux desktop's keyboard has few free keys for characters it has no key
+	 * for: when typing gave a key pressed in the last 10 s to a new character, a program slow to read its keys can show
+	 * another character than was typed.
+	 */
+	note?: string;
 }
 
 export interface App {
@@ -1107,7 +1113,11 @@ export const DAEMON_METHODS = {
  * process. Callers and the conformance suite see one surface.
  */
 export interface ComputerClient {
-	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
+	/** `keepAnswer`: a save that fails after this call keeps the call's own answer on its error (ComputerError.answer).
+	 *  `saveFailed` fires once the caller already fails for a save that did not land: from then the call asks for no save,
+	 *  waits no more for one, and answers as the computer did. Only a client that saves (syncingClient) reads them, and
+	 *  only a caller that hands a command's output on gives them. */
+	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; keepAnswer?: true; saveFailed?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
 	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
 	 *  A caller that leaves a connection still up reads it here: no error says it. */
 	brought?(): UnaskedSent | undefined;

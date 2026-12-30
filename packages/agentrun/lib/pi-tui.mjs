@@ -5,9 +5,9 @@
 // attach frames: a `history` first, then each live `message`, and an `ack` for each thing this TUI sent.
 //
 // At each attach (the first, and each again after the connection went) the screen is drawn anew from the history the
-// run sends first, and the live messages after it are drawn on top. A typed line is drawn only when the run sends it
-// back, as it sends a line from the console, MCP or another terminal: nothing shows twice, and nothing shows that the
-// run did not take. The editor is this machine's: while the run is away (reconnecting), what is typed stays in it.
+// run sends first, and the live messages after it are drawn on top. A typed line enters the chat only when the run sends it
+// back, as it sends a line from the console, MCP or another terminal: a separate preview shows what is
+// still on its way.
 //
 // A run paused with nothing to do leaves the TUI open and undialed: Enter wakes it (a message typed is sent once it is
 // back), as a message from elsewhere does. Only that Enter's dial asks the server to wake it.
@@ -30,7 +30,53 @@ export const NOT_OFFERED = "agentrun: the run decides this itself. From this ter
 const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
-const COMPLETED_NOTICE = "agentrun: the run ended while this terminal was away. Its conversation is kept, and your next message here goes on with it.";
+const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
+
+/** A call can supply both forms. In a pending question the single string is already a summary of the list. */
+function visibleQuestions(list, question) {
+  const entries = [{ question }, ...(Array.isArray(list) ? list : [])];
+  // As in the run's questionText, a plain question yields to a later copy with the same words.
+  const later = new Set();
+  const questions = [];
+  for (const q of entries.reverse()) {
+    const text = typeof q?.question === "string" && q.question.trim();
+    if (!text) continue;
+    const options = Array.isArray(q.options) ? q.options.filter((o) => typeof o?.label === "string" && o.label.trim()) : [];
+    if (q.header || q.wants || options.length || !later.has(text)) questions.push({ question: text, options, multiSelect: q.multiSelect });
+    later.add(text);
+  }
+  return questions.reverse();
+}
+
+function compactQuestion({ question, options }) {
+  return question + (options.length ? ` [${options.map((o) => o.label).join(", ")}]` : "");
+}
+
+const oneLine = (text) => text.replace(/\s+/g, " ").trim();
+
+/** Whether `shown`, a question as the run read says it, is `asked`: the run read cuts a long one ("..." or "…" at its
+ *  end) and can hold it on one line. */
+function sameQuestion(shown, asked) {
+  const [a, b] = [oneLine(shown), oneLine(asked)];
+  const stem = a.length >= 400 && /^(.+?)(?:…|\.\.\.)$/.exec(a)?.[1];
+  return a === b || Boolean(stem && b.length > stem.length && b.startsWith(stem));
+}
+
+function questionNotice(question, questions) {
+  const prefix = "agentrun: the run asks you:";
+  const hint = "Your next message here is the answer.";
+  if (question && !questions.some((q) => q.options.length)) return `${prefix} ${question} ${hint}`;
+  const lines = questions.flatMap((q, i) => {
+    const options = q.options;
+    const number = questions.length > 1 ? `${i + 1}. ` : "";
+    const many = options.length && q.multiSelect === true ? " (choose one or more)" : "";
+    return [
+      number + q.question + many,
+      ...options.map(({ label, description }) => `  ${label}${typeof description === "string" && description ? ` — ${description}` : ""}`),
+    ];
+  });
+  return `${prefix} ${lines.join("\n")}\n${hint}`;
+}
 
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
 export function parkOf(answer) {
@@ -41,7 +87,9 @@ export function parkOf(answer) {
   }
   if (answer?.pending?.kind === "question") {
     const question = inert(String(answer.pending.question ?? "")).trim();
-    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, notice: `agentrun: the run asks you: ${question} Your next message here is the answer.` };
+    const list = visibleQuestions(inert(answer.pending.questions));
+    const questions = list.length ? list : visibleQuestions([], question);
+    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, questions, notice: questionNotice(question, questions) };
   }
   return undefined;
 }
@@ -58,6 +106,8 @@ const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped
 export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 /** The longest wait between dials while the run's attach closes before it sends a history. */
 const REDIAL_MAX_MS = 5_000;
+/** How long a kept stop waits for the run's answer before it is given up. */
+const STOP_CHECK_MS = 5_000;
 /** What a message still waiting on the run's answer gets when the connection goes. */
 const LOST = "agentrun: the connection to the run was lost before it answered; it may still have taken this message, so look for its reply before sending it again";
 /** The footer of a run paused with nothing to do. */
@@ -232,17 +282,105 @@ export function webSearchLines(answerText, expanded, theme) {
   return [head, ...preview(lines, 5, expanded, theme, (line) => line)];
 }
 
+const EDIT_DIFF_LINES = 40;
+const EDIT_DIFF_INPUT_LINES = 1000;
+const EDIT_PAIR_KEYS = [["oldText", "newText"], ["old_string", "new_string"], ["old_text", "new_text"]];
+
+function editPair(entry) {
+  if (!entry || typeof entry !== "object") return undefined;
+  for (const [oldKey, newKey] of EDIT_PAIR_KEYS) {
+    if (typeof entry[oldKey] === "string" && typeof entry[newKey] === "string") {
+      return { oldText: entry[oldKey], newText: entry[newKey] };
+    }
+  }
+  return undefined;
+}
+
+function editPairs(args) {
+  if (!args || typeof args !== "object") return [];
+  let list = args.edits === undefined ? [] : args.edits;
+  if (typeof list === "string") {
+    try {
+      list = inert(JSON.parse(list));
+    } catch {
+      return [];
+    }
+  }
+  // Pi accepts one object as a list of one and applies a top-level pair last.
+  const pairs = (Array.isArray(list) ? list : [list]).map(editPair);
+  const last = editPair(args);
+  if (last) pairs.push(last);
+  return pairs.every(Boolean) ? pairs : [];
+}
+
+function replacementLines(text) {
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  return lines;
+}
+
+/** The call gives no file positions. Let pi colour the lines without numbers, expanding tabs before pi can mistake
+ *  them for padding in the number column. Count all replacements and their separators against one preview limit. */
+function editArgsDiff(args, expanded) {
+  const lines = [];
+  let total = 0;
+  const append = (rows, prefix = "") => {
+    const count = expanded ? rows.length : Math.min(rows.length, EDIT_DIFF_LINES - lines.length);
+    for (let i = 0; i < count; i++) lines.push(prefix + rows[i].replaceAll("\t", "   "));
+    total += rows.length;
+  };
+
+  // Diffing unrelated blocks takes quadratic time on every redraw. Count both sides of the whole call
+  // before diffing any pair so a batch of smaller replacements cannot exceed the 1,000-line limit.
+  const replacements = editPairs(args).map(({ oldText, newText }) => {
+    const before = oldText.replace(/\r\n?/g, "\n");
+    const after = newText.replace(/\r\n?/g, "\n");
+    return { before, after, removed: replacementLines(before), added: replacementLines(after) };
+  });
+  const inputLines = replacements.reduce((sum, pair) => sum + pair.removed.length + pair.added.length, 0);
+  for (const { before, after, removed, added } of replacements) {
+    if (before === after) continue;
+    if (inputLines > EDIT_DIFF_INPUT_LINES) {
+      if (total) append([""]);
+      append(removed, "- ");
+      append(added, "+ ");
+    } else {
+      // A replacement can end mid-line: end the side that does, so a shared last line stays context; when the old text
+      // ends mid-line, the rest of the file follows both sides at the same place, so both get the break and a trailing
+      // break in the new text still shows as an empty line. Where only the line breaks at the end differ they are the
+      // whole change, so each one shows as an empty line.
+      const sides = [before, after];
+      const breaksOnly = sides.map((text) => text.replace(/\n+$/, "")).every((text, _, [first]) => text === first);
+      const [was, now] = sides.map((text) => breaksOnly || (text && (!text.endsWith("\n") || (before && !before.endsWith("\n")))) ? `${text}\n` : text);
+      const { diff } = P.generateDiffString(was, now);
+      if (!diff) continue;
+      if (total) append([""]);
+      append(diff.split("\n").map((line) => line.replace(/^([+-\s])\s*\d*\s/, "$1 ")));
+    }
+  }
+  if (total > lines.length) lines.push(`... ${total - lines.length} more lines`);
+  return lines.join("\n") || undefined;
+}
+
 /** The tools drawn here as pi's own are: pi's read, write, edit, bash and grep (AgentRun's are pi's, by the same names),
  *  and AgentRun's web tools. The edit tool's call is drawn without its preview, which reads the file on this machine:
- *  the file is in the run's sandbox. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as
- *  `limit`. Any other tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
+ *  the file is in the run's sandbox. When an edit succeeds without `details.diff`, its change is drawn from the call's
+ *  own arguments. AgentRun's grep caps its matches with `maxMatches`, which pi's renderer reads as `limit`. Any other
+ *  tool is drawn as pi draws a tool it has no renderer for: its name, arguments and text. */
 function toolDefinitions() {
   const edit = P.createEditToolDefinition(CWD);
   const grep = P.createGrepToolDefinition(CWD);
   return new Map([
     ["read", P.createReadToolDefinition(CWD)],
     ["write", P.createWriteToolDefinition(CWD)],
-    ["edit", { ...edit, renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }) }],
+    ["edit", {
+      ...edit,
+      renderCall: (args, theme, context) => edit.renderCall(args, theme, { ...context, argsComplete: false }),
+      renderResult: (result, options, theme, context) => {
+        const diff = !context.isError && !options?.isPartial && !result?.details?.diff ? editArgsDiff(context.args, options?.expanded) : undefined;
+        return edit.renderResult(diff ? { ...result, details: { ...result?.details, diff } } : result, options, theme, context);
+      },
+    }],
     ["bash", P.createBashToolDefinition(CWD)],
     ["grep", { ...grep, renderCall: (args, theme, context) => grep.renderCall({ ...args, limit: args?.limit ?? args?.maxMatches }, theme, context) }],
     ["web_fetch", webFetch],
@@ -252,11 +390,44 @@ function toolDefinitions() {
 
 let themed = false;
 
-/** A tool call of a timeline's, as one dim line at any width. */
-class CallLine {
+/** One dim line at any width. */
+class DimLine {
   constructor(text) { this.text = text; }
   render(width) { return [` ${DIM(T.truncateToWidth(this.text, Math.max(1, width - 2)))}`]; }
   invalidate() {}
+}
+
+/** Keep a plain question in the chat until a notice takes its place. Successful results repeat the call.
+ *  A terminal joining mid-call can get just the end, with the question in the result alone. */
+class QuestionLine extends T.Text {
+  constructor(questions) {
+    super("", 1, 0);
+    this.questions = questions;
+    this.compact();
+  }
+
+  compact() {
+    const text = this.questions.map(compactQuestion).join("\n");
+    this.setText([text && DIM(inert(text)), this.error].filter(Boolean).join("\n"));
+  }
+
+  fold(words) {
+    if (this.error) return;
+    this.questions = this.questions.filter((q) => !words.has(oneLine(q.question)) && !words.has(oneLine(compactQuestion(q))));
+    this.compact();
+  }
+
+  updateResult(result) {
+    if (result.isError) {
+      this.error = RED(inert(`ask_person: ${resultText(result)}`));
+      this.compact();
+    } else if (!this.questions.length) {
+      const question = /^Asked the person: (.+?)\.? Waiting for their answer\.$/s.exec(resultText(result))?.[1];
+      const list = visibleQuestions(result.details?.questions);
+      this.questions = list.length ? list : visibleQuestions([], result.details?.question ?? question);
+      this.compact();
+    }
+  }
 }
 
 /** A message's text as a timeline cuts it (at 2,000 characters, ending "..."): not the words the person sent. */
@@ -290,10 +461,12 @@ export class PiScreen {
     this.definitions = toolDefinitions();
     this.chat = new T.Container();
     this.pending = new T.Container();
+    this.previews = new T.Container();
+    this.stopNotice = new T.Container();
     this.status = new T.Text("", 1, 0);
     this.footer = new Footer();
     this.editor = new P.CustomEditor(this.ui, { borderColor: DIM, selectList: P.getSelectListTheme() }, this.keys, { paddingX: 1 });
-    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.pending, this.status, this.editor, this.footer]) this.ui.addChild(part);
+    for (const part of [new T.Text(DIM(`pi on AgentRun, run ${inertPlain(runId)}: its agent loop and its tools run in AgentRun. /help for keys.`), 1, 0), new T.Spacer(1), this.chat, this.previews, this.pending, this.stopNotice, this.status, this.editor, this.footer]) this.ui.addChild(part);
 
     /** The conversation's model, as the history named it. */
     this.model = undefined;
@@ -317,8 +490,14 @@ export class PiScreen {
     /** The messages sent here whose turn has not been seen to begin, in order; `stopped` once an Esc
      *  was sent for one, `drawn` once the run sent one back. */
     this.unbegun = [];
+    /** An abort waiting for an ack or a new history, and whether this working turn was already stopped. */
+    this.stopRequest = undefined;
+    this.stopped = false;
+    this.lastUser = undefined;
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
+    /** Calls since the last answer, including ones whose results arrived before the run read. */
+    this.asks = [];
     /** The errors said since the last history was drawn, said again under the next. */
     this.held = [];
     this.lastClear = 0;
@@ -342,10 +521,18 @@ export class PiScreen {
       this.submit(text, true);
     });
     this.editor.onEscape = () => {
-      // A message whose turn has not begun is stopped too: the run keeps the stop for it.
-      const next = this.working ? undefined : this.unbegun.find((one) => !one.stopped);
+      // Each Esc stops one thing. A message whose turn has not begun is stopped too, also while the stopped turn before it
+      // still winds down: the run keeps the stop for it. One the turn has read already was stopped with it.
+      const turn = this.working && !this.stopped;
+      const next = turn ? undefined : this.unbegun.find((one) => !one.stopped && !(this.working && one.drawn));
+      if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return;
+      const text = next?.text ?? this.lastUser;
+      // Keep the target across history(), which replaces both mine and unbegun.
+      const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
+      this.stopRequest = { text, copies, next };
       if (next) next.stopped = true;
-      if (this.working || next) this.ask({ type: "abort" });
+      if (this.synced) this.sendStop();
+      else this.keepStop();
     };
     this.editor.onAction("app.clear", () => {
       const now = Date.now();
@@ -408,8 +595,12 @@ export class PiScreen {
           if (!cutShort(row.text)) said.push(text);
         } else if ((one.kind === "text_block" || one.kind === "final_answer") && text.trim()) {
           this.addMessage({ role: "assistant", content: [{ type: "text", text }] });
+        } else if (one.kind === "tool_use" && one.tool_name === "ask_person") {
+          const questions = visibleQuestions(one.questions);
+          const question = one.summary?.replace(/^Asked you: /, "");
+          this.addQuestion(questions.length ? questions : visibleQuestions([], question || one.tool_name));
         } else if (one.kind === "tool_use") {
-          this.chat.addChild(new CallLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
+          this.chat.addChild(new DimLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
         }
       } catch {
         // A row pi's components cannot draw is left out, as a history's message is.
@@ -424,11 +615,73 @@ export class PiScreen {
     return `tui-${this.tag}-${++this.n}`;
   }
 
-  /** Sends `command`; the run's refusal said in the chat in its own words. */
-  ask(command, refused) {
-    this.send(command).then((answer) => {
-      if (answer?.error) refused?.(), this.say(typeof answer.error.message === "string" && answer.error.message ? answer.error.message : `agentrun: the run refused ${command.type}`, "error");
+  refusal(error, type) {
+    this.say(typeof error.message === "string" && error.message ? error.message : `agentrun: the run refused ${type}`, "error");
+  }
+
+  keepStop() {
+    this.stopRequest.kept = true;
+    this.stopNotice.clear();
+    this.stopNotice.addChild(new DimLine("The stop is sent once the run is back."));
+    this.ui.requestRender();
+  }
+
+  sendStop() {
+    const request = this.stopRequest;
+    request.kept = false;
+    if (this.working) this.stopped = true;
+    this.send({ type: "abort" }).then((answer) => {
+      // An Esc after this one has a request of its own: only the last is kept over a cut.
+      const last = this.stopRequest === request;
+      if (answer.disconnected) {
+        if (!last) return;
+        if (answer.lostAck) request.lostAck = true;
+        return this.keepStop();
+      }
+      if (last) this.stopRequest = undefined;
+      if (answer.error) {
+        // A message's refused stop says nothing of the turn before it, which can still wind down.
+        if (!request.next || request.next.drawn) this.stopped = false;
+        if (request.next) request.next.stopped = false;
+        this.refusal(answer.error, "abort");
+      }
     });
+  }
+
+  retireStop(line) {
+    this.stopNotice.clear();
+    this.stopRequest = undefined;
+    this.say(line);
+  }
+
+  /** A kept stop once a history is drawn, before any message waiting for this connection. That history alone does not say
+   *  which turn runs now: what the run sent while it was read follows right behind it, with nothing to mark its end. So
+   *  the run is asked something it does not offer: it refuses every such command by its ack, after all it sent before. */
+  async replayStop(unread) {
+    const request = this.stopRequest;
+    request.settled = false;
+    const answer = await Promise.race([this.send({ type: "get_state" }), sleep(STOP_CHECK_MS, { late: true }, { ref: false })]);
+    // The connection went: the next history asks anew. Or it was decided meanwhile: a park (pause), a second history's answer.
+    if (answer.disconnected || this.stopRequest !== request || !request.kept) return;
+    this.decideStop(request, unread || answer.late === true);
+    this.sendQueued();
+  }
+
+  /** `unsure`: what the run does now was not read. */
+  decideStop(request, unsure) {
+    const copies = this.mine.get(request.text) ?? 0;
+    if (!unsure && !this.working) {
+      // An earlier copy of the same words can already have an answer.
+      if (request.next && copies < request.copies) return this.retireStop("The stop was not sent. If your message starts, press Esc again.");
+      return this.retireStop("The turn had already ended.");
+    }
+    // A later user message can also be a steer in the still-open turn.
+    if (unsure || request.settled || request.copies !== 1 || !request.text || copies !== 1 || this.lastUser !== request.text) {
+      return this.retireStop("The run may have gone on to another turn. Press Esc again to stop it.");
+    }
+    this.stopNotice.clear();
+    this.ui.requestRender();
+    this.sendStop();
   }
 
   /** A line of the TUI's own in the chat. An error said while no history is drawn (a message the lost connection may
@@ -456,6 +709,15 @@ export class PiScreen {
    *  send of it got no answer, so the run may have it. */
   keep(line, lost) { this.kept = line === undefined ? undefined : lost ? "unsure" : "unsent"; if (line) this.say(line, "warning"); }
   restore(text) { if (text) this.editor.setText([text, this.editor.getText()].filter(Boolean).join("\n")), this.ui.requestRender(); }
+
+  /** A refused message's words go back above what was typed meanwhile, and below those refused just before it. */
+  giveBack(text) {
+    const now = this.editor.getText();
+    const above = this.refused && (now === this.refused || now.startsWith(`${this.refused}\n`)) ? this.refused : "";
+    this.refused = above ? `${above}\n${text}` : text;
+    this.editor.setText(above ? this.refused + now.slice(above.length) : [text, now].filter(Boolean).join("\n"));
+    this.ui.requestRender();
+  }
 
   /** What a POST sends. The words of a message whose answer was lost go again as they went, under its key, so they are
    *  still one message. */
@@ -519,11 +781,16 @@ export class PiScreen {
   /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
   detached(why) {
     this.synced = false;
+    this.previews.clear();
     this.setLink(why);
   }
 
   /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
-  pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
+  pause(mode = "paused", { id = mode, at, notice, answer, questions } = {}) {
+    this.previews.clear();
+    if (this.stopRequest) this.retireStop(mode === "question" ? "The stop was not sent: the run waits for your answer." : "The turn had already ended.");
+    const same = this.parkId === id;
+    if (!same && this.waitingQuestion) this.finishQuestion();
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     else this.clearStreaming(false);
@@ -534,7 +801,6 @@ export class PiScreen {
       if (notice) this.say(notice);
       return queued;
     }
-    const same = this.parkId === id;
     this.park = { mode, id, at };
     this.parkId = id;
     this.working = false;
@@ -548,7 +814,30 @@ export class PiScreen {
     this.background = 0;
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
     // A question is the run's own words: its joiners stay, as in a message.
-    if (!same && notice) this.say(notice, "info", inert);
+    if (!same && notice && questions) {
+      // The run read and the attach frames arrive independently. Only fold calls covered by this notice, and where it cut a
+      // question short, the person reads the call's own words of it.
+      const asked = this.asks.filter((line) => !line.error).flatMap((line) => line.questions.map((q) => q.question));
+      const words = new Set();
+      const whole = (text) => {
+        const one = asked.find((q) => sameQuestion(text, q)) ?? text;
+        words.add(oneLine(one));
+        return one;
+      };
+      const shown = questions.map((q) => {
+        words.add(oneLine(compactQuestion(q)));
+        const one = whole(q.question);
+        return { ...q, question: one === q.question ? q.question.split("\n\n").map(whole).join("\n\n") : one };
+      });
+      if (shown.some((q, i) => q.question !== questions[i].question)) notice = questionNotice(shown.length === 1 ? shown[0].question : "", shown);
+      questions = shown;
+      for (const line of this.asks) line.fold(words);
+      this.asks = [];
+      this.waitingQuestion = new QuestionLine(questions);
+      this.waitingQuestion.setText(DIM(inert(notice)));
+      this.chat.addChild(new T.Spacer(1));
+      this.chat.addChild(this.waitingQuestion);
+    } else if (!same && notice) this.say(notice, "info", inert);
     if (unsent) {
       for (const line of this.promise) this.chat.removeChild(line);
       this.say(NOT_SENT, "warning");
@@ -578,24 +867,56 @@ export class PiScreen {
     if (asked.local === "help") return this.say(HELP);
     if (asked.refused) return this.say(asked.refused, "warning");
     if (this.kept) return this.editor.setText(text), this.say("agentrun: your message before this one goes in first", "warning");
-    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn.
-    if (!this.synced && !this.queued && !this.blocked && !this.sending) {
+    // Before the first attach or while reconnecting: one line waits and goes in once the history is drawn, and after a kept stop.
+    const ready = this.synced && !this.stopRequest?.kept;
+    if (!ready && !this.queued && !this.blocked && !this.sending) {
       this.queued = { text, followUp };
-      return this.promised(this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
+      return this.promised(this.synced || this.link === "reconnecting" ? "Reconnecting: your message is sent once the run is back." : "Attaching: your message is sent once the run is there.");
     }
-    if (!this.synced) {
+    if (!ready) {
       this.editor.setText(text);
       return this.say("Not attached: the text stays in the editor until the run is back.", "warning");
     }
-    // Not drawn here: the run sends it back once its door took it (message_end), or its refusal comes in the ack.
+    // Only the preview goes here. The chat waits for message_end, and a refusal comes in the ack.
     if (this.lost?.text === asked.send.message) return void this.again(text);
     this.lost = undefined;
-    const sent = { text: asked.send.message };
+    const preview = new DimLine(`Sending: ${inertPlain(asked.send.message).replace(/\s+/g, " ")}`);
+    this.previews.addChild(preview);
+    this.ui.requestRender();
+    const sent = { text: inert(asked.send.message).trim(), preview };
     this.unbegun.push(sent);
-    this.ask(asked.send, () => (this.unbegun = this.unbegun.filter((one) => one !== sent)));
+    this.send(asked.send).then((answer) => {
+      // Acceptance can precede both the echo and the queue update.
+      if (!answer.error) return;
+      this.previews.removeChild(preview);
+      if (!answer.disconnected) {
+        this.unbegun = this.unbegun.filter((one) => one !== sent);
+        if (this.stopRequest?.next === sent) this.stopRequest = undefined;
+        this.giveBack(text);
+      }
+      this.refusal(answer.error, asked.send.type);
+    });
+  }
+
+  addQuestion(questions) {
+    const line = new QuestionLine(questions);
+    this.chat.addChild(line);
+    this.asks.push(line);
+    return line;
+  }
+
+  finishQuestion() {
+    this.waitingQuestion?.compact();
+    this.waitingQuestion = undefined;
+    this.asks = [];
   }
 
   tool(name, id, args) {
+    if (name === "ask_person") {
+      const line = this.addQuestion(visibleQuestions(args?.questions, args?.question));
+      this.tools.set(id, line);
+      return line;
+    }
     // No image of a result is drawn: its bytes would be decoded here and written to the terminal in its image protocol.
     const plainName = typeof name === "string" ? inertPlain(name) : name;
     const component = new P.ToolExecutionComponent(plainName, id, args, { showImages: false }, this.definitions.get(plainName), this.ui, CWD);
@@ -661,9 +982,14 @@ export class PiScreen {
   history(frame) {
     this.streaming = undefined;
     this.chat.clear();
+    this.waitingQuestion = undefined;
+    this.asks = [];
     this.pending.clear();
     this.tools.clear();
     this.mine.clear();
+    this.lastUser = undefined;
+    this.stopped = false;
+    this.previews.clear();
     this.synced = true;
     this.attached = true;
     this.park = this.parkId = undefined;
@@ -698,6 +1024,12 @@ export class PiScreen {
     for (const text of this.held.splice(0)) this.say(text, "error");
     this.setLink("attached");
     this.drawStatus();
+    if (this.stopRequest?.kept) void this.replayStop(typeof frame.error === "string");
+    else this.sendQueued();
+  }
+
+  /** The message that waited for this connection goes in. */
+  sendQueued() {
     const queued = this.queued;
     this.queued = undefined;
     // A question is about to be shown below: what was typed before it is no answer to it.
@@ -714,7 +1046,12 @@ export class PiScreen {
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
     const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
-    if (own) this.working ? (this.unbegun = this.unbegun.filter((one) => one !== own)) : (own.drawn = true);
+    // The next user message can arrive without agent_settled for the previous turn.
+    this.stopped = Boolean(own?.stopped);
+    if (!own) return;
+    this.previews.removeChild(own.preview);
+    if (!this.working) own.drawn = true;
+    else this.unbegun = this.unbegun.filter((one) => one !== own);
   }
 
   /** The turn of what the run sent back has begun, or is over: an Esc is no longer its message's. */
@@ -725,8 +1062,11 @@ export class PiScreen {
   addMessage(message) {
     switch (message.role) {
       case "user": {
+        this.lastUser = undefined;
         const text = userText(message);
+        this.lastUser = text.trim();
         if (!text) return;
+        this.finishQuestion();
         this.mine.set(text.trim(), (this.mine.get(text.trim()) ?? 0) + 1);
         if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
         this.chat.addChild(new P.UserMessageComponent(text, this.md));
@@ -752,7 +1092,8 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
+        const tool = this.tools.get(message.toolCallId) ?? (message.toolName === "ask_person" ? this.tool(message.toolName, message.toolCallId) : undefined);
+        tool?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -766,9 +1107,15 @@ export class PiScreen {
     switch (event.type) {
       case "agent_start":
         this.working = true;
+        // Esc can also fall between the echo and agent_start.
+        const drawn = this.unbegun.findLast((one) => one.drawn);
+        if (drawn?.stopped && drawn.text === this.lastUser) this.stopped = true;
         this.turned();
         return this.drawStatus();
       case "agent_settled":
+        this.stopped = false;
+        if (this.stopRequest?.kept) this.stopRequest.settled = true;
+        else this.stopRequest = undefined;
         this.working = false;
         this.clearStreaming(false);
         this.turned();
@@ -781,6 +1128,10 @@ export class PiScreen {
         return this.drawFooter();
       case "queue_update": {
         this.pending.clear();
+        for (const text of [...(event.steering ?? []), ...(event.followUp ?? [])]) {
+          const sent = this.unbegun.find((one) => one.text === text && this.previews.children.includes(one.preview));
+          if (sent) this.previews.removeChild(sent.preview);
+        }
         for (const text of event.steering ?? []) this.pending.addChild(new T.Text(DIM(`Steering: ${text}`), 1, 0));
         for (const text of event.followUp ?? []) this.pending.addChild(new T.Text(DIM(`Follow-up: ${text}`), 1, 0));
         return this.ui.requestRender();
@@ -790,7 +1141,7 @@ export class PiScreen {
         if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen(), this.placed(event.message);
         return this.ui.requestRender();
       case "tool_execution_start":
-        (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();
+        (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted?.();
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
@@ -829,7 +1180,8 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A `left` of a paused run says `paused`, one with a
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
+ * and not answered `unsureStop`. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
@@ -841,7 +1193,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   const waiting = new Map();
   /** Sends `command` under an ack of its own: resolves with the run's answer, `{ ack }` or `{ ack, error }`. */
   const send = (command) => new Promise((resolve) => {
-    if (socket?.readyState !== 1) return resolve({ error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+    if (socket?.readyState !== 1) return resolve({ disconnected: true, error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     const ack = screen.id();
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
@@ -907,6 +1259,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   const wake = (asked, answer) => {
     if (!parked) return;
     turn++;
+    if (asked === false) screen.finishQuestion();
     screen.park = undefined;
     screen.setLink(typeof asked === "object" ? "sending" : waitWords(answer));
     parked.resolve(asked);
@@ -1002,7 +1355,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again) screen.detached("reconnecting");
-      for (const resolve of waiting.values()) resolve({ error: { message: LOST } });
+      for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
       if (paused) {
@@ -1029,5 +1382,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
+  const stop = screen.stopRequest;
+  const waitingStop = !stop ? {} : stop.kept && !stop.lostAck ? { unsentStop: true } : { unsureStop: true };
+  return { ...result, ...waitingStop, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }
