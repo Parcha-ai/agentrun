@@ -8,6 +8,7 @@ import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { PgConnection, SQLITE } from "../dist/store/index.js";
 import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOver } from "../dist/store/sqlite/store.js";
+import { endsLive } from "../dist/store/live-place-keys.js";
 import { Fenced } from "../dist/store/store.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { PG_URL, postgresOnly, raw, schemaOf } from "./store-target.mjs";
@@ -20,7 +21,7 @@ const digest = (calls) => createHash("sha256").update(JSON.stringify(calls).repl
 
 // Record both production dialects with their own clocks. Return the batch
 // UPDATE rows backwards so a claim must match each epoch and lease by id.
-async function record(dialect) {
+async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
   const calls = [];
   const picked = [
     { id: runId, state: "queued", runner: null, started_at: T0, labels: null },
@@ -69,7 +70,7 @@ async function record(dialect) {
   assert.deepEqual(many.map(({ runId, epoch, until, labels }) => [runId, epoch, until, labels]), [
     ["run-1", 1, T0 + 50, undefined], ["run-2", 7, T0 + 51, { a: "b" }],
   ]);
-  await store.release(many[1], { state: "parked", wakeAt: T0 + 42 });
+  await store.release(many[1], last);
   return calls;
 }
 
@@ -87,6 +88,20 @@ for (const [dialect, expected] of [
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
     assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+  });
+
+  test(`${dialect.name}: a release that parks ends a shared place, one statement, nothing else`, async () => {
+    const calls = await record(dialect);
+    const ends = ["run", ...endsLive("run-2", "other")];
+    const at = calls.findIndex(([, sql]) => sql === ends[1]);
+    assert.deepEqual(calls.slice(at), [ends, ["commit"]], "in the park's own transaction, its last write");
+    assert.match(calls[at - 1][1].sql, /^UPDATE runs SET epoch = epoch \+ 1/, "right after the move of the epoch");
+    // The claims and the release for another try before it write no settings, nor does a release that parks nothing or says
+    // that the sharing goes on.
+    assert.ok(!JSON.stringify(calls.slice(0, at)).includes("UPDATE settings"));
+    for (const last of [{}, { state: "queued" }, { cut: "retry" }, { cut: "drain" }, { state: "parked", sharesOn: true }]) {
+      assert.ok(!JSON.stringify(await record(dialect, last)).includes("UPDATE settings"), JSON.stringify(last));
+    }
   });
 }
 

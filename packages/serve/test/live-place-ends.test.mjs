@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
+import { endsLive, liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, putLive } from "../dist/live-place.js";
 import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
@@ -13,7 +13,7 @@ import { wakeTarget } from "../dist/run-wakes.js";
 import { HOST_PHASE } from "../dist/timeline/index.js";
 import { CommandRaced, RunFinal } from "../dist/store/index.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
-import { client, onPostgres, schemaOf } from "./store-target.mjs";
+import { client, onPostgres, raw, schemaOf } from "./store-target.mjs";
 
 const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(T0).toISOString(), live: true };
 
@@ -62,7 +62,7 @@ async function sides(t) {
       left: () => server.settings.get(liveKey(id)),
     };
   };
-  return { begin, server, runner, schema: schemaOf(file) };
+  return { begin, server, runner, file, schema: schemaOf(file) };
 }
 
 /** Both writes, the first asked first: on SQLite, which has one writer, the second once the first is done. */
@@ -168,6 +168,41 @@ test("a run that parks ends the shared place in that write, whatever its words, 
     assert.deepEqual([await rests.left(), await rests.why()], [undefined, "other"], by);
     assert.deepEqual([await goesOn.left(), await goesOn.why()], [shared, undefined], by);
   }
+});
+
+test("the write that ends a shared place finds it by its key and touches no row where none is shared", { timeout: 60_000 }, async (t) => {
+  const { begin, server, file } = await sides(t);
+  const [plain, shares] = [await begin("run-plain", false), await begin("run-shares", true)];
+  const direct = await raw(file);
+  t.after(() => direct.close());
+  // Enough other rows that a scan of them all would cost more than the index.
+  await direct.exec(`WITH d(x) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
+    INSERT INTO settings (key, value, updated_at) SELECT 'other:' || a.x || b.x || c.x || e.x, '1', 0 FROM d a, d b, d c, d e`);
+  await direct.exec("ANALYZE settings");
+  const rows = () => direct.all("SELECT * FROM settings ORDER BY key");
+  const before = await rows();
+  assert.ok(before.length > 10_000);
+
+  const [sql, ...params] = endsLive("run-plain", "other");
+  const plan = await direct.all(`EXPLAIN ${onPostgres ? "(ANALYZE, FORMAT JSON)" : "QUERY PLAN"} ${sql}`, ...params);
+  t.diagnostic(JSON.stringify({ dialect: direct.kind, plan }));
+  if (onPostgres) {
+    const nodes = [];
+    const visit = (node) => (nodes.push(node), node.Plans?.forEach(visit));
+    visit(plan[0]["QUERY PLAN"][0].Plan);
+    assert.ok(nodes.some((node) => node["Index Name"] === "settings_pkey"), "by the primary key");
+    assert.ok(nodes.every((node) => node["Node Type"] !== "Seq Scan" && node["Actual Rows"] === 0), "no scan of the table, no row read or written");
+  } else {
+    assert.deepEqual(plan.map((row) => row.detail), ["SEARCH settings USING INDEX sqlite_autoindex_settings_1 (key=?)"]);
+  }
+  assert.equal((await direct.run(sql, ...params)).changes, 0);
+
+  await plain.release();
+  assert.equal((await server.runs.get("run-plain")).state, "parked");
+  assert.deepEqual(await rows(), before, "a run that shares none parks and leaves every row as it was");
+  const [again, ...bound] = endsLive("run-shares", "other");
+  assert.equal((await direct.run(again, ...bound)).changes, 1, "where one is shared, that row alone");
+  assert.deepEqual([await shares.left(), await shares.why()], [undefined, "other"]);
 });
 
 test("a pause with nothing to do ends the shared place, and a wake the run set itself, which opens it then, any that is there, each in its own write", { timeout: 60_000 }, async (t) => {
