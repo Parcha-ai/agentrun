@@ -67,7 +67,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type {
-  ComputerClient, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
+  ComputerClient, ComputerError, DaemonMethod, DaemonMethods, Empty, FileStat, MountReadBack, MountSpec, ProcessExit, ProcessListParams, ProcessListResult,
   ProcessReadParams, ProcessReadResult, ProcessSignalParams, ProcessSignalResult, ProcessStartParams, ProcessStartResult, ProcessWaitParams,
   ProcessWriteParams, Result, WORKSPACE,
 } from "@parcha/agentrun-computer";
@@ -99,7 +99,7 @@ export type Behind = (wait: () => Promise<void>) => unknown;
 /** A computer call's options as a synced folder's client takes them (synced-folder.ts earlyAnswers): `landed` is told what
  *  the computer itself answered, and how many ms before, where the call's own answer still waits for the folder's sync
  *  once a command of the run was answered early. Never told in a run without such a command. */
-export type LandedOptions = { readonly signal?: AbortSignal; readonly landed?: (answer: Result<unknown>, sinceMs: number) => void };
+export type LandedOptions = { readonly signal?: AbortSignal; readonly landed?: (answer: Result<unknown>, sinceMs: number) => void; readonly keepAnswer?: true; readonly saveFailed?: AbortSignal };
 
 /** Who asked for a read-back of a computer's mount (the provider's read of the machine), as its step mark says it
  *  (computer.provider_attach's `caller`, step-marks.ts): the run's tools' attach as part of the sandbox's start (`setup`),
@@ -178,11 +178,15 @@ const CODES: Record<string, WorkspaceErrorCode> = {
   invalid: "REFUSED", denied: "REFUSED", unsupported: "REFUSED", is_dir: "REFUSED", not_dir: "REFUSED",
 };
 
-/** A computer call's value, or its error as a WorkspaceError (one D did not name is UNAVAILABLE). */
+/** A computer call's error as a WorkspaceError (one D did not name is UNAVAILABLE). */
+const failureOf = (error: ComputerError, path: string, ran?: ExecResult): WorkspaceError =>
+  new WorkspaceError(CODES[error.code] ?? "UNAVAILABLE", `${JSON.stringify(path === "" ? "." : path)}: ${error.message}`, { path, ...(ran === undefined ? {} : { ran }) });
+
+/** A computer call's value, or its error thrown (failureOf). */
 async function value<T>(call: Promise<Result<T>>, path: string): Promise<T> {
   const result = await call;
   if (result.ok) return result.value;
-  throw new WorkspaceError(CODES[result.error.code] ?? "UNAVAILABLE", `${JSON.stringify(path === "" ? "." : path)}: ${result.error.message}`, { path });
+  throw failureOf(result.error, path);
 }
 
 const bytesOf = (data: Uint8Array | string): Uint8Array => (typeof data === "string" ? Buffer.from(data, "utf8") : data);
@@ -533,6 +537,21 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       const { stdin } = options;
       const over = new AbortController();
       const step = callUntil(over.signal);
+      // A step of the command whose folder was not saved after it (D's syncingClient) still did its work: it is asked for
+      // its own answer (keepAnswer), the command is followed to its end, and the first such failure is thrown then, with
+      // what the command printed and how it ended (WorkspaceError.ran). The call fails for that save whatever another
+      // would answer, so from then no step asks for one or waits for one (saveFailed).
+      let unsaved: ComputerError | undefined;
+      const saveFailed = new AbortController();
+      const commandStep = async <M extends "process.start" | "process.read" | "process.wait">(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<DaemonMethods[M]["result"]> => {
+        // A signal of the call's own, as claimCutClient gives: what listens for it never piles up on the command's.
+        const result = await step(method, params, { ...options, keepAnswer: true, saveFailed: AbortSignal.any([saveFailed.signal]) });
+        if (result.ok) return result.value;
+        if (result.error.answer === undefined) throw failureOf(result.error, rel);
+        unsaved ??= result.error;
+        saveFailed.abort();
+        return result.error.answer as DaemonMethods[M]["result"];
+      };
       // Once the process is sent KILL, a failed write of its input is dropped (feed).
       const killSent = new AbortController();
       // The start's own answer waits for the folder's sync. In a copied folder where a command was answered early that may
@@ -540,8 +559,12 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       // from its start. The start's answer is waited for with the output below, so a sync that failed still fails the call.
       let landed: LandedOptions["landed"];
       const first = new Promise<{ id: string; sinceMs: number }>((resolve) => { landed = (started, sinceMs) => { if (started.ok) resolve({ id: (started.value as ProcessStartResult).id, sinceMs }); }; });
-      const start = value(step("process.start", { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) }, ...(copied === undefined ? [] : [{ landed }])), rel);
-      const { id, sinceMs } = await Promise.race([start.then((started) => ({ id: started.id, sinceMs: undefined })), first]);
+      const started = { argv: [...argv], cwd: abs, env: { ...options.env }, ...(stdin !== undefined ? { stdin: true } : {}) };
+      const asked = copied === undefined ? undefined : { landed };
+      // A program with input to write fails at its start as it did: following it on would end it at the first write its
+      // save fails, and a command that did not end has no output or exit code to hand on.
+      const start: Promise<ProcessStartResult> = stdin === undefined ? commandStep("process.start", started, asked) : value(step("process.start", started, asked), rel);
+      const { id, sinceMs } = await Promise.race([start.then((program) => ({ id: program.id, sinceMs: undefined })), first]);
       const feed = async (bytes: Uint8Array): Promise<void> => {
         const parts = chunks(bytes);
         for (const [i, part] of parts.entries()) {
@@ -630,7 +653,7 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       };
       const readAll = async (stream: "stdout" | "stderr"): Promise<void> => {
         for (;;) {
-          const page = await value(step("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS }), rel);
+          const page = await commandStep("process.read", { id, stream, offset: read[stream], waitMs: EXEC_READ_WAIT_MS });
           if (answered) return;
           take(stream, page);
           if (page.exited) {
@@ -642,7 +665,7 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       let exit: ProcessExit | undefined;
       try {
         const ended = await orLate(Promise.all([readAll("stdout"), readAll("stderr"), start, ...(stdin !== undefined ? [feed(stdin)] : [])]));
-        if (ended !== undefined) exit = await orLate(value(step("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }), rel));
+        if (ended !== undefined) exit = await orLate(commandStep("process.wait", { id, timeoutMs: EXEC_EXIT_WAIT_MS }));
         if (exit === undefined) {
           for (const { stream, page } of atDeadline) take(stream, page);
           // Output is missing where a stream not read to its end has no page from the deadline, or had more than was read.
@@ -653,7 +676,10 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
         }
       } catch (error) {
         kill();
-        throw error;
+        // A save failed first, then a later step: the save's words are said, with what was read where a read had seen
+        // the program end.
+        if (unsaved === undefined) throw error;
+        throw failureOf(unsaved, rel, whole.stdout || whole.stderr ? { stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"), code: null, signal: null, timedOut, truncated: true, ...(lost === 0 ? {} : { lost }) } : undefined);
       } finally {
         answered = true;
         over.abort();
@@ -668,7 +694,8 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
           void (async () => copied?.behind?.(() => wait))().catch(() => undefined);
         });
       }
-      if (aborted) throw abortError(signal);
+      // A save that failed is said also to a caller that aborted, as the step that saw it would say it.
+      if (aborted && unsaved === undefined) throw abortError(signal);
       // A program that ended by itself answers only once the folder is synced after it, so the deadline may pass in that
       // wait: it did not time out. 137 may be a shell's word for a program the KILL ended, so the computer is asked when
       // it ended; no answer leaves it timed out.
@@ -680,13 +707,17 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       // daemon's own answer.
       const { note } = (exit ?? { note: endListed ? SAVE_NOT_CONFIRMED : END_NOT_CONFIRMED }) as { readonly note?: string };
       const killed = timedOut && (exit !== undefined || endListed) ? "SIGKILL" : null;
-      return {
+      const ran: ExecResult = {
         stdout: Buffer.concat(kept.stdout), stderr: Buffer.concat(kept.stderr).toString("utf8"),
         // computerd names a signal without SIG ("TERM"); the port says it as Node does ("SIGTERM").
         code: timedOut || exit === undefined ? null : exit.exitCode, signal: exit === undefined || exit.signal === null ? killed : `SIG${exit.signal.replace(/^SIG/, "")}`, timedOut, truncated,
         ...(lost === 0 ? {} : { lost }),
         ...(note === undefined ? {} : { note }),
       };
+      // The output is handed on only for a command seen to have ended.
+      const seen = whole.stdout || whole.stderr || endListed || exit?.running === false;
+      if (unsaved !== undefined) throw failureOf(unsaved, rel, seen ? ran : undefined);
+      return ran;
     },
 
     mountSpec: () => base.mountSpec(),

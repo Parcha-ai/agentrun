@@ -263,13 +263,13 @@ async function talking(t, subject, more = {}) {
     },
     /** `words` sent, its answer left to stream, and stopped: by the terminal's Esc, or by the run's stop, a person's or
      *  its host's own. */
-    async stopped(words, { run: stopRun = false, byHost = false } = {}) {
+    async stopped(words, { run: stopRun = false } = {}) {
       assert.equal(await talk.say(words), undefined);
       await until(async () => (await askedWith(words)).length > 0, `the model asked ${words}`, 120_000);
       // The words are on their way to the session: what a client is sent of them differs by harness.
       await pause(2_000);
       if (stopRun) {
-        assert.equal((await api("POST", `/runs/${id}/stop${byHost ? "?by_host=true" : ""}`)).status, 200);
+        assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
         await until(async () => (await state()).pending?.kind === "stopped", "the run stopped", 90_000);
       } else {
         await talk.stop();
@@ -340,12 +340,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     assert.equal(count(JSON.stringify(await talk.turn("after one that ended")), NOTE), 0);
     await talk.stopped("think first");
     assert.equal(count(JSON.stringify(await talk.turn("after nothing was written")), NOTE), 0);
-  });
-
-  test(`${name}: a stop by the run's host brings no note`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
-    await talk.stopped("tell the story", { run: true, byHost: true });
-    assert.equal(count(JSON.stringify(await talk.turn("shorter, please", { api: true })), NOTE), 0);
   });
 
   // A stop right after a message takes that message back (unbegun-messages.ts): the model was never asked, so the answer

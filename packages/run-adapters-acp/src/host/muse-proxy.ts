@@ -42,7 +42,7 @@
 // The proxy asks the session's booking (`AcpProxySession.models`) before each request it sends and books it once it
 // answers, priced by the host's `price`, as every proxy-billed harness's proxy does.
 import { randomBytes } from "node:crypto";
-import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesContentTokens, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { addResponsesNote, limitResponsesOutput, peerModeOf, ProxyRefusal, responsesContentBytes, responsesContentTokens, responsesEffort, responsesEnd, responsesFiltered, responsesInputAfter, responsesInputAfterMark, responsesInputMark, responsesInputOverhead, responsesOutputAsked, responsesOutputLeast, responsesReasoningBytes, responsesReasoningHidden, responsesReportedCachedAfter, startModelProxy, type ModelProxyOptions, type ProviderPolicy, type ProxyRequestContext, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import type { AcpProxySession } from "../adapter.js";
 import { MCP_SERVER } from "../calls.js";
 import { type FailingStep, failingStep, mayAskAgain, STEP_ENDS, type StepApi } from "./failing-step.js";
@@ -458,6 +458,9 @@ export function musePolicy(options: MusePolicyOptions): ProviderPolicy {
     // text the model reads. Meta's tokenizer is not o200k_base, so nothing is counted locally.
     serverInputOverhead: responsesInputOverhead,
     inputAfter: responsesInputAfter,
+    // The same, for a process with no answer of its own yet, from the records' last one.
+    inputMark: responsesInputMark,
+    inputAfterMark: responsesInputAfterMark,
     cachedAfter: responsesReportedCachedAfter,
     // Of a follow-up's input in a new process, the share Meta reads from its cache: measured over the first requests of
     // later turns within the cache's time, those that missed it counted in.
