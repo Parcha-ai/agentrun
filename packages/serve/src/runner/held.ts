@@ -249,6 +249,10 @@ export interface Held {
   teamCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** Where the person who shares it with the claim's own run is now, in words (live-place.ts). */
   personLocation(): Promise<string>;
+  /** Whether the claim's own run may take a second computer (offload-names.ts). */
+  offloadOffered(): Promise<boolean>;
+  /** One command on the claim's own run's second computer (workspace/offload-run.ts). */
+  offloadCall(args: Record<string, unknown>, callId?: string, signal?: AbortSignal): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
   wakeStands(): Promise<boolean>;
   /** The harness `name`'s install for the claim (harness-install.ts installForClaim), run by the runner. */

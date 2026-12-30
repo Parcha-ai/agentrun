@@ -3757,6 +3757,25 @@ class SqliteStore implements Store, LeaseStore {
           params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
         }]);
       },
+      made: async (provider, placeholder, providerId, figures) => {
+        if (providerId !== null) {
+          const set = figures ? ", gpu_type = ?, gpu_count = ?, cpus = ?, memory_mb = ?, disk_gb = ?" : "";
+          const [made] = await db.write([{
+            sql: `UPDATE computer_intervals SET provider_id = ?${set} WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0`,
+            params: [providerId, ...(figures ? [figures.gpuType, figures.gpuCount, figures.cpus, figures.memoryMb, figures.diskGb] : []), provider, placeholder],
+          }]);
+          return (made?.changes ?? 0) === 1;
+        }
+        const gone = await db.transaction(async tx => {
+          const row = await tx.get<{ run_id: string }>("DELETE FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0 RETURNING run_id", provider, placeholder);
+          if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
+          return row;
+        }, { full: true });
+        if (gone) await this.#sampleReleased(gone.run_id);
+        return gone !== undefined;
+      },
+      openOf: async (kind) =>
+        (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms, connected_at FROM computer_intervals WHERE ended_at IS NULL AND kind = ? ORDER BY started_at, provider, provider_id", kind)).map(intervalOf),
       connected: async (provider, providerId, at) => {
         await db.write([{ sql: "UPDATE computer_intervals SET connected_at = ? WHERE provider = ? AND provider_id = ? AND connected_at = 0", params: [at, provider, providerId] }]);
       },
