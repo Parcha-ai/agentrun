@@ -23,13 +23,13 @@ test("an interrupted call's partial output ends at a whole character", () => {
 test("a recovery note's prompt and tool output end at whole characters", async () => {
   const store = memorySessionStore();
   const first = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
-  await first.submit({ id: "s1", kind: "prompt", text: `pppp${FACE}qqq` });
+  await first.submit({ id: "s1", kind: "prompt", text: `${'p'.repeat(998)}${FACE}qqq` });
   await placeSubmissions(first, [first.pending()[0]]);
   const read = { name: "read_page", description: "read", inputSchema: { type: "object" }, replay: "safe", execute: async () => `oooo${FACE}rrr` };
   await toolBridge(first, [read], { live: false }).call("read_page", {}, "c1");
   const next = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
-  const { text } = recoveryNote(next.state(), { clipChars: 5, prompts: true });
+  const { text } = recoveryNote(next.state(), { clipChars: 5, prompts: true, maxBytes: 2_000 });
   assert.ok(text.isWellFormed(), JSON.stringify(text));
-  assert.match(text, /> pppp… \[5 more characters\]/);
+  assert.match(text, /> p{998}… \[5 more characters\]/);
   assert.match(text, /oooo… \[5 more characters\]/);
 });

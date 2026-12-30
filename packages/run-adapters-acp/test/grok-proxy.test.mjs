@@ -47,7 +47,7 @@ const headersOf = (name, key, extra = {}) => {
 const CALL = (input) => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' }, ...input } });
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake answering by `step`. */
-async function started(t, { cap, usage, step, caller, raw, stallMs } = {}) {
+async function started(t, { cap, usage, step, caller, raw, stallMs, said } = {}) {
   const origin = await fakeAnthropic({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
   const writer = await memorySessionStore().open('s1');
@@ -67,7 +67,7 @@ async function started(t, { cap, usage, step, caller, raw, stallMs } = {}) {
   const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), caller: caller ?? (async () => undefined) });
   // `raw`: the same policy on the kernel's proxy with no stream check, which reads the provider's stream as it came.
   // `stallMs`: the kernel's proxy with that stall bound, the check on it as the factory puts it (unless `raw`).
-  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason) });
+  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason), ...(said ? { said } : {}) });
   t.after(() => proxy.close());
   const url = proxy.env[GROK_PROXY_ENV.url];
   const key = proxy.env[GROK_PROXY_ENV.key];
@@ -317,6 +317,33 @@ test("a summary's messages keep the first and the newest within the bound, say w
   const crosses = (text, place) => (text.startsWith('a') && place > at && place < at + 10 ? [at, at + 10] : undefined);
   assert.ok(grokSpoken([secret]).includes('aHELD…'), 'the cut would stand inside it');
   assert.ok(!grokSpoken([secret], crosses).includes('HELD'), 'none of it is left');
+});
+
+test("a summary's messages at their bound: its own booked output is the provider's, and the next step's input bound still covers its bill", async (t) => {
+  // Dense text: as many tokens as the provider bills at its closest to one for each two bytes.
+  const tokens = (body) => Math.ceil(Buffer.byteLength(JSON.stringify([body.system, body.messages, body.tools ?? []]), 'utf8') / 2);
+  const billed = [];
+  const run = async (said) => {
+    const s = await started(t, { cap: 1_000, said, step: () => ({ text: 'SUMMED' }), usage: (body) => ((billed.push(tokens(body))), { input_tokens: tokens(body), output_tokens: 321 }) });
+    const turn = recorded('turn');
+    const summary = await s.post(summaryOf(turn));
+    assert.equal(summary.status, 200, summary.text);
+    const text = eventsIn(summary.text).map((event) => event.delta?.text ?? '').join('');
+    const next = structuredClone(turn);
+    next.messages.at(-1).content.unshift({ type: 'text', text });
+    const after = await s.post(next);
+    assert.equal(after.status, 200, after.text);
+    const bounds = s.logged.filter(([message]) => message.endsWith('input bound')).map(([, fields]) => fields);
+    return { text, ends: s.ends, bounds };
+  };
+  const plain = await run();
+  const full = await run(() => ['x9$'.repeat(GROK_SPOKEN_BYTES)]);
+  assert.ok(Buffer.byteLength(full.text) > GROK_SPOKEN_BYTES && Buffer.byteLength(full.text) < GROK_SPOKEN_BYTES + 1_000);
+  assert.deepEqual(full.ends[0], plain.ends[0], 'the summary is booked as the provider reported it');
+  assert.equal(full.ends[0].output, 321);
+  assert.ok(full.ends[1].input > plain.ends[1].input + GROK_SPOKEN_BYTES / 2, 'the next step pays for it as input');
+  for (const { bound, billed: paid } of [...plain.bounds, ...full.bounds]) assert.ok(bound >= paid, `bound ${bound}, billed ${paid}`);
+  assert.equal(full.bounds.length, 2);
 });
 
 /** A summary's answer a word at a time: `count` pieces, the first half thinking and the rest text. */
