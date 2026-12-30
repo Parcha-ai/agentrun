@@ -25,7 +25,23 @@ for (const [shape, tools, names] of SHAPES) {
 test('a list past the most noted is not noted in part', () => {
   const many = (n) => ({ tools: Array.from({ length: n }, (_, i) => tool(`t${i}`)) });
   assert.equal(offeredTools(many(1_000)).length, 1_000);
-  assert.equal(offeredTools(many(1_001)), undefined);
+  assert.equal(offeredTools(many(1_001)), null);
+});
+
+test('the tools an input item offers are offered: code mode\'s, and those a tool search found', () => {
+  const input = [
+    { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] },
+    { type: 'message', role: 'user', tools: [tool('no_offer')] },
+    { type: 'tool_search_output', tools: [{ type: 'function', name: 'found' }] },
+  ];
+  assert.deepEqual(offeredTools({ tools: [tool('read')], input }), ['found', 'functions.exec', 'read']);
+});
+
+test('a group inside a group is not read, however deep it goes', () => {
+  assert.equal(offeredTools({ tools: [{ name: 'a', tools: [{ name: 'b', tools: [tool('c')] }] }] }), null);
+  let deep = [tool('last')];
+  for (let i = 0; i < 100_000; i++) deep = [{ name: 'g', tools: deep }];
+  assert.equal(offeredTools({ tools: deep }), null);
 });
 
 test('a request\'s record names its tools when they are not its conversation\'s last ones, and only names them', { timeout: 10_000 }, async (t) => {
@@ -44,23 +60,30 @@ test('a request\'s record names its tools when they are not its conversation\'s 
     fetch: async () => new Response('{}', { headers: { 'content-type': 'application/json' } }),
   }, KEY);
   t.after(() => proxy.close());
-  const send = async (tools, conversation) => {
+  const send = async (tools, conversation, body = JSON.stringify({ model: 'm', ...(tools && { tools }) })) => {
     const response = await fetch(new URL('/v1/messages', proxy.url), {
       method: 'POST',
       headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json', ...(conversation && { [CONVERSATION_HEADER]: conversation }) },
-      body: JSON.stringify({ model: 'm', ...(tools && { tools }) }),
+      body,
     });
-    assert.equal(response.status, 200);
     await response.text();
+    return response.status;
   };
   const two = [tool('web_search'), tool('taken_out'), tool('web_fetch')];
-  await send(two);
-  await send(two);
-  await send([tool('web_fetch')], 'child');
-  await send(two);
-  await send(undefined);
-  await send(two);
+  const nested = (groups) => `{"model":"m","tools":${'[{"name":"g","tools":'.repeat(groups)}[]${'}]'.repeat(groups)}}`;
+  assert.equal(await send(two), 200);
+  assert.equal(await send(two), 200);
+  assert.equal(await send([tool('web_fetch')], 'child'), 200);
+  assert.equal(await send(two), 200);
+  assert.equal(await send(undefined), 200);
+  assert.equal(await send(two), 200);
+  // Nested as deep as the proxy takes a body: answered, its tools noted as not known. Ten thousand deep: refused. The next
+  // request is served as any other.
+  assert.equal(await send(undefined, undefined, nested(30)), 200);
+  assert.equal(await send(undefined, undefined, nested(30)), 200);
+  assert.equal(await send(undefined, undefined, nested(10_000)), 400);
+  assert.equal(await send(two), 200);
   const requests = records.filter((row) => row.kind === RUNNER_RECORDS.request);
-  assert.deepEqual(requests.map((row) => row.data.offered), [['web_fetch', 'web_search'], undefined, ['web_fetch'], undefined, [], ['web_fetch', 'web_search']]);
+  assert.deepEqual(requests.map((row) => row.data.offered), [['web_fetch', 'web_search'], undefined, ['web_fetch'], undefined, [], ['web_fetch', 'web_search'], null, undefined, ['web_fetch', 'web_search']]);
   assert.ok(!JSON.stringify(records).includes(SECRET));
 });

@@ -12161,7 +12161,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
     billable_units: float | None
-    tools_offered: list[str]
+    tools_offered: list[str] | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):

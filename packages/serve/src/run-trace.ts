@@ -15,7 +15,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { type ApprovalAnswer, answersOf, asksOf, WITHHELD_SIGN_IN } from "./run-view.js";
-import { offeredKey, offeredOf, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { OFFERED_TOTAL_MAX, offeredKey, offeredOf, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { costIsBooked } from "./runner/metrics.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { childrenOf, isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
@@ -85,9 +85,10 @@ export type TraceSpan = {
    *  `X-Fal-Billable-Units`, fal-gateway.ts); null where it carried none, or the call has no answer. Absent on every other
    *  span. A record of fal's own figure: `usd` is what was booked, never this. */
   billable_units?: number | null;
-  /** On a model request the run's booking recorded: the names of the tools it offered its model, sorted, names alone.
-   *  Empty where it offered none; absent where the record does not say, and on every other span. */
-  tools_offered?: string[];
+  /** On a model request: the names of the tools it offered its model, sorted, names alone (empty: none), where they are
+   *  not those of the last model request before it with its parent_id and agent_label. Null where they are not known from
+   *  here on. Absent: that request's still stand, or none was ever recorded. */
+  tools_offered?: string[] | null;
 };
 
 export type RunTrace = {
@@ -231,7 +232,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
       tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
       usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
-      ...(request.offered === undefined ? {} : { tools_offered: request.offered.map(said) }),
+      ...(request.offered === undefined ? {} : { tools_offered: request.offered }),
     });
   }
 
@@ -388,18 +389,44 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
       tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
       usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
-      ...(request.offered === undefined ? {} : { tools_offered: request.offered.map(said) }),
+      ...(request.offered === undefined ? {} : { tools_offered: request.offered }),
     });
   }
 
   // In the order they started; a request before the calls it made at the same instant.
   spans.sort((a, b) => a.at - b.at || (a.kind === b.kind ? 0 : a.kind === "model" ? -1 : 1) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const kept = spans.slice(0, TRACE_SPANS_MAX).map(({ at: _at, ...span }) => span);
+  offeredWhereChanged(kept, said);
   // A CLI run whose booking keeps no request (one billed to a plan, whose requests never reach the host, or an older
   // record) still says so. A run its learned workflow served first is one too (its record is the loop's), its requests
   // the workflow's model nodes', which its booking keeps.
   const recorded = cli ? (cliRequests.length + hostRequests.length > 0 ? "priced" : "not_recorded") : booked ? "tokens_only" : "priced";
   return { model_requests: recorded, spans: kept, dropped: spans.length - kept.length };
+}
+
+/** Leaves on `spans`' model requests only the lists that differ from the last one served before them for the same
+ *  parent and agent, their names as `said`: a run asks its model hundreds of times with one list. At most
+ *  OFFERED_TOTAL_MAX names in all; a list past that is not known. */
+function offeredWhereChanged(spans: TraceSpan[], said: (text: string) => string): void {
+  const last = new Map<string, { list: string[] | null; key: string }>();
+  let room = OFFERED_TOTAL_MAX;
+  for (const span of spans) {
+    if (span.kind !== "model" || span.decision) continue;
+    const by = JSON.stringify([span.parent_id, span.agent_label]);
+    const before = last.get(by);
+    let list = span.tools_offered;
+    delete span.tools_offered;
+    // A request whose record says nothing, after one whose record does: its list is not the one before it.
+    if (list === undefined && before) list = null;
+    if (list === undefined || (before && before.list === list)) continue;
+    const key = JSON.stringify(list);
+    if (before?.key === key) continue;
+    if (list && list.length > room) list = null;
+    if (list === null && before?.list === null) continue;
+    room -= list?.length ?? 0;
+    last.set(by, { list, key: list ? key : "null" });
+    span.tools_offered = list && list.map(said);
+  }
 }
 
 /** Run `runId`'s trace as served: its spans over its served Timeline rows and its journal, the model's name through the
@@ -433,16 +460,16 @@ function learnedNodesOf(entries: readonly EntryLike[]): Map<string, LearnedNode[
 }
 
 /** `child`: the sub-agent of the harness's own that asked it (its id), where one did. */
-type BookedRequest = { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[]; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+type BookedRequest = { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[] | null; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
 
 /** A run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
  *  `runner.turn` once it was booked), booked, in the order they left: the session's model's own, and each the host sent
  *  beside them under a side key (`host`, its label: a learned workflow's model node, a grader). Its cost is what the
  *  run was charged for it (`bookedUsd`), else its price; a cut one's is not known (booked at its hold, a bound). */
 function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
-  const sent = new Map<string, { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[]; at: number }>();
+  const sent = new Map<string, { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[] | null; at: number }>();
   // A record names its tools when they are not its conversation's last ones, so each list stands until the next.
-  const offeredBy = new Map<string, string[]>();
+  const offeredBy = new Map<string, string[] | null>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     const d = obj(entry.data) ?? {};
