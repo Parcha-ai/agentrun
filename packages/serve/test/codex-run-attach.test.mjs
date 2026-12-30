@@ -1251,8 +1251,8 @@ test("the pinned Codex: a run's question reads as one, its turn told as complete
   assert.equal(tui.got.find((m) => m.method === "turn/completed").params.turn.status, "completed");
   const words = "1. Which colour? [Blue, Green]\n\n2. Which size?";
   assert.ok(!JSON.stringify(tui.got.filter((m) => m.method?.startsWith("item/") && m.params.item?.type === "agentMessage")).includes("Which colour?"), "not said a second time live");
+  // Parked on its question, the run closes the terminal's socket itself.
   await until(async () => (await api("GET", `/runs/${id}`)).body.status === "input_required", "the run waits on its question", 60_000);
-  await tui.close();
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "blue, small" })).status, 202);
   const later = await attachWhenUp(t, url, token, id);
   await later.ask("initialize", { clientInfo: { name: "codex-tui", version: "0" } });
