@@ -307,14 +307,22 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     }
     throw new Error(`never parked\n${lines.join("\n")}`);
   };
-  /** The computer's time is booked once, up to its delete, and nothing is left owed. */
-  const bookedOnce = async () => {
-    await until(() => box.seen.gone, "the computer is deleted", 60_000);
-    await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.endedAt !== null), "its interval ended", 20_000);
+  /** The computer's time is booked once, up to its delete, and nothing is left owed. `keptFrom`, when the run was over: its
+   *  last copy did not land, so the computer is kept for its next message, and booked up to its end alone. */
+  const bookedOnce = async (keptFrom) => {
+    if (keptFrom === undefined) {
+      await until(() => box.seen.gone, "the computer is deleted", 60_000);
+      await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.endedAt !== null), "its interval ended", 20_000);
+    } else {
+      await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.kept), "its interval says it is kept", 20_000);
+      assert.ok(await store.settings.get(keptKeyOf(RUN)), "the computer is kept");
+      assert.equal(box.seen.gone, undefined);
+    }
     const intervals = await server.computerIntervals.forRun(RUN);
     assert.equal(intervals.length, 1, "one computer");
     const [interval] = intervals;
-    const lifeMs = interval.endedAt - interval.startedAt;
+    assert.equal(interval.endedAt === null, keptFrom !== undefined);
+    const lifeMs = (interval.endedAt ?? keptFrom) - interval.startedAt;
     assert.ok(interval.bookedMs <= lifeMs + 50 && lifeMs - interval.bookedMs < 3_000, `booked to its end: ${interval.bookedMs} of ${lifeMs} ms`);
     const usd = (await runUsageOverStore(server, RUN)).lines.filter((line) => line.meter === "compute_time").reduce((sum, line) => sum + (line.usd ?? 0), 0);
     assert.ok(Math.abs(usd - (2 * 0.01 + 4 * 0.001) * (interval.bookedMs / 1000)) < 1e-6, `its lines are its booked seconds, once: $${usd}`);
@@ -395,7 +403,7 @@ describe("a run's end behind a command's early answer", { concurrency: 7 }, () =
         assert.ok(restedAt - stoppedAt < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `ended ${restedAt - stoppedAt} ms after the stop`);
         assert.equal(run.events.filter((event) => event.type === "claimed").length, 1, "no later claim ran it");
         assert.equal(said.length, 1, "the copy that did not land is said once");
-        await run.bookedOnce();
+        await run.bookedOnce(restedAt);
       });
     }
 
@@ -531,13 +539,14 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       const { run, states } = await inWait(t);
       const at = Date.now();
       await sendCommand(run.server, RUN, { kind: "stop", body: {} });
-      const { row, restedAt } = await run.rested("stopped", "parked");
+      const { row, restedAt, said } = await run.rested("stopped", "parked");
       t.diagnostic(`stop to rest ${restedAt - at} ms, ${states.join(", ")}`);
       assert.equal(row.state, "stopped");
       assert.ok(!states.includes("parked"), states.join(", "));
       assert.equal(run.events.filter((event) => event.type === "claimed").length, 1);
       assert.ok(restedAt - at < FINAL_SYNC_MAX_MS / run.clock + REST_MS, `ended ${restedAt - at} ms after the stop`);
-      await run.bookedOnce();
+      assert.equal(said.length, 1, "its last copy did not land");
+      await run.bookedOnce(restedAt);
     });
 
     test(`a message sent in the wait before a park on ${why}: the model gets it once, after every file is in the store`, { timeout: 300_000 }, async (t) => {

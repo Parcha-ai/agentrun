@@ -3,11 +3,11 @@
 
 /** Ends what runs under any guard of the daemon's but this script's own, and exits 0 once nothing is left: each program is
  *  a guard's child, and what it leaves running stays that guard's (daemon/internal/execrun/guard.go). It exits 1 where
- *  something is left after 3 s, and 2 where it finds no guard over itself, so it can tell none. */
+ *  something is left after 3 s (a program gone while it was looked at may have started another, so it counts as left), and 2 where it finds no guard over itself, so it can tell none. */
 export const END_LEFT = `
 parent() { l=; read -r l 2>/dev/null <"/proc/$1/stat"; [ -n "$l" ] || return 1; l=\${l##*) }; s=\${l%% *}; l=\${l#* }; p=\${l%% *}; }
 guard() { c=$(tr '\\0' ' ' 2>/dev/null <"/proc/$1/cmdline"); [ "$c" = "computerd guard " ]; }
-over() { g=$1; while parent "$g"; do [ "$p" -gt 0 ] || return 1; g=$p; case " $known " in *" $g "*) return 0;; esac; done; return 1; }
+over() { g=$1; while parent "$g" || { left=1; return 1; }; do [ "$p" -gt 0 ] || return 1; g=$p; case " $known " in *" $g "*) return 0;; esac; done; }
 own=; at=$$
 while parent "$at" && [ "$p" -gt 0 ]; do at=$p; if guard "$at"; then own=$at; break; fi; done
 [ -n "$own" ] || exit 2

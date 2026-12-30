@@ -17,6 +17,16 @@ const until = async (is, what) => {
 	assert.fail(`never: ${what}`);
 };
 
+/** A shell named as the daemon names its guards, with a program under it, and one that starts itself again and ends, over and
+ *  over. Both live on past the program that started them. */
+const FALSE_GUARD = `
+mkdir -p /tmp/false-guard && cd /tmp/false-guard
+printf 'sleep 316 & wait' >guard
+printf 'setsid sh /tmp/again &' >/tmp/again
+setsid bash -c 'exec -a computerd sh guard' >/dev/null 2>&1 </dev/null &
+setsid sh /tmp/again >/dev/null 2>&1 </dev/null &
+sleep 0.2`;
+
 export const CASES = [
 	{
 		name: "it ends what a program that has ended left running, in sessions of their own too, and exits 0",
@@ -43,6 +53,22 @@ export const CASES = [
 			assert.equal(value(await client.call("process.wait", { id: started.id, timeoutMs: 5_000 })).running, false);
 			await other;
 			assert.equal(said(await sh(client, "echo here")), "here");
+		},
+	},
+	{
+		name: "a program that calls itself a guard is ended with what it started, and so is one that goes on by starting itself again",
+		async run(client) {
+			const started = value(await client.call("process.start", { argv: ["sh", "-c", FALSE_GUARD], orphans: "keep" }));
+			const line = await until(async () => {
+				const got = said(await sh(client, `for d in /proc/[0-9]*; do [ "$(tr '\\0' ' ' 2>/dev/null <$d/cmdline)" = "sleep 316 " ] && echo "\${d#/proc/} $(cut -d' ' -f4 $d/stat)"; done`));
+				return got && got.split(" ");
+			}, "the false guard's own program runs");
+			const [child, guard] = line;
+			assert.equal(said(await sh(client, `tr '\\0' ' ' </proc/${guard}/cmdline`)), "computerd guard", "it reads as one");
+			assert.equal((await sh(client, END_LEFT)).exitCode, 0);
+			for (const pid of [child, guard]) assert.equal(await alive(client, pid), false, `${pid} has ended`);
+			assert.equal(value(await client.call("process.wait", { id: started.id, timeoutMs: 5_000 })).running, false);
+			assert.equal(said(await sh(client, `ls /proc | while read -r p; do tr '\\0' ' ' 2>/dev/null </proc/$p/cmdline; echo; done | grep -c '^sh /tmp/again' || true`)), "0", "nor does one that starts itself again go on");
 		},
 	},
 	{
