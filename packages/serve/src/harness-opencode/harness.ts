@@ -20,6 +20,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
+import { failingStep, STEP_CALLS_UNREAD, STEP_FAILED_CODE, type FailingStep } from "@parcha/agentrun-harness-acp";
 import type { GateAnswer, GateCall, HostNotes, CutSpan } from "@parcha/agentrun-kernel";
 import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { hostNoteEntry, hostNoteText, journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
@@ -27,7 +28,7 @@ import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptio
 import { openCodeConfig } from "./config.js";
 import { askedForSummary, ownMessage, stopAtSummary, unfinishedSummaries, danglingCalls, settleCall } from "./transcript.js";
 import { startMcpServer } from "./host/mcp.js";
-import { openCodePolicy, TOOL_PREFIX, type WatchedCall } from "./host/policy.js";
+import { openCodePolicy, openCodeSteps, openCodeToolName, TOOL_PREFIX, UNRUN_CALLS, type WatchedCall } from "./host/policy.js";
 import type { OpenCodeEgress } from "./host/egress.js";
 import { GO_ENDS } from "./host/go.js";
 import { childEnv, startOpenCodeServer, type ConfineChild, type OpenCodeServer } from "./host/server.js";
@@ -38,6 +39,8 @@ import { evidenceOf, turnRouting, type Outcome, type ReadBack, type ReadScope, t
 export const SYNC_STREAM = "opencode.sync";
 /** The journal stream that holds the message id each submission was sent under. */
 export const PROMPT_STREAM = "opencode.prompt";
+const TRIES_STREAM = "opencode.tries";
+type StepTries = NonNullable<Parameters<FailingStep["begin"]>[0]> & { unrun?: true };
 
 /** The submissions a drive of the session marked as sent to OpenCode (PROMPT_STREAM, written just before each send),
  *  with those a recovery's send carried (its `covers`). */
@@ -166,8 +169,7 @@ class CallIds {
   constructor(private readonly offered: ReadonlySet<string>) {}
 
   add(call: WatchedCall): void {
-    const lower = call.name.toLowerCase();
-    const name = !this.offered.has(call.name) && this.offered.has(lower) ? lower : call.name;
+    const name = openCodeToolName(call.name, this.offered);
     if (!name.startsWith(TOOL_PREFIX) || this.used.has(call.callId)) return;
     let args: unknown = {};
     try {
@@ -405,6 +407,24 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       noted = undefined;
       await options.hostNotes!.told(held.words);
     };
+    // The mirror before admission tells a summary apart even in a session with no tools.
+    let summary = false;
+    // One of the row's calls named an unavailable tool. Keep its distinct refusal across recovery.
+    let unrun = false;
+    const steps: FailingStep = failingStep({
+      api: openCodeSteps(() => summary, (kind) => {
+        if (kind === "unrun") unrun = true;
+        steps.call(kind === "whole");
+      }),
+      told: {
+        asked() {},
+        waiting() {},
+        tries(count) {
+          if (!count.tries) unrun = false;
+          journal.append(TRIES_STREAM, unrun ? { ...count, unrun: true } : count);
+        },
+      },
+    });
     const hooks: ModelProxyHooks = {
       ...options.hooks,
       // No paid request runs ahead of the log: what OpenCode recorded before it is mirrored first.
@@ -416,6 +436,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // A summary that came cut or empty ends the turn too, or the model would go on without what came before it; so do
         // requests that go on being refused for length however often the conversation is summed up.
         const turn = turns.current();
+        if (interrupted || turn?.phase.kind === "aborting") throw new SessionHalt("interrupted");
         const stop = turn && stopAtSummary(mirrored, turn.messageID);
         if (stop) {
           const outcome: Outcome = "answered" in stop
@@ -426,12 +447,25 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           void abort(turn, outcome);
           throw new Error("the turn ends at its summary: nothing more is asked before the next message");
         }
+        const last = mirrored.findLast((event) => isPlain(event.data.info) && event.data.info.role === "assistant");
+        summary = isPlain(last?.data.info) && last.data.info.summary === true;
+        const words = steps.refused({ model: request.model });
+        if (words !== undefined) {
+          // OpenCode can retry even a local refusal. End this turn while the request is still unsent.
+          const failure = words === STEP_CALLS_UNREAD && unrun ? `${STEP_FAILED_CODE}: ${UNRUN_CALLS}` : steps.failed() ?? words;
+          failTurn(failure);
+          throw new Error(failure);
+        }
         return options.hooks.beforeRequest(request);
       },
     };
     const proxyKey = randomBytes(32).toString("base64url");
     const proxy = await startModelProxy({
-      policy: openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), ...(options.provider.go ? { go: true } : {}), onCall: (call) => calls.add(call) }),
+      policy: {
+        ...openCodePolicy({ model: options.model, tools: options.tools.map((t) => t.name), ...(options.maxOutputTokens ? { maxOutputTokens: options.maxOutputTokens } : {}), ...(shown === undefined ? {} : { directory: { opened: () => driveDir, shown } }), ...(options.provider.go ? { go: true } : {}), onCall: (call) => calls.add(call) }),
+        // The step already counts answers whose calls were all unread, including mixed rows.
+        brokenCalls: undefined,
+      },
       hooks,
       // The turn budget the bridge's calls share: the proxy opens it with each answer's facts.
       ...(options.resultBudget?.turn ? { turn: options.resultBudget.turn } : {}),
@@ -444,12 +478,12 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       ...(options.provider.planRefused ? { planRefused: options.provider.planRefused } : {}),
       ...(options.price ? { price: options.price } : {}),
       log,
-      ...(options.fetch ? { fetch: options.fetch } : {}),
+      fetch: steps.fetch(options.fetch),
       // The provider stopped the turn's answer on its content filter: no retry of it can pass, so the turn ends at once.
       onFiltered: (message) => ctx.halt?.(new Error(message)),
       // The proxy stopped a request the provider sent nothing on for its stall bound: the turn ends in its words. On a
-      // person's plan, one it refused or stopped paying for ends the turn for good (endOnPlan).
-      onFinal: (message, code) => (options.provider.go && GO_ENDS.has(code) ? endOnPlan(message) : ctx.halt?.(new Error(message))),
+      // person's plan, one it refused or stopped paying for ends the turn for good (failTurn).
+      onFinal: (message, code) => (options.provider.go && GO_ENDS.has(code) ? failTurn(message) : ctx.halt?.(new Error(message))),
       // Its key is checked to come from OpenCode's own process (onSpawn, below), never from its children. Enforced,
       // unless the host's environment asks for log only or off (PEER_CHECK_ENV).
       peers: { mode: peerModeOf(process.env), session: ctx.runId },
@@ -518,14 +552,14 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       return phase?.kind === "aborting" ? phase.done : Promise.resolve();
     };
 
-    /** The words the running turn ends in where the person's plan ended it. */
-    let planEnded: string | undefined;
+    /** The words the running turn ends in when the proxy ends it. */
+    let refusal: string | undefined;
     /** Ends the turn as OpenCode's own failed turn ends, with its end in the records: a halt would leave it open, and the
-     *  next message, or the next open, would take up a turn the plan refused. */
-    const endOnPlan = (message: string): void => {
+     *  next message, or the next open, would take up a refused turn. */
+    const failTurn = (message: string): void => {
       const turn = turns.current();
       if (!turn || turn.phase.kind === "ended") return ctx.halt?.(new Error(message));
-      if (turn.phase.kind !== "aborting") planEnded = message;
+      if (turn.phase.kind !== "aborting") refusal = message;
       void abort(turn, { status: "failed", error: message });
     };
 
@@ -849,7 +883,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           log("opencode: an unfinished summary is removed", { message: id });
         }
       };
-      const runTurn = async (text: string, submission: string, covers: readonly string[] = []): Promise<Outcome> => {
+      const runTurn = async (text: string, submission: string, covers?: readonly string[]): Promise<Outcome> => {
         const id = messageId(submission);
         // A stop that landed after the prompt was placed: it is never sent, and no mark says it was (the settle carries it).
         if (signal.aborted) throw signal.reason;
@@ -858,14 +892,20 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // sent (its send mark, sentSubmissions): a crash between the two reads "marked, maybe sent", never sent twice.
         // A recovery's send carries placed prompts' words (`covers`): marked with it, so no settle, and no later recovery
         // once OpenCode holds it, sends them again.
-        journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers.length ? { covers: [...covers] } : {}) });
+        journal.append(PROMPT_STREAM, { submission, messageID: id, ...(covers?.length ? { covers: [...covers] } : {}) });
         // The host's notes go as parts of their own that OpenCode marks as no person's (`synthetic`).
         const words = options.hostNotes?.due() ?? [];
         for (const said of words) journal.message(hostNoteEntry(said));
         noted = words.length ? { messageID: id, words } : undefined;
+        // Only a recovery carries prior submissions and their unanswered tries across drives.
+        const kept = journal.records<StepTries>(TRIES_STREAM).at(-1)?.data;
+        if (!covers && kept?.tries) journal.append(TRIES_STREAM, { tries: 0 });
         await journal.flush();
+        steps.begin(covers ? kept : undefined);
+        summary = false;
+        unrun = !!covers && kept?.unrun === true;
         const current = turns.open(id);
-        planEnded = undefined;
+        refusal = undefined;
         if (options.provider.go) proxy.openTurn();
         // The stream is gone (read with the turn set and nothing awaited between, so a later end reaches the turn itself):
         // nothing is sent, and the turn ends here, in the records, with why.
@@ -899,7 +939,10 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           void abort(current, { status: "interrupted" });
         });
         if (signal.aborted) stop();
-        const outcome = await current.ended;
+        const ended = await current.ended;
+        steps.close();
+        const failure = ended.status === "completed" && !ended.stopReason && !summary ? steps.nothing() : undefined;
+        const outcome: Outcome = failure ? { status: "failed", error: failure } : ended;
         signal.removeEventListener("abort", stop);
         turns.dispatch(current.token, { kind: "release" });
         if (signal.aborted) throw signal.reason;
@@ -908,12 +951,12 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         // turn stays open in the session: its host settles a person's stop (settleOpenTurn), and the next open resumes a
         // turn the server's stop cut, which is no one's stop (#1578).
         if (outcome.status === "interrupted") {
-          // Ended by the plan, and OpenCode's records of it did not come back in time: failed in its words, still open.
-          if (planEnded !== undefined && !interrupted) throw new Error(planEnded);
+          // Ended by the proxy, and OpenCode's records of it did not come back in time: failed in its words, still open.
+          if (refusal !== undefined && !interrupted) throw new Error(refusal);
           return outcome;
         }
         if (!current.refused && !current.abortMirrored) await barrier();
-        if (!current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
+        if (!failure && !refusal && !current.refused && current.finalText) journal.message({ type: "message", role: "assistant", text: current.finalText });
         journal.message({ type: "turn", ...outcome } satisfies TranscriptEntry);
         await journal.flush();
         return outcome;
@@ -950,6 +993,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
         if (retiring) return;
       }
     } finally {
+      steps.close();
       control?.(undefined);
       if (closeCheckpoint) {
         await checkpoint(closeCheckpoint.signal, ownerSignal);
