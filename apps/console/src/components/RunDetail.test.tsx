@@ -219,3 +219,95 @@ describe("RunDetail, a run that needs somebody", () => {
     expect(times(html.replace(/<[^>]+>/g, " "), "The step has no output.")).toBe(1);
   });
 });
+
+// A run started with on_model_key_spent "wait" takes a message that starts a turn only with a new model key (422
+// model_key_required), and the message box sends none: between turns and once ended, a sentence stands in its place.
+describe("RunDetail, a run that spends only its caller's model keys", () => {
+  const stopped = runFixture("run.input_required.idle.1");
+  const completed = runFixture("run.completed.idle.1");
+  const asking = runFixture("run.input_required.waiting.1");
+  const ONLY_BY_KEY = "It takes a message only with a new model key. Send it through the API, with model_key.";
+  const SPENT = { kind: "model_key_spent", said: "The key has no budget left.", at: "2026-11-04T20:08:05Z" };
+  const WAKE = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+  const keyed = (run: Run, over: object = {}) => ({ ...run, on_model_key_spent: "wait", ...over }) as Run;
+  const html = (run: Run, more: object = {}) =>
+    renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: [], files: [], actions: {}, onMessage: () => {}, ...more }));
+  const words = (markup: string) => markup.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/\s+/g, " ");
+  const boxed = (markup: string) => markup.includes('id="composer"');
+
+  const RESTS: [string, Run][] = [
+    ["its model key is spent", { ...stopped.run, pending: SPENT } as Run],
+    ["it was stopped", stopped.run],
+    ["between its turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
+    ["it has completed", completed.run],
+  ];
+
+  it.each(RESTS)("says in place of the box how a message reaches it: %s", (_, run) => {
+    const shown = html(keyed(run));
+    expect(boxed(shown)).toBe(false);
+    expect(times(words(shown), ONLY_BY_KEY)).toBe(1);
+    // Without the option, the box and no such sentence.
+    expect(boxed(html(run))).toBe(true);
+    expect(words(html(run))).not.toContain(ONLY_BY_KEY);
+  });
+
+  it.each([
+    ["a turn is going", { ...stopped.run, status: "working", state: "working", pending: null } as Run],
+    ["it is in line", { ...stopped.run, status: "queued", state: "working", pending: null } as Run],
+    ["a question is open", asking.run],
+    ["an approval is open", { ...asking.run, pending: { kind: "approval", id: "a1", call_id: "c1", tool: "bash", input: {}, asked_at: asking.run.created_at } } as unknown as Run],
+  ])("keeps the box while %s", (_, run) => {
+    const shown = html(keyed(run));
+    expect(boxed(shown)).toBe(true);
+    expect(words(shown)).not.toContain(ONLY_BY_KEY);
+  });
+
+  it.each(["run.failed.idle.3", "run.cancelled.idle.1"])("says nothing of a message to a run that takes none: %s", (name) => {
+    expect(words(html(keyed(runFixture(name).run)))).not.toContain(ONLY_BY_KEY);
+  });
+
+  it("says its key is spent, and nothing of a next message", () => {
+    const shown = words(html(keyed(stopped.run, { pending: SPENT }), { tab: "report" }));
+    expect(shown).toContain("Waiting on its model key The key's budget is spent or it is blocked. ");
+    expect(shown).not.toContain("next message");
+    expect(shown).toContain("The key has no budget left. It goes on once a message brings a new model key.");
+    expect(shown).toContain(ONLY_BY_KEY);
+  });
+
+  it.each([
+    ["it was stopped", { kind: "stopped" }, "It was stopped. It goes on once a message brings a new model key."],
+    ["its lead stopped it", { kind: "stopped", by_team: true }, "Stopped by its lead. It goes on once a message brings a new model key."],
+  ])("says how it goes on: %s", (_, pending, why) => {
+    const shown = words(html(keyed(stopped.run, { pending })));
+    expect(shown).toContain(why);
+    expect(shown).not.toContain("Write to it");
+  });
+
+  it("points at no box below: not before an answer, not after a turn with none, not after one that broke off", () => {
+    const before = words(html(keyed(stopped.run, { result: null }), { tab: "report" }));
+    expect(before).toContain("Stopped before it wrote an answer.");
+    const none = words(html(keyed(completed.run, { result: null }), { tab: "report" }));
+    expect(none).toContain("The agent finished without writing an answer.");
+    const broke = words(html(keyed(stopped.run, { pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } })));
+    expect(broke).toContain("The model stopped answering.");
+    for (const shown of [before, none, broke]) expect(shown).not.toMatch(/Send a (message|follow-up)/);
+  });
+
+  it("says it beside the wake a resting run sleeps for", () => {
+    const shown = html(keyed(completed.run, { wake: WAKE }));
+    expect(boxed(shown)).toBe(false);
+    expect(words(shown)).toContain(ONLY_BY_KEY);
+    expect(words(shown)).toMatch(/Wakes .*: look again/);
+  });
+
+  it("keeps Stop and archive where the box is gone", () => {
+    const actions = { onStop: () => {}, onCancel: () => {}, onArchive: () => {} };
+    const team = { workers: 1, open: true, opened: false, view: null };
+    const buttons = (markup: string) => (markup.match(/<button[^>]*>.*?<\/button>/g) ?? []).map((b) => words(b).trim()).filter((b) => /^(Stop|Stop team|Cancel run|Archive)$/.test(b));
+    const shown = html(keyed(stopped.run), { actions, team });
+    expect(boxed(shown)).toBe(false);
+    expect(words(shown)).toContain(ONLY_BY_KEY);
+    expect(buttons(shown)).toEqual(["Stop team", "Cancel run", "Archive"]);
+    expect(buttons(shown)).toEqual(buttons(html(stopped.run, { actions, team })));
+  });
+});
