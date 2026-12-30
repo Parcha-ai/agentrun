@@ -300,7 +300,7 @@ test("agentrun codex --agent: a regular run started (no pane, no input), the TUI
   assert.ok(seen.upgrades.every((upgrade) => upgrade.agent === CLI_USER_AGENT), "each connection names the CLI, the wait's own too");
   assert.ok(seen.probes >= 3, "it waited for the session");
   assert.deepEqual(seen.other, [], "nothing asked of the run at the TUI's exit");
-  assert.ok(out.err.includes(`agentrun codex: run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun codex --run run-7 --base-url ${base}\n`), out.err);
+  assert.ok(out.err.includes(`agentrun codex: run run-7 keeps its conversation, so you can continue with agentrun codex --run run-7 --base-url ${base}\n`), out.err);
   assert.ok(out.err.includes("\n  A command still running in the background goes on for up to 60 minutes, then stops. To stop it now: agentrun runs stop run-7 --base-url " + base + "\n"), out.err);
   assert.ok(!`${out.out}${out.err}`.includes(TOKEN), "the token is never printed");
 });
@@ -321,7 +321,7 @@ test("a cache folder too long for a Unix socket: Codex attaches through one in a
   assert.match(tui.got, /^HTTP\/1\.1 101 /, "the socket answers: the TUI's handshake reached the session");
   assert.ok(tui.home.startsWith(join(cache, "agentrun", "codex-")) && tui.cwd.startsWith(join(cache, "agentrun", "codex-")), `its home and its workspace still in the cache: ${tui.home} ${tui.cwd}`);
   assert.deepEqual([existsSync(dirname(sock)), readdirSync(join(cache, "agentrun"))], [false, ["last"]], "neither folder left, only which run was open");
-  assert.match(out.err, /run-7 holds a short while for a client/);
+  assert.match(out.err, /run-7 keeps its conversation/);
   assert.equal(seen.cancels, undefined, "the run not cancelled");
 });
 
@@ -756,7 +756,7 @@ test("a refusal close after the 101 closes the TUI, never left reconnecting; it 
   const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN, RECONNECTS: reconnects }, ["codex", "--run", "run-7", "--max-cost-usd", "5", "--base-url", base, "--codex", codex], { cwd: dir });
   assert.equal(out.code, 1, out.err);
   assert.match(out.err, /agentrun codex: Only the run's owner can attach to it\.\n/);
-  assert.doesNotMatch(out.err, /ended|holds a short while/, "the refusal, not the run's end or the hold");
+  assert.doesNotMatch(out.err, /ended|holds a short while|keeps its conversation/, "the refusal, not the run's end or the hold");
   const cap = out.err.split("\n").filter((line) => line.includes("--max-cost-usd 5 is not applied"));
   assert.equal(cap.length, 2, `said before the TUI and again after it:\n${out.err}`);
   // Closed at the refusal: at most the connection it was refused on and one it was making as it was stopped.
@@ -2130,7 +2130,7 @@ test("leaving the TUI on a terminal: Codex's summary, with this machine's socket
   assert.match(text, /BEFORE-MARK/, `what was on the screen before stays:\n${text}`);
   assert.match(text, /agentrun codex: run run-7\n/, text);
   assert.doesNotMatch(text, /unix:\/\/|codex\.sock|To reconnect|Stop the current turn/, `no socket of this machine's, no command that dies with the CLI:\n${text}`);
-  assert.ok(text.includes(`run run-7 holds a short while for a client, then ends; its conversation is kept. To go on with it, now or later: agentrun codex --run run-7 --base-url ${base}\n`), text);
+  assert.ok(text.includes(`run run-7 keeps its conversation, so you can continue with agentrun codex --run run-7 --base-url ${base}\n`), text);
   assert.match(saw().config, /^\[tui\]\nalternate_screen = "always"$/m, "Codex draws on its own screen, whatever the person's config says");
 });
 
@@ -2143,7 +2143,7 @@ test("a summary longer than the room kept for it, a Codex that fails before draw
   const long = await inTmux(t, dir, { ...env, FAKE_EXTRA: "40" }, args);
   assert.equal(long.code, 0, long.text);
   assert.match(long.text, /BEFORE-MARK/, `nothing above the room is wiped:\n${long.text}`);
-  assert.match(long.text, /To go on with it, now or later: agentrun codex --run run-7/, long.text);
+  assert.match(long.text, /continue with agentrun codex --run run-7/, long.text);
 
   const failed = await inTmux(t, dir, { ...env, FAKE_FAIL: "1" }, args);
   assert.equal(failed.code, 1, failed.text);
@@ -2324,7 +2324,7 @@ test("agentrun codex: --max-cost-usd on a run already started (--run) is said no
   assert.match(back.err, /^agentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\n/m);
   assert.deepEqual(again.seen.requests, [], "nothing but the run's reads and the attach: the cap is not changed");
   // Said again once the TUI is gone, last before the leave's words: a TUI that clears the screen hid the first.
-  assert.match(back.err, /\nagentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\nagentrun codex: run run-7 holds a short while/);
+  assert.match(back.err, /\nagentrun codex: --max-cost-usd 5 is not applied: run run-7 keeps its cap of \$2\.00\. To raise it: agentrun runs raise-cap run-7 --max-cost-usd 5\nagentrun codex: run run-7 keeps its conversation/);
 
   const none = await projectServer(t, { cap: null });
   const uncapped = await cli(env, ["codex", "--run", "run-7", "--max-cost-usd", "5", "--base-url", none.base, "--codex", codex], { cwd });
@@ -2339,17 +2339,18 @@ test("agentrun codex: --effort beside --run or --continue is said not applied (b
   const server = await projectServer(t, { cap: 2 });
   const line = "agentrun codex: --effort high is not applied: a run keeps the effort it was started with.";
 
+  const exit = `\n${line}\nagentrun codex: run run-7 keeps its conversation, so you can continue with agentrun codex --run run-7 --base-url ${server.base}\n`;
   // --effort high beside --run: said before the TUI and repeated after it exits.
   const withRun = await cli(env, ["codex", "--run", "run-7", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
   assert.equal(withRun.code, 0, withRun.err);
   assert.ok(withRun.err.startsWith(`${line}\n`), withRun.err);
-  assert.match(withRun.err, /\nagentrun codex: --effort high is not applied: a run keeps the effort it was started with\.\nagentrun codex: run run-7 holds a short while/);
+  assert.ok(withRun.err.includes(exit), withRun.err);
 
   // --effort high beside --continue: same line before and after.
   const withContinue = await cli(env, ["codex", "--continue", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
   assert.equal(withContinue.code, 0, withContinue.err);
   assert.ok(withContinue.err.startsWith(`${line}\n`), withContinue.err);
-  assert.match(withContinue.err, /\nagentrun codex: --effort high is not applied: a run keeps the effort it was started with\.\nagentrun codex: run run-7 holds a short while/);
+  assert.ok(withContinue.err.includes(exit), withContinue.err);
 
   // Invalid level beside --run or --continue is refused before any request.
   const quiet = await projectServer(t, { cap: 2 });
@@ -2398,7 +2399,7 @@ test("agentrun codex: --effort is not in the exit line (a run keeps its own effo
   const out = await cli(env, ["codex", "--effort", "high", "--base-url", server.base, "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   const said = `codex --run run-7 --base-url ${server.base}`;
-  assert.ok(out.err.includes(`To go on with it, now or later: agentrun ${said}\n`), out.err);
+  assert.ok(out.err.includes(`continue with agentrun ${said}\n`), out.err);
   assert.doesNotMatch(out.err, /--effort/);
   const again = await cli(env, [...said.split(" "), "--codex", codex], { cwd: dir });
   assert.equal(again.code, 0, again.err);
@@ -2412,7 +2413,7 @@ test("agentrun codex: --effort is not in the exit line (a run keeps its own effo
   const plain = await cli({ ...env, CODEX_HOME: home }, ["codex", "--base-url", server.base, "--codex", codex], { cwd });
   assert.equal(plain.code, 0, plain.err);
   assert.equal(server.seen.runs.at(-1).body.effort, "low", "the start sends the config's effort");
-  assert.ok(plain.err.includes(`To go on with it, now or later: agentrun codex --run run-8 --base-url ${server.base}\n`), plain.err);
+  assert.ok(plain.err.includes(`continue with agentrun codex --run run-8 --base-url ${server.base}\n`), plain.err);
   assert.doesNotMatch(plain.err, /--effort/);
 });
 
@@ -2432,7 +2433,7 @@ test("agentrun codex: the exit line never carries the token, whether it comes fr
     for (const argv of [[], ["--run", "run-7"]]) {
       const out = await cli(env, ["codex", ...argv, "--base-url", server.base, "--data", data, "--codex", codex], { cwd });
       assert.equal(out.code, 0, `${from}: ${out.err}`);
-      const line = /To go on with it, now or later: (agentrun codex [^\n]*)\n/.exec(out.err)?.[1];
+      const line = /continue with (agentrun codex [^\n]*)\n/.exec(out.err)?.[1];
       assert.ok(line, out.err);
       assert.ok(line.endsWith(` --base-url ${server.base} --data ${data}`), `${from}: ${line}`);
       assert.ok(!out.err.includes(TOKEN) && !out.out.includes(TOKEN), `${from}: the token is never printed`);
@@ -2456,7 +2457,7 @@ test("agentrun codex: a relative --data is named in the exit line as the absolut
   const out = await cli(env, ["codex", "--data", "./rel", "--codex", codex], { cwd });
   assert.equal(out.code, 0, out.err);
   const said = `codex --run run-7 --data ${data}`;
-  assert.ok(out.err.includes(`To go on with it, now or later: agentrun ${said}\n`), out.err);
+  assert.ok(out.err.includes(`continue with agentrun ${said}\n`), out.err);
   const before = server.seen.attaches.length;
   const again = await cli(env, [...said.split(" "), "--codex", codex], { cwd: elsewhere });
   assert.equal(again.code, 0, again.err);
@@ -2480,7 +2481,7 @@ test("agentrun codex: the exit line names the server the command did (--base-url
   ]) {
     const out = await cli(env, ["codex", ...argv, "--base-url", server.base, "--data", data, "--codex", codex], { cwd });
     assert.equal(out.code, 0, out.err);
-    assert.ok(out.err.includes(`To go on with it, now or later: agentrun ${said}\n`), out.err);
+    assert.ok(out.err.includes(`continue with agentrun ${said}\n`), out.err);
     assert.ok(!out.err.includes(TOKEN), "no token in the line");
     assert.doesNotMatch(out.err, /--(token|api-key)\b/);
     const back = words(said);

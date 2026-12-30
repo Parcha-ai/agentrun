@@ -3,8 +3,9 @@
 // Core with one browser for the whole run and leaves nothing behind; a browser that drifts from what a case checks
 // fails that case in words, and no report carries a signed URL.
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
-import { browserCases, formatReport, kindCases, runConformance } from "../dist/index.js";
+import { browserCases, dialCdp, formatReport, kindCases, runConformance } from "../dist/index.js";
 import { main } from "../dist/conformance/cli.js";
 import { BROWSERBASE_KEY, BROWSERBASE_URL, fakeBrowserbase, fakeKernel, KERNEL_KEY, KERNEL_URL } from "./fake-browser.mjs";
 
@@ -147,3 +148,65 @@ for (const [id, vendor] of Object.entries(VENDORS)) {
 		assert.equal(fake.calls.length, 0, "no vendor call");
 	});
 }
+
+/** Kernel's provider on its fake vendor, its browsers dialled with `headers`; `leak`: a connect it refuses says them. */
+async function headed(fake, headers, { leak = false } = {}) {
+	const provider = await VENDORS.kernel.make(fake);
+	const connect = provider.connect.bind(provider);
+	provider.connect = async (ref, context) => {
+		const got = await connect(ref, context);
+		if (got.ok) return { ok: true, value: { ...got.value, cdp: { ...got.value.cdp, headers } } };
+		return leak ? { ok: false, error: { ...got.error, message: `${got.error.message} (${headers.Authorization})` } } : got;
+	};
+	return provider;
+}
+
+test("a browser dialled with headers: the suite dials it with them, and a refusal that says one fails browser.release without repeating it", async () => {
+	const headers = { Authorization: "Bearer SECRET-cdp-header" };
+	for (const leak of [false, true]) {
+		const fake = fakeKernel();
+		const dialed = [];
+		const report = await runConformance(await headed(fake, headers, { leak }), { image: "chromium", cdp: (url, options) => (dialed.push(options.headers), fake.cdp(url, options)) });
+		assert.deepEqual(dialed, [headers]);
+		const release = report.results.find((r) => r.id === "browser.release");
+		assert.equal(release.status, leak ? "fail" : "pass", release.reason);
+		if (leak) assert.match(release.reason, /connect after release carries the CDP URL, or a header it is dialled with/);
+		assert.doesNotMatch(JSON.stringify(report) + formatReport(report), /SECRET/);
+	}
+});
+
+test("a caller's own case dials by a CDP URL alone, or by the whole target", async () => {
+	const headers = { Authorization: "Bearer SECRET-cdp-header" };
+	const fake = fakeKernel();
+	const dialed = [];
+	const own = {
+		id: "own.dial",
+		level: "core",
+		group: "browser",
+		needs: [],
+		async run(t) {
+			const { cdp } = await t.connect();
+			for (const target of [cdp.url, cdp]) t.equal(typeof (await (await t.cdp(target)).send("Browser.getVersion")).product, "string", "the browser answers");
+		},
+	};
+	const report = await runConformance(await headed(fake, headers), { image: "chromium", cases: [own], cdp: (url, options) => (dialed.push(options.headers), fake.cdp(url, options)) });
+	assert.equal(report.results.find((r) => r.id === "own.dial").status, "pass", formatReport(report));
+	assert.deepEqual(dialed, [undefined, headers]);
+});
+
+test("dialCdp sends the target's headers with its upgrade, and none for a URL alone", async (t) => {
+	const seen = [];
+	const server = createServer();
+	server.on("upgrade", (req, socket) => {
+		seen.push(req.headers["x-cdp-key"]);
+		socket.end("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => new Promise((resolve) => server.close(resolve)));
+	const url = `ws://127.0.0.1:${server.address().port}/cdp`;
+	const signal = new AbortController().signal;
+	for (const options of [{ signal }, { signal, headers: { "x-cdp-key": "SECRET-cdp-header" } }]) {
+		await assert.rejects(dialCdp(url, options), (error) => /could not be opened|closed before it opened/.test(error.message) && !/SECRET/.test(error.message));
+	}
+	assert.deepEqual([seen[0], seen.at(-1)], [undefined, "SECRET-cdp-header"]);
+});

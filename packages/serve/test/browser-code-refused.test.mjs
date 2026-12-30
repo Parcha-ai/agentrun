@@ -34,7 +34,7 @@ const CODE = "return await page.evaluate(() => 'ran-in-node-or-page-7f3a')";
  *  `page`'s CDP URL, ended once it is closed. */
 function claimBrowser(provider, page) {
   let closed = false;
-  return { provider, maxLifetimeS: 3_600, features: {}, open: async () => "sess-1", find: async () => [], running: async () => !closed, url: async () => page.url, close: async () => void (closed = true) };
+  return { provider, maxLifetimeS: 3_600, features: {}, open: async () => "sess-1", find: async () => [], running: async () => !closed, cdp: async () => ({ url: page.url }), close: async () => void (closed = true) };
 }
 
 /** The run's ledger as the adapter loop hands it: the kernel cap's paid calls under a $5 cap. */

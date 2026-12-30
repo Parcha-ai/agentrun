@@ -23,6 +23,7 @@ const agentKeys = [grades, promotions];
 const hold = "agent_computer_hold:calc";
 const membership = "agent.run_learning.calc.run-4";
 const browser = ["browser_hold:run-4", "browser_wait_ended:run-4"];
+const place = "run_holds_place:run-4";
 const marker = "agent.purging.calc";
 const source = ["source-sync.agent.calc", "source-sync.local.calc"];
 const receiptKey = "computer_kept:run-4";
@@ -189,7 +190,7 @@ test("agent DELETE stops at each failed removal and resumes on the correct side 
 
   // Now the run commits. Its browser rows disappear in that transaction,
   // followed by the membership removal. Agent cleanup has yet to succeed.
-  await attempt([hold, ...runKeys, membership, grades], grades);
+  await attempt([hold, ...runKeys, membership, place, grades], grades);
   const committed = [...runKeys, ...browser, membership];
   await checkSettings(committed, true);
   const tomb = await tombstone(api);
@@ -222,7 +223,7 @@ test("external agent DELETE removes the run outright and retries legacy cleanup 
 
   // Membership goes with the agent after the legacy pair. A failed promotion
   // delete leaves it named even though the external run is already gone.
-  await attempt([hold, ...runKeys, ...agentKeys], promotions);
+  await attempt([hold, ...runKeys, place, ...agentKeys], promotions);
   await checkSettings([...runKeys, ...browser, grades]);
   assert.equal(await store.runs.get(run), undefined);
   assert.equal((await api("GET", `/runs/${run}`)).status, 404);
@@ -245,11 +246,11 @@ test("standalone DELETE attempts even an absent disk pin, retries from the inbox
   assert.equal((await store.runs.get(run)).purgedAt, null);
   assert.deepEqual(await usage(api), before);
 
-  await attempt([...runKeys, membership]);
+  await attempt([...runKeys, membership, place]);
   const removed = [sdk, work, ...browser, membership];
   await checkSettings(removed);
   const tomb = await tombstone(api);
-  await attempt([membership]);
+  await attempt([membership, place]);
   await checkSettings(removed);
   assert.deepEqual(await tombstone(api), tomb);
   assert.deepEqual(await usage(api), before);

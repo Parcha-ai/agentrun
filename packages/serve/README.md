@@ -5311,9 +5311,8 @@ auto_paused}`, its `webhook-id` made from the firing's key, so a restart never s
 the trigger runs as, which every trigger has: a `start_run` target's agent, or the agent of the run a `message_run`
 target names; `agent_name` is that agent's name as the message is built, or its id when it has none. Five failed firings in a row turn the
 trigger off (`disabled: {reason: "auto_paused"}`); a firing tried again (a busy server) counts once, when it fails,
-however many tries it took. A firing that starts its run resets the count, and so does turning
-it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing: one that
-starts its run resets it, one that fails adds to it. A trigger whose cron line or zone no longer reads here (after an
+however many tries it took. A firing its host was too busy to take is not counted. A firing that starts its run resets the count, and so does turning
+it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing. A trigger whose cron line or zone no longer reads here (after an
 upgrade of the cron library or of the time zone data), or whose `every_s` a hand edit of its row put out of range, is
 turned off alone, at a start or when it comes due
 (`disabled: {reason: "source_unreadable", detail}`), and every other schedule goes on firing; turning it on again takes a
@@ -5624,7 +5623,8 @@ the lead's folder under `team/<worker>/`, at a place the server chooses, over no
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
 each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers.
+person's stop of the lead ends its workers. The lead's run says how many workers it started, as `team: {workers}`, and a
+worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 
@@ -6307,7 +6307,8 @@ serves these routes alone:
   (`GET /triggers/{id}`), its firings (`GET /triggers/{id}/firings`), and its turn on or off
   (`PATCH /triggers/{id}` with `{"enabled": true}` or `{"enabled": false}`; from the CLI,
   `agentrun triggers update <id> --enabled` or `--no-enabled`). A trigger whose firings failed 5 times in
-  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in. With this
+  a row turns itself off (`disabled.reason` `auto_paused`), and there is no console here to turn it on in.
+  A firing its host was too busy to take is not counted. With this
   token and no workspace, the PATCH takes `enabled` alone (any other field is `422 not_allowed`; a request in a
   workspace changes any field, [below](#workspaces)), and turns on only a schedule, a feed or a
   webhook (made in a workspace), with the launch hook set (`422` under `enabled` otherwise, since its firings would start
@@ -6917,7 +6918,8 @@ then. The firing's `error.code` is `hook_failed`, and its `reason` names the cau
 firing due with `retry_at`, tried again on the trigger's backoff under the same `webhook-id`; any other answer, a
 redirect included (it is not followed), fails it at once. A firing counts once toward the trigger's failure streak,
 when it fails, however many tries it took: 5 failed firings in a row turn the trigger off, and a firing that fails
-sends `trigger.failed`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
+sends `trigger.failed`. A firing its host was too busy to take is not counted. If the launch hook answers 429 on
+the last try, the streak stays unchanged and the notice has `auto_paused: false`. A host whose start lands while its firing waits on a retry (it answered too late) has that run
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
@@ -6926,7 +6928,7 @@ A host that took a firing and will start no run for it releases it, so the trigg
 and optionally `reason`, what ended its job.
 
 - `failed`, or no `reason`: the firing is `failed` with the code `host_released`, counts toward the trigger's failure
-  streak and sends `trigger.failed`, as any failed firing does.
+  streak and sends `trigger.failed`.
 - `cancelled`, when the job was cancelled and nothing failed: the firing is `skipped` with the code `cancelled`. No
   `trigger.failed` goes out, and the streak is neither added to nor reset.
 
@@ -7265,7 +7267,7 @@ once read; a background process's log) is not cut, and holds a token that stops 
 
 #### A run's model login from its host
 
-A host that supplies a model login (a person's own Claude or ChatGPT plan) starts a run with `model_access` (a server
+A host that supplies a model login (a person's own Claude, ChatGPT or OpenCode Go plan) starts a run with `model_access` (a server
 token's start alone; `features.model_login` says where it is taken). `model_access.provider` says whose login it is, and
 with it the run's one harness and its models; `features.model_login_providers` lists the ones taken here now:
 
@@ -7273,12 +7275,15 @@ with it the run's one harness and its models; `features.model_login_providers` l
 |---|---|---|---|
 | `claude` | `claude-agent` | Anthropic's own Claude models | the run's Claude Code CLI |
 | `chatgpt` | `codex` | the agent's `chatgpt/<model id>` | the run's own model proxy, never Codex (item 11) |
+| `opencode` | `opencode` | the agent's `opencode-go/<model id>` | the run's own model proxy, never OpenCode (item 12) |
 
 Any other harness is refused with `model_access_harness`, any other model with `model_access_model`. The items below hold
-for both; where one names Claude Code or Anthropic, item 11 says what a ChatGPT login does instead.
+for each; where one names Claude Code or Anthropic, item 11 says what a ChatGPT login does instead, and item 12 what an
+OpenCode Go login does.
 
-The run's model requests then go to Anthropic or OpenAI on a login token the host hands for that run, never on a key. This server keeps no credential for it: each token is asked of
-the launch hook at the moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
+The run's model requests then go to Anthropic, OpenAI or OpenCode Go on a login token the host hands for that run, never
+on a model key of this server's. This server keeps no credential for it: each token is asked of the launch hook at the
+moment the run needs it, sealed by the host to a key pair that only the run's own process holds.
 The server, the store's relay and the runner carry ciphertext alone.
 
 1. **Where.** Only on a runner whose runs are each a user of their own (`run_isolation` `uid`). Each runner says so in the
@@ -7351,7 +7356,8 @@ The server, the store's relay and the runner carry ciphertext alone.
    another status, an answer not in its shape, or one the server did not seal for this ask on its way through the store
    (`model_login_unanswered`); the envelope does not open, because it was sealed for another run, claim, turn,
    connection, generation or key, or was changed on its way (`model_login_unopened`); `expires_at` is past or within a
-   minute (`model_login_expired`); what opened is not a token in its shape (`model_login_malformed`); or the host
+   minute (`model_login_expired`), or more than 90 days away on an OpenCode Go login (`model_login_expiry_too_far`);
+   what opened is not a token in its shape (`model_login_malformed`); or the host
    answered with the very token that was refused, or with a new one that was refused too (`model_login_token_refused`).
    Three more say that Anthropic refused the request and not the token. The host is asked for no new token:
    - `model_login_plan_limit`: a limit of the plan is reached. `pending.plan_limit` says which (`limit`) and when it
@@ -7444,8 +7450,9 @@ The server, the store's relay and the runner carry ciphertext alone.
      turn whose generation the host refuses fails the run (`model_login_refused`), and a failed run takes no message.
 
 10. **Network.** `AGENTRUN_LOGIN_EGRESS=required` (Linux) holds the network of the run's Claude Code CLI to
-   `api.anthropic.com:443` (Codex on a ChatGPT login: item 11). Unset or `off` (the default) leaves the CLI on the
-   runner's network. Set it on every runner and on the server; any other value is refused as one that can't be held.
+   `api.anthropic.com:443` (Codex on a ChatGPT login: item 11; OpenCode on an OpenCode Go login: item 12). Unset or `off`
+   (the default) leaves the CLI on the runner's network. Set it on every runner and on the server; any other value is
+   refused as one that can't be held.
    - **How.** The CLI starts in the network-only jail (`agentrun-jail`, the binary scripts run in;
      `AGENTRUN_SCRIPT_JAIL_PATH` names another). The kernel lets it open TCP to one loopback port and nothing else: no
      other host, no UDP, so no DNS. That port is a forwarder in the run's own process, on a key made for that CLI alone.
@@ -7521,6 +7528,48 @@ The server, the store's relay and the runner carry ciphertext alone.
        refuses the run at its claim, and a jail that fails later ends the turn with `model_login_egress`. Codex never
        starts without the jail.
      - After a move to a model key, Codex is on the runner's network, as on every run on a key.
+
+12. **An OpenCode Go login.** The ask, the binding and the envelope carry `provider` `opencode`, and the sealed token is a
+   person's own [OpenCode Go](https://opencode.ai/docs/console/go/) API key. The server needs no key of its own; where it
+   has one, or a model gateway, such a run uses none of them.
+   - **What the host must do.** OpenCode Go gives no short-lived token, so the run's own process holds a long-lived key while
+     it works. Three limits keep a leak small. AgentRun can check only the last, so the first two are the host's, checked
+     where the person connects the key and before it is sealed for a run:
+     1. *A personal key only.* Take a key that belongs to the person who starts the run, never an organization's or a
+        shared one.
+     2. *Model use only.* Take a key that can make model requests and nothing else: not one that manages the account, its
+        keys or its billing.
+     3. *An end within 90 days.* `expires_at` is the key's own end. The run's process refuses an answer whose `expires_at`
+        is more than 90 days away by its clock (`model_login_expiry_too_far`), or that has none
+        (`model_login_unanswered`), and never uses that key. AgentRun can't ask OpenCode when a key ends: a host that
+        writes another time than the key's own defeats this limit.
+
+     When the person disconnects, revoke the key at OpenCode. A run that holds it stops at its next request.
+   - **On.** Only where this server runs OpenCode. A server with a launch hook offers it only where
+     `AGENTRUN_SERVE_HARNESSES` names `opencode`, on the server and on each runner; an API-only one also needs it in its
+     image ([OpenCode on an API-only server](#opencode-on-an-api-only-server)). Anywhere else
+     `features.model_login_providers` leaves `opencode` out.
+   - **Models.** Those Go serves over its Responses API, as `opencode-go/<model id>`; `opencode-go/glm-5.3` where the
+     agent names none. Another is refused with `model_access_model`, which lists them.
+   - **Held.** The key stays in the worker, whose model proxy puts it on each request to OpenCode Go. OpenCode gets the
+     proxy's address and a key for that session alone, so the login's key is in no environment, configuration, argument or
+     file of its own. Usage lines say `billing: "plan"` and carry no price.
+   - **During a turn.** As a ChatGPT login (item 11): one ask before a request when the key has under a minute left, and
+     one with the refused key's fingerprint when Go answers HTTP 401, after which the same request goes again.
+   - **Refusals.** A reached limit is `model_login_plan_limit`, with `pending.plan_limit` read from Go's usage endpoint,
+     and HTTP 403 is `model_login_forbidden`. OpenCode's own words are not kept.
+   - **The person's balance.** Go can pay past the plan's limit from the person's balance, where they turned that on. The
+     turn stops with `model_login_plan_limit` at the first answer that says the balance paid it, so at most one answer a
+     turn is paid that way. `byok`, the person's own key at another provider, spends their money there and stops nothing.
+   - **No move to a model key.** The message of item 8 is refused with `model_access_key_model`: no route here takes a Go
+     model on a key. The message of item 9, to a newer sign-in, works as on the others.
+   - **Network.** `AGENTRUN_LOGIN_EGRESS=required` (item 10) holds OpenCode and what it starts in the same jail. They can
+     open TCP to two loopback ports and nothing else: the run's model proxy, and the server of the run's tools in the same
+     process. OpenCode listens on one port, which only the run's own process can reach. Beyond item 10's needs, this one
+     needs Linux x64, a kernel built with `CONFIG_TCP_MD5SIG`, and an `agentrun-jail` of this release. Each runner says
+     apart whether it holds OpenCode. One that can't refuses the run, as for Codex. No run on such a login starts OpenCode
+     outside the jail. The server's own check of its install is outside it, at the server's start and again if the binary
+     changes: once the binary's sha256 matched, it runs `--version`, with no key and nothing of a run.
 
 #### A sealed model login kept on the workspace's disk
 
@@ -7618,6 +7667,17 @@ calls it, and a proxy serving the document's operations never hands it on.
 A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messages`), copied to `inputs/<message_id>/`
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
+
+A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
+agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
+kinds. The question's row and the run's `pending` carry `wants`, and `exact` where the question needs the exact spot. A
+client that has the person's yes answers with `answers: [{"question": 0, "given": {"latitude": 52.52, "longitude": 13.4,
+"accuracy_m": 1000, "at": "2026-12-28T14:03:00Z"}}]` and `question_asked_at`. Without `exact` the server refuses more than
+two decimals, about a kilometre; it refuses `given` where the question did not ask for it, and a time to come. Words
+alone still answer such a question. The agent repeats a place in its searches and its answer, so a run that was given one
+is not exported (`409 not_exportable`), nor is any run of its team: each says `not_exportable: "location"`, for a client
+that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
+the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

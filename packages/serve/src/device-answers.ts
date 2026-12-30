@@ -1,0 +1,20 @@
+// An answer a person gives from the device they hold, beside their words: the kinds this server takes, which a question
+// may ask for (`wants`) and an answer hands over (`given`). Off by default. The server alone reads the setting: it keeps
+// the kinds on each run it starts, so the run's tool names them on every claim, and it shows and takes only those that
+// are on now. A question that wants something can always be answered in words, so a client that knows none of this can too.
+import { DEVICE_KINDS, type DeviceKind } from "./device-kinds/index.js";
+
+export const DEVICE_ANSWERS_ENV = "AGENTRUN_DEVICE_ANSWERS";
+
+/** The kinds in `value`, each once and in one order; any other entry is left out. */
+export const deviceKindsOf = (value: unknown): readonly DeviceKind[] =>
+  Array.isArray(value) ? DEVICE_KINDS.filter((kind) => value.includes(kind)) : [];
+
+/** The kinds the operator turned on, separated by commas; none when unset. Throws, in words that name the setting, for a
+ *  kind there is none of. */
+export function deviceAnswersFrom(text: string | undefined): readonly DeviceKind[] {
+  const named = (text ?? "").split(",").map((kind) => kind.trim()).filter(Boolean);
+  const unknown = named.find((kind) => !(DEVICE_KINDS as readonly string[]).includes(kind));
+  if (unknown !== undefined) throw new Error(`${DEVICE_ANSWERS_ENV} names ${JSON.stringify(unknown)}: the kinds are ${DEVICE_KINDS.join(", ")}`);
+  return deviceKindsOf(named);
+}

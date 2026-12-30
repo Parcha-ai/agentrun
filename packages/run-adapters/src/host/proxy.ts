@@ -82,7 +82,7 @@ export class CredentialUnavailable extends Error {
 }
 
 /** The code a request is refused with where its credential is gone (CredentialUnavailable). */
-const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
+export const CREDENTIAL_UNAVAILABLE = "credential_unavailable";
 
 /** What one provider-native web search costs, in USD, beside the tokens: $10 per 1,000 searches (Anthropic's "Web search tool"
  *  and OpenAI's "Web search (all models)" list the same price). The one figure every fee reads: the proxy policies of the
@@ -315,6 +315,12 @@ export interface ProviderPolicy {
    *  for that error (ModelProxyOptions.planRefused): one that ends its turn in `message`, and that it never asks again
    *  on. Absent: such an event reaches the client as it came. */
   finalEvent?(final: { message: string; code: string }): string;
+  /** A successful answer the person's plan did not pay for (the provider went on past the plan's limit on the person's own
+   *  money), read from one event's data, or from a whole JSON answer: the turn ends on it as on the plan's limit
+   *  (`finalError`), before its client has that event. The answer is booked as any other. Asked only where the host has
+   *  words for it (ModelProxyOptions.planRefused) and the policy an event to end on (`finalEvent`), of every event: cheap
+   *  for one that says nothing of it. */
+  pastPlan?(data: string): { message: string; code: string; planLimit: PlanLimit } | undefined;
   /** The words a request's client is told, at `refusedStatus`, in place of a failed answer (the provider's error status,
    *  with its error's type on a 400 that gave one; 502 where it gave none, or one that broke off), for a client that would
    *  ask that request again and again where it can go on without it. Only the client's answer: the log and the booking read
@@ -1529,7 +1535,7 @@ const MAY_BE_ERROR = /error|\\u00/;
  *  is JSON and no stream is one event, whatever its content type says. Past an event of GATE_MAX_CHARS nothing more is
  *  passed, as where the provider's connection breaks. `end`: what the answer ended on with no blank line. An answer that
  *  breaks off is never ended, and what was held of its last event never passed. */
-function eventGate(instead: (data: string) => string | undefined): { push(text: string): string; end(): string } {
+function eventGate(instead: (data: string) => string | undefined, every = false): { push(text: string): string; end(): string } {
   const ends = new RegExp(EVENT_END, "g");
   /** What came of the event still coming, in pieces, how long it is, and its last characters, which may begin its end. */
   let held: string[] = [];
@@ -1551,7 +1557,7 @@ function eventGate(instead: (data: string) => string | undefined): { push(text: 
     return event;
   };
   const judged = (event: string): string => {
-    if (!MAY_BE_ERROR.test(event)) return event;
+    if (!every && !MAY_BE_ERROR.test(event)) return event;
     const other = instead(json ? event : event.split(/\r\n|\r|\n/).filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n"));
     if (other !== undefined) over = true;
     return other ?? event;
@@ -3272,11 +3278,16 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
      *  other request is sent. Nothing of the provider's own event is passed on. */
     const planEnd = (data: string): string | undefined => {
       let final: ReturnType<NonNullable<ProviderPolicy["finalError"]>>;
+      let past = false;
       try {
-        const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
-        const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
-        // The status such an error has where no answer began.
-        final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
+        final = policy.pastPlan?.(data);
+        past = final !== undefined;
+        if (!final && MAY_BE_ERROR.test(data)) {
+          const event = JSON.parse(data) as { type?: unknown; error?: unknown; response?: { error?: unknown } | null };
+          const error = event.response?.error ?? event.error ?? (event.type === "error" ? event : undefined);
+          // The status such an error has where no answer began.
+          final = error ? policy.finalError!(429, JSON.stringify({ error }), { answering }) : undefined;
+        }
       } catch {
         return undefined;
       }
@@ -3284,7 +3295,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       if (!final || words === undefined) return undefined;
       planSaid = words;
       if (stopTold === undefined) {
-        say(`model proxy (${policy.id}): the provider's error answer ends the run`, { status: 200, code: final.code });
+        say(`model proxy (${policy.id}): ${past ? "an answer the plan did not pay for" : "the provider's error answer"} ends the run`, { status: 200, code: final.code });
         stopTold = "stopped at a limit of the plan it runs on";
         tellFinal(words, final.code);
       }
@@ -3515,7 +3526,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const change = host === undefined && upstream.ok ? policy.rewrite?.(context) : undefined;
       const rewritten = change && eventRewriter(change, (error) => say(`model proxy (${policy.id}): an answer's event could not be read to be changed; the rest of the answer is not passed on`, { error: String((error as Error)?.message ?? error).slice(0, 200) }));
       // An answer on a person's plan is passed an event at a time, so an error event is read before any of it is passed.
-      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd) : undefined;
+      const gate = upstream.ok && !route.free && options.planRefused && policy.finalError && policy.finalEvent ? eventGate(planEnd, policy.pastPlan !== undefined) : undefined;
       let watcher: { chunk(text: string): void; failed?(): void; end?(): void } | undefined;
       try {
         // The host's own side requests are never the harness's to watch.

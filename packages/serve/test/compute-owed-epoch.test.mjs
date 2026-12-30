@@ -269,3 +269,35 @@ test("an end with no loop books what the run's computers are owed, once, and set
     assert.equal((await rowOf(store)).bookedMs, 12_000);
   }
 });
+
+test("an end with no loop gives back a computer hold its process left open when no time is owed, and the run's cost is a figure", async (t) => {
+  const { Harness, createRegistry } = await import("@earendil-works/pi-durable");
+  const { createModels } = await import("@earendil-works/pi-ai/models");
+  const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+  const { paidCalls, TOOL_SESSION } = await import("@parcha/agentrun-kernel/kernel/cap");
+  const { bookOwedComputers, unclosed } = await import("../dist/runner/book-cut.js");
+  const { journalSessions } = await import("../dist/runner/sessions.js");
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const { endCostOf, runCostOf } = await import("../dist/runner/metrics.js");
+  const store = await computerOf(t);
+  const claim = await store.claim("run-1", "runner-a");
+  const flush = () => store.flush();
+
+  // Its last stretch is booked and its next one held.
+  const harness = await Harness.open(unclosed(store.journal(claim)), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
+  const paid = await paidCalls(await journalSessions(harness, ctx, { flush }).open(TOOL_SESSION), async () => ({ holdUsd: 0.00024 }), { flush });
+  await paid.admit({ id: "booked", name: "daytona's computer time (vcpu)", holdUsd: 0.00024, basis: "12 s", chargedBy: "daytona", tool: "compute", tag: "vcpu", owed: true, ref: ref("vcpu", T0, T0 + 12_000) });
+  await paid.settle("booked", 0.00024);
+  await paid.admit({ id: "hold", name: "daytona's computer time", holdUsd: 0.00024, basis: "ahead", chargedBy: "daytona", tool: "compute", hold: true });
+  await harness.close(ctx);
+  assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
+
+  const costOf = async () => endCostOf(runCostOf(await journalEntries(store.journal(claim), ctx)));
+  assert.equal((await costOf()).costUsd, null, "with the hold open the cost is unknown");
+  for (let end = 0; end < 2; end++) {
+    await bookOwedComputers(store.journal(claim), ctx, flush, { intervals: store.computerIntervals, runId: "run-1" });
+    const cost = await costOf();
+    assert.ok(cost.costUsd !== null && Math.abs(cost.costUsd - 0.00024) < 1e-12, JSON.stringify(cost));
+    assert.equal(cost.costUpperBound, false);
+  }
+});

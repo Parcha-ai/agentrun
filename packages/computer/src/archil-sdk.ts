@@ -12,8 +12,11 @@ export interface SdkOutput {
 /** A process run() started (T SandboxProcess), as far as exec calls it. */
 export interface SdkProcess {
 	output: AsyncIterable<SdkOutput>;
+	/** Whether its connection is open. A pause or a stop of the sandbox closes it, and the process of a paused one lives on. */
+	readonly connected: boolean;
 	sendInput(data: Uint8Array): Promise<void>;
 	closeStdin(): Promise<void>;
+	/** Where its connection is not open, it opens another (S), and Archil wakes a paused sandbox for one (live, 12-29). */
 	kill(): Promise<void>;
 	/** Lets go of the process without ending it: what it runs keeps running. */
 	disconnect(): Promise<void>;
@@ -23,6 +26,13 @@ export interface SdkProcess {
 /** A sandbox's outbound rule (T SandboxNetwork). */
 export interface SdkNetwork {
 	egress?: { default?: string; allow?: unknown[]; deny?: unknown[]; drain_on_pause?: unknown[] };
+}
+
+/** A rule this package gives a sandbox: nothing gets out but what it allows, and what it denies stays shut even so. */
+export interface SdkRule {
+	default: "deny";
+	allow?: string[];
+	deny?: string[];
 }
 
 /** One port token's metadata (T SandboxPortToken); create alone gives its secret and address (T CreatedSandboxPortToken). */
@@ -51,6 +61,8 @@ export interface SdkSandbox {
 	/** The ports its own services publish (T SandboxEndpoint). */
 	endpoints?: unknown[];
 	createdAt?: Date;
+	/** When its last session ended. Archil's reference gives the field no words of its own. */
+	finishedAt?: Date;
 	exitReason?: string;
 	run(command: string, options: { env: Record<string, string>; collectOutput: false }): Promise<SdkProcess>;
 	start(options: { wait: false }): Promise<unknown>;
@@ -82,7 +94,7 @@ export interface SdkCreate {
 	idleTtlSeconds: number;
 	vcpuCount?: number;
 	memSizeMiB?: number;
-	network?: { egress: { default: "deny" } };
+	network?: { egress: SdkRule };
 }
 
 /** The client's sandboxes (T Sandboxes). */

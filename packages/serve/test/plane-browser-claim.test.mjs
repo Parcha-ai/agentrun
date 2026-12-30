@@ -209,17 +209,17 @@ test("a run reaches only its own run's sessions on the vendor's account: another
   const planes = await held.planeBrowsers();
   const browser = await planes.open("browserbase");
   const other = "sess-of-another-run";
-  await assert.rejects(browser.url(other), /no session of this run has that id/, "no CDP URL of another run's session");
+  await assert.rejects(browser.cdp(other), /no session of this run has that id/, "no CDP URL of another run's session");
   assert.equal(await browser.running(other), false, "another run's session is not running for this one");
   assert.equal(await browser.usage(other), undefined, "nor has it a usage record for this one");
   await browser.close(other);
   assert.deepEqual(asked.filter((call) => call.path === `/v1/sessions/${other}`), [], "the vendor was never asked about another run's session by id, nor told to end it");
   const mine = await browser.open("tag-1", 60);
-  assert.match(await browser.url(mine), /^wss:\/\/connect\.browserbase\.com\//, "the session it made has its CDP URL");
+  assert.match((await browser.cdp(mine)).url, /^wss:\/\/connect\.browserbase\.com\//, "the session it made has its CDP URL");
   const again = await planes.open("browserbase");
-  assert.match(await again.url(mine), /^wss:/, "another browser of the claim reaches it too");
+  assert.match((await again.cdp(mine)).url, /^wss:/, "another browser of the claim reaches it too");
   assert.equal(await again.running("sess-of-this-run"), true, "a session the vendor lists under the run is the run's");
-  assert.match(await again.url("sess-of-this-run"), /^wss:/);
+  assert.match((await again.cdp("sess-of-this-run")).url, /^wss:/);
 });
 
 test("a session's profile is the sign-in the runner handed the run, pointer and save alike, or none; a made-up pointer makes nothing at the vendor, on Kernel no profile either", { timeout: 60_000 }, async (t) => {
@@ -434,9 +434,9 @@ test("a failed close can be retried and confirmed from another handle without re
   const first = await plane.open("kernel");
   const id = await first.open("current", 60);
   const second = await plane.open("kernel");
-  assert.equal(await second.url(id), "wss://browser.test/active");
+  assert.deepEqual(await second.cdp(id), { url: "wss://browser.test/active" });
   await assert.rejects(first.close(id), /retry later/);
-  await assert.rejects(second.url(id), /no session of this run/);
+  await assert.rejects(second.cdp(id), /no session of this run/);
   assert.equal(await second.running(id), true);
   await second.close(id);
   assert.equal(await first.running(id), true, "the vendor accepted the delete but is still running");
@@ -459,7 +459,7 @@ test("a replacement claim can bill a session its sweep ended without connecting 
   assert.deepEqual(deleted, ["old:delete"]);
   assert.deepEqual(await browser.usage("old"), { proxyBytes: 42 });
   assert.equal(await browser.running("old"), false);
-  await assert.rejects(browser.url("old"), /no session of this run/);
+  await assert.rejects(browser.cdp("old"), /no session of this run/);
   await plane.release();
   assert.deepEqual(deleted, ["old:delete"]);
 });

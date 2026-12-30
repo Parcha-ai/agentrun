@@ -644,6 +644,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         let noteSent = false;
         // The CLI's summaries of its conversation that failed since one worked.
         let failedSummaries = 0;
+        // When the model's silence was last told (modelSilent): sub-agents that wait at the same time make one line.
+        let silentToldAt = Number.NEGATIVE_INFINITY;
         // The Drive's manifest: what the Files panel shows, kept in the log so it reads with no VM.
         const driveFiles = sandbox.files?.(ctx, machine);
 
@@ -1239,6 +1241,17 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 ctx.live({ type: 'notice', text: words });
               }
             }
+            // The CLI asks a failed model request again by itself, for minutes, and says so only here. One with a
+            // `usage_limit` is the plan's (planLimitSaid).
+            if (m.type === 'system' && m.subtype === 'api_retry') {
+              const { attempt, max_retries: most, error_status: status, usage_limit: limit } = m as { attempt?: unknown; max_retries?: unknown; error_status?: unknown; usage_limit?: unknown };
+              if (!limit && attempt === SILENT_AT_TRY && typeof most === 'number' && !ctx.signal.aborted && performance.now() - silentToldAt >= SILENT_EVERY_MS) {
+                silentToldAt = performance.now();
+                const words = modelSilent(status, most);
+                options.attach?.said(words);
+                ctx.live({ type: 'notice', text: words });
+              }
+            }
             // Each event of a message's stream restarts the barrier's clock for the calls made in it (the mirror sends a
             // message's lines once the message ends).
             store.heard(m);
@@ -1479,6 +1492,18 @@ export function summaryFailed(why: unknown, over: boolean): string {
   return over
     ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
     : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
+
+/** The CLI's try at which the person is told the model gives no answer (the tries before it take about four seconds
+ *  together), and how long until it is said again. */
+const SILENT_AT_TRY = 4;
+const SILENT_EVERY_MS = 60_000;
+
+/** What the person reads while the CLI asks a failed model request again (its `api_retry`: `status`, null when the
+ *  connection was lost, and its `most` tries). Nothing of the provider's own words. */
+export function modelSilent(status: unknown, most: number): string {
+  const why = typeof status === 'number' ? `error ${status}` : 'the connection was lost';
+  return `The model gives no answer right now (${why}). The agent asks again by itself, up to ${most - (SILENT_AT_TRY - 1)} more times.`;
 }
 
 /** Refuse a missing session attachment or a machine without the factory brand. */
