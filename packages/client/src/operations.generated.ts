@@ -1603,6 +1603,7 @@ export type RunFileList = {
     reason: "timeout" | "computer_gone" | "failed";
     message?: string;
     at: string | null;
+    left_out?: number;
   };
 };
 

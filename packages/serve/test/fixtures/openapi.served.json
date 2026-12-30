@@ -80795,6 +80795,11 @@
                 ],
                 "format": "date-time",
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
+              },
+              "left_out": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known."
               }
             },
             "description": "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed. With `cut`, its `message` is cut as the names are, and absent where the list has no `name`.",

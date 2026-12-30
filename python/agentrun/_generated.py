@@ -11181,6 +11181,7 @@ class _RunFileListFolderSyncFailedRequired(TypedDict):
 
 class RunFileListFolderSyncFailed(_RunFileListFolderSyncFailedRequired, total=False):
     message: str
+    left_out: int
 
 
 GetRunResponse: TypeAlias = "Run"
