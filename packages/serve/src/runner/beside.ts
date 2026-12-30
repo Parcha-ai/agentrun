@@ -182,8 +182,8 @@ export async function runnerBeside(dataDir: string, { loops, loopsTold, drainMs,
   const { endCheckApart } = await import("../workspace/checks-apart.js");
   const memoryOf = readMemory ?? (() => containerMemory());
   const memory = { ...runnerMemory(store, undefined, runs, isolation ? runProcessMib() : 0), ...claimReserve({ read: memoryOf }) };
-  // Read at each claim, as the other facts are: facts that can't be read fail that claim's run in its loop, and count here as
-  // a server that offers no shared place.
+  // Read at each claim, as the other facts are. While they can't be read a run gets no further than its claim and is claimed
+  // again with pauses; here they count as those of a server that offers no shared place.
   const livePlaces = (): boolean => {
     try {
       return serverFacts?.()?.livePlaces === true;
