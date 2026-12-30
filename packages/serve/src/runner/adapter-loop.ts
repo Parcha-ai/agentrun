@@ -32,7 +32,7 @@ import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-r
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { PARKED_BEFORE_SEND } from "./cap-terminal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
-import { armBackground, backgroundAlive, backgroundLost, type Hands, lookBackground, lostKey, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundAlive, backgroundLossSaid, backgroundLost, type Hands, lookBackground, lostKey, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
@@ -3279,7 +3279,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const cutByStop = () => !record && leftForNextClaim() && !toolContext.callId.includes("/");
             const answerOfCut = async () => (tool.nests ? { text: CALLS_CUT_BY_STOP, isError: true } : tool.replay === "safe" ? { text: CUT_BY_STOP, isError: true } : heldUntilAborted(toolContext.signal));
             try {
-              const answer = await sideEffect({
+              let answer = await sideEffect({
                 replaySafe: tool.replay === "safe",
                 flush: marking
                   ? async () => {
@@ -3312,6 +3312,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               });
               // One that ended well beside the runner's stop, or was refused, keeps its answer.
               if (cutByStop() && answer.isError && !answer.refused) return await answerOfCut();
+              // A session that takes no text in its turn is told here of a command lost with its computer, else only in a turn
+              // after its answer: in an answer its main conversation reads as words, never a script's or a sub-agent's, nor a
+              // start's, whose process may have the lost one's number.
+              const toMain = ofMain && !toolContext.callId.includes("/") && !spec.adapter.answersScript?.(toolContext.callId);
+              if (toMain && !session?.steer && spec.hands && !answer.isError && answer.structured === undefined && tool.name !== "bash_background") {
+                // Told by a look, it waits as the next turn's text; once that is sent, no answer says it again.
+                const loss = backgroundLossSaid(spec.hands, (key) => !toldNow.has(key) || afterTurn.some((one) => backgroundKeys(one.requestId).includes(key)));
+                if (loss) answer = { ...answer, text: answer.text + loss.text, endsRead: [...(answer.endsRead ?? []), ...loss.keys] };
+              }
               // A call a stop cut answers whatever its tool said of the abort: it ends interrupted, never as its outcome.
               // A nesting tool that ended at a refused nested call (a script stopped there) ends refused, as that call did.
               if (record) await record.end(toolContext.callId, stopAbort.signal.aborted ? "interrupted" : answer.refused && answer.isError ? "refused" : answer.isError ? "failed" : "done", answer.text, answer.endsRead && !spec.adapter.answersScript?.(toolContext.callId) ? { ends: answer.endsRead, signal: toolContext.signal } : undefined);
