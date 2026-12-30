@@ -3605,6 +3605,28 @@ test("words typed before a held question was shown never answer it: sent before 
   assert.equal((await typed("yes")).frame.question_asked_at, LATER_AT);
 });
 
+test("Esc on an unsent answer leaves the held question for the next answer typed before reconnecting", async (t) => {
+  const hub = standIn(HELD);
+  const back = Promise.withResolvers();
+  const made = await shimOf(t, hub, { attach: async () => {
+    if (hub.attaches) await back.promise;
+    return hub.attach();
+  } });
+  hub.send(heldAsk());
+  hub.drop(1006);
+  const first = made.post(userSaid("first", "Blue"));
+  await until(() => made.shim.unsent.includes("Blue"));
+  await pressEsc(made, "esc");
+  assert.equal((await first).status, 422);
+  const second = made.post(userSaid("second", "Green"));
+  await until(() => made.shim.unsent.includes("Green"));
+  back.resolve();
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await second).status, 200);
+  assert.deepEqual(hub.got.map(({ event, question_asked_at }) => [event, question_asked_at]), [[userSaid("second", "Green"), AT]]);
+});
+
 test("an answer the run refused leaves the question to the next message; one the run says it is past does not", async (t) => {
   const { hub, typed } = await heldShim(t);
   hub.send(heldAsk());

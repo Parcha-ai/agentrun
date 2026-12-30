@@ -1159,6 +1159,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
           if (refusal) {
             held.delete(payload);
             typedAt.delete(payload.uuid);
+            if (question && marks.get(payload)?.at === question.at) question.open = true;
             return refusal;
           }
         } while (!shut && !paused && away && !away.words);
