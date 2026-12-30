@@ -659,6 +659,9 @@ export interface components {
         permission?: "allow" | "ask" | "deny";
         agents?: string[];
       };
+      offload?: {
+        permission?: "allow" | "ask" | "deny";
+      };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
         permission?: "allow" | "deny";
@@ -8549,6 +8552,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       team?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      offload?: {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {

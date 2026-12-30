@@ -359,6 +359,9 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
       agents?: Array<string>;
     };
+    offload?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -8782,6 +8785,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   team?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  offload?: {
     permission?: "allow" | "ask" | "deny";
   };
   browser?: {
