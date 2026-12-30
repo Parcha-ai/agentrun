@@ -8,9 +8,9 @@
 // header (`run=<n>; day=<n>`), taken only from a server token (AGENTRUN_TOKENS) on a run's start, as the fetch group is
 // (fetch-group.ts), and kept with the run's launch (`browser_sends`). `run` holds the run to that many sends; `day` holds
 // the run's account (its workspace, else its fetch group: Runs.fetchScope, the name web_fetch's budget counts under) to
-// that many sends a UTC day, across its runs and every runner. AgentRun-Browser-Sends-Note gives the operator's own words
-// to say after a refusal. With neither header the run's sends are counted and never refused. A send past a limit is
-// failed before it leaves, the agent is told in the refusal's words, and the run goes on.
+// that many sends a UTC day, across its runs that have a day limit, on every runner: a run with none doesn't count into it.
+// AgentRun-Browser-Sends-Note gives the operator's own words to say after a refusal. With neither header the run's sends
+// are counted and never refused. A send past a limit is failed before it leaves, the agent is told in the refusal's words, and the run goes on.
 //
 // What survives what: the run's count is its journal's (a BROWSER_SEND record on the root per send weighed), read again
 // at each claim, so a restart or another runner keeps it. The day's count is one row of the store's settings per account
@@ -33,7 +33,7 @@ import { WORKSPACE_HEADER } from "./workspace-scope.js";
 export type BrowserSendLimits = {
   /** At most this many sends in the run. */
   readonly per_run?: number;
-  /** At most this many sends a UTC day across the run's account's runs (its workspace, else its fetch group). */
+  /** At most this many sends a UTC day across the account's runs that have a day limit (its workspace, else its fetch group). */
   readonly per_day?: number;
   /** The operator's words said after a refusal's own. */
   readonly note?: string;
