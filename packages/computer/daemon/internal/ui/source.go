@@ -106,7 +106,7 @@ func (l *Lost) Error() string { return l.Why }
 // The kinds a step's refusal carries; any other failure of a source fails the whole call.
 var stepKinds = map[rpc.Kind]bool{
 	rpc.KindNotFound: true, rpc.KindInvalid: true, rpc.KindTimeout: true, rpc.KindDenied: true, rpc.KindLimit: true,
-	rpc.KindUnsupported: true, rpc.KindStale: true, rpc.KindRefused: true,
+	rpc.KindUnsupported: true, KindStale: true, rpc.KindRefused: true,
 }
 
 func isKind(err error, kind rpc.Kind) bool {

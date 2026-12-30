@@ -83,11 +83,11 @@ func role(r *row) string {
 	return "generic"
 }
 
-// node is one row on the way to becoming an element.
-type node struct {
+// branch is one row on the way to becoming an element.
+type branch struct {
 	row      *row
 	element  ui.Element
-	children []*node
+	children []*branch
 	// identity is what a later reading finds the element by: its kind, id, name and place under its parents.
 	identity string
 	dropped  bool
@@ -156,20 +156,20 @@ func identity(r *row, parent string) string {
 // under it, then its elements. An element's parent is the nearest one above it that takes actions, which is all the
 // program tells.
 func (s *Source) elements(windowID string, read state, window rect, native *reading) []ui.Element {
-	var top []*node
-	byIndex := map[int]*node{}
+	var top []*branch
+	byIndex := map[int]*branch{}
 	for i := range read.Elements {
 		if index := read.Elements[i].Index; index != nil {
-			byIndex[*index] = &node{row: &read.Elements[i]}
+			byIndex[*index] = &branch{row: &read.Elements[i]}
 		}
 	}
-	parentOf := func(r *row) *node {
+	parentOf := func(r *row) *branch {
 		if r.Parent == nil {
 			return nil
 		}
 		return byIndex[*r.Parent]
 	}
-	attach := func(n *node) {
+	attach := func(n *branch) {
 		if parent := parentOf(n.row); parent != nil && parent != n {
 			parent.children = append(parent.children, n)
 		} else {
@@ -188,7 +188,7 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 		if r.secure() {
 			inSecret = r.Depth
 		}
-		attach(&node{row: r})
+		attach(&branch{row: r})
 	}
 	for i := range read.Elements {
 		if index := read.Elements[i].Index; index != nil {
@@ -198,8 +198,8 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 
 	// Each element's identity, and how often each is there.
 	count := map[string]int{}
-	var identify func(nodes []*node, parent string)
-	identify = func(nodes []*node, parent string) {
+	var identify func(nodes []*branch, parent string)
+	identify = func(nodes []*branch, parent string) {
 		for _, n := range nodes {
 			n.identity = identity(n.row, parent)
 			count[n.identity]++
@@ -213,8 +213,8 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 
 	var out []ui.Element
 	ordinal := map[string]int{}
-	var walk func(nodes []*node, parent string, grid, alike bool)
-	walk = func(nodes []*node, parent string, grid, alike bool) {
+	var walk func(nodes []*branch, parent string, grid, alike bool)
+	walk = func(nodes []*branch, parent string, grid, alike bool) {
 		for _, n := range nodes {
 			e := element(n.row, window)
 			scope := windowID + n.identity

@@ -1,5 +1,7 @@
 package ui
 
+import "github.com/Parcha-ai/agentrun/packages/computer/daemon/internal/rpc"
+
 // The ui group's names and limits, as src/protocol.ts defines them and spec/computer/protocol.json writes them out (a
 // test keeps the two equal).
 const (
@@ -16,6 +18,9 @@ const (
 	MaxImageEdge    = 2048
 	DefaultEdge     = 1568
 )
+
+// KindStale is the protocol's errorKind "stale": a ref whose element is gone, or a point whose window changed under it.
+const KindStale rpc.Kind = "stale"
 
 // Roles is uiRoles: ARIA's names, the same on every OS.
 var Roles = []string{

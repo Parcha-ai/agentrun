@@ -47,8 +47,6 @@ const (
 	KindNotDir      Kind = "not_dir"
 	KindIsDir       Kind = "is_dir"
 	KindRefused     Kind = "refused"
-	// KindStale is the ui group's: a ref whose element is gone, or a point whose window changed under it.
-	KindStale Kind = "stale"
 )
 
 // Error is a protocol error.

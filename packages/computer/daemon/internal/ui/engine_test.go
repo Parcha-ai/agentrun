@@ -305,7 +305,7 @@ func TestRuleARefStaysGoodAsLongAsItsElementExists(t *testing.T) {
 		}
 	}
 	without(f.windows["10"], "save")
-	refused(t, act(t, e, `{"steps":[{"press":"`+ref+`"},{"press":"`+ref+`"}]}`), 0, rpc.KindStale, "is gone")
+	refused(t, act(t, e, `{"steps":[{"press":"`+ref+`"},{"press":"`+ref+`"}]}`), 0, KindStale, "is gone")
 }
 
 func TestAnElementThatCannotBeToldApartIsStale(t *testing.T) {
@@ -324,7 +324,7 @@ func TestAnElementThatCannotBeToldApartIsStale(t *testing.T) {
 		Element{Key: "t2", Spot: "ok#2", Alike: true, Role: "button", Name: "OK", Bounds: Rect{330, 10, 20, 20}})
 	e := engine(f)
 	seen := observe(t, e, ``)
-	refused(t, act(t, e, `{"steps":[{"press":"`+node(t, seen, "OK").Ref+`"}]}`), 0, rpc.KindStale, "cannot be told apart")
+	refused(t, act(t, e, `{"steps":[{"press":"`+node(t, seen, "OK").Ref+`"}]}`), 0, KindStale, "cannot be told apart")
 	if len(f.ran) != 0 {
 		t.Fatalf("nothing is guessed: %v", f.ran)
 	}
@@ -344,11 +344,11 @@ func TestRuleAPointIsBoundToItsState(t *testing.T) {
 	}{
 		"held":            {func(*View) {}, "[20,20]", "", ""},
 		"moved":           {func(v *View) { v.Window.Bounds = Rect{0, 0, 400, 300} }, "[20,20]", "", ""},
-		"resized":         {func(v *View) { v.Window.Bounds = Rect{100, 100, 401, 300} }, "[20,20]", rpc.KindStale, "changed size"},
+		"resized":         {func(v *View) { v.Window.Bounds = Rect{100, 100, 401, 300} }, "[20,20]", KindStale, "changed size"},
 		"outside":         {func(*View) {}, "[400,20]", rpc.KindInvalid, "outside the window"},
-		"under changed":   {func(v *View) { element(v, "save").Name = "Delete" }, "[20,20]", rpc.KindStale, "what is at"},
+		"under changed":   {func(v *View) { element(v, "save").Name = "Delete" }, "[20,20]", KindStale, "what is at"},
 		"nothing under":   {func(v *View) { v.Frame = "other" }, "[399,299]", "", ""},
-		"nothing, redraw": {func(v *View) { v.Frame = "other" }, "[399,45]", rpc.KindStale, "something else"},
+		"nothing, redraw": {func(v *View) { v.Frame = "other" }, "[399,45]", KindStale, "something else"},
 		"secure under":    {func(v *View) { element(v, "pass").Value = text("changed") }, "[20,90]", "", ""},
 	} {
 		f := book()
@@ -375,7 +375,7 @@ func TestRuleAPointIsBoundToItsState(t *testing.T) {
 	for range StatesKept {
 		observe(t, e, ``)
 	}
-	refused(t, act(t, e, `{"state":"`+state+`","steps":[{"click":[20,20]}]}`), 0, rpc.KindStale, "no longer held")
+	refused(t, act(t, e, `{"state":"`+state+`","steps":[{"click":[20,20]}]}`), 0, KindStale, "no longer held")
 }
 
 func TestRuleTheDriverWaitsNeverTheModel(t *testing.T) {
@@ -519,7 +519,7 @@ func TestRuleAnActFollowsItsAppsWindows(t *testing.T) {
 	if got.Window != "closed" || got.State != "" || !got.Changed {
 		t.Fatal(encoded(got))
 	}
-	refused(t, got, 1, rpc.KindStale, "has no window left")
+	refused(t, got, 1, KindStale, "has no window left")
 	// A window expect answers the window that met it, the app's main one.
 	f = book()
 	f.run = func(f *fake, _ Step, _ StepContext) (Run, error) {
@@ -542,7 +542,7 @@ func TestRuleAnActFollowsTheAppAStepLeavesFor(t *testing.T) {
 		return Run{Route: RouteSemantic}, nil
 	}
 	got := act(t, engine(f), `{"steps":[{"key":"a"},{"key":"b"}]}`)
-	refused(t, got, 1, rpc.KindStale, "gone since the step before")
+	refused(t, got, 1, KindStale, "gone since the step before")
 	if len(f.ran) != 1 || got.State == "" {
 		t.Fatalf("ran %v: %s", f.ran, encoded(got))
 	}

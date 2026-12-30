@@ -74,7 +74,7 @@ func refusal(structured json.RawMessage) (error, bool) {
 	case "element_disabled":
 		return refused("the element is disabled"), false
 	case "stale_element_token", "window_target_mismatch", "window_target_not_found":
-		return rpc.Errorf(rpc.KindStale, "the window or the element changed before the step: observe again"), false
+		return rpc.Errorf(ui.KindStale, "the window or the element changed before the step: observe again"), false
 	case "background_unavailable", "foreground_required":
 		if effect == "refused" {
 			return needsForeground("this"), true
@@ -149,7 +149,7 @@ func (s *Source) inFront(ctx context.Context, native *reading) error {
 		return err
 	}
 	if w := front(windows); w == nil || w.ID != native.window || w.PID != native.pid {
-		return rpc.Errorf(rpc.KindStale, "another window is in front of this one, or which one is cannot be told, so nothing was sent")
+		return rpc.Errorf(ui.KindStale, "another window is in front of this one, or which one is cannot be told, so nothing was sent")
 	}
 	return nil
 }
@@ -178,7 +178,7 @@ func (s *Source) Run(ctx context.Context, step ui.Step, with ui.StepContext) (ui
 	if with.Element != nil {
 		target = native.elements[with.Element.Key]
 		if target == nil {
-			return ui.Run{}, rpc.Errorf(rpc.KindStale, "the element is gone: observe again")
+			return ui.Run{}, rpc.Errorf(ui.KindStale, "the element is gone: observe again")
 		}
 		if slices.Contains(with.Element.Flags, "disabled") {
 			return ui.Run{}, refused("the element is disabled")
@@ -212,8 +212,8 @@ func ran(done outcome, err error) (ui.Run, error) {
 	return ui.Run{Route: done.route}, nil
 }
 
-// token is an element's, or a refusal for a row that takes no step.
-func token(target *known) (string, error) {
+// tokenOf is an element's, or a refusal for a row that takes no step.
+func tokenOf(target *known) (string, error) {
 	if target == nil || target.token == "" {
 		return "", unsupported("this element takes no step by its ref: it is only shown")
 	}
@@ -222,7 +222,7 @@ func token(target *known) (string, error) {
 
 // press is a click by name. A cell is chosen, which is what a press on it does.
 func (s *Source) press(ctx context.Context, native *reading, target *known, allowForeground bool) (ui.Run, error) {
-	element, err := token(target)
+	element, err := tokenOf(target)
 	if err != nil {
 		return ui.Run{}, err
 	}
@@ -242,7 +242,7 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 	if target.control == "DataItem" {
 		return ui.Run{}, unsupported("This cell takes typing: press it, then type.")
 	}
-	handle, err := token(target)
+	handle, err := tokenOf(target)
 	if err != nil {
 		return ui.Run{}, err
 	}
@@ -285,7 +285,7 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 }
 
 func (s *Source) perform(ctx context.Context, step ui.Step, native *reading, target *known, allowForeground bool) (ui.Run, error) {
-	element, err := token(target)
+	element, err := tokenOf(target)
 	if err != nil {
 		return ui.Run{}, err
 	}
@@ -313,7 +313,7 @@ func (s *Source) click(ctx context.Context, step ui.Step, native *reading, targe
 		if step.Button == "left" && step.Count == 1 {
 			return s.press(ctx, native, target, allowForeground)
 		}
-		element, err := token(target)
+		element, err := tokenOf(target)
 		if err != nil {
 			return ui.Run{}, err
 		}
@@ -337,7 +337,7 @@ func (s *Source) scroll(ctx context.Context, step ui.Step, native *reading, targ
 	if step.At != nil {
 		where["x"], where["y"] = step.At[0], step.At[1]
 	} else {
-		element, err := token(target)
+		element, err := tokenOf(target)
 		if err != nil {
 			return ui.Run{}, err
 		}
@@ -404,7 +404,7 @@ func (s *Source) typeText(ctx context.Context, step ui.Step, native *reading, el
 		if !field {
 			return ui.Run{}, refused("that element takes no typing by its ref: a cell takes it after a press, so press it, then type")
 		}
-		handle, err := token(target)
+		handle, err := tokenOf(target)
 		if err != nil {
 			return ui.Run{}, err
 		}

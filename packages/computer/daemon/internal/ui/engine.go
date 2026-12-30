@@ -603,12 +603,12 @@ func (a *actRun) run(raw json.RawMessage) (*ActResult, error) {
 				return nil, err
 			}
 			if where == gone {
-				a.refuse(rpc.KindStale, "the window this act aimed at is gone since the step before (it went to another app): observe again")
+				a.refuse(KindStale, "the window this act aimed at is gone since the step before (it went to another app): observe again")
 				break
 			}
 			if where == closed {
 				a.closed = true
-				a.refuse(rpc.KindStale, appName+" has no window left: the step before closed its last one, so this step has nothing to act on")
+				a.refuse(KindStale, appName+" has no window left: the step before closed its last one, so this step has nothing to act on")
 				break
 			}
 			view = looked
@@ -792,25 +792,25 @@ func (e *Engine) check(step Step, view *View, stateID string, held *View, featur
 	}
 	if step.Ref != "" && e.elementOf(view, step.Ref) == nil {
 		if e.alike[step.Ref] {
-			return rpc.KindStale, step.Ref + " cannot be told apart from another element of the same kind, name and place, so it is not found again: click a point of it instead"
+			return KindStale, step.Ref + " cannot be told apart from another element of the same kind, name and place, so it is not found again: click a point of it instead"
 		}
-		return rpc.KindStale, step.Ref + " is gone: its element is no longer in the window. Observe again for fresh refs"
+		return KindStale, step.Ref + " is gone: its element is no longer in the window. Observe again for fresh refs"
 	}
 	points := step.Points()
 	if len(points) == 0 {
 		return "", ""
 	}
 	if held == nil {
-		return rpc.KindStale, "state " + stateID + " is no longer held: observe again, and read the point from the new state"
+		return KindStale, "state " + stateID + " is no longer held: observe again, and read the point from the new state"
 	}
 	if held.Window.ID != view.Window.ID {
-		return rpc.KindStale, "the window of state " + stateID + " is no longer the one in front: observe again"
+		return KindStale, "the window of state " + stateID + " is no longer the one in front: observe again"
 	}
 	for _, p := range points {
 		at := "(" + strconv.Itoa(p[0]) + ", " + strconv.Itoa(p[1]) + ")"
 		width, height := view.Window.Bounds[2], view.Window.Bounds[3]
 		if held.Window.Bounds[2] != width || held.Window.Bounds[3] != height {
-			return rpc.KindStale, "the window changed size since state " + stateID + ", so " + at + " may not land on what it showed: observe again"
+			return KindStale, "the window changed size since state " + stateID + ", so " + at + " may not land on what it showed: observe again"
 		}
 		if !contains(Rect{0, 0, width, height}, p) {
 			return rpc.KindInvalid, at + " is outside the window, which is " + strconv.Itoa(width) + " by " + strconv.Itoa(height) + " points"
@@ -821,12 +821,12 @@ func (e *Engine) check(step Step, view *View, stateID string, held *View, featur
 			changed = spot(then) != spot(now) || then.Bounds != now.Bounds || looksOf(then, then.Bounds) != looksOf(now, now.Bounds)
 		}
 		if changed {
-			return rpc.KindStale, "what is at " + at + " changed since state " + stateID + ": observe again"
+			return KindStale, "what is at " + at + " changed since state " + stateID + ": observe again"
 		}
 		// With no element under the point (always so with ui.tree off), only the frame can say the window still shows what
 		// the state did.
 		if then == nil && held.Frame != view.Frame {
-			return rpc.KindStale, "the window shows something else than at state " + stateID + ", so " + at + " may not land on what it showed: observe again"
+			return KindStale, "the window shows something else than at state " + stateID + ", so " + at + " may not land on what it showed: observe again"
 		}
 	}
 	return "", ""
