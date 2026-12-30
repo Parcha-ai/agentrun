@@ -15,7 +15,7 @@ import type { ComputerConnection } from "../provider.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type FilesReadParams, MAX_CHUNK_BYTES, type TarPullBeginParams, type TarPullBeginResult, type TarPullReadParams } from "../protocol.js";
 import { type ComputerError, fail, ok, type Result } from "../result.js";
 import { MAX_READ_BYTES } from "../surface/core.js";
-import { fromCopy } from "./copied-read.js";
+import { byCopies, fromCopy } from "./copied-read.js";
 import { hostCall, pause, type RunResult, runToExit, untilAborted } from "./process.js";
 import { READ_COPIES, readStage, readUnstage, treeNext, treePieces, treeUnstage } from "./scripts.js";
 
@@ -420,7 +420,8 @@ export function downloadingConnection(
 			if (!closed && (method === "tar.pull.begin" || method === "tar.pull.read" || method === "tar.pull.end")) return pullCall(method, params, options);
 			if (method !== "files.read" || closed) {
 				letAllGo();
-				return client.call(method, params, options);
+				const answer = await client.call(method, params, options);
+				return method === "files.list" && !closed ? byCopies(answer) : answer;
 			}
 			const read = params as FilesReadParams;
 			const offset = read.offset ?? 0;

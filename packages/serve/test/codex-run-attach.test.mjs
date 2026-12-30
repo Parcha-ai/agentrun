@@ -2415,6 +2415,8 @@ for (const [name, calls, clients, more] of [
     for (const tui of w.tuis) await until(() => ends(tui).length >= 1, "the turn ends", 60_000);
     await until(async () => (await w.api("GET", `/runs/${w.id}`)).body.status === "input_required", "the run waits on its question", 60_000);
     for (const tui of w.tuis) {
+      // The run reads as waiting once its turn is recorded; the clients are told the question after that.
+      await until(() => told(tui).length >= 1, "the question is told", 30_000).catch((error) => assert.fail(`${error.message}: ${JSON.stringify(tui.got).slice(-4000)}`));
       assert.deepEqual(ends(tui), ["completed"]);
       assert.equal(told(tui).length, 1, "told once");
       assert.equal(told(tui)[0].params.item.agentrunAsked, true);
@@ -2427,7 +2429,7 @@ for (const [name, calls, clients, more] of [
       const listed = (await later.ask("thread/turns/list", { threadId: w.threadId, itemsView })).result.data;
       assert.deepEqual([listed.map((turn) => turn.status), wordsIn(listed)], [["completed"], 1], itemsView);
     }
-    assert.equal(told(w.tuis[0]).length, 1, "a read says nothing again live");
+    for (const tui of w.tuis) assert.equal(told(tui).length, 1, "a read says nothing again live");
     if (name !== "the question first and another call later") return;
     // A later session reads the turn from the run's log as this one did.
     for (const tui of [...w.tuis, later]) await tui.close();
