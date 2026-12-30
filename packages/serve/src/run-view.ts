@@ -18,7 +18,7 @@ import type { HostLoginProvider } from "./model-access.js";
 import { isTerminalStatus, type RunStatus, type TerminalStatus } from "./run-status.js";
 import type { PendingAsk } from "./browser-person.js";
 import { APPROVAL_ROW, type ApprovalPrice, type PendingApproval, previewOf } from "./tool-gate.js";
-import { type Question, asCalled, fitQuestions, questionText } from "./questions.js";
+import { type Question, asCalled, copyQuestions, fitQuestions, questionText } from "./questions.js";
 import { ASK_TOOL, toolOf } from "./tools.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { builtinHarness } from "./harness-table.js";
@@ -206,7 +206,7 @@ export function withAsks(rows: readonly TimelineEvent[]): TimelineEvent[] {
     // The renderer caches its rows. Fit fresh copies so a later read can have a different cut.
     const parts = group.map(row => {
       const qs = calls.get(row)?.questions;
-      return qs?.length ? structuredClone(qs) : [{ question: row.text!, multiSelect: false }];
+      return qs?.length ? copyQuestions(qs) : [{ question: row.text!, multiSelect: false }];
     });
     const all = parts.flat();
     fitQuestions(all);
