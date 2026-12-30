@@ -74,13 +74,14 @@ fallback that makes one up: serve passes the run's claim (`<run>#<epoch>`), and 
   provider finds the request's computer by listing that name. A vendor name that also carries what `list` reads puts
   it after that name and a dash (Orgo: the run's hash, the epoch and the deadline), and the provider finds the
   computer by that start. A vendor whose machines have no name of the caller's (Browserbase, Kernel) holds the name
-  as the create label, `agentrun.create`, and the provider finds the request's browser by that label.
+  as the create label, `agentrun.create`, and the provider finds the request's browser by that label. The Archil
+  browser's sandboxes are named `browser-<the same 12 hex>`, so the listing of an account's other computers never holds one.
 - The same id while that computer is still starting is the same create: it waits as a fresh create does, within the
   same bounds, and answers it once it is up; one that reaches its deadline first is refused `exists`.
 - The same id while it is up answers it once it is the computer the spec asks for, as far as the vendor reads it back
   (Docker: every field its drift check reads, the network and the mount among them; a phone: its labels and image;
   Orgo: its labels, image and sizes from its labels file; Browserbase and Kernel: its labels; the local browser: its
-  labels and network); one that differs is refused `exists`. A retry never gets a wider network, another folder or another user than it asked.
+  labels and network; the Archil browser: its labels and its list of hosts); one that differs is refused `exists`. A retry never gets a wider network, another folder or another user than it asked.
   A size (`cpus`, `memoryMb`) is compared only where the vendor reads one back; on a vendor that reads none back
   (Modal), a retry asking another size after a restart answers the request's computer as it was made.
   The GPUs are compared likewise: the hosted adapter records them at create in the label `agentrun.computer.gpu`
@@ -92,7 +93,7 @@ fallback that makes one up: serve passes the run's claim (`<run>#<epoch>`), and 
   asking another spec (any field but `lifetimeMs`, which each create counts from its own start) is refused `exists`.
   The provider remembers the requests whose computers it ended, so the same id is refused even once the vendor forgets
   the computer; past the process, what the vendor (or the provider's ledger) still shows is what holds. The browser
-  providers (Browserbase, Kernel, the local browser) also keep the computer each create answered, so a request whose
+  providers (Browserbase, Kernel, the local browser, the Archil browser) also keep the computer each create answered, so a request whose
   browser ended on its own (a timeout, a deadline) is refused `exists` in the same words, never made again.
 
 Every provider that makes computers keeps it through one mechanism, `CreateRequests` (`src/create-requests.ts`): the id checked, the name,
@@ -105,7 +106,7 @@ older one of the request is there and answering that one, as the hosted adapter 
 the caller aborts during one of those lists; Browserbase and Kernel list the running and starting browsers by the create label before they make
 one and again after the vendor's answer, releasing their own where an older one of the request is there and answering
 that one, or when the caller aborts during that list, each release under a bound of its own (`cleanupMs`), never the
-caller's signal; the local browser makes the request's directory under its root with `mkdir`, which one create alone wins, and
+caller's signal; the Archil browser does the same by its sandbox's name; the local browser makes the request's directory under its root with `mkdir`, which one create alone wins, and
 reads the browser in a directory already there.
 
 `provider.create-retried` creates twice with one id and expects one computer; `provider.create-after-release` releases
@@ -155,7 +156,7 @@ that the server, Settings and the conformance suite all read the same declaratio
 | `unmounted?` | Why its computers take none of some mount kinds, each in one sentence, keyed by kind; never one `mounts` declares. `check()` refuses a mount of that kind in these words, code `refused` (Daytona's `archil`: Archil's client hangs on its hosted cloud; Orgo's `sync`). |
 | `mountsWith?` | Mount kinds its computers take only where the operator sets one of its keys, keyed by kind, each the name of an optional key; each kind is in `unmounted` too. A provider made with that key declares the kind in `capabilities().mount`; one made without it refuses it in the `unmounted` words. `mountsOf(descriptor, set)` gives the mounts for the keys set, which a server reads without loading the provider (Daytona's `archil`, with `DAYTONA_ARCHIL_EGRESS`: a self-hosted target's Archil egress relay). |
 | `capabilities` | One entry per configuration it offers: a machine kind and its groups, as each built provider's `capabilities()` declares. At least one. |
-| `unserved?` | Setting kinds its capabilities don't serve though a caller would ask for one, keyed by kind, each with why in words; never `none`. A server refuses a setting of that kind on it in these words, in place of the generic ones (serve's entry for a paired computer: each kind its driver's hello serves not, with why). |
+| `unserved?` | Setting kinds it gives no agent though a caller would ask for one, keyed by kind, each with why in words; never `none`: a kind its capabilities don't serve, or one they do that no setting can ask for (the Archil browser, which needs a list of hosts). None of them is among its entry's `kinds`, so no server offers it. A server refuses a setting of that kind on it in these words, in place of the generic ones (serve's entry for a paired computer: each kind its driver's hello serves not, with why). |
 | `defaultImage?` | The image a computer of each setting kind starts from when its setting names none. A kind with no entry has no default, and the caller refuses the setting in words. |
 | `prepareImage?` | Its providers have `prepareImage()`, which makes the image ready before the first create ([below](#prepareimage)). |
 | `imageEnv?` | The server's environment variable that, when set, names the image every computer of the provider starts from in place of `defaultImage` (Daytona's `AGENTRUN_DAYTONA_SNAPSHOT`). The provider's `check()` still judges it. |

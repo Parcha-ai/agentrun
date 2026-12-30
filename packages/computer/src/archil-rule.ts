@@ -1,6 +1,11 @@
 // The outbound rule of an Archil sandbox that may reach a list of hosts and nothing else (docs.archil.com, the sandbox
 // firewall). Archil holds it outside the sandbox, so a program that is root in there can't change it. For HTTPS it reads the
 // name in the TLS handshake and passes the connection on still encrypted.
+//
+// Every TCP connection a program in there opens, to any address and port, is taken by Archil, which then reads the name.
+// For a listed name it opens a connection of its own, to an address it looked up; any other it closes (live, 12-29). So a
+// connect() that succeeds in such a sandbox proves nothing, only an answer from the other side does, and the address the
+// program asked for is ignored.
 import type { SdkNetwork, SdkRule } from "./archil-sdk.js";
 import { parseAllow } from "./docker/egress-proxy.js";
 import { HostError } from "./host.js";
