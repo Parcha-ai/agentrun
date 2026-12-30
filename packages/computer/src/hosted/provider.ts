@@ -2320,10 +2320,10 @@ export class HostedProvider implements ComputerProvider {
 	/**
 	 * Every computer of this provider that records a mount of `mount`'s folder, with or without the view at /ws, in
 	 * whatever state: list() answers only the running and the stopped. One made here that the listing doesn't show yet is
-	 * read by its id. A read that fails fails the whole answer. Each says whether it was made after `self`, where both have
+	 * read by its id. A read that fails fails the whole answer. Each says whether it was made after `mounting`, where both have
 	 * a time or the same one (oldestFirst); where one has none, it is not said, so it counts as older.
 	 */
-	async #boxesOf(mount: ArchilMount, self: string, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
+	async #boxesOf(mount: ArchilMount, mounting: string, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
 		const { view: _view, ...bare } = mount;
 		const machines = new Map<string, Machine>();
 		for (const one of [bare, { ...bare, view: true }]) {
@@ -2337,7 +2337,7 @@ export class HostedProvider implements ComputerProvider {
 				if (read.value !== undefined && carries(read.value, labels)) machines.set(id, read.value);
 			}
 		}
-		const own = machines.get(self);
+		const own = machines.get(mounting);
 		return ok([...machines.values()].filter((machine) => ours(machine.labels)).map((machine) => {
 			const ref = { id: machine.id, name: machine.labels[NAME_LABEL] as string };
 			const younger = own !== undefined && dated(own) && dated(machine) && oldestFirst([own, machine])(own, machine) < 0;
