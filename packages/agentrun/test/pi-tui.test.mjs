@@ -1746,6 +1746,19 @@ for (const [name, history, open, notice] of [
   assert.doesNotMatch(screen, /not connected to the run/);
 });
 
+test("Esc in a trigger's turn during a reconnect is kept and sent once that turn is seen again", async (t) => {
+  const woken = { ...user("look again"), origin: "trigger" };
+  const hub = await hubOf(t, { history: [user("first"), woken], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await settle();
+  hub.send({ history: [user("first"), woken], open: true });
+  await decided(term, hub, undefined, 1);
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
 test("a stop for a just-sent message precedes a line typed during the cut", async (t) => {
   const hub = await hubOf(t, { history: [user("earlier")] });
   const { term } = await tuiOf(t, hub);
