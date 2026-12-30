@@ -176,10 +176,10 @@ export interface ReleasedOlder {
 	leftovers: string[];
 }
 
-/** A computer with no server label is legacy. A labelled one can only be released by the named server. */
+/** Whether a run's computer is `serverId`'s to release: only one labelled with it. One with no server label names no
+ *  server, so it is no server's: only a caller with no id of its own takes it. */
 export function runServerMatches(labels: Record<string, string> | undefined, serverId: string | undefined): boolean {
-	const marked = labels?.[RUN_SERVER_LABEL];
-	return marked === undefined || marked === serverId;
+	return labels?.[RUN_SERVER_LABEL] === serverId;
 }
 
 /**

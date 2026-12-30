@@ -265,6 +265,14 @@ test("switched on: the runner does the whole call, its answer cut of held values
   const { tools } = await bindOffload({ env: {}, install: (extension) => installed.push(extension) });
   assert.deepEqual([tools.map((tool) => tool.name), tools[0].replay, installed.length], [["offload"], "unsafe", 1]);
   assert.match(text(await tools[0].execute({ command: "echo by the tool", size: 4 }, { callId: "call-3" })), /by the tool$/);
+  const rows = [];
+  const api = { callId: "call-4", conversationId: 1, commit: async (write) => write({ appendEntry: async (id, entry) => void rows.push([id, entry.kind, entry.data.summary]) }) };
+  assert.match(text(await tools[0].execute({ command: "true", size: 16 }, api, {})), /^Exit code 0/);
+  assert.deepEqual(rows, [
+    [1, "agentrun.phase", "Waiting for a second computer of 16 processors to start…"],
+    [1, "agentrun.phase", "The second computer is there. Copying the repository to it…"],
+    [1, "agentrun.phase", "Waiting for the command on the second computer to end…"],
+  ], "the run says what it waits for");
   const none = await served(t, one, { env: ON, computer: null });
   await none.claim();
   assert.match(text(await none.held.offloadCall({ command: "true", size: 4 }, "call-1")), /no computer with a folder/);

@@ -36,10 +36,14 @@ import type { Store } from "../store/store.js";
 import { stepLine } from "../step-marks.js";
 import { readLaunchBody } from "../run-launch.js";
 import { startSecretlint } from "../secret-cut.js";
+import { holdOpenRouterData } from "../openrouter-data.js";
+import { handedOpenRouterOwn } from "../secrets.js";
 
 /** When this module's body began, after every import (secrets.js's too), on the process's own clock from its start
  *  (performance.timeOrigin): its `child.import` step, said at the claim's start, once the run's id is known. */
 const importedMs = performance.now();
+// The runner's OpenRouter data rule (its environment) and which keys are its own (its pipe), before anything is sent.
+holdOpenRouterData(process.env, undefined, handedOpenRouterOwn());
 // Who pays for the run's Jev, as its runner said, taken off this environment before anything of the run's starts.
 takeJevPayer();
 // The key scan a checkpoint runs (secret-cut.ts secretsIn) loads secretlint apart: started now, once the imports are done,

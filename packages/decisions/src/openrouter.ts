@@ -308,6 +308,10 @@ export function openrouterProvider(options: OpenRouterOptions = {}): DecisionPro
         }
         void response.body?.cancel().catch(() => {});
         const details = { status, attempts: attempt };
+        // A server that holds its requests to some of OpenRouter's hosts, with none left for this model, says so in this
+        // header, in words for the run.
+        const noHost = response.headers.get("x-agentrun-no-host");
+        if (noHost) throw new DecisionProviderError("invalid_request", noHost, details);
         if (status === 401 || status === 403) throw new DecisionProviderError("auth", `OpenRouter refused the key (HTTP ${status}).`, details);
         if (status === 402) throw new DecisionProviderError("payment_required", `OpenRouter refused the key's account: it is out of credit (HTTP 402).`, details);
         if (status === 400 || status === 404 || status === 422) throw new DecisionProviderError("invalid_request", `OpenRouter refused the request (HTTP ${status}).`, details);

@@ -1,4 +1,5 @@
 import { ASKS, type Asks, asksOf, DEVICE_KINDS, type DeviceKind, type Given, kindSpec, LIVE, type Offer } from "./device-kinds/index.js";
+import { invisible } from "./device-kinds/kind.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
 export { DEVICE_KINDS, type DeviceKind, type Given, type Offer } from "./device-kinds/index.js";
@@ -43,7 +44,6 @@ export function askParametersWith(kinds: readonly Offer[]) {
 
 type Fields = Record<string, unknown>;
 const record = (value: unknown): value is Fields => !!value && typeof value === "object" && !Array.isArray(value);
-const invisible = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
 const clean = (value: unknown, lines = false) => typeof value === "string"
   ? value.replace(invisible, c => lines && /[\r\n]/.test(c) ? c : "") : "";
 const line = /[\t\v\f\r\n\u0085\u2028\u2029]/;
@@ -96,6 +96,12 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string, a
   return options.length >= 2 ? options : undefined;
 }
 
+/** From here on it asks for nothing from the device, and is answered in words. */
+function inWords(q: Question) {
+  delete q.wants;
+  for (const field of ASKS) delete q[field];
+}
+
 /** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want.
  *  `again`: what comes back is read here once more. */
 export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly Offer[] = [], again = false): Question[] {
@@ -109,7 +115,8 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
-      if (last.wants && kindSpec(last.wants).whole) delete last.wants;
+      // What the person gives answers one question, and here are two.
+      inWords(last);
       continue;
     }
     const multiSelect = item.multiSelect === true;
@@ -134,8 +141,8 @@ export function unaskable(args: unknown, kinds: readonly Offer[]): string | unde
   const list = record(args) && Array.isArray(args.questions) ? args.questions : [];
   for (const item of list) {
     if (!record(item) || item.wants === LIVE || !kinds.includes(item.wants as DeviceKind)) continue;
-    const [q] = questionsOf({ questions: [item] }, undefined, kinds), needs = kindSpec(item.wants as DeviceKind).asks?.needs;
-    if (q && !q.wants && !q.options && needs) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
+    const [q] = questionsOf({ questions: [item] }, undefined, kinds), { asks } = kindSpec(item.wants as DeviceKind), needs = asks?.needs;
+    if (q && !q.options && needs && !asks!.read(item, words => words)) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
   }
   return undefined;
 }
@@ -167,8 +174,7 @@ export function fitQuestions(questions: Question[]) {
   for (const [i, q] of questions.entries()) {
     if (i >= 4) {
       delete q.options;
-      delete q.wants;
-      for (const field of ASKS) delete q[field];
+      inWords(q);
     }
     size += length(q.question) + length(q.header);
     for (const o of q.options ?? []) size += optionSize(o);
@@ -195,6 +201,7 @@ export function fitQuestions(questions: Question[]) {
   for (const q of back) {
     const n = length(q.question);
     q.question = clip(q.question, Math.max(1, n - (size - max)));
+    if (q.wants && kindSpec(q.wants).whole) inWords(q);
     size -= n - length(q.question);
     if (size <= max) return;
   }

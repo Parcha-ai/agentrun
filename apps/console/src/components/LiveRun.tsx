@@ -20,7 +20,7 @@ import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runG
 import { latest } from "@/lib/viewing";
 import { pollSettled } from "@/lib/needs";
 import { runTitle } from "@/lib/format";
-import { isOpen, lastWords, mayLead, teamState, workerOf } from "@/lib/team";
+import { isOpen, lastWords, mayLead, teamState, teamWaits, workerOf } from "@/lib/team";
 import { useTeam } from "@/lib/useTeam";
 import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
@@ -144,15 +144,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   }, [recording, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // A sleeping run's timeline is final, so nothing follows it: while it sleeps the run is read again, and once it woke
   // (also for a turn that has ended since) its timeline is followed anew.
-  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at;
+  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at, sleptAs = run?.status;
   useEffect(() => {
     if (!asleep) return;
     return pollSettled(async () => {
       if (document.hidden) return;
       const now = await refresh(true);
-      if (now && (now.status !== "completed" || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
+      if (now && (now.status !== sleptAs || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
     }, SLEEPING_REREAD_MS);
-  }, [asleep, sleptAt, runId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [asleep, sleptAt, sleptAs, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);
@@ -284,7 +284,9 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
   const costed = pageCost && !final ? { ...run, cost: pageCost } : run;
   const headed = run.kind === "workflow" ? headerStatus(run.status, graphData?.run) as Run["status"] : run.status;
-  const shown = headed === run.status ? costed : { ...costed, status: headed };
+  // The lead's word follows from its workers, as this page has read them.
+  const waiting = teamWaits(team.workers, team.starts);
+  const shown = { ...costed, status: headed, ...(waiting > 0 ? { team: { ...run.team, waiting } } : {}) };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}
