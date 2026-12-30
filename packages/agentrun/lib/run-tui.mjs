@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, ctrlC, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
 import { cacheOf, PinError, roomIn } from "./pin.mjs";
 import { inertPlain } from "./run-line.mjs";
 
@@ -187,7 +187,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   }
   if (cut) terminal?.restore();
   // Ended by itself with nobody having seen the run (no terminal to draw on); a Ctrl-C is the person's own.
-  const never = !opened && !ended && !closed && cut !== "SIGINT" && (cut ?? out?.code ?? code);
+  const never = !opened && !ended && !closed && !ctrlC(cut ?? out?.code ?? code) && (cut ?? out?.code ?? code);
   if (out?.error || lost || never) {
     io.stderr.write(`${say}: ${never && !out?.error && !lost ? unopened(tui.label, never, io) : out?.error ? `${tui.label} did not start (${printable(out.error)})` : `${tui.label} did not connect to this command in ${REGISTER_MS / 1000} s, so it was closed: a setting of this machine's may keep it from running as a client`}\n`);
     if (ownRun) await ownRun("its terminal never started");

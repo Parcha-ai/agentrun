@@ -578,6 +578,17 @@ test("a terminal that has no folder to write to starts no run, and a run whose C
   assert.match(own.err, /Codex ended before it opened the run \(exit code 3\): it draws on a terminal, so run this command in one\n.*run run-7: cancellation requested, as its terminal never started/);
 });
 
+test("a Codex that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = scratch("codex-interrupted");
+  const quits = join(dir, "codex");
+  writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "codex-cli 0.180.0" && exit\nexit 130\n');
+  chmodSync(quits, 0o755);
+  const { seen, base } = await standIn(t);
+  const out = await cli({ ...env, AGENTRUN_API_KEY: TOKEN }, ["codex", "--agent", "coder", "--base-url", base, "--codex", quits], { cwd: dir });
+  assert.deepEqual([out.code, seen.creates.length, seen.cancels], [1, 1, undefined], out.err);
+  assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
+});
+
 test("a cancel that does not answer within its 5 s is said unconfirmed, with how to cancel it, and never holds the refusal past it", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-cancel-hangs");
   const codex = join(dir, "codex");

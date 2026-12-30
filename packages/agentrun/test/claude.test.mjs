@@ -466,6 +466,17 @@ test("a terminal that has no folder to write to starts no run, and a run whose p
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "no folder left");
 });
 
+test("a program that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = setUp("claude-interrupted");
+  const { seen, base } = await standIn(t);
+  const quits = join(dir, "quits");
+  writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "2.1.358 (Claude Code)" && exit\nexit 130\n');
+  chmodSync(quits, 0o755);
+  const out = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", quits], { cwd: dir });
+  assert.deepEqual([out.code, seen.creates.length, seen.cancels], [1, 1, 0], out.err);
+  assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
+});
+
 /** `env` with a clock of the command's own, which `on(ms)` moves forward: its ten minutes pass in a row. */
 function clock(dir, env) {
   const ahead = join(dir, "ahead");

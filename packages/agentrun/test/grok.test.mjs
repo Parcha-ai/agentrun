@@ -255,6 +255,7 @@ const mode = readFileSync(at("mode"), "utf8");
 const saw = (more) => writeFileSync(at("saw.json"), JSON.stringify({ pid: process.pid, guard: process.ppid, self, args, env: process.env, cwd: process.cwd(), repository: spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).stdout?.trim(), ...more }));
 setInterval(() => {}, 1000);
 if (mode === "quits") process.exit(3);
+if (mode === "interrupted") process.exit(130);
 if (mode === "late") saw();
 else {
   const send = (value) => { const body = Buffer.from(JSON.stringify(value)); const size = Buffer.alloc(4); size.writeUInt32BE(body.length); socket.write(Buffer.concat([size, body])); };
@@ -433,6 +434,15 @@ test("a terminal that has no folder to write to starts no run, and a run whose G
   const joined = await start({}, ["--run", "run-7"]);
   assert.deepEqual([joined.code, seen.cancels], [1, 1], "a run named with --run is left as it is");
   assert.match(joined.err, /exit code 3.*\n {2}To attach again: agentrun grok --run run-7/);
+  clean();
+});
+
+test("a Grok that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env, clean } = setUp("interrupted");
+  const { seen, base } = await standIn(t, "grok");
+  const out = await cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  assert.deepEqual([out.code, seen.creates.length, seen.cancels], [1, 1, 0], out.err);
+  assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
   clean();
 });
 

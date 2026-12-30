@@ -18,7 +18,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
@@ -381,7 +381,7 @@ export const CLAUDE = {
       return signalled(signals.by);
     }
     // Ended by itself with nobody having seen the run (no terminal to draw on, another version); a Ctrl-C is the person's own.
-    if (code !== 0 && signal !== "SIGINT" && !shim.opened && !ended && !closed) {
+    if (code !== 0 && !ctrlC(signal ?? code) && !shim.opened && !ended && !closed) {
       io.stderr.write(`${say}: ${unopened("Claude Code", signal ?? code, io)}\n`);
       await (ownRun ? ownRun("its terminal never started") : io.stderr.write(`  To attach again: ${againCommand(say, values, runId, agent)}\n`));
       return 1;
