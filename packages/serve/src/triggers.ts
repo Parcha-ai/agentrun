@@ -47,7 +47,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, RUN_ASKS } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { shownReason } from "./run-wake-view.js";
+import { shownReason, stands } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
@@ -59,7 +59,7 @@ import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, teamWake, waitingWorkers } from "./team-workers.js";
+import { anyOpen, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -307,6 +307,8 @@ export type TriggerDeps = {
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
+  /** Whether the turn that run `runId` waits after was interrupted (run-wake-view.ts): its wakes are held. */
+  interrupted?(runId: string): Promise<boolean>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
    *  is inserted whole (its row and launch in one transaction), so a found run started. */
   runOf(key: string): Promise<{ run_id: string } | null>;
@@ -1137,7 +1139,9 @@ export class Triggers {
     const next = !enabled ? null : restarts ? nextFor(this.adapter(source ?? trigger.source), source ?? trigger.source, trigger.target, now) : trigger.nextAt;
     if (enabled && next === null && adapter.delivery === "clock") throw invalid([{ field: "enabled", reason: "invalid", message: `This ${adapter.label} has no time left to fire at: give it a new source.` }]);
     // On again, a trigger starts a new streak: a failure streak that turned it off is behind it.
-    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : (wake || teamOf(trigger.target)) && body.enabled === false && trigger.enabled ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
+    // A team's wake is off with no reason while no worker is open: a person's off then keeps it off for the next one too.
+    const takesNews = trigger.disabled === null && trigger.target.kind === "message_run" && trigger.id === teamWakeId(trigger.target.run_id);
+    const again: TriggerPatch = enabled && !trigger.enabled ? { failuresInARow: 0, disabled: null } : body.enabled === false && (wake ? trigger.enabled || offReason(trigger.disabled) === WAKE_RESTS || takesNews : teamOf(trigger.target) && trigger.enabled) ? { disabled: { at: iso(now), reason: OFF_BY_PERSON } } : {};
     const scopeSource = source ?? trigger.source;
     // A trigger belongs to its target's agent: aimed at another agent (or another agent's run), it moves to that agent,
     // whose one name per trigger and list of triggers it joins.
@@ -1232,16 +1236,29 @@ export class Triggers {
   }
 
   /** The wakes of run `runId` put to rest, in words: a person stopped, cancelled or archived it. The run sets new ones once
-   *  it goes on with a person's message. `setBy`: only those set by then. */
+   *  it goes on with a person's message. `setBy`: only those set by then. A team's wake that rests already rests anew, so a
+   *  message written just before does not turn it on over this (teamWakeGoesOn). */
   async restWakes(agentId: string, runId: string, detail: string, setBy = Infinity): Promise<void> {
     let rested = false;
-    for (const row of await this.store.triggers.list(agentId)) {
-      if (!wakeOf(row.target) || (row.target as { run_id: string }).run_id !== runId || row.disabled !== null || row.createdAt > setBy) continue;
-      await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } });
-      await this.dropDue(row.id, detail);
-      rested = true;
+    const ends = (row: TriggerRow) => row.disabled === null || (row.id === teamWakeId(runId) && offReason(row.disabled) === WAKE_RESTS);
+    for (const read of await this.store.triggers.list(agentId)) {
+      if (!wakeOf(read.target) || (read.target as { run_id: string }).run_id !== runId || read.createdAt > setBy) continue;
+      // Over the row as it was read: one a person turned off or removed meanwhile keeps that word.
+      for (let row: TriggerRow | undefined = read; row && ends(row); row = await this.store.triggers.get(read.id)) {
+        if (!(await this.store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: iso(this.clock.now()), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: row.disabled }))) continue;
+        await this.dropDue(row.id, detail);
+        rested ||= row.disabled === null;
+        break;
+      }
     }
     if (rested) await this.sleptOut(agentId, runId);
+  }
+
+  /** A person wrote to run `runId`: a lead whose team's wake rests hears of its workers again (teamWakeGoesOn). The message
+   *  stands whether or not that could be written. */
+  async leadGoesOn(runId: string): Promise<void> {
+    await teamWakeGoesOn(this.store, runId, () => this.clock.now())
+      .catch((error: Error) => this.deps.say({ condition: "triggers_unwritable", run: runId, error: error.message, level: "warn" }));
   }
 
   /** A wake of run `runId` was taken away with no turn: a run that had ended but for it has ended now, and the run that
@@ -1920,8 +1937,8 @@ export class Triggers {
     if (due.length === 0) return;
     const rest = async (detail: string, firings: readonly FiringRow[] = due) => {
       for (const id of new Set(firings.map((f) => f.triggerId))) {
-        await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } });
-        this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
+        // Over the row as it was read: one a person turned off or removed while its host was asked keeps that word.
+        if (await this.store.triggers.update(id, { enabled: false, nextAt: null, disabled: { at: iso(now), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: rows.get(id)!.disabled })) this.deps.say({ condition: "trigger_wake_rests", trigger: id, run: runId });
       }
       await skip(firings, detail);
     };
@@ -2906,11 +2923,14 @@ export class Triggers {
 
   /** A trigger as the API answers it: its fields (openapi.ts TRIGGER), named one by one, with its newest firing; a pushed
    *  source's, where its sender posts (`hook_url`: its own hook, or its source's one hook when its settings are the
-   *  server's). A wake's reason is cut as its run's reads are (run-wake-view.ts). */
+   *  server's). A wake's reason is cut as its run's reads are, and one that its interrupted run holds back says so (run-wake-view.ts). */
   private async view(trigger: Trigger, cut = this.deps.runCut) {
     const wake = wakeOf(trigger.target);
     const target = wake && trigger.target.kind === "message_run" ? { ...trigger.target, wake: { ...wake, reason: await shownReason(wake.reason, trigger.target.run_id, cut) } } : trigger.target;
     const [last] = await this.store.triggers.firings(trigger.id);
+    const runId = wake && trigger.target.kind === "message_run" ? trigger.target.run_id : undefined;
+    // A run that can't be read says nothing of it, and hides no row.
+    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId));
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
     // A polled source's last check: when, whether it read, in words; null before its first.
@@ -2920,7 +2940,7 @@ export class Triggers {
       ...(adapter?.poll ? { last_check: check ? { at: check.at, ok: check.ok, message: check.message } : null } : {}),
       id: trigger.id, name: trigger.name, enabled: trigger.enabled, source: adapter?.shown ? adapter.shown(trigger.source) : trigger.source, target, catchup_window_s: trigger.catchupWindowS ?? CATCHUP_WINDOW_S,
       max_active_runs: trigger.maxActiveRuns ?? null, failures_in_a_row: trigger.failuresInARow, disabled: trigger.disabled ?? null, next_at: trigger.nextAt === null || connectionOf(trigger.source) ? null : iso(trigger.nextAt), last_run_id: trigger.lastRunId,
-      created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null,
+      created_at: iso(trigger.createdAt), updated_at: iso(trigger.updatedAt), last_firing: last ? firingView(last) : null, ...(held ? { wake_held: true } : {}),
     };
   }
 

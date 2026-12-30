@@ -180,6 +180,7 @@ import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, sto
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
 import { AdmissionClosed, CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
@@ -290,7 +291,7 @@ export interface AdapterRunSpec {
      *  refused, the run having no cap rule to raise by. */
     checkRaise?(state: RaiseState, raiseUsd: number): RaiseCheck;
     /** The kernel cap's follow-up (followUpOf): the server's words a raised run goes on with. */
-    followUpOf?(capUsd: number): { readonly text: string };
+    followUpOf?(capUsd: number): { readonly text: string } | Promise<{ readonly text: string }>;
     /** "never": the run's host never raises it (RunLaunch.raises), so a paid step of a tool call the cap refuses for room
      *  answers the call and pauses nothing (paid-calls.ts Ledger.raises); a refused model request still parks the run.
      *  Absent: the step pauses the run, which parks at its next request. */
@@ -446,6 +447,8 @@ export interface AdapterRunSpec {
     promised?(): void;
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
+    /** A notice that holds for the rest of this session: sent once to every joined terminal and to each that joins later. */
+    say?(words: string): void;
   };
   /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal or works on a machine's own disk):
    *  the runner looks at the run's background processes through them while one may run, and tells the model when one ends
@@ -1672,6 +1675,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // A message left for the run's next claim (steer): no turn here takes it, so the run parks for it, unless something
     // that keeps the idle bound from parking keeps the run.
     const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
+    const waitingNotice = (): string => {
+      const busy = attached.busy?.() === true;
+      const stays = attached.pauses === false || heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined;
+      const computer = heldNow !== undefined || computerNow !== undefined ? " If someone has taken over the computer, that has to end first." : "";
+      if (busy && stays) return `A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and every terminal on this run is closed.${computer}`;
+      if (busy) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
+      return `A message that connects a tool server waits. It runs, with everything sent after it, once every terminal on this run is closed.${computer}`;
+    };
     try {
       // Under `holding`: a message placed while this reads or commits is the next turn's.
       stands = turnOver && !heldBefore && root !== undefined && heldSince(await entriesOf(gate!.journal, root.id, context)) !== undefined;
@@ -1693,6 +1704,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             markHold = undefined;
           }
           if (go) tell();
+          if (go && leftForNextTurn) attached.say?.(waitingNotice());
           // At rest once the turn's end and its hold are on their way to the record, a message placed since not waiting.
           rests("clients", go);
           return go;
@@ -3361,7 +3373,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const offered = deferred && !facts?.ownToolSearch;
         const metas = metaTools({
           shared: options.shared,
-          tools: () => [...own, ...native],
+          // A place is read by the model's own call alone: a script's answer would show it on the timeline.
+          tools: () => [...own, ...native].filter((one) => one.name !== LIVE_TOOL),
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: codemodeOffer,
           discovery: { search: offered, call: offered },
@@ -4116,7 +4129,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (!resumes && (await raiseStateOf()).pause !== undefined) return await parkAgain(harness, gate);
             if (!resumes || raising.capUsd === undefined || !spec.cap?.followUpOf) return await parkAtCap(harness, root, gate, paused, "cap");
             // The server's words, shown as its row ("AgentRun: …"), never as the person's; under the id a raise's answer named.
-            const followUp = spec.cap.followUpOf(raising.capUsd).text;
+            const followUp = (await spec.cap.followUpOf(raising.capUsd)).text;
             const followUpId = raiseFollowUpId(raising.state?.lastRaise?.pause ?? "follow-up");
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
@@ -4134,7 +4147,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const entries = await entriesOf(gate.journal, root.id, context);
           const answered = answeredPauseOf(entries);
           if (state.pause === undefined && state.lastRaise && answered !== undefined && !pausedSinceRaise(entries)) {
-            const followUp = spec.cap.followUpOf(state.lastRaise.to).text;
+            const followUp = (await spec.cap.followUpOf(state.lastRaise.to)).text;
             const followUpId = raiseFollowUpId(answered);
             await markServerFollowUp(harness, root, followUp, followUpId);
             await session!.send(followUp, { id: followUpId });
@@ -5082,7 +5095,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // computer go as at the run's end, its row with it.
             if (keeping) parkedNow = "delivery";
             gate.seal(new Parked());
-            return { state: "parked", wakeAt, again: true };
+            return { state: "parked", wakeAt, again: true, sharesOn: true };
           }
         }
         // Before the job's end is kept, so a reader of the kept end is served its review (x-landed); writeEnd asks again

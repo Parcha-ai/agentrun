@@ -551,6 +551,7 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -1142,6 +1143,7 @@ export type Run = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -1496,6 +1498,10 @@ export type RunCreateInline = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1691,6 +1697,10 @@ export type RunCreate = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -2014,6 +2024,7 @@ export type Capabilities = {
     pane_ceiling?: boolean;
     allowances_used?: boolean;
     rates?: boolean;
+    host_cap?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -7577,6 +7588,10 @@ export type PauseRunResponse = {
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
   ceiling_usd?: number;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;
@@ -9240,6 +9255,7 @@ export type CreateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9533,6 +9549,7 @@ export type GetTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9769,6 +9786,7 @@ export type ListTriggersResponse = {
       start_by?: string;
       catch_up?: true;
     } | null;
+    wake_held?: true;
     last_check?: {
       at: string;
       ok: boolean;
@@ -10193,6 +10211,7 @@ export type UpdateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;

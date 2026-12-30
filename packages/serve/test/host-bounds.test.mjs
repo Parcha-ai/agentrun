@@ -32,6 +32,9 @@ import * as hosts from "../dist/host-tools.js";
 import { hostToolNames } from "../dist/tool-list.js";
 import { CLIP, monidText } from "../dist/monid.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
+import { liveWords } from "../dist/live-place.js";
+import { liveRegistration } from "../dist/live-place-tool.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { asked, askPerson } from "../dist/tools.js";
 import { HOST_TOOL_OUTPUT } from "../dist/runner/adapters/pi.js";
 import { localWorkspace } from "../dist/workspace/index.js";
@@ -159,7 +162,7 @@ test("every host tool's largest result is within the host's result bound, which 
     assert.deepEqual([JSON.parse(all).workers.length, JSON.parse(all).you_may_start.length], [TEAM_STARTS_MAX, TEAM_AGENTS_MAX], "nobody is left out of the list");
     const letters = Array.from({ length: TEAM_MESSAGES_MAX }, (_, i) => `${i}: ${fill.repeat(20_000)}`);
     const files = Array.from({ length: FILE_LIST_CAP }, () => fill.repeat(1_024));
-    const read = readAnswer({ name: long, runId: run.id, words, question: words, letters, files });
+    const read = readAnswer({ name: long, runId: run.id, state: `ended: ${words}`, words, question: words, letters, files });
     const said = JSON.parse(read);
     assert.ok(said.letters.length > 0 && said.letters.at(-1).startsWith(`${TEAM_MESSAGES_MAX - 1}: `), "the newest letters are kept");
     assert.deepEqual([said.letters.length + said.older_letters_left_out, said.files.length + said.files_left_out, typeof said.note], [TEAM_MESSAGES_MAX, FILE_LIST_CAP, "string"], "it says what it leaves out");
@@ -177,7 +180,7 @@ test("every host tool's largest result is within the host's result bound, which 
     assert.ok(!kept.isError, kept.output[0].text);
     keep("team", all, read, kept.output[0].text);
   }
-  assert.deepEqual(JSON.parse(readAnswer({ name: "a", runId: "r", words: "Done.", letters: ["One.", "Two."], files: ["f"] })), { name: "a", run_id: "r", last_words: "Done.", letters: ["One.", "Two."], files: ["f"] }, "what fits is whole, and nothing is said of a cut");
+  assert.deepEqual(JSON.parse(readAnswer({ name: "a", runId: "r", state: "working", words: "Done.", letters: ["One.", "Two."], files: ["f"] })), { name: "a", run_id: "r", state: "working", last_words: "Done.", letters: ["One.", "Two."], files: ["f"] }, "what fits is whole, and nothing is said of a cut");
 
   // web_save: its answers made by its own code from inputs past every cap: a URL at URL_MAX, a path at PATH_MAX_CHARS
   // (and one past it), a redirect to a URL far past URL_MAX, a declared type and a failure's words far past theirs, each in
@@ -261,6 +264,11 @@ test("every host tool's largest result is within the host's result bound, which 
   // ask_person: a question far past the 500 characters its answer keeps, in quotes and in three-byte text.
   keep("ask_person", asked('"'.repeat(20_000)), asked(wide.repeat(20_000)));
 
+  // person_location: its longest words, a last known place, every number at its longest.
+  const now = Date.parse("2026-12-30T12:00:00.000Z");
+  const last = { point: { latitude: -52.51234567890123, longitude: -113.37123456789012, accuracy_m: 39_999.99999999999, at: "2026-12-29T00:00:00.000Z", live: true }, received: now - 1, since: now - 1, by: "ada" };
+  keep("person_location", await liveWords({ settings: { get: async (key) => (key === liveKey("run-1") ? last : undefined) } }, "run-1", now));
+
   // learned_workflow: a workflow's output far past LEARNED_CLIP, as JSON (quotes escaped), and in three-byte text.
   keep("learned_workflow", learnedText(JSON.stringify({ out: '"'.repeat(3 * LEARNED_CLIP) })), learnedText(JSON.stringify({ out: wide.repeat(3 * LEARNED_CLIP) })));
 
@@ -307,7 +315,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), offloadRegistration(), teamRegistration(() => ws)];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, liveRegistration(), ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), offloadRegistration(), teamRegistration(() => ws)];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");

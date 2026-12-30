@@ -43,6 +43,28 @@ test("the first sample prices open CPU, memory and GPU through five seconds, bef
   assert.deepEqual(resources(closed.lines)[0], ["vcpu", "vcpu_second", "15", 1500, "5", 0]);
 });
 
+test("a second computer that was never reached costs nothing once it is gone, and the sample is whole; any other with no meter stays incomplete", () => {
+  const reading = { ...history, holds: [], through: 9000 };
+  const second = { ...open, kind: "offload", gpuType: null, gpuCount: null, endedAt: 5000, connectedAt: null };
+  const gone = computeTime(reading, [second]);
+  assert.equal(gone.complete, true);
+  assert.deepEqual(resources(gone.lines), [
+    ["vcpu", "vcpu_second", "10", 0, "10", 0],
+    ["memory", "gib_second", "7.5", 0, "7.5", 0],
+  ]);
+  const others = {
+    "still open": { ...second, endedAt: null },
+    "reached": { ...second, connectedAt: 1000 },
+    "a build that did not keep it": { ...second, connectedAt: undefined },
+    "time booked": { ...second, bookedMs: 1 },
+    "the run's own computer": { ...second, kind: "sandbox" },
+  };
+  for (const [name, row] of Object.entries(others)) assert.equal(computeTime(reading, [row]).complete, false, name);
+  const beside = computeTime({ ...history, through: 9000 }, [{ ...open, gpuType: null, gpuCount: null, endedAt: 5000 }, { ...second, providerId: "second" }]);
+  assert.equal(beside.complete, true);
+  assert.deepEqual(resources(beside.lines)[0], ["vcpu", "vcpu_second", "20", 1000, "10", 0]);
+});
+
 test("an attachment without saved prices stays incomplete across a settings change", () => {
   const closed = { ...open, endedAt: 5000 };
   for (const rate of ["0.0003", "0"]) {

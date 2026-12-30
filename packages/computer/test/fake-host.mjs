@@ -169,9 +169,11 @@ const START = Date.now();
  *    as one a writer grew; the copy is held to read-stage's cap all the same); download holds a file to the byte cap
  *    it is given, as Daytona's does, and fails limit past it; a test may give a machine links (m.links, a Map of a
  *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
- *    path as computerd does, and read-stage's cat, which opens the path as given; treeStage: how tree-stage makes a
- *    pull's tar as the daemon's user, "ok" (the daemon's own tar), "fail" (it makes none) or "big" (cut off at its
- *    file-size limit); the daemon's tar.pull and tree-stage both give tarOfPath's archive;
+ *    path as computerd does, and read-stage's cat, which opens the path as given; treePieces: how tree-pieces makes
+ *    a pull's tar as the daemon's user, "ok" (the daemon's own tar, in pieces), "fail" (it makes none), "changed" (none,
+ *    a file of it written meanwhile), or a function that answers one for each tar, or
+ *    { failsAt: k } (it ends before piece k) or { waits: n } (each piece is there at the n-th question after the
+ *    first); the daemon's tar.pull and tree-pieces both give tarOfPath's archive;
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
  *    alone, rounded up to a whole second), "limit" (extend throws a HostError limit, nothing moves), or "none" (a host
  *    with no extend);
@@ -210,7 +212,7 @@ const START = Date.now();
  *  - answersMachine: create answers the machine as the vendor's answer reads it ({ id, machine }), as Daytona's POST does.
  *  - facts.uniqueNames: create throws a HostError exists for a name a machine not deleted carries, as Daytona's 409.
  *  - oneShot: the host has run (MachineHost.run), Daytona's process/execute: one call runs a whole command as exec
- *    would, its output whole once it ends. Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
+ *    would, its output whole once it ends ("joined": both streams in stdout, as Daytona answers them). Each is in fake.oneShots ({ machine, kind }), and fake.calls as `once <kind>`.
  *  - readyBreaks: how many ready-stdio bridges have their streams break before ready says a word, as a vendor's log
  *    stream that dropped: nothing on stderr, stdout failed, whatever ready did in the machine.
  *  - tunnel: the host has port (MachineHost.port): "ok" answers the port's URL on the fake's edge and its token, and
@@ -239,7 +241,7 @@ export function fakeHost({
 	fileApi = true,
 	download = false,
 	stage = "ok",
-	treeStage = "ok",
+	treePieces = "ok",
 	onStep = () => {},
 	archil = {},
 	timer = "ok",
@@ -275,7 +277,7 @@ export function fakeHost({
 	const machines = new Map();
 	const held = [];
 	const heldBakes = [];
-	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], treeStages: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [], tunnels: [] };
+	const fake = { machines, calls: [], events: [], requests: [], notices: [], rootRuns: [], syncs: [], uploads: [], stages: [], trees: [], downloads: [], images: new Map(images), bakes: [], builds: [], forgotten: [], finds: [], listings: [], oneShots: [], tunnels: [] };
 	let waitingBridges = notListening;
 	const step = async (name, ctx, machine) => {
 		fake.calls.push([name, machine?.id]);
@@ -826,16 +828,37 @@ export function fakeHost({
 			});
 			return proc;
 		}
-		if (kind === "tree-stage") {
-			// tree-stage: [uid, gid, path, copy, blocks]: the pull's tar as the daemon's user makes it, written to a path of root's.
-			const [uid, gid, path, copy, blocks] = script.args;
+		if (kind === "tree-pieces" || kind === "tree-next") {
+			// tree-pieces: [uid, gid, path, dir, bytes, idle, the cutting's script]: the pull's tar as the daemon's user makes it,
+			// its first piece written to dir/1; tree-next: [dir, k]: the piece before taken away, and the next one written.
+			const [dir, k] = kind === "tree-next" ? [script.args[0], Number(script.args[1])] : [script.args[3], 1];
 			queueMicrotask(() => {
-				fake.treeStages.push({ machine: m.id, uid, gid, path, copy, blocks: Number(blocks) });
-				const tar = tarOfPath(m, path);
-				if (treeStage === "fail" || tar === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
-				// Its file-size limit, as ulimit -f holds tar to it: a tar past `blocks` 512-byte blocks fails.
-				if (treeStage === "big" || tar.length > Number(blocks) * 512) return proc.exit(1, "File size limit exceeded\n");
-				m.files.set(copy, tar);
+				if (kind === "tree-pieces") {
+					const [uid, gid, path, , bytes] = script.args;
+					const how = typeof treePieces === "function" ? treePieces(fake.trees.length + 1) : treePieces;
+					fake.trees.push({ machine: m.id, uid, gid, path, dir, bytes: Number(bytes), asked: [], how });
+					if (how === "changed") return proc.exit(1, "tar: secret-name.csv: file changed as we read it\n");
+					if (how === "fail" || tarOfPath(m, path) === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
+				}
+				const tree = fake.trees.find((each) => each.dir === dir);
+				if (tree === undefined || tree.gone) return proc.exit(1, "the tar was taken away\n");
+				tree.asked.push(k);
+				m.files.delete(`${dir}/${k - 1}`);
+				if (tree.how.failsAt === k) return proc.exit(1, "tar: x: File shrank by 5 bytes; padding with zeros\n");
+				if (tree.asked.filter((each) => each === k).length <= (tree.how.waits ?? 0)) return proc.out.push("wait\n"), proc.exit(0);
+				tree.tar ??= tarOfPath(m, tree.path);
+				const piece = tree.tar.subarray((k - 1) * tree.bytes, k * tree.bytes);
+				if (piece.length > 0) m.files.set(`${dir}/${k}`, Buffer.from(piece));
+				proc.out.push(piece.length === 0 ? "none\n" : piece.length < tree.bytes ? "last\n" : "more\n");
+				proc.exit(0);
+			});
+			return proc;
+		}
+		if (kind === "tree-unstage") {
+			queueMicrotask(() => {
+				const [dir] = script.args;
+				for (const path of [...m.files.keys()]) if (path.startsWith(`${dir}/`)) m.files.delete(path);
+				for (const tree of fake.trees) if (tree.dir === dir) tree.gone = true;
 				proc.exit(0);
 			});
 			return proc;
@@ -1156,7 +1179,7 @@ export function fakeHost({
 										return Buffer.concat(parts).toString("utf8");
 									};
 									const [stdout, stderr, exitCode] = await Promise.all([text(proc.stdout), text(proc.stderr), proc.wait()]);
-									return { exitCode, stdout, stderr };
+									return oneShot === "joined" ? { exitCode, stdout: `${stdout}${stderr}`, stderr: "" } : { exitCode, stdout, stderr };
 								},
 							}
 						: {}),

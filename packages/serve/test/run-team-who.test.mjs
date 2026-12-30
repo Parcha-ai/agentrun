@@ -42,7 +42,7 @@ async function server(t, teams = "1", options = {}) {
   /** The tool, called for run `id` as its runner calls it. */
   const call = async (id, args) => {
     const row = await store.runs.get(id);
-    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: id, agentId: row.agentId, labels: row.labels }, args, randomBytes(8).toString("hex"), Date.now());
+    const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: id, agentId: row.agentId, labels: row.labels, money: { rate: 1 } }, args, randomBytes(8).toString("hex"), Date.now());
     const text = answer.output.map((part) => part.text).join("");
     return answer.isError ? text : JSON.parse(text);
   };

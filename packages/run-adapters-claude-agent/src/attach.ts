@@ -20,7 +20,7 @@
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
 import { randomUUID } from 'node:crypto';
-import { STOPPED_BEGUN_CALL, STOPPED_CALL, withoutHostNotes } from '@parcha/agentrun-kernel/process';
+import { isStoppedAnswer, withoutHostNotes } from '@parcha/agentrun-kernel/process';
 import { joinedUuids, type TranscriptLine } from './store.js';
 import { uuidFrom } from './ids.js';
 import { NO_SUCH_COMMAND } from '@parcha/agentrun-kernel/kernel';
@@ -164,7 +164,6 @@ const wireId = (uuid: unknown, submission: string | undefined): unknown => {
   return !first ? uuid : UUID.test(first) ? first : first === submission ? uuid : uuidFrom(first);
 };
 
-const STOPPED_RESULT = new Set<unknown>([STOPPED_CALL, STOPPED_BEGUN_CALL]);
 const INTERRUPTED_RESULT = '[Request interrupted by user for tool use]';
 
 /** A user line whose one tool_result carries our stop text (resume.ts resultLine): in the terminal's own form for an
@@ -176,7 +175,7 @@ function interruptedCall(message: unknown): { message: Frame; tool_result_meta: 
   if (block?.type !== 'tool_result' || typeof block.tool_use_id !== 'string') return undefined;
   const body = block.content;
   const text = typeof body === 'string' ? body : Array.isArray(body) && body.length === 1 && (body[0] as Frame)?.type === 'text' ? (body[0] as Frame).text : undefined;
-  if (!STOPPED_RESULT.has(text)) return undefined;
+  if (!isStoppedAnswer(text)) return undefined;
   return { message: { ...inner, content: [{ ...block, content: INTERRUPTED_RESULT }] }, tool_result_meta: [{ id: block.tool_use_id, non_execution_kind: 'cancelled' }] };
 }
 
@@ -370,6 +369,8 @@ export class ClaudeAttachHub implements AttachTap {
   private get tasks(): Frame {
     return { type: 'system', subtype: 'background_tasks_changed', tasks: [...this.commands, ...this.agents.values()] };
   }
+  /** A notice kept for the rest of this session (said with `keep`): sent once to each client that joins later, too. */
+  private heldNotice: Frame | undefined;
 
   constructor(private readonly source: AttachSource) {}
 
@@ -539,8 +540,10 @@ export class ClaudeAttachHub implements AttachTap {
     }
   }
 
-  said(words: string): void {
+  said(words: string, options?: { readonly keep?: boolean }): void {
+    if (options?.keep && this.heldNotice) return;
     const message = notice(randomUUID(), words, this.sessionId, 'notice');
+    if (options?.keep) this.heldNotice = message;
     for (const kept of this.joining.values()) kept.push({ message });
     for (const client of this.live) this.deliver(client, { message });
   }
@@ -592,6 +595,7 @@ export class ClaudeAttachHub implements AttachTap {
       for (const one of kept) if (!(one.message && had.has((one.message as Frame).uuid))) this.deliver(client, one);
       // After the history, always: the terminal fills its list of background commands from it alone.
       this.deliver(client, { message: this.tasks });
+      if (this.heldNotice && !kept.some((one) => one.message === this.heldNotice)) this.deliver(client, { message: this.heldNotice });
       if (this.atWork) this.deliver(client, STARTS);
       this.live.add(client);
       this.ask(client);

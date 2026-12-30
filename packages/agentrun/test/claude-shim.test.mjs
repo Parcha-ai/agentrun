@@ -1035,6 +1035,65 @@ test("a call that waited for an approval and ran, its result never sent here: ne
   assert.deepEqual((await events("sort_order=asc")).data.map((event) => event.payload.type), ["assistant", "assistant", "result"]);
 });
 
+/** What a TUI that joins is given, as the messages' uuids: its page of the session, then its stream from the page's last event on. */
+const joined = async ({ events, call }, t) => {
+  const page = await events();
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=${page.first_id ?? 0}`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const streamed = () => [...text.matchAll(/^data: (.*)$/gm)].map(([, data]) => JSON.parse(data)).filter((event) => event.sequence_num && ["user", "assistant", "result"].includes(event.event_type)).map((event) => event.payload.uuid);
+  return { page: page.data.map((event) => event.payload.uuid).reverse(), streamed };
+};
+const typedOf = (uuid, content) => ({ type: "user", uuid, message: { role: "user", content } });
+
+test("a terminal that joins while a call runs: the page ends before the call, and the stream brings it once, and its result once when it comes", async (t) => {
+  const shim = await shimOf(t, standIn({ history: [typedOf("u-ask", "Run the tests"), callOf("t-1")], open: true }));
+  const { page, streamed } = await joined(shim, t);
+  assert.deepEqual(page, ["u-ask"]);
+  await until(() => streamed().length === 1);
+  shim.hub.send({ message: resultOf("t-1") });
+  await until(() => streamed().length === 2);
+  assert.deepEqual(streamed(), ["a-t-1", "u-t-1"]);
+  assert.deepEqual((await shim.events()).data.filter((event) => event.event_type !== "system").map((event) => event.payload.uuid).reverse(), ["u-ask", "a-t-1", "u-t-1"], "whole again once the call is done");
+});
+
+test("a terminal that joins while the second of two calls runs: the first and its result are on the page, the second comes over the stream", async (t) => {
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history: [typedOf("u-ask", "Run both"), callOf("t-1"), resultOf("t-1"), callOf("t-2")], open: true })), t);
+  assert.deepEqual(page, ["u-ask", "a-t-1", "u-t-1"]);
+  await until(() => streamed().length === 1);
+  assert.deepEqual(streamed(), ["a-t-2"]);
+});
+
+test("a terminal that joins with the first of two calls still running: the page ends before it, and what came after it follows over the stream in its order", async (t) => {
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history: [typedOf("u-ask", "Run both"), callOf("t-1"), callOf("t-2"), resultOf("t-2")], open: true })), t);
+  assert.deepEqual(page, ["u-ask"]);
+  await until(() => streamed().length === 3);
+  assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-2"]);
+});
+
+test("a terminal that joins with two calls started together, the first done and the second still running: the page ends before both, so none is there without its result", async (t) => {
+  const history = [typedOf("u-ask", "Run three"), callOf("t-0", "m-0"), resultOf("t-0"), callOf("t-1"), callOf("t-2"), resultOf("t-1")];
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history, open: true })), t);
+  assert.deepEqual(page, ["u-ask", "a-t-0", "u-t-0"]);
+  await until(() => streamed().length === 3);
+  assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1"]);
+});
+
+test("a terminal that joins with calls that overlap in a chain: the page ends before the first of them", async (t) => {
+  const history = [typedOf("u-ask", "Run four"), callOf("t-0"), resultOf("t-0"), callOf("t-1"), callOf("t-2"), resultOf("t-1"), callOf("t-3"), resultOf("t-2")];
+  const { page, streamed } = await joined(await shimOf(t, standIn({ history, open: true })), t);
+  assert.deepEqual(page, ["u-ask", "a-t-0", "u-t-0"]);
+  await until(() => streamed().length === 5);
+  assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1", "a-t-3", "u-t-2"]);
+});
+
+test("a call whose result never came here, once the model has answered: the page has it, as every call that is over", async (t) => {
+  const answered = { type: "assistant", uuid: "a-2", message: { id: "m-2", role: "assistant", content: [{ type: "text", text: "Done." }] } };
+  const { page } = await joined(await shimOf(t, standIn({ history: [callOf("t-1"), answered], open: true })), t);
+  assert.deepEqual(page, ["a-t-1", "a-2"]);
+});
+
 test("attached with no turn open: a call the history leaves with no result is drawn as interrupted only once the run reads idle", async (t) => {
   const { shim, events } = await shimOf(t, standIn({ history: [callOf("t-1")], open: false }));
   const read = async () => (await events("sort_order=asc")).data.map((event) => event.payload);
@@ -1324,6 +1383,17 @@ test("the pinned TUI through the shim, loopback only: history, a turn, live mess
   const desktop = [".cache", ".cache/dconf", ".cache/dconf/user"];
   assert.deepEqual(readdirSync(home, { recursive: true }).filter((path) => !desktop.includes(path)), [], "the TUI wrote to its HOME");
   assert.deepEqual(readdirSync(tmp), [], "nothing left in its temp folder: the TUI's files were in its launch folder, removed once it had exited");
+});
+
+test("the pinned TUI joined while a call runs: the call is drawn at work, and Esc is sent on to the run", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const steps = [["wait", "Bash\\(npm test\\)[\\s\\S]*esc to interrupt", 30_000], ["cap", "joined"], ["key", "Escape"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Waiting"], ["rested"], ["wait", "Bash\\(npm test\\)\\s*\\n\\s*⎿\\s+Interrupted"], ["cap", "stopped"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ running: true })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  const interrupts = (out.got ?? []).filter((frame) => frame.event?.type === "control_request" && frame.event.request.subtype === "interrupt");
+  assert.equal(interrupts.length, 1, `Esc sent one stop\n${out.caps?.joined ?? ran.stderr}`);
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed}`);
+  assert.match(out.caps.joined, /Bash\(npm test\)\s*\n\s*⎿\s+Running/);
+  assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
 });
 
 const SLOW_SKIP = CONTRACT_SKIP || (has("strace", ["-V"]) ? false : "no strace on this machine");

@@ -11,7 +11,7 @@ import type { Claim } from "../store/store.js";
 import { HOST_PHASE } from "../timeline/index.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { claimLiveAt } from "./adapter-run-spec.js";
-import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachQuestion, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
+import { ATTACH_FIRST_MS, type AttachableSession, type AttachDoor, attachCheck, attachMessage, attachQuestion, attachWrote, CHECK_FAILED, DOOR_FAILED, handedAttachFd, heldDoor, type RunFront, type RunFrontOptions, startRunFront } from "./codex-run-front.js";
 import { RUN_ENDED, RUN_PAUSED, SESSION_GONE } from "./codex-front.js";
 import { heldOrThrow } from "./held.js";
 import { HOLD_TURN, KINDS } from "./journal-kinds.js";
@@ -81,6 +81,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),
+      wrote: (caller) => (sealKey ? attachWrote(deps.store, sealKey, claim.runId, caller) : heldOrThrow("a Codex client's command").codexAttachWrote(caller)),
       interrupt,
       ...(open.stopTask ? { stopTask: open.stopTask } : {}),
       ...(open.files ? { files: open.files } : {}),

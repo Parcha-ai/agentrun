@@ -565,6 +565,9 @@ export function createJevRunner(options: JevOptions = {}): JevJudge {
           if (status === 429 && billable) throw billable.status === undefined
             ? new JevError("connection", "Jev transport failed.", attempt)
             : new JevError("http", `Jev returned HTTP ${billable.status}.`, attempt, billable.status, undefined, undefined, billable.provider);
+          // A server that holds its OpenRouter requests to some hosts, with none left for this model, says so in this header.
+          const noHost = error instanceof APIError ? error.headers?.get("x-agentrun-no-host") : null;
+          if (noHost) throw new JevError("http", noHost, attempt, status);
           if (status !== undefined) {
             const safeStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status : undefined;
             const capacity = directErrorType === "max_tokens_exceeded";

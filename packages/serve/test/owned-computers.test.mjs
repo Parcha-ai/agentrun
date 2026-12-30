@@ -533,7 +533,7 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   const { code } = (await on.issue()).body;
   await on.server.stop();
   const off = await fixture(t, { on: false, data: on.server.data });
-  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", "/owned-computers", undefined, ADA)]) assert.equal(answer.status, 404);
+  for (const answer of [await off.issue(), await off.list(), await off.api("DELETE", `/owned-computers/${computer}`, undefined, ADA)]) assert.equal(answer.status, 404);
   for (const answer of [await off.whose(code), await off.pair(code, "x")]) assert.equal(answer.status, 401, JSON.stringify(answer.body));
   for (const path of ["/owned-computers/pairings/owner", "/owned-computers/pair"]) assert.equal((await off.api("POST", path, { code }, { authorization: `Bearer ${off.plain}` })).status, 404, path);
   const driver = off.dial(token);
@@ -541,6 +541,36 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
   assert.deepEqual([driver.open, driver.stopped, off.server.attachHub.online(computer)], [false, undefined, false], "not let in, and still dialing");
   assert.equal((await off.api("POST", "/agents/hers/runs", { input: { content: "Go." } }, ADA)).status, 409);
   assert.ok(await off.server.store.ownedComputers.get(computer), "its row is kept for the switch's return");
+});
+
+test("a person's computers are all taken away with the switch off too, and nothing of them comes back with it", async (t) => {
+  const on = await fixture(t);
+  const [earlier, kept, theirs] = [await on.paired(), await on.paired(), await on.paired(OTHERS["another person"])];
+  assert.equal((await on.api("DELETE", `/owned-computers/${earlier.computer}`, undefined, ADA)).status, 204);
+  const { code } = (await on.issue()).body;
+  await on.server.stop();
+
+  const off = await fixture(t, { on: false, data: on.server.data });
+  for (const [who, scope] of Object.entries({ "the backend alone": as(undefined), "a key": as("key:k1"), "no workspace": { "agentrun-caller": "user:ada" }, "another token": { ...ADA, authorization: `Bearer ${off.plain}` } })) {
+    assert.ok([400, 403, 404].includes((await off.api("DELETE", "/owned-computers", undefined, scope)).status), `${who} takes none away`);
+  }
+  const taken = await off.api("DELETE", "/owned-computers", undefined, ADA);
+  assert.deepEqual([taken.status, taken.body], [200, { removed: [kept.computer] }]);
+  assert.deepEqual((await off.api("DELETE", "/owned-computers", undefined, ADA)).body, { removed: [] }, "asked again, there is none");
+  await off.server.stop();
+
+  const again = await fixture(t, { data: on.server.data });
+  assert.deepEqual((await again.list()).body, { computers: [] });
+  assert.equal((await again.whose(code)).status, 401);
+  const driver = again.dial(kept.token);
+  assert.ok(await until(() => driver.stopped), "its token is dead");
+  for (const { computer } of [earlier, kept]) {
+    const { name, hello, labels, owner } = await again.server.store.ownedComputers.get(computer);
+    assert.deepEqual([name, hello, labels, owner], ["", {}, {}, { workspace: ONE, person: "user:ada" }], "whose it was is kept for its runs alone");
+  }
+  const [other] = (await again.list(OTHERS["another person"])).body.computers;
+  assert.equal(other.id, theirs.computer);
+  assert.ok(other.name);
 });
 
 const FAUX = fileURLToPath(new URL("./fixtures/faux-attach.mjs", import.meta.url));

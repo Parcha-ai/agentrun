@@ -1,6 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
-import { deviceKindsOf } from "./device-answers.js";
-import type { DeviceKind } from "./questions.js";
+import { offersOf } from "./device-answers.js";
+import type { Offer } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -27,6 +27,7 @@ import { readRunToolSettings, type RunToolSettings } from "./run-tool-settings.j
 import type { RunTrigger } from "./triggers.js";
 import { limitsBody, runLimitsOf, type RunLimits } from "./run-limits.js";
 import { hostScopeOf, type HostScope } from "./host-scope.js";
+import { type HostCap, hostCapOf } from "./host-cap.js";
 import { ID, isObject, type Json } from "./validate.js";
 import { type BrowserSendLimits, browserSendsBody, readBrowserSends } from "./browser-sends.js";
 import type { ExistingMachine } from "./workspace/existing-for-claim.js";
@@ -72,7 +73,7 @@ const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
 
 export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -144,6 +145,9 @@ export interface RunLaunch {
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
   readonly ceilingUsd?: number;
+  /** The cap in its host's dollars (RunCreate `host_cap`), for the team tool's words and sums alone (host-cap.ts moneyOf).
+   *  A raise's is on its command row. */
+  readonly hostCap?: HostCap;
   /** The tool plane as the server resolved it at start (tool-plane.ts). */
   readonly plane?: Plane;
   /** The tools its start granted it by default, beside its definition's (default-tools.ts): every reader of the run's
@@ -418,6 +422,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
+    ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
     ...(launch.defaultTools?.length ? { default_tools: [...launch.defaultTools] } : {}),
     ...(launch.toolsLeftOut?.length ? { tools_left_out: launch.toolsLeftOut.map((one) => ({ tool: one.tool, why: one.why })) } : {}),
@@ -505,7 +510,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
-  const deviceAnswers = deviceKindsOf(stored.device_answers);
+  const deviceAnswers = offersOf(stored.device_answers);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);
@@ -579,6 +584,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
+    ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
     ...(isObject(stored.plane) ? { plane: (modelAccess ? { ...stored.plane, jev: "off" } : stored.plane) as Plane } : {}),
     ...(Array.isArray(stored.default_tools) && stored.default_tools.length && stored.default_tools.every((tool) => typeof tool === "string") ? { defaultTools: stored.default_tools as string[] } : {}),

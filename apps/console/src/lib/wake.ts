@@ -15,17 +15,36 @@ const isCode = (reason: string) => /^[a-z0-9_]*$/.test(reason);
 /** `reason` as a person reads it: a sentence as it is, never a bare code. */
 export const wakeReason = (reason: string) => (isCode(reason) ? "It couldn't be woken." : reason);
 
-/** The wake a completed run missed, if the server names one. */
-export const missedWakeOf = (run: Pick<Run, "status" | "wake_missed">): MissedWake | null =>
+/** The wake a completed run missed, if the server names one: it does until somebody writes to the run or it goes on. */
+export const missedWakeOf = (run: Pick<Run, "status"> & { wake_missed?: MissedWake | null }): MissedWake | null =>
   run.status === "completed" ? run.wake_missed ?? null : null;
 
-/** A code is a refusal: that wake didn't run. A sentence speaks for itself: it can say that nobody knows. */
-export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(at)}${isCode(reason) ? " didn't run." : ":"} ${wakeReason(reason)}`;
+/** The server's reason where nobody knows whether the run heard its wake (serve's run-wakes-host.ts). */
+const MAYBE_MISSED = "Nobody can say whether the run heard this: the wake may have been missed.";
 
-/** The wake a run sleeps for; null for a run at work, one that ended for good, and one that waits for a person's review,
- *  which comes first. */
-export const wakeOf = (run: Pick<Run, "status"> & { review?: unknown; wake?: Wake | null }): Wake | null =>
-  run.status === "completed" && !run.review ? run.wake ?? null : null;
+/** That it wasn't woken, what a person can do about it (`next`), and then the server's reason, where it is a sentence. */
+export const missedWords = ({ at, reason }: MissedWake, next?: string) =>
+  [`It ${reason === MAYBE_MISSED ? "may not have been" : "couldn't be"} woken at ${when(at)}.`, next, isCode(reason) ? null : reason].filter(Boolean).join(" ");
+
+/** What says whether a run goes on without a person. */
+export type Sleeper = Pick<Run, "status"> & { error?: { code: string } | null; review?: unknown; pending?: Run["pending"]; wake?: Wake | null };
+
+/** Whether a run's last turn failed or broke off. The server names a wake of such a run only where that wake opens it. An
+ *  escalated one is a person's. */
+const brokeOff = ({ status, error, pending }: Sleeper) =>
+  status === "failed" ? error?.code !== "escalated" : status === "input_required" && pending?.kind === "stopped" && !!(pending.broke_off || pending.reason);
+
+/** The wake a run sleeps for, also after a turn that failed or broke off; null for a run at work, one that ended for good,
+ *  and one that waits for a person's review, which comes first. */
+export const wakeOf = (run: Sleeper): Wake | null => ((run.status === "completed" && !run.review) || brokeOff(run) ? run.wake ?? null : null);
+
+/** What a run says of its wakes, and a lead of its team: how many of its workers wait for their person while none is at
+ *  work (`team.waiting`). `wake_held`: its turn was interrupted, and its own wake opens nothing until somebody writes. */
+export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null; wake_held?: boolean; team?: { workers?: number; waiting?: number } };
+
+/** The wake that left a run lying: it came and couldn't start it, and no other is to come, which the server's own wake for
+ *  its workers' news is while one of them is open. Null for an archived run, which nobody can write to. */
+export const stuckWakeOf = (run: Sleeper & Wakes): MissedWake | null => (run.review || run.archived_at || wakeOf(run) ? null : missedWakeOf(run));
 
 /** How long past its time a wake still reads as waking now. */
 const OVERDUE_MS = 120_000;
@@ -34,6 +53,9 @@ type SleepPart = string | { label: string; href: string };
 
 /** The server's own reason on the wake that brings a lead its workers' news (serve's team-workers.ts). */
 export const TEAM_NEWS = "Your workers' news.";
+
+/** Whether a wake's time has come. */
+export const isPast = ({ at }: Wake) => at !== null && Date.parse(at) <= Date.now();
 
 /** When it wakes next, and why, with each pull request it waits for as a link. A time that has come (an event sets its
  *  own) says that the run wakes now, and once it is overdue, when it was due. */

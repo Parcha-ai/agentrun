@@ -203,12 +203,15 @@ async function step(s, tools, system, signal) {
       if (e.type === "response.output_item.done" && e.item?.type === "function_call") out.calls.push(e.item);
       if (e.type === "response.completed") {
         out.usage = e.response?.usage;
+        out.finish = "stop";
         break read;
       }
       // An answer cut at its output limit: OpenCode's finish for it is "length" (its AI SDK's finishReason).
       if (e.type === "response.incomplete") {
         out.usage = e.response?.usage;
-        if (e.response?.incomplete_details?.reason === "max_output_tokens") out.finish = "length";
+        const reason = e.response?.incomplete_details?.reason;
+        if (reason === "max_output_tokens") out.finish = "length";
+        if (reason === "content_filter") out.finish = "content-filter";
       }
     }
   }
@@ -264,7 +267,15 @@ async function loop(sid, user) {
         record(sid, "message.part.updated", { sessionID: sid, part: { ...part, text: answer.text, time: { start: part.time.start, end: Date.now() } }, time: Date.now() });
       }
       for (const call of answer.calls) {
-        const input = JSON.parse(call.arguments || "{}");
+        let input;
+        try {
+          input = JSON.parse(call.arguments || "{}");
+        } catch {
+          // OpenCode gives the model its unread arguments back without running the call.
+          const part = { id: id("prt"), sessionID: sid, messageID: assistant.id, type: "tool", callID: call.call_id, tool: call.name, state: { status: "error", input: { value: call.arguments }, error: "Invalid arguments" } };
+          record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });
+          continue;
+        }
         const part = { id: id("prt"), sessionID: sid, messageID: assistant.id, type: "tool", callID: call.call_id, tool: call.name, state: { status: "running", input, time: { start: Date.now() } } };
         record(sid, "message.part.updated", { sessionID: sid, part, time: Date.now() });
         if (exitAfter && call.name === `hands_${exitAfter}`) {
@@ -282,8 +293,8 @@ async function loop(sid, user) {
         record(sid, "message.part.updated", { sessionID: sid, part: { ...part, state }, time: Date.now() });
       }
       const usage = answer.usage ?? {};
-      record(sid, "message.updated", { sessionID: sid, info: { ...assistant, time: { ...assistant.time, completed: Date.now() }, tokens: { input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0, reasoning: 0, cache: { read: 0, write: 0 } }, finish: answer.calls.length ? "tool-calls" : (answer.finish ?? "stop") } });
-      if (!answer.calls.length) break;
+      record(sid, "message.updated", { sessionID: sid, info: { ...assistant, time: { ...assistant.time, completed: Date.now() }, tokens: { input: usage.input_tokens ?? 0, output: usage.output_tokens ?? 0, reasoning: 0, cache: { read: 0, write: 0 } }, finish: answer.calls.length ? "tool-calls" : (answer.finish ?? "unknown") } });
+      if (!answer.calls.length && answer.finish) break;
     }
   } catch (err) {
     error = signal.aborted ? { name: "MessageAbortedError", data: { message: "The operation was aborted." } } : { name: err?.name ?? "UnknownError", data: { message: String(err?.message ?? err), ...(typeof err?.statusCode === "number" ? { statusCode: err.statusCode } : {}) } };

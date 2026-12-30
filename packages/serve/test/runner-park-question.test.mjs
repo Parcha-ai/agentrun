@@ -40,7 +40,7 @@ test("a question closes admission before its commit and waits for the matching p
       const batch = callId => [[{ type: "entry", value: { id: 41, kind: "agentrun.person.asked", data: { callId } } }]];
       assert.equal(matches(batch("other")), undefined);
       assert.deepEqual(matches(batch("q")), { index: 0, id: 41 });
-      assert.deepEqual(patch, { run: { state: "parked", summary: "Waiting for your reply" } });
+      assert.deepEqual(patch, { run: { state: "parked", sharesOn: true, summary: "Waiting for your reply" } });
       return parked.promise;
     },
   };

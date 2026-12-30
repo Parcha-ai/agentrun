@@ -1,7 +1,7 @@
 import { OWNED_TEXT_MAX } from "./workspace/owned-computers.js";
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import { type DeviceKind, kindSpec, STAYING } from "./device-kinds/index.js";
+import { DEVICE_KINDS, kindSpec, LIVE as LIVE_OFFER, LIVE_TOOL, type Offer, STAYING } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -2064,9 +2064,12 @@ const RUN_WAKE: Json = {
   }, {
     pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
-  description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+  description: "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
 };
+/** On Run, RunSummary and Trigger alike (run-wake-view.ts). */
+const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wakeheld/1" };
+const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closed({
@@ -2241,7 +2244,7 @@ const TRIGGER_FIELDS = closed({
   last_firing: { oneOf: [TRIGGER_FIRING, { type: "null" }] },
 }, "A trigger. A firing while its last run is active (working, or waiting on a person) is skipped, and recorded as a skipped firing with why: never queued, since a firing queued behind a run parked on a person would wait as long as the person does. A webhook trigger with `accept` is the exception: each event it takes starts its own run.");
 /** A trigger's view: its fields, all there, and `hook_url`, a pushed source's alone. */
-const TRIGGER = { ...TRIGGER_FIELDS, properties: { ...TRIGGER_FIELDS.properties, last_check: { oneOf: [closed({ at: DATE_TIME, ok: { type: "boolean" }, message: { type: "string" } }), { type: "null" }], description: "A polled source's (an email's or a feed's) last check of its mailbox or its feeds: when, whether it read, and in words (\"Read INBOX: 2 messages new.\", \"Read 2 feeds: 1 new.\", or why not: a server that couldn't be reached is said here and tried at the next time). Null before its first; absent for any other source.", "x-agentrun-serve": "email/1" }, hook_url: { type: "string", description: "Where its sender posts, for a pushed source alone (absent for a schedule): a webhook's own hook, `/v2/hooks/{id}`, at this server's public URL (AGENTRUN_PUBLIC_URL) when it has one, else the path." } } };
+const TRIGGER = { ...TRIGGER_FIELDS, properties: { ...TRIGGER_FIELDS.properties, wake_held: { ...(WAKE_HELD as object), description: "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise." }, last_check: { oneOf: [closed({ at: DATE_TIME, ok: { type: "boolean" }, message: { type: "string" } }), { type: "null" }], description: "A polled source's (an email's or a feed's) last check of its mailbox or its feeds: when, whether it read, and in words (\"Read INBOX: 2 messages new.\", \"Read 2 feeds: 1 new.\", or why not: a server that couldn't be reached is said here and tried at the next time). Null before its first; absent for any other source.", "x-agentrun-serve": "email/1" }, hook_url: { type: "string", description: "Where its sender posts, for a pushed source alone (absent for a schedule): a webhook's own hook, `/v2/hooks/{id}`, at this server's public URL (AGENTRUN_PUBLIC_URL) when it has one, else the path." } } };
 const TRIGGER_WRITE = {
   name: { type: "string", minLength: 1, maxLength: 200, description: "Default the trigger's id." },
   enabled: { type: "boolean", default: true, description: "Off, it fires nothing; on again, it goes on from now: the time it was off is skipped, never caught up." },
@@ -3768,6 +3771,15 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, properties: {
         after_message_id: { type: ["string", "null"], description: "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.", "x-agentrun-serve": "lowercap/1" },
         ceiling_usd: { type: "number", exclusiveMinimum: 0, description: "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.", "x-agentrun-serve": "ceiling/1" },
+        host_cap: {
+          type: "object", additionalProperties: false, required: ["usd", "rate"],
+          properties: {
+            usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
+            rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
+          },
+          description: "As RunCreate `host_cap`, for the raised cap. Left out, the last one sent stands. `rate` never falls within a run: the highest one sent counts.",
+          "x-agentrun-serve": "hostcap/1",
+        },
         max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`)." },
         limits: { type: "object", additionalProperties: false, properties: { ...RUN_LIMITS_FIGURES, allowances: { type: "array", items: RUN_LIMITS_ALLOWANCE, description: "The allowances to raise or add, each provider at most once: one the run has is raised to this figure, a new one is added, and one left out keeps its own." } }, description: "A run started with budgets (`limits`) raises them: every figure given is at least the run's own (422 `invalid` at it otherwise), a figure left out keeps its own, and the run's cap is raised to their new sum, as a raise of `max_cost_usd` is; a raise that raises none is 422 `invalid` at `limits`. A run started without budgets gains none (422 `not_allowed`).", "x-agentrun-serve": "budgets/1" },
       } } } } },
@@ -3874,7 +3886,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "withdrawOwnedComputers", tags: ["local"], summary: "Remove every computer of a person in the workspace",
-      description: OWNED_BACKEND + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+      description: OWNED_BACKEND.replace("Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token", "With AGENTRUN_OWNED_COMPUTERS on or off. Only for a server token") + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet. What each computer said of itself, its name too, is not kept.",
       responses: { "200": json(closed({ removed: { type: "array", items: EMBEDDED_PROVIDER } }), "The computers removed."), ...errors(400, 401, 403, 404, 429, 500) },
       ...ATTACH_MARK,
     },
@@ -5766,14 +5778,41 @@ const ANSWERS = {
   }),
 };
 
+const LIVE_MARK = { "x-agentrun-serve": "livelocation/1" };
+/** The routes of a place shared while the agent works (live-place.ts), on a server that has it on. */
+const LIVE_PATHS = (): Record<string, Record<string, Json>> => {
+  const mark = { tags: ["runs"], parameters: [ref("parameters/RunId")], "x-agentrun-audience": "customer", ...LIVE_MARK };
+  const point = kindSpec("location").given;
+  return {
+    "/runs/{run_id}/location": {
+      put: {
+        operationId: "putRunLocation", summary: "Send where you are now to the run you share it with", ...mark,
+        description: `After an answer whose \`given\` has \`live: true\`: the newest point, which the run's agent reads with its ${LIVE_TOOL} tool. Only the newest is kept, by \`at\`; an older one changes nothing. A point wakes nothing and is in no read of the run. It ends for good when the agent is done or stopped, when anybody but the person who shares writes to the run (another person, a trigger, a wake), an hour after the answer, after 15 minutes without a point, and with DELETE. Send one every 15 seconds at most, with the credential that gave the answer (behind a backend, with the same AgentRun-Caller): to any other caller the run is 404. A point finer than two decimals is 422 unless the question asked for the exact place and the answer gave it.`,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: point.required, properties: point.properties } } } },
+        responses: { "200": json({ ...closed({ sharing: { enum: ["on", "held", "over"], description: "`on`: the agent works and can read it. `held`: the run waits for a person's answer, and this point was thrown away; keep sending. `over`: ended for good, nothing was kept; stop sending." }, ended_by: { enum: ["message", "stop", "hour", "done", "other"], description: "Beside `over`, why: `message`, another person wrote to the run; `stop`, the run was stopped or the person ended it; `hour`, the hour is over; `done`, the agent is done; `other`, anything else." } }), required: ["sharing"] }, "What becomes of it."), ...errors(400, 401, 403, 404, 422, 429, 500) },
+      },
+      delete: {
+        operationId: "deleteRunLocation", summary: "Stop sharing where you are with a run", ...mark,
+        description: "The point is removed and the agent reads that you no longer share it. 204 too once it is over. 404 for a caller who never shared one with the run.",
+        responses: { "204": { description: "Nothing is shared." }, ...errors(401, 403, 404, 429, 500) },
+      },
+    },
+  };
+};
+
 /** `schemas` with what a question may want from the person's device and what an answer gives (device-answers.ts), and the
  *  fields that says. */
-function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly DeviceKind[]): string[] {
+function withDeviceAnswers(schemas: Record<string, Json>, offers: readonly Offer[]): string[] {
+  const kinds = DEVICE_KINDS.filter((kind) => offers.includes(kind));
+  const live = offers.includes(LIVE_OFFER);
   const wants = { type: "string", enum: [...kinds], description: "What the person can hand over from their device as the answer; never beside options. A client shows a control for it only for a kind features.device_answers lists, and any other question of this kind as a question in words: words always answer it.", "x-agentrun-serve": "deviceanswers/1" };
   const mark = { "x-agentrun-serve": "deviceanswers/1" };
   const marked = (fields: object) => Object.fromEntries(Object.entries(fields).map(([name, schema]) => [name, { ...(schema as object), ...mark }]));
-  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})));
-  const shapes = kinds.map((kind) => kindSpec(kind).given) as Json[];
+  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})), ...kinds.map((kind) => (live && kindSpec(kind).live ? { live: { ...kindSpec(kind).live!.served, ...LIVE_MARK } } : {})));
+  const shapes = kinds.map((kind) => {
+    const { given, live: more } = kindSpec(kind);
+    return live && more ? { ...given, properties: { ...(given.properties as Json), live: { ...more.given, ...LIVE_MARK } } } : given;
+  }) as Json[];
   const given = shapes.length === 1 ? { ...shapes[0]!, ...mark } : { oneOf: shapes, description: "What the person gives from their device, for a question that `wants` it and never beside `picked`; `text` may stand beside it.", ...mark };
   const add = (list: unknown, more: Record<string, Json>): Json => {
     const copy = structuredClone(list) as { items: { properties: Json } };
@@ -5793,6 +5832,10 @@ function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly Device
   put("Run.pending", pending.oneOf[0]!.properties, "questions");
   run.pending = pending as unknown as Json;
   (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
+  if (live) {
+    (schemas.Features as { properties: Record<string, Json> }).properties.live_location = { const: true, description: "A question that wants `location` may also carry `live`, and a person who says yes shares their place while the agent works (PUT /runs/{run_id}/location).", ...LIVE_MARK };
+    fields.push("Features.live_location");
+  }
   if (kinds.some((kind) => kindSpec(kind).stays)) {
     // Every kind there is: a run keeps what it was given when a kind is switched off again.
     run.not_exportable = { type: "string", enum: [...STAYING], description: "What a person gave the run, or a run of its team, from their device that stays with it, the first one found: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
@@ -6179,6 +6222,15 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
       "x-agentrun-serve": "turnrates/1",
     },
+    host_cap: {
+      type: "object", additionalProperties: false, required: ["usd", "rate"],
+      properties: {
+        usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
+        rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
+      },
+      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+      "x-agentrun-serve": "hostcap/1",
+    },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
     media_program: {
       type: "object", required: ["version", "language", "code"], additionalProperties: false,
@@ -6195,7 +6247,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     github: { type: "string", enum: ["operator"], description: "`operator` allows the runner to request a GitHub installation token. With AGENTRUN_COMMAND_GRANTS=strict, only trusted operations such as workspace repository checkout can use it. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) is handed a GitHub installation token the launch hook's host gives for this run, in that one command's environment: `GH_TOKEN`, `GH_PROMPT_DISABLED=1`, `GIT_TERMINAL_PROMPT=0`, and git's credential helper for https://github.com as command-line config (`GIT_CONFIG_COUNT` and its `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, after any entries already set), so `git push` and `gh` work in the agent's shell. Before a command, when the run holds no token or its token has under 30 minutes left, the server POSTs `{\"kind\": \"github_token\", \"event_id\", \"run_id\", \"agent_id\", \"labels\"}` to the launch hook, signed as its firings are (`webhook-id` is the `event_id`), and waits 10 s at most; the host answers `{\"token\", \"expires_at\"}` (ISO-8601), or `{\"unavailable\": \"<code>\"}`. Any other answer, a token with 30 minutes or less left, or none is no token, remembered 60 s: the command runs without GitHub's variables. Nothing is written to a file, argv or the run's folder; the token is cut from everything the run records, and revoked at GitHub when the run's claim is let go. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none. Kept for the run: every turn and claim of it. Only on a server with a launch hook (`capabilities.features.github_operator`); on another, 422 `not_allowed`. Any other value, 422 `not_an_option`. Absent: no command is handed a token.", "x-agentrun-serve": "githuboperator/1" },
     egress: { type: "string", enum: ["open"], description: "`open`: the run's computer reaches the public internet in place of this server's host list (AGENTRUN_BOX_ALLOW, or its default package-install list), where its computer's provider makes an open network; one whose provider makes none keeps the list, which reaches less, and a server whose list is `none` keeps no network. Open is the egress proxy's open: private and shared ranges (RFC 1918, CGNAT 100.64/10), loopback, link-local and cloud metadata, the machine's own addresses, and mail's ports 25, 465, 587 and 2525 stay refused, and its budget of connections for the computer's life is larger than a list's. Only a server token may send it, naming a caller or not; any other credential (a key made in the console, a workspace member's, the owner's or the console's session) is 403 `forbidden` with `details.reason` `server_token_only`. Kept for the run: every claim and turn of it, and a run the server makes from it (an audit's shadow, a replay). A pane start with it joins only a live pane whose launch recorded it: any other is 409 `agent_not_runnable`, never a join. A pane whose launch recorded it is joined, attached to (its `/v2/runs/{run_id}/attach/{cli}` socket, every CLI) and answered on an idempotent replay (`AgentRun-Replay-Only` too) by a server token alone: any other credential's start or replay is 409 `agent_not_runnable`, and its attach is refused 409, nothing made or joined. The same holds for every route that drives such a run, pane or not: a follow-up message, resume, start, a cap raise, take-over, viewer (and the live view's socket) and computer call, though not an approval's answer; and a `message_run` trigger, whose firings are its own where no launch hook hands them to the host, targets none (422); while that launch cannot be read, or does not read as one, it is 503 `unavailable`, retryable. A server token's start without it joins the live pane as it is, and a listed pane stays on the list. A trigger's run has it only when the launch hook's host sends it on the firing's start, and a start of that firing answered with a run of another egress (the host's second start, or one that raced another server's) is `idempotency_mismatch`; a launch that cannot be read just now to check is 503 `unavailable`, retryable, never a mismatch. A native job, a workflow run and a run whose computer resolves to none take none (422 `not_allowed`). Any other value, 422 `not_an_option`. Absent: the server's list. Check `capabilities.features.egress_open` before sending it.", "x-agentrun-serve": "runegress/1" },
     computer: EXISTING_COMPUTER,
-    files_from_run: { type: "string", description: `An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its \`.learning\` folder and this server's own files under \`.agentrun\` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own \`file_ids\` get the next free name where the earlier run has theirs. Only a server token may send it (403 \`forbidden\`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at \`files_from_run\`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 \`agent_not_runnable\`, retryable, with details.reason \`earlier_run_busy\` or \`earlier_run_saving\`; one with no whole folder of its own is \`earlier_run_no_folder\`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, \`computer\` or a synced project (422). 503 \`unavailable\` while a runner earlier than ${FILES_FROM_RUN_FLOOR} is there.`, "x-agentrun-serve": "filesfromrun/1" },
+    files_from_run: { type: "string", description: `An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its \`.learning\` folder and this server's own files under \`.agentrun\` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own \`file_ids\` get the next free name where the earlier run has theirs. Only a server token may send it (403 \`forbidden\`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at \`files_from_run\`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 \`agent_not_runnable\`, retryable, with details.reason \`earlier_run_busy\` or \`earlier_run_saving\`; one with no whole folder of its own is \`earlier_run_no_folder\`; one that can't be exported (409 \`not_exportable\`) can't be started from: \`earlier_run_not_exportable\`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, \`computer\` or a synced project (422). 503 \`unavailable\` while a runner earlier than ${FILES_FROM_RUN_FLOOR} is there.`, "x-agentrun-serve": "filesfromrun/1" },
     model_access: {
       type: "object", additionalProperties: false, required: ["kind", "provider", "connection_id", "generation"],
       properties: {
@@ -6366,6 +6418,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     takes_wakes: { type: "boolean", enum: [true], description: "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits. After a person's stop it is 422 `not_due`: the stop put the wake to rest.", "x-agentrun-serve": "runwake/1" },
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,
+    wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
     waiting: {
       type: "object",
@@ -6482,6 +6535,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,
+    wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
@@ -6902,6 +6956,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         pane_ceiling: { type: "boolean", description: "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.", "x-agentrun-serve": "pane-ceiling/1" },
         allowances_used: { type: "boolean", description: "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.", "x-agentrun-serve": "allowancesused/1" },
         rates: { type: "boolean", description: "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.", "x-agentrun-serve": "rates/1" },
+        host_cap: { type: "boolean", description: "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "hostcap/1" },
         cap_pricing: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)." },
         raises: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `raises: \"never\"` (RunCreate `raises`): a run its host never raises while it is paused at its cap, whose paid tool calls refused for room are answered to the agent instead of pausing the run. Absent on an earlier server, which refuses the field (422)." },
         tool_providers: { type: "array", items: { type: "string" }, description: "The paid tools whose provider a run's allowance may name (`limits.allowances[].provider`), beside the computer, browser and model providers: `fal`, whose jobs the built-in `fal` tool makes, each charged by `fal`, and `monid`, whose granted endpoints' calls (`monid:<provider>/<endpoint>` tools) are each charged by `monid`, whatever provider monid lists. A server that leaves one out takes no allowance for it (`422 not_an_option`); one that leaves the field out takes an allowance for none of them." },
@@ -7440,7 +7495,7 @@ function editableField(properties: Record<string, Json>, key: string) {
   return copy;
 }
 
-export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly DeviceKind[] = []): Json {
+export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly Offer[] = []): Json {
   const doc = structuredClone(contract()) as Json & { info: Json; paths: Record<string, Record<string, Json>> };
   const notServed: string[] = [];
   for (const [path, item] of Object.entries(doc.paths)) {
@@ -7504,6 +7559,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // allowancesused/1: what each allowance has paid, on Cost, and the capability that says so.
   fields.push("Capabilities.budgets.allowances_used");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
+  fields.push("Capabilities.budgets.host_cap");
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
   fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
@@ -8079,6 +8135,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   Object.assign(doc.paths, hooks, NATIVE_PATHS, SDK_PATHS, CLI_LEARNING_PATHS, OBSERVATION_PATHS);
   ((doc.info["x-agentrun-serve"] as Json).extensions as string[]).push(...Object.entries({...NATIVE_PATHS,...SDK_PATHS,...CLI_LEARNING_PATHS,...OBSERVATION_PATHS}).flatMap(([path,item])=>Object.keys(item).map(method=>`${method.toUpperCase()} ${path}`)));
   ((doc.info["x-agentrun-serve"] as Json).extensions as string[]).push(...Object.keys(hooks).map((path) => `POST ${path}`));
+  if (deviceAnswers.includes(LIVE_OFFER)) {
+    Object.assign(doc.paths, LIVE_PATHS());
+    extensions.push(...Object.entries(LIVE_PATHS()).flatMap(([path, item]) => Object.keys(item).map((method) => `${method.toUpperCase()} ${path}`)));
+  }
   // purge/1, on every operation there is by now (each rewritten, never a shared constant's own object changed); `changed`
   // is info's own list. Every route of a purged run or agent, and each that writes to an agent its body names (a trigger
   // made for it or moved to it, a template applied onto it), which a purged one refuses.

@@ -10,11 +10,12 @@ import { startRowId, TEAM_STOPPED, teamGrant, teamOf, WORKER_LABEL, WORKERS_STOP
 import { isObject } from "./validate.js";
 import { STARTED_BY } from "./wake-run.js";
 
-/** The wakes of run `runId` put to rest, as a person's stop does (triggers.ts restWakes), from either process. */
+/** The wakes of run `runId` put to rest, as a person's stop does (triggers.ts restWakes), from either process. One a
+ *  person turns off or removes meanwhile keeps that word. */
 async function restWakes(store: Store, agentId: string, runId: string, detail: string, now: number): Promise<void> {
   for (const row of await store.triggers.list(agentId)) {
     if (!wakeOf(row.target) || (row.target as { run_id?: unknown }).run_id !== runId || row.disabled !== null) continue;
-    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } });
+    await store.triggers.update(row.id, { enabled: false, nextAt: null, disabled: { at: new Date(now).toISOString(), reason: WAKE_RESTS, detail } }, undefined, { ifDisabled: null });
     for (const firing of await store.triggers.pending(row.id)) if (firing.status === "due") await store.triggers.settle(row.id, firing.key, { status: "skipped", reason: detail });
   }
 }

@@ -63,7 +63,7 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
     /** The team tool, called for the lead. */
     tool: async (args) => {
       const row = await server.store.runs.get(lead);
-      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId }, args, undefined, Date.now());
+      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId, money: { rate: 1 } }, args, undefined, Date.now());
       const text = answer.output.map((part) => part.text).join("");
       return answer.isError ? text : JSON.parse(text);
     },
@@ -72,15 +72,15 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
       const { id, words } = await agentOf(calls, more);
       const row = await server.store.runs.get(lead);
       const name = id;
-      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId }, { action: "start", agent_id: id, name, content: words, max_cost_usd: cap }, undefined, Date.now());
+      const answer = await teamCall({ store: server.store, env: { ...process.env, AGENTRUN_RUN_WAKES: "1" }, data: options.data, sealKey: undefined }, { runId: lead, agentId: row.agentId, money: { rate: 1 } }, { action: "start", agent_id: id, name, content: words, max_cost_usd: cap }, undefined, Date.now());
       assert.ok(!answer.isError, answer.output[0].text);
       const fired = await api("POST", `/triggers/${startRowId(lead, name)}/fire`, undefined, { "idempotency-key": name });
       assert.ok(fired.status < 300, JSON.stringify(fired.body));
       assert.equal((await api("PATCH", `/triggers/${startRowId(lead, name)}`, { enabled: false })).status, 200);
       return until(async () => (await server.store.runs.list({ labels: { started_by: lead, worker: name } }))[0]?.id, 60_000, `run of ${name}`);
     },
-    /** Until the lead's wakes hold `n` firings. */
-    heard: (n) => until(async () => (await firings()).length >= n, 60_000, `${n} firings`),
+    /** Until the lead's wakes hold `n` firings, each that waits with the time it is told at, or behind the lead's turn: the server writes that after it. */
+    heard: (n) => until(async () => (await firings()).length >= n && (await Promise.all((await triggers()).map((one) => server.store.triggers.pending(one.id)))).flat().every((firing) => firing.retryAt !== null || firing.waitsOn !== null), 60_000, `${n} firings`),
     /** The clock moved on by `ms`, once the timer is armed for then or sooner. */
     after: async (ms) => {
       const at = clock.now() + ms;

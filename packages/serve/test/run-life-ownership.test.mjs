@@ -8,6 +8,7 @@ import { watchCommandsAt } from "../dist/store/command-wake.js";
 import { PgConnection, SQLITE } from "../dist/store/index.js";
 import { postgresDialect } from "../dist/store/postgres/dialect.js";
 import { storeOver } from "../dist/store/sqlite/store.js";
+import { endsLive } from "../dist/store/live-place-keys.js";
 import { Fenced } from "../dist/store/store.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
 import { PG_URL, postgresOnly, raw, schemaOf } from "./store-target.mjs";
@@ -20,7 +21,7 @@ const digest = (calls) => createHash("sha256").update(JSON.stringify(calls).repl
 
 // Record both production dialects with their own clocks. Return the batch
 // UPDATE rows backwards so a claim must match each epoch and lease by id.
-async function record(dialect) {
+async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
   const calls = [];
   const picked = [
     { id: runId, state: "queued", runner: null, started_at: T0, labels: null },
@@ -69,7 +70,7 @@ async function record(dialect) {
   assert.deepEqual(many.map(({ runId, epoch, until, labels }) => [runId, epoch, until, labels]), [
     ["run-1", 1, T0 + 50, undefined], ["run-2", 7, T0 + 51, { a: "b" }],
   ]);
-  await store.release(many[1], { state: "parked", wakeAt: T0 + 42 });
+  await store.release(many[1], last);
   return calls;
 }
 
@@ -77,15 +78,30 @@ async function record(dialect) {
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
 // a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
-// It reads the run's labels in the same SELECT. Include SQL whitespace, locks, parameters in bind order, fence
-// expectations and transaction options.
+// It reads the run's labels in the same SELECT. A release that parks the run ends a place shared with it: one UPDATE of
+// settings, right after the move of the epoch and under the same row lock. Include SQL whitespace, locks, parameters in
+// bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "b3ad22b0f02afb401f9d10696c481368fc7f47bd6f52ed44ea08f7716cb8fcc2"],
-  [postgresDialect("ownership"), "030094d9b87417bf157fca786121ad1f6daccb7ad019f3fe10ea3633c95a4c90"],
+  [SQLITE, "a37e59463b2044a727e4ac1b60d0039bbff7f052dd1e40e0a48cd91a9cdc35dd"],
+  [postgresDialect("ownership"), "bbb1d41659760cf4ec4947e35e67212b49117f6fed3ad1a6d04273cc454c0acd"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
     assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+  });
+
+  test(`${dialect.name}: a release that parks ends a shared place, one statement, nothing else`, async () => {
+    const calls = await record(dialect);
+    const ends = ["run", ...endsLive("run-2", "other")];
+    const at = calls.findIndex(([, sql]) => sql === ends[1]);
+    assert.deepEqual(calls.slice(at), [ends, ["commit"]], "in the park's own transaction, its last write");
+    assert.match(calls[at - 1][1].sql, /^UPDATE runs SET epoch = epoch \+ 1/, "right after the move of the epoch");
+    // The claims and the release for another try before it write no settings, nor does a release that parks nothing or says
+    // that the sharing goes on.
+    assert.ok(!JSON.stringify(calls.slice(0, at)).includes("UPDATE settings"));
+    for (const last of [{}, { state: "queued" }, { cut: "retry" }, { cut: "drain" }, { state: "parked", sharesOn: true }]) {
+      assert.ok(!JSON.stringify(await record(dialect, last)).includes("UPDATE settings"), JSON.stringify(last));
+    }
   });
 }
 

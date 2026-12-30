@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import { momentOverStore } from "./store-view.js";
 import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-wakes.js";
 import { sleeps } from "./runner/wake-rows.js";
+import { moneyOf, type RunMoney } from "./host-cap.js";
+import { readLaunchBody } from "./run-launch.js";
 import { isFinalRunState } from "./store/run-states.js";
-import type { RunRow, Store, TriggerRow } from "./store/index.js";
+import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
 import { teamRows } from "./team-stop.js";
 import { LEAD, TEAM_STOPPED, teamOf, WORKER_LABEL } from "./team.js";
@@ -15,8 +17,17 @@ const iso = (ms: number) => new Date(ms).toISOString();
 /** What is read to tell a lead's workers and how each stands. */
 export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
 
+/** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
+export async function moneyNow(store: Pick<Store, "runs" | "commands">, runId: string): Promise<RunMoney> {
+  const launch = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  return moneyOf(readLaunchBody(launch?.body), await store.commands(runId, 0));
+}
+
 /** `incoming`: the messages written to it. */
 export type Worker = { readonly name: string; row?: TriggerRow; run?: RunRow; incoming?: TriggerRow[] };
+
+/** How the state of a worker whose start came to nothing begins; why follows. */
+export const NO_START = "ended: did not start: ";
 
 /** The workers of run `lead`, by name: those asked for and those that run. */
 export async function workersOf(store: Workers, lead: string): Promise<Map<string, Worker>> {
@@ -57,9 +68,9 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     if (row && yetToFire(row)) return { state: "starting", open: true };
     const [firing] = row ? await store.triggers.firings(row.id) : [];
     if (!firing && row?.disabled) return { state: `ended: ${offReason(row.disabled) === OFF_BY_PERSON ? "a person turned it off" : "removed"} before it started`, open: false };
-    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `ended: did not start: ${firing.error?.message ?? firing.reason ?? ""}`, open: false };
+    if (firing && (firing.status === "failed" || firing.status === "skipped" || firing.status === "missed")) return { state: `${NO_START}${firing.error?.message ?? firing.reason ?? ""}`, open: false };
     // Its host took it and may no longer start it.
-    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: "ended: did not start: its host took it and started no run in time", open: false };
+    if (firing?.state.kind === "awaiting_host_start" && firing.state.startBy < now) return { state: `${NO_START}its host took it and started no run in time`, open: false };
     return { state: "starting", open: true };
   }
   if (isFinalRunState(run.state)) {
@@ -126,7 +137,26 @@ export async function ensureTeamWake(store: Store, run: { readonly runId: string
       if (!row) throw error;
     }
   }
+  return turnedOn(store, row);
+}
+
+/** The lead's wake `row`, as it was read, turned on where nobody took it away: whether it is on now. Written over that read
+ *  alone: a person's off, or a stop (Triggers.restWakes), that lands in between stands. */
+async function turnedOn(store: Pick<Store, "triggers">, row: TriggerRow): Promise<boolean> {
   if (row.disabled !== null && offReason(row.disabled) !== WAKE_RESTS) return false;
-  if (!row.enabled) await store.triggers.update(id, { enabled: true, disabled: null });
-  return true;
+  if (row.enabled || (await store.triggers.update(row.id, { enabled: true, disabled: null }, undefined, { ifDisabled: row.disabled }))) return true;
+  const now = await store.triggers.get(row.id);
+  return now?.disabled === null && turnedOn(store, now);
+}
+
+/** The wake of run `lead` that rests (a stop, a refusal that lasts), taken up again: its person wrote to it, and what its
+ *  workers do from now on is news. What was skipped meanwhile is not told; its list says it. With no worker open it takes
+ *  news and stays off, as after the last one's (teamWake). One a person turned off stays away. */
+export async function teamWakeGoesOn(store: Workers, lead: string, now: () => number): Promise<void> {
+  const row = await store.triggers.get(teamWakeId(lead));
+  if (!row || offReason(row.disabled) !== WAKE_RESTS) return;
+  // On before the workers are read, and read once more after it went off: one that ends or starts meanwhile is not missed.
+  if (!(await turnedOn(store, row)) || (await anyOpen(store, lead, now()))) return;
+  const off = await store.triggers.update(row.id, { enabled: false }, undefined, { ifDisabled: null });
+  if (off && (await anyOpen(store, lead, now()))) await turnedOn(store, off);
 }
