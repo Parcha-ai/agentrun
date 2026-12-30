@@ -400,6 +400,33 @@ test("an answer still being written reaches the TUI in the model's own events, c
   assert.ok(page.includes("assistant") && !page.includes("stream_event"), "a page of the session has whole messages alone");
 });
 
+test("a turn's start reaches the TUI as an answer's, with nothing of it on a page of the session; a history that says no turn runs then ends it", async (t) => {
+  const { call, events, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const seen = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => ["stream_event", "assistant", "result"].includes(one?.type));
+  await until(() => text.includes('"subtype":"init"'));
+  const from = seen().length;
+  const next = () => seen().slice(from);
+  hub.send({ live: { starts: true } });
+  await until(() => next().length === 1);
+  assert.deepEqual([next()[0].event.type, next()[0].event.message.role, next()[0].event.message.content, next()[0].parent_tool_use_id], ["message_start", "assistant", [], null]);
+  // The answer's own pieces come after it as after no start.
+  hub.send({ live: { id: "m-1", at: 0, text: "one" } });
+  hub.send({ message: { type: "result", subtype: "success", uuid: "u-1" } });
+  await until(() => next().at(-1).type === "result");
+  assert.deepEqual(next().slice(1).map(({ type, event }) => event?.type ?? type), ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_stop", "result"]);
+  // A turn that ended while the line was cut: the history says none runs, and the TUI is told of an end.
+  hub.send({ live: { starts: true } });
+  await until(() => next().length === 8);
+  hub.drop(1006);
+  await until(() => next().length === 9);
+  assert.equal(next()[8].type, "result");
+  assert.ok((await events("limit=500&sort_order=asc")).data.every((event) => event.event_type !== "stream_event"));
+});
+
 test("Esc in the middle of an answer: what was drawn of it stays, said to be interrupted; an answer that ends all the same is drawn once, whole", async (t) => {
   const { call, post, hub } = await shimOf(t);
   const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
@@ -1715,6 +1742,119 @@ test("messages sent from elsewhere to a run this terminal had lost are drawn wit
   run.back(userSaid("typed-1", "typed here"), modelSaid("a-1", "First."), userSaid("b-1", "from elsewhere"), modelSaid("a-2", "Second."), userSaid("b-2", long), modelSaid("a-3", answer), userSaid("b-3", "Today is Monday 28 December 2026 (UTC).\n\none more"), modelSaid("a-4", "Fourth."), userSaid("b-4", "the next"));
   shim.woken();
   await drawnAre(made, [...both, ["user", "the next"]]);
+});
+
+/** The ids of the calls (`tool_use`) and results drawn, in order. */
+const callsIn = (payloads) => payloads.flatMap((payload) => (Array.isArray(payload.message?.content) ? payload.message.content : [])).flatMap((block) => (block.type === "tool_use" ? [block.id] : block.type === "tool_result" ? [`${block.tool_use_id} done`] : []));
+
+test("the history after an end this terminal drew: calls of the turns whose words are drawn are not drawn, the new message's are, once", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Second."));
+  const { run, hub, shim, shown, type } = made;
+  const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+  const missed = [["user", "from elsewhere"], ["assistant", "First."], ["user", "and then"], ["assistant", "Second."], ["user", "stopped under its call"]];
+  run.now = endOf(1, "Second.", [...before, ...missed]);
+  run.leave();
+  await drawnAre(made, missed);
+  const last = modelSaid("a-3", "Third.");
+  last.message.model = "claude-opus-4-8";
+  run.back(userSaid("b-1", "from elsewhere"), modelSaid("a-1", "First."), userSaid("b-2", "and then"), callOf("t-old", "m-old"), resultOf("t-old"), modelSaid("a-2", "Second."), userSaid("b-3", "stopped under its call"), callOf("t-cut", "m-cut"), userSaid("run-1", "typed here"), callOf("t-new", "m-new"), resultOf("t-new"), last);
+  assert.equal((await type("typed-1", "typed here")).status, 200);
+  await until(() => !shim.ended);
+  for (const late = Date.now() + 3_000; !(await made.drawn()).some(([, text]) => text === "Third.") && Date.now() < late; ) await sleep(10);
+  assert.deepEqual(callsIn(await shown()), ["t-new", "t-new done"]);
+  const drawn = await shown();
+  const dials = run.dials;
+  hub.drop(1006);
+  await until(() => run.dials > dials);
+  await sleep(50);
+  assert.deepEqual(await shown(), drawn, "the same history again: nothing more");
+});
+
+test("the history after an end this terminal drew: the result of a call it had drawn before is still shown", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Done."));
+  const { run, hub, shim, shown, type } = made;
+  const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+  hub.send({ message: callOf("t-seen") });
+  await sleep(20);
+  run.now = endOf(1, "Done.", [...before, ["assistant", "Done."]]);
+  run.leave();
+  await until(() => shim.ended);
+  run.back(callOf("t-seen"), resultOf("t-seen"), modelSaid("a-1", "Done."), userSaid("run-1", "typed here"));
+  await type("typed-1", "typed here");
+  await until(() => !shim.ended);
+  await sleep(50);
+  assert.deepEqual(callsIn(await shown()), ["t-seen", "t-seen done"]);
+  shim.rested();
+  assert.deepEqual(callsIn(await shown()), ["t-seen", "t-seen done"], "nothing left to interrupt");
+});
+
+test("words this terminal drew after an end, whose copy the history is too short to hold: the same words from elsewhere later are drawn again", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Done."));
+  const { run, hub, shim, drawn, type } = made;
+  const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+  const missed = [["user", "go on"], ["assistant", "Done."]];
+  run.now = endOf(1, "Done.", [...before, ...missed]);
+  run.leave();
+  await drawnAre(made, missed);
+  run.back();
+  hub.history = { history: [userSaid("run-1", "typed here"), modelSaid("a-2", "Third.")], open: false, truncated: true };
+  await type("typed-1", "typed here");
+  await until(() => !shim.ended);
+  hub.send({ message: userSaid("b-2", "go on") });
+  hub.send({ message: modelSaid("a-3", "Done.") });
+  const all = [...missed, ["assistant", "Third."], ...missed];
+  for (const late = Date.now() + 3_000; (await drawn()).length < all.length && Date.now() < late; ) await sleep(10);
+  assert.deepEqual(await drawn(), all);
+});
+
+for (const [what, talk, words, history] of [
+  ["a typed message whose copy alone is in it marks nothing", [["user", "go on"], ["assistant", "Done."]], "typed here", []],
+  ["a typed message in the words of a drawn one that is not in it marks nothing", [["user", "go on"], ["assistant", "Done."]], "go on", []],
+  ["a typed message after words that were never drawn does not take the mark over them", [["user", "go on"], ["assistant", "Done."]], "typed here", [userSaid("b-0", "go on"), modelSaid("a-0", "Done."), userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle.")]],
+  ["an answer drawn alone, its timeline not read, marks nothing", undefined, "typed here", [userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle."), modelSaid("a-2", "Done.")]],
+]) {
+  test(`the history after an end this terminal drew: ${what}, so what it never drew is shown`, async (t) => {
+    const made = await sessionLost(t, endOf(1, "Done."));
+    const { run, hub, shim, shown, drawn, type } = made;
+    const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+    run.now = endOf(1, "Done.", talk && [...before, ...talk]);
+    run.leave();
+    const first = talk ?? [["assistant", "Done."]];
+    await drawnAre(made, first);
+    // Without a history of its own, the latest part alone: what was never drawn, then what is typed.
+    const never = history.length ? history : [userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle.")];
+    run.back();
+    hub.history = { history: [...never, callOf("t-1"), resultOf("t-1"), userSaid("run-1", words)], open: false, truncated: true };
+    await type("typed-1", words);
+    await until(() => !shim.ended);
+    const all = [...first, ["user", "from elsewhere"], ["assistant", "Middle."]];
+    for (const late = Date.now() + 3_000; (await drawn()).filter(([, text]) => text).length < all.length && Date.now() < late; ) await sleep(10);
+    await sleep(50);
+    assert.deepEqual([(await drawn()).filter(([, text]) => text), callsIn(await shown())], [all, ["t-1", "t-1 done"]]);
+  });
+}
+
+test("the history after a question, of which nothing was drawn: its calls and words all come", async (t) => {
+  const { run, shown, drawn, type } = await sessionLost(t, ASKS);
+  run.leave();
+  await sleep(50);
+  run.back(modelSaid("a-1", "Before the question."), callOf("t-1"), resultOf("t-1"), userSaid("run-1", "green"));
+  await type("typed-1", "green");
+  for (const late = Date.now() + 3_000; (await drawn()).length < 2 && Date.now() < late; ) await sleep(10);
+  await sleep(50);
+  assert.deepEqual(callsIn(await shown()), ["t-1", "t-1 done"]);
+});
+
+test("a line cut in the middle of a turn with a call, back without an end: the call is drawn once", async (t) => {
+  const hub = standIn();
+  const { events } = await shimOf(t, hub);
+  hub.send({ message: callOf("t-1") });
+  hub.history = { history: [...fixture("history.jsonl"), callOf("t-1"), resultOf("t-1")], open: true };
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  await sleep(50);
+  const all = (await events("limit=500&sort_order=asc")).data.map((event) => event.payload).slice(6);
+  assert.deepEqual(callsIn(all), ["t-1", "t-1 done"]);
 });
 
 test("a run this terminal had lost took a message and was stopped before it answered: an answer it gave before is not drawn below that message", async (t) => {

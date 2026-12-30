@@ -4,86 +4,32 @@
 // kept and fails the test, every open is counted, and so is what is sent over each connection. What a person reads when
 // the run can't have it must hold neither the machine's id nor a word of the vendor's.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { statSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { errorOfRow } from "../dist/run-failure.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { computerDepsFrom } from "../dist/workspace/computer-deps.js";
 import { existingComputerKey } from "../dist/workspace/existing-computer.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
-import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { API_KEY, FAILED, ID, machineOf, REPO, VENDOR_WORDS } from "./existing-machine.mjs";
 
-const ID = "machine-0a1b2c";
-const REPO = "/work/repo";
-const NAMED = { provider: "archil", id: ID, folder: REPO };
-const API_KEY = "not-a-secret";
-const VENDOR_WORDS = `the vendor said: E1234 at host-7.internal for ${API_KEY}`;
-const dirs = [];
-after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
-const FAILED = (code, more = {}) => ({ ok: false, error: { code, message: VENDOR_WORDS, ...more } });
+const NAMED = { provider: "archil", id: ID, region: "aws-us-east-1", folder: REPO };
 const until = async (ready) => {
   for (const end = Date.now() + 5_000; !(await ready()) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(await ready(), "it came in 5 s");
 };
 
-/** The owner's machine, and a provider that opens it. `state`: what its vendor reads, "running" or what refuses it (a
- *  standing, or the failure to answer). `opens`: each open's number and folder; `sent`: every call its daemon took;
- *  `touched`: every other call of the provider's; `drop()`: every connection breaks, the calls on it too. */
-function machineOf({ onOpen } = {}) {
-  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-existing-claim-")));
-  dirs.push(dir);
-  for (const name of ["repo", "tmp"]) mkdirSync(join(dir, name));
-  const daemon = fakeComputer(undefined, { folders: { [REPO]: join(dir, "repo"), "/tmp": join(dir, "tmp") } });
-  const machine = { dir, state: "running", holder: 0, opens: [], sent: [], touched: [], closed: 0, lines: new Set(), hang: undefined };
-  machine.drop = () => { for (const line of machine.lines) line.break(); };
-  const connect = (holder) => {
-    const line = { gone: false, waiting: new Set(), break: () => { line.gone = true; machine.lines.delete(line); for (const cut of line.waiting) cut({ ok: false, error: { code: "gone", message: VENDOR_WORDS } }); } };
-    machine.lines.add(line);
-    return {
-      hello: { version: "0", os: "linux", kind: "sandbox", arch: "arm64", groups: ["files", "exec", "processes"] },
-      close: async () => { machine.closed += 1; line.break(); },
-      client: {
-        async call(method, params, options) {
-          if (line.gone) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: VENDOR_WORDS } };
-          if (holder < machine.holder) return FAILED("refused");
-          machine.sent.push(method);
-          if (machine.hang !== method) return await daemon.client.call(method, params, options);
-          return await new Promise((resolve) => line.waiting.add(resolve));
-        },
-        close: () => line.break(),
-      },
-    };
-  };
-  const provider = {
-    async openExisting(id, { holder, folder, signal }) {
-      assert.equal(id, ID);
-      machine.opens.push({ holder, folder });
-      await onOpen?.();
-      if (signal?.aborted) return FAILED("aborted");
-      if (typeof machine.state === "object") return machine.state;
-      if (machine.state !== "running") return FAILED("refused", { standing: machine.state });
-      if (holder < machine.holder) return FAILED("refused", { standing: "other" });
-      machine.holder = holder;
-      return { ok: true, value: { connection: connect(holder), notes: [] } };
-    },
-  };
-  machine.provider = new Proxy(provider, {
-    get: (target, name) => (name in target || typeof name === "symbol" || name === "then" ? target[name] : (...given) => { machine.touched.push(String(name)); throw new Error(`the machine's provider was asked to ${String(name)} ${given.length}`); }),
-  });
-  return machine;
-}
-
 /** A store with a run per id whose launch names the machine, and a claim's computer as the runner asks for it.
- *  `host`: what the server's host answers of a machine that does not run, in turn, the last again and again. */
-async function world(t, { machine = machineOf(), body = {}, ids = ["run-1"], host = ["waiting"], bounds = {}, revision = { tools: ["bash"] } } = {}) {
+ *  `host`: what the server's host answers of a machine that does not run, in turn, the last again and again. `env`: the
+ *  runner's settings; `said.made`: the region and the account key each provider was made with. */
+async function world(t, { machine = machineOf(), body = {}, ids = ["run-1"], host = ["waiting"], bounds = {}, revision = { tools: ["bash"] }, env = { ARCHIL_API_KEY: API_KEY } } = {}) {
   const { store } = await storeOn(t, { clock: { now: Date.now() } });
   await store.agents.create({ id: "agent-1", name: "agent-1" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", ...revision } });
   const launch = launchBody({ input: "Look.", title: "t", place: { mode: "runner" }, existingComputer: NAMED });
   for (const id of ids) await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", labels: { team: "red" } }, { body: { ...launch, ...body } });
-  const said = { notes: [], asked: [], stops: [], log: [], sandbox: [] };
-  const { computerForClaim, computerDeps } = computerDepsFrom({ env: { ARCHIL_API_KEY: API_KEY }, store, sealKey: undefined, load: async (id) => (assert.equal(id, "archil"), machine.provider) });
+  const said = { notes: [], asked: [], stops: [], log: [], sandbox: [], made: [] };
+  const { computerForClaim, computerDeps } = computerDepsFrom({ env, store, sealKey: undefined, load: async (id, { region, apiKey }) => (assert.equal(id, "archil"), said.made.push([region, apiKey]), machine.provider) });
   const claimed = async (id = "run-1", runner = "runner-1", more = {}) => {
     const claim = (await store.claim(id, runner, { leaseMs: 60_000 })) ?? assert.fail(`${id} was not claimed`);
     const computer = () => computerForClaim({ runId: id, epoch: claim.epoch, claim, agentId: "agent-1", revisionId: "rev-1", place: { mode: "runner" } }, store, {
@@ -320,7 +266,7 @@ test("a run whose shell and file tools are all denied, or whose computer an earl
 test("a launch keeps the machine as it named it; one whose machine can't be read is no launch, and its run gets no computer", async (t) => {
   const kept = launchBody({ input: "Look.", title: "t", place: { mode: "runner" }, existingComputer: NAMED });
   assert.deepEqual(readLaunchBody(kept).existingComputer, NAMED);
-  for (const damaged of [null, "machine", { ...NAMED, id: "" }, { provider: "archil", id: ID }]) {
+  for (const damaged of [null, "machine", { ...NAMED, id: "" }, { ...NAMED, region: undefined }, { provider: "archil", id: ID }]) {
     const body = { existing_computer: damaged };
     assert.equal(readLaunchBody({ ...kept, ...body }), undefined, JSON.stringify(damaged));
     const { machine, claimed } = await world(t, { body });
@@ -329,10 +275,47 @@ test("a launch keeps the machine as it named it; one whose machine can't be read
   }
 });
 
+/** A server whose runs' folders are on Archil disks, in a region with no sandboxes and in another: one account key each. */
+const DISKS = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1,agent=aws-us-east-1", ARCHIL_API_KEY: API_KEY, ARCHIL_API_KEY_AWS_US_EAST_1: "the-east-key" };
+
+test("the machine is opened in the region its run's launch names, with that region's account key, wherever the run's own folder is and whatever the server is set to now", async (t) => {
+  for (const [what, env, settings, made] of [
+    ["the run's folder in the server's region", DISKS, {}, "the-east-key"],
+    ["the run's folder in the machine's region", DISKS, { archilRegion: "aws-us-east-1" }, "the-east-key"],
+    ["the run's folder in a third region", DISKS, { archilRegion: "aws-us-west-2" }, "the-east-key"],
+    ["computers in another region since the run's start", { ...DISKS, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-eu-west-1", ARCHIL_API_KEY_AWS_EU_WEST_1: "the-eu-key" }, { archilRegion: "aws-eu-west-1" }, "the-east-key"],
+    ["the server's disks in the machine's region", { ...DISKS, AGENTRUN_ARCHIL_REGION: "aws-us-east-1" }, { archilRegion: "aws-us-east-1" }, API_KEY],
+    ["no disks on Archil", { ARCHIL_API_KEY: API_KEY, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" }, {}, API_KEY],
+  ]) {
+    const { said, claimed } = await world(t, { env });
+    await (await (await claimed("run-1", "runner-1", { settings })).computer()).release("ended");
+    assert.deepEqual(said.made, [["aws-us-east-1", made]], what);
+  }
+});
+
+test("with no key for the machine's region the run ends before the machine is held or opened, and the log alone names the key", async (t) => {
+  const { machine, said, claimed, row } = await world(t, { env: { ...DISKS, ARCHIL_API_KEY_AWS_US_EAST_1: undefined } });
+  const words = await refusedWith((await claimed()).computer(), said);
+  assert.match(words, /can't be opened with what this server is set up with, and its log says what is missing/);
+  assert.doesNotMatch(words, /ARCHIL|east/i);
+  assert.equal(said.log.length, 1);
+  assert.match(said.log[0], /^run run-1's machine could not be opened: Set ARCHIL_API_KEY_AWS_US_EAST_1 /);
+  assert.deepEqual([said.made, machine.opens, await row()], [[], [], undefined]);
+});
+
 test("a folder that is the run's own on the machine, or the disk's root, is refused before the machine is held or opened", async (t) => {
   for (const folder of ["/", "/tmp", "/tmp/agentrun-run-1/x", "work"]) {
     const { machine, said, claimed, row } = await world(t, { body: { existing_computer: { ...NAMED, folder } } });
     assert.match(await refusedWith((await claimed()).computer(), said), /can't be worked on/);
     assert.deepEqual([machine.opens, await row()], [[], undefined]);
   }
+});
+
+test("a run that asks for what it can't have on such a machine is told so before the machine is held or opened", async (t) => {
+  const { machine, said, claimed, row } = await world(t, { revision: { tools: ["bash", "browser"], harness: "pi" } });
+  assert.match(await refusedWith((await claimed()).computer(), said), /was not opened: a run on a computer that exists already can't have browser/);
+  assert.deepEqual([machine.opens, await row()], [[], undefined]);
+  const codex = await world(t, { revision: { tools: ["bash"], harness: "codex" } });
+  assert.match(await refusedWith((await codex.claimed()).computer(), codex.said), /was not opened: only a run on the pi harness/);
+  assert.deepEqual([codex.machine.opens, await codex.row()], [[], undefined]);
 });

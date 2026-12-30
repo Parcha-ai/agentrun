@@ -73,6 +73,8 @@ export interface LocalMachineOptions {
     subagents?: boolean;
     /** The day of the run's clock, when the host set it: the CLI's date lines say it (anthropicPolicy `day`). */
     day?: () => string;
+    /** How the CLI's requests for a summary are told from the turn's own (anthropicPolicy `summary`). */
+    summary?: AnthropicPolicyOptions["summary"];
     /** The tokens' price; each web search a response reports is added to it (`withWebSearches`). */
     price?: ModelProxyOptions["price"];
     maxOutputTokens?: number;
@@ -228,6 +230,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
         betas: [CLAUDE_REFUSAL_CREDIT_BETA],
         ...(po.subagents ? { subagents: true } : {}),
         ...(po.day ? { day: po.day } : {}),
+        ...(po.summary ? { summary: po.summary } : {}),
         onThinkingDisabled: ({ model: main }) => po.log?.("claude-agent: thinking.disabled", { model: main }),
       }),
       // Every other hook stays the host's own, read from it at each use: a copy would lose what its class or getters hold.

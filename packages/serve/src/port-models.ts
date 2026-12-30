@@ -86,16 +86,60 @@ export function sessionModel(api: SessionPort["api"], url: string, model: string
  *  sessions and a workflow's model nodes. Each request's images are checked as they are attached
  *  (attach-images.ts): one a provider would refuse goes as a text saying why. `wait`: the proxy's own stall bound, when
  *  it was given one (ModelProxyOptions.stallMs; a local model's 30 minutes): the client then waits on the proxy that
- *  long and no less (sessionApi). */
-export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number; keepOutcome?: true }): ReturnType<typeof createProvider> {
+ *  long and no less (sessionApi). `dropsOldThinking`: pi's own sessions, whose proxy admits THINKING_BINDING_BETA. */
+export function sessionProvider(api: SessionPort["api"], proxy: { readonly url: string; readonly key: string }, model: string, options: { provider: string; keyName: string; like?: SessionLike; reasoning: boolean; wait?: number; keepOutcome?: true; dropsOldThinking?: true }): ReturnType<typeof createProvider> {
+  // A model on the list thinks adaptively only and refuses a thinking budget, which pi-ai sends for one its catalog does
+  // not list (Mythos on a gateway): pi's session is told so, and asks the run's effort by name.
+  const like = options.dropsOldThinking && DROPS_OLD_THINKING.has(model) ? { ...options.like, adaptiveThinking: true } : options.like;
   return createProvider({
     id: options.provider,
     baseUrl: sessionBaseUrl(api, proxy.url),
     auth: { apiKey: { name: options.keyName, resolve: async () => ({ auth: { apiKey: proxy.key }, source: "session" }) } },
-    models: [sessionModel(api, proxy.url, model, { provider: options.provider, ...(api === "anthropic-messages" ? { headers: { authorization: `Bearer ${proxy.key}` } } : {}), ...(options.like ? { like: options.like } : {}), reasoning: options.reasoning })],
-    api: sessionApi(api, options.like, options.wait, options.keepOutcome),
+    models: [sessionModel(api, proxy.url, model, { provider: options.provider, ...(api === "anthropic-messages" ? { headers: { authorization: `Bearer ${proxy.key}` } } : {}), ...(like ? { like } : {}), reasoning: options.reasoning })],
+    api: sessionApi(api, like, options.wait, options.keepOutcome, options.dropsOldThinking),
   } as never);
 }
+
+/** The Claude models that check older thinking against what stands before it, by the id sent: a session asks each to
+ *  drop the blocks that do not match, in place of refusing the request or taking them as they are. The one list, of both
+ *  kinds: those that refuse such a request (Fable 5.2, Mythos 5.2 and 5.1, Opus 5.6, Sonnet 5.6) and those that may
+ *  refuse it or pass the thinking on (Fable 5.1, Opus 5.5, Sonnet 5.5, Haiku 5.5). Claude 4.6 models refuse the field.
+ *  https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks */
+export const DROPS_OLD_THINKING: ReadonlySet<string> = new Set([
+  "claude-fable-5-2", "claude-mythos-5-2", "claude-mythos-5-1", "claude-opus-5-6", "claude-sonnet-5-6",
+  "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+]);
+
+/** The `anthropic-beta` value `thinking.block_binding` needs, and the answer's `input_transformations` with it. */
+export const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
+
+/** A Messages body that asks the provider to drop such thinking (`thinking.block_binding`, with its beta), its token
+ *  count with it: the proxy counts a request with its own thinking field and beta header. A request with thinking
+ *  switched off is left alone, as the provider refuses the field there. One that says nothing of thinking thinks
+ *  adaptively already on these models, so naming that changes nothing else. */
+function droppingOldThinking<B extends object>(body: B & { thinking?: { type?: string }; betas?: readonly string[] }): B {
+  if (body.thinking !== undefined && body.thinking.type !== "adaptive") return body;
+  return { ...body, thinking: { ...(body.thinking ?? { type: "adaptive" }), block_binding: { prefix_mismatch_behavior: "drop_block" } }, betas: [...(body.betas ?? []), THINKING_BINDING_BETA] };
+}
+
+/** A request's `body` and `headers` without `thinking.block_binding` and its beta (droppingOldThinking's two), everything
+ *  else as it was; undefined where the body asks no such thing. */
+export function withoutOldThinkingDrop(body: Record<string, unknown>, headers: Readonly<Record<string, string>>): { body: Record<string, unknown>; headers: Record<string, string> } | undefined {
+  const thinking = body.thinking as Record<string, unknown> | undefined;
+  if (thinking?.block_binding === undefined) return undefined;
+  const { block_binding: _, ...rest } = thinking;
+  const kept = Object.entries(headers).flatMap(([name, value]): [string, string][] => {
+    if (name.toLowerCase() !== "anthropic-beta") return [[name, value]];
+    const values = value.split(",").map((one) => one.trim()).filter((one) => one !== "" && one !== THINKING_BINDING_BETA);
+    return values.length > 0 ? [[name, values.join(",")]] : [];
+  });
+  return { body: { ...body, thinking: rest }, headers: Object.fromEntries(kept) };
+}
+
+/** Whether a 400 in the provider's `words` refuses that field or that beta value. The refusal of a signature names the
+ *  field too, as advice, and is no such refusal: without the field the request is only refused again. */
+export const refusesOldThinkingDrop = (words: string): boolean =>
+  (words.includes("block_binding") || words.includes(THINKING_BINDING_BETA)) && !/signature|bound to a different conversation/i.test(words);
 
 interface WireItem { readonly role?: string; readonly content?: string | readonly unknown[] }
 
@@ -122,14 +166,16 @@ function notesInTheirTurn(items: readonly WireItem[], text: "text" | "input_text
  *  fetch with no transport bounds and waits that long and a minute for the proxy's headers: Node's fetch would cut a
  *  request the proxy is still waiting on after 5 minutes, as "terminated", which pi asks again on, so a local model's
  *  30 minutes never ended in the proxy's words. */
-function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, keepOutcome?: true): ProviderStreams {
+function sessionApi(api: SessionPort["api"], like?: SessionLike, wait?: number, keepOutcome?: true, dropsOldThinking?: true): ProviderStreams {
   const own = attachingImages(api === "anthropic-messages" ? anthropicMessagesApi() : openAIResponsesApi());
   const translated = api === "anthropic-messages" && like?.translatedChatCompletions === true;
   const waiting = wait === undefined ? undefined : { fetch: proxyNetwork(), timeoutMs: wait + HEADERS_GRACE_MS };
   type OnPayload = NonNullable<SimpleStreamOptions["onPayload"]>;
   const sentAs = (given?: OnPayload): OnPayload => async (payload, model) => {
     const body = ((await given?.(payload, model)) ?? payload) as { messages?: WireItem[]; input?: WireItem[] };
-    return api === "anthropic-messages" ? { ...body, messages: notesInTheirTurn(body.messages ?? [], "text") } : { ...body, input: notesInTheirTurn(body.input ?? [], "input_text") };
+    if (api !== "anthropic-messages") return { ...body, input: notesInTheirTurn(body.input ?? [], "input_text") };
+    const sent = { ...body, messages: notesInTheirTurn(body.messages ?? [], "text") };
+    return dropsOldThinking && DROPS_OLD_THINKING.has(model.id) ? droppingOldThinking(sent as typeof sent & { thinking?: { type?: string }; betas?: readonly string[] }) : sent;
   };
   const withSession = <O extends { onPayload?: OnPayload; sessionId?: string; cacheRetention?: "none" | "short" | "long"; metadata?: Record<string, unknown>; headers?: Record<string, string | null>; fetch?: typeof fetch; timeoutMs?: number }>(options?: O) => {
     const conversation = conversationLabel(options?.sessionId);

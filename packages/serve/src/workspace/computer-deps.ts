@@ -42,6 +42,9 @@ import { computerHeldWords, computerLostWords, computerRefusedWords, KEEP_WORDS,
 import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { existingForClaim } from "./existing-for-claim.js";
+import { ownWords } from "./provider-error-words.js";
+import { existingComputerIssues } from "../existing-computer-rules.js";
+import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
@@ -179,7 +182,9 @@ export interface ComputerDepsOptions {
   readonly serverFacts?: () => ServesOthersFacts;
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
-  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list"> };
+  readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list">; readonly ownedComputers?: Pick<Store["ownedComputers"], "get"> };
+  /** Whether a person's own computers are served (env-switch.ts OWNED_COMPUTERS_ENV). */
+  readonly ownedComputers?: boolean;
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
    *  socket is there. Absent: a runner of its own process, which reaches a paired computer through its relay
    *  (`pairedRelay`), or refuses one in words where it keeps none. */
@@ -450,8 +455,17 @@ export const claimComputer = async (
   const kept = (await store.runs.launch(launch.runId)).body;
   // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
   // gets no computer: never another in its place.
-  const existing = readLaunchBody(kept)?.existingComputer;
-  if (existing) return existingForClaim(identified, existing, row, store, deps);
+  const named = readLaunchBody(kept);
+  if (named?.existingComputer) {
+    const revision = await store.agents.revision(row.revisionId);
+    if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);
+    // Its start refuses these first: a launch outlives the server that wrote it. Loaded here, since default-tools reads the
+    // tool table, which loads this module.
+    const { runRevision } = await import("../default-tools.js");
+    const [issue] = existingComputerIssues(runRevision(revision, named), named);
+    if (issue) throw Object.assign(ownWords(machineEnd(`${NOT_FOR_RUN}${issue.message}`)), { code: "computer_unavailable" });
+    return existingForClaim(identified, named.existingComputer, row, store, deps);
+  }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
   if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
@@ -571,7 +585,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     ...(options.hostWhy ? { hostWhy: (provider: string): string | undefined => (Object.hasOwn(options.hostWhy!, provider) ? options.hostWhy![provider] : undefined) } : {}),
     ...(options.daemon ? { daemon: options.daemon } : { daemon: dockerDaemonOf(env) }),
     ...(options.openComputerView ? { openComputerView: options.openComputerView } : {}),
-    ...(store.pairedComputers ? { attached: { rows: () => store.pairedComputers!.list(), ...(options.hub ? { hub: options.hub } : {}), ...(options.pairedRelay ? { relay: options.pairedRelay } : {}) } } : {}),
+    ...(store.pairedComputers ? { attached: { rows: () => store.pairedComputers!.list(), ...(options.ownedComputers && store.ownedComputers ? { owned: store.ownedComputers } : {}), ...(options.hub ? { hub: options.hub } : {}), ...(options.pairedRelay ? { relay: options.pairedRelay } : {}) } } : {}),
   };
   const factories = { ...computerProviderFactories(providers, (id) => storeLedger(store.computerLedger, id)), ...faux?.factories };
   return { computerForClaim: claimComputer, computerDeps, factories };

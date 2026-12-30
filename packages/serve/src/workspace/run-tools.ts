@@ -77,7 +77,7 @@ import { linkScript } from "./folder-link.js";
 import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./hands.js";
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { narrowing } from "./local.js";
-import { machineDisk, type MachineFolders } from "./machine-disk.js";
+import { machineDisk, type MachineFolders, ownCommands } from "./machine-disk.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
@@ -159,9 +159,9 @@ function agentsOwn(computer: RunComputer | undefined): RunComputer | undefined {
  *  holds the disk's write delegation (run-child-host.ts, the claim's MCP). `signal`: the claim's, which cuts the attach
  *  (its mount's read-back) so a provider that never answers holds no runner's close. A sandbox made at the run's first
  *  call of it: the folder as it is then, the run's own until it is made and through it after, never making it. On a
- *  machine's own disk: the run's own files there. */
+ *  machine's own disk: the run's own files there, every call of them cut by `signal`. */
 export async function attachedIn(workspace: Workspace, claimed: RunComputer | undefined, signal?: AbortSignal): Promise<Workspace | undefined> {
-  if (onMachine(claimed)) return machineDisk(claimed.computer, claimed.machine).files;
+  if (onMachine(claimed)) return runsOwn(claimed, signal);
   // A sandbox made at the run's first call of it: the folder as it is (lazyAttached's `following`), never making it. Its
   // attach comes once a call has made it, cut then by the claim's `signal` as an eager one's is here.
   if (claimed?.kind === "sandbox" && claimed.lazy && claimed.check) {
@@ -432,6 +432,7 @@ export function agentsShut(workspace: Workspace, skills?: SkillTexts): Workspace
     mountSpec: () => workspace.mountSpec(),
     attach: async (computer, check) => agentsShut(await workspace.attach(computer, check), skills),
     ...(syncStore ? { syncStore } : {}),
+    ...(workspace.at === undefined ? {} : { at: workspace.at }),
   }, workspace);
 }
 
@@ -492,7 +493,7 @@ export type RunHands = {
  *  (agentsShut). `mark`: the run's step marks (step-marks.ts), told the attach and the scratch folder's make.
  *  `agentless`: the run is a computer held with no agent (run-launch.ts hold.agent false), whatever its kind: no shell, and
  *  nothing of the run's (its scratch folder) made or swept in its folder. On a machine's own disk: handsOnMachine. */
-export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
+export async function runHands(workspace: Workspace, claimed: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; readonly replaced?: boolean; readonly signal?: AbortSignal; readonly stopped?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
   if (onMachine(claimed)) return handsOnMachine(claimed, options);
   // The folder's own path on this machine, Mode 1's bind. A Mode 2 folder (Archil) has none, and asking its mount would
   // mint the run's mount credential: only a computer that mounts the folder asks it (attach, below).
@@ -599,18 +600,23 @@ export async function runHands(workspace: Workspace, claimed: RunComputer | unde
   };
 }
 
+/** The run's own files on a machine's own disk, every call of them cut by `signal`: the machine may never answer one, and
+ *  no call has a bound of its own. */
+const runsOwn = (claimed: MachineSandbox, signal: AbortSignal | undefined): Workspace =>
+  machineDisk((claimCut(claimed, signal).computer as MachineSandbox).computer, claimed.machine).files;
+
 /** The run's hands on a machine's own disk (machine-disk.ts), as runHands gives them: read, write, edit and bash in the
  *  machine's folder, background programs started there, and the run's own files (bash's TMPDIR and long outputs, the
  *  background logs, the skills, what is filed) in the other. It takes no Workspace of this server's, so no tool can reach
  *  one. The run's skills are read and shut in the folder of its own files; the .agents/ of the folder it works in is its
  *  owner's. Never for a computer held with no agent, which has no use for either folder. */
-async function handsOnMachine(claimed: MachineSandbox, options: { readonly context: Context; readonly bashPolicy?: string; readonly signal?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
+async function handsOnMachine(claimed: MachineSandbox, options: { readonly context: Context; readonly bashPolicy?: string; readonly signal?: AbortSignal; readonly stopped?: AbortSignal; readonly skills?: SkillTexts; readonly mark?: StepMarks; readonly agentless?: boolean; readonly commandEnv?: CommandEnv }): Promise<RunHands> {
   if (options.agentless) throw new WorkspaceError("REFUSED", "a computer held with no agent does not work on a machine's own disk");
   const { machine } = claimed;
   const cut = claimCut(claimed, options.signal);
   const { folder, files } = machineDisk((cut.computer as MachineSandbox).computer, machine);
   const at = stepNow();
-  await files.mkdir(TMP_DIR);
+  await runsOwn(claimed, options.stopped ?? options.signal).mkdir(TMP_DIR);
   options.mark?.("computer.scratch", at);
   const env = { ...shellEnv({ tmpdir: `${machine.files}/${TMP_DIR}` }), ...policyEnv(options.bashPolicy) };
   const prelude = policyPrelude(options.bashPolicy);
@@ -622,7 +628,7 @@ async function handsOnMachine(claimed: MachineSandbox, options: { readonly conte
   const tools = Object.fromEntries([...fileTools(), bashTool()].map((tool) => [tool.name, tool]));
   const executor = (tool: NonNullable<typeof tools[string]>) => piExecutor(tool, fileEnv, options.context);
   // The kernel's files are the run's own (its background logs); its shell and its programs start where the agent works.
-  const { exec, processes } = handsOf(folder, { ...shell, processes: folder.process });
+  const { exec, processes } = handsOf(folder, { ...shell, processes: folder.process, own: ownCommands(machine.files) });
   return {
     workspace: folder,
     filed,
@@ -637,12 +643,8 @@ async function handsOnMachine(claimed: MachineSandbox, options: { readonly conte
     machine,
     executors: { read: executor(readAnywhereInComputer(tools.read!, folder, [machine.folder, machine.files], env)), write: executor(tools.write!), edit: executor(tools.edit!), bash: executor(tools.bash!) },
     ending: cut.release,
-    async sweep(holds) {
-      for (const dir of [OUTPUT_DIR, TMP_DIR]) {
-        if (!(await holds())) return;
-        await files.remove(dir, { recursive: true, force: true });
-      }
-    },
+    // Its background commands run on there past the run's turn, on the TMPDIR a sweep would take from them (RunTools.end).
+    sweep: async () => {},
   };
 }
 
@@ -735,6 +737,8 @@ export type RunTools = {
    *  gate holds a filed folder by each (tool-gate.ts filedRefusal). On a machine's own disk, the folder of the run's own
    *  files, where what is filed is. */
   readonly names: readonly string[];
+  /** The run works on a machine's own disk, in these two folders of it. */
+  readonly machine?: MachineFolders;
   /** Tools added at claim time from the computer's groups (withKindTools). A desktop or phone brings its
    *  surface tools. A programmable device brings computer_wasm_run for Code Mode. A browser has a separate
    *  binding. A sandbox or a run without a computer adds none. */
@@ -753,7 +757,8 @@ export type RunTools = {
   /** The run's end, before the computer is let go: its background processes ended (TERM, then KILL 3 s later; none with
    *  no computer), then bash's full outputs and TMPDIR swept, only where `sweep`, asked once they are ended and again
    *  before each delete, answers true that the claim still holds the run's folder (a lost claim's may be a later claim's by now). Not given, an answer
-   *  other than true or a throw: nothing is swept. Its computer calls are cut by the end's cut (endCut). */
+   *  other than true or a throw: nothing is swept. Its computer calls are cut by the end's cut (endCut). On a machine's
+   *  own disk nothing is asked of the machine: its background processes run on, until its next holder ends them. */
   end(options?: { readonly sweep?: () => boolean | Promise<boolean> }): Promise<void>;
   /** Strict checkpoint stop: cleanup errors or any still-running tracked process refuse publication. Its scratch is swept
    *  as at the end: only where `sweep`, asked once the processes are ended, answers true (a claim lost during their end
@@ -779,15 +784,16 @@ async function stillSaid(sweep: (() => boolean | Promise<boolean>) | undefined):
  * their executors to the run. A browser computer brings none of the registry's: the run's browser tool (tools.ts,
  * pi-browser's durable extension) drives it.
  */
-export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
+export async function runTools(workspace: Workspace, computer: RunComputer | undefined, options: { readonly mode: 1 | 2; readonly noExec: string | undefined; readonly context: Context; readonly aliases?: readonly string[]; readonly hold?: RunHold; readonly bashPolicy?: string; /** The computer replaced an earlier claim's (runHands). */ readonly replaced?: boolean; /** Each shell command's environment, asked as it starts (runHands; runner/operator-github.ts). */ readonly commandEnv?: CommandEnv; /** The claim's signal: the computer's calls are cut by it (runHands, claimCut). */ readonly signal?: AbortSignal; /** The same, aborted by a person's stop too (AdapterRun.stopped): cuts what is made on a machine's own disk here (handsOnMachine). */ readonly stopped?: AbortSignal; /** The end's cut, made as the end begins: its computer calls are cut by it (RunHands.ending; AdapterRun.endCut). */ readonly endCut?: () => AbortSignal; /** The claim's skill files: reads under .agents/skills/ are answered from them (runHands). */ readonly skills?: SkillTexts; /** The run's step marks (runHands). */ readonly mark?: StepMarks; /** A computer held with no agent (runHands). */ readonly agentless?: boolean }): Promise<RunTools> {
   const run = await runHands(workspace, computer, options);
   // grep searches the run's folder on its disk, so a run on a machine's own disk has none: bash searches there.
   const grep = run.machine === undefined && grepOn(options.mode, options.noExec, options.agentless);
-  const registry = createRegistry({
+  const registryOptions = {
     maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors,
     ...(run.machine && { folders: { work: run.machine.folder, files: run.machine.files } }),
     ...(computer?.kind === "embedded" && { wasm: deviceOffer(computer) }),
-  });
+  };
+  const registry = createRegistry(registryOptions);
   const kindTools = registry.list().map((def) => def.name).filter((name) => COMPUTER_BINDINGS.has(name));
   let endedBackground = 0;
   return {
@@ -799,12 +805,14 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     computerImages: run.computerImages,
     cwd: run.cwd,
     names: run.machine ? [run.machine.files] : run.names,
+    ...(run.machine ? { machine: run.machine } : {}),
     kindTools,
     ...(run.computer ? { computer: run.computer } : {}),
     ...(run.apart ? { apart: { kind: run.apart, screenshot: kindTools.includes("computer_screenshot") } } : {}),
     hostTools(names, options) {
       const search = grep && names.includes("read") && !names.includes("grep");
-      return bindTools(run, registry, search ? [...names, "grep"] : names, options);
+      const granted = search ? [...names, "grep"] : names;
+      return bindTools(run, createRegistry(registryOptions, granted), granted, options);
     },
     backgroundEnded: () => endedBackground,
     async settleProject(settleOptions) {
@@ -816,6 +824,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     },
     async end(endOptions) {
       run.ending(options.endCut?.());
+      if (run.machine) return;
       endedBackground += await endBackground(run.hands);
       // Asked only now: a claim lost while its background processes were ending is seen.
       await run.sweep(() => stillSaid(endOptions?.sweep));

@@ -9,12 +9,14 @@ import { goalAside } from "../dist/runner/wake-rows.js";
 import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { GOAL, runEntries, server } from "./goes-on-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { until } from "./trigger-support.mjs";
 
 const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 3600 }]])}`;
 
 /** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
 async function broken(t, harness, more, { up, ...options } = {}) {
+  await serverStoreOnTarget();
   const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
   up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
@@ -39,7 +41,7 @@ for (const [harness, what, more, summary] of [
   ["claude-agent", "broke off", "End interrupted.", "the turn was interrupted"],
   ["codex", "broke off", "End interrupted.", "the turn was interrupted"],
 ]) {
-  test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most, and again after the person's message`, { timeout: 280_000 }, async (t) => {
+  test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most; a Stop after the third is kept and takes broke_off away, and it opens again after the person's message`, { timeout: 280_000 }, async (t) => {
     const { api, run, over, wake, view, ends } = await broken(t, harness, more);
     const first = await view();
     assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.goes_on], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
@@ -47,8 +49,10 @@ for (const [harness, what, more, summary] of [
       assert.deepEqual(await wake(), ["sent", null], `opening ${n}`);
       await over(n);
     }
-    assert.deepEqual((await ends()).map(({ brokeOff, summary }) => [brokeOff, summary]), [[true, summary], [true, summary], [true, summary], [undefined, `${summary}. It woke three times and gave no answer, so it waits for you.`]]);
-    assert.deepEqual([(await view()).wake, await wake()], [undefined, ["skipped", RUN_STOPPED]]);
+    assert.deepEqual((await ends()).map(({ brokeOff, byItself, summary }) => [brokeOff, byItself, summary]), [[true, true, summary], [true, true, summary], [true, true, summary], [undefined, true, `${summary}. It woke three times and gave no answer, so it waits for you.`]]);
+    assert.deepEqual([(await view()).wake, (await view()).pending, await wake()], [undefined, { kind: "stopped", broke_off: true }, ["skipped", RUN_STOPPED]]);
+    assert.equal((await api("POST", `/runs/${run}/stop`)).body.stopped, true, "a stop is kept though no wake would open it");
+    assert.deepEqual((await view()).pending, { kind: "stopped" });
     assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
     await over(4);
     assert.deepEqual([(await ends()).at(-1).brokeOff, await wake()], [true, ["sent", null]]);
@@ -86,9 +90,11 @@ for (const [what, more, act] of [
 ]) {
   test(`${what}: the run's own wake opens nothing`, { timeout: 150_000 }, async (t) => {
     const { api, store, run, wake, view } = await broken(t, "claude-agent", more);
+    const atRest = (await view()).pending;
     assert.ok((await api("POST", `/runs/${run}/${act}`)).status < 300);
     const before = (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length;
     assert.equal((await view()).wake, undefined);
+    assert.deepEqual([atRest, (await view()).pending], [{ kind: "stopped", broke_off: true }, act === "stop" ? { kind: "stopped" } : null], "it broke off, until somebody stops it");
     assert.equal((await wake())[0], "skipped");
     assert.equal((await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length, before);
   });

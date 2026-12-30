@@ -121,6 +121,15 @@ export interface AnthropicPolicyOptions {
   onThinkingDisabled?: (request: { model: string }) => void;
   /** The day of the run's clock (YYYY-MM-DD) when the host set one; the CLI's date lines say it (`CLI_DATE`). */
   day?: () => string;
+  /** How the CLI's requests for a summary are told from the turn's own. Absent: they are not. */
+  summary?: SummaryMark;
+}
+
+/** What the session's PreCompact hook has the CLI add to its request for a summary (`words`), and whether the hook ran since
+ *  the last answer request that is no summary (`asked`). */
+export interface SummaryMark {
+  readonly words: string;
+  asked: boolean;
 }
 
 /** `now`'s day in `zone` (default UTC) as YYYY-MM-DD, the form the CLI's date line takes. */
@@ -500,6 +509,17 @@ export function anthropicAnswers(body: Record<string, unknown>, options: Pick<An
   return Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && typeof tool.name === "string" && allowed.has(tool.name));
 }
 
+/** Whether a Messages body is the CLI's request for a summary, which offers the session's tools like the turn's own: the
+ *  PreCompact hook ran, and its words are in the last text of the last user message. A person may write those words too. */
+function anthropicSummarises(body: Record<string, unknown>, mark: SummaryMark): boolean {
+  if (!mark.asked) return false;
+  const last: unknown = Array.isArray(body.messages) ? body.messages.findLast((message) => isPlain(message) && message.role === "user") : undefined;
+  const content = isPlain(last) ? last.content : undefined;
+  const block: unknown = Array.isArray(content) ? content.findLast((one) => isPlain(one) && one.type === "text") : undefined;
+  const text = isPlain(block) ? block.text : content;
+  return (mark.asked = typeof text === "string" && text.includes(mark.words));
+}
+
 /** The Claude Agent CLI's provider policy for one session. */
 /** The input tokens the provider bills for `body` beyond its bytes (`providerInputOverhead`, with its sources): the
  *  tool-use system prompt when it has tools, and each image at the most it can be billed as by its size, in place of the
@@ -660,6 +680,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
+    ...(options.summary ? { summarises: (body: Record<string, unknown>) => anthropicSummarises(body, options.summary!) } : {}),
     // The CLI sends a call whose input did not parse back under a field of its own, with the text it had.
     brokenCalls: (body) => messagesBrokenRow(body, (call) => isPlain(call.input) && isPlain(call.input.__unparsedToolInput)),
   };

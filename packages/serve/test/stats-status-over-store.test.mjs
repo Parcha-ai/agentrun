@@ -47,7 +47,7 @@ test("a run's status alone is its view's: queued, cancelled or stopped before it
   await same(store, "r-queued", deps, "queued");
   await same(store, "r-cancel", deps, "cancelled");
   await same(store, "r-cancelled", deps, "cancelled");
-  await same(store, "r-stopped", deps, "queued");
+  await same(store, "r-stopped", deps, "input_required");
   await same(store, "r-done", deps, "completed");
   assert.equal(await statusOverStore(store, "r-stop", deps), (await viewOverStore(store, "r-stop", deps)).status, "a stop asked before its first claim");
   assert.equal(await statusOverStore(store, "r-none", deps), undefined, "no such run");

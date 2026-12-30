@@ -2,12 +2,13 @@
 // each request's record keeps a mark of its body (how many items its input held, and a hash of them and of every field
 // that bills input), and a request that carries all of it unchanged is that answer's billed input and what it adds, as
 // the same process bounds it (messagesInputAfter, responsesInputAfter). Anything else says nothing, and the request keeps
-// its other bounds. No network: the provider is a scripted fetch.
+// its other bounds. One whose system prompt alone differs is that bill, the whole new prompt's bytes, what it adds and its
+// shared thinking, none of it expected cached. No network: the provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { LOCAL_COUNT_MARGIN, messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { LOCAL_COUNT_MARGIN, messagesCachedAfter, messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const KEY = 'session-key-for-tests';
@@ -69,8 +70,8 @@ for (const [name, api] of Object.entries(APIS)) {
 
   test(`${name}: a mark is a count and a hash, never text; a body with no items has none`, () => {
     const mark = api.mark(api.first);
-    assert.deepEqual(Object.keys(mark).sort(), ['hash', 'items']);
-    assert.equal(Buffer.from(mark.hash, 'base64').length, 32);
+    assert.deepEqual(Object.keys(mark).sort(), ['hash', 'items', 'withoutPrompt']);
+    for (const hash of [mark.hash, mark.withoutPrompt]) assert.equal(Buffer.from(hash, 'base64').length, 32);
     assert.equal(api.mark({ ...api.first, [api.list]: [] }), undefined);
     assert.equal(api.mark({ ...api.first, [api.list]: 'hello' }), undefined);
   });
@@ -262,6 +263,137 @@ for (const [name, api] of Object.entries(APIS)) {
     }
   });
 }
+
+/** What a stand-in provider bills for a body: a token for every four bytes of all that bills input. */
+const standIn = ({ max_tokens: _max, max_output_tokens: _out, stream: _stream, metadata: _meta, model: _model, ...billed }) => Math.ceil(bytes(billed) / 4);
+const RECOVERY = '[Recovery] Your previous turn was interrupted. ';
+
+for (const [name, api] of Object.entries(APIS)) {
+  const messages = api.list === 'messages';
+  const field = messages ? 'system' : 'instructions';
+  const prompt = (text) => (messages ? [{ type: 'text', text, cache_control: { type: 'ephemeral' } }] : text);
+  const words = 'You look things up. '.repeat(400);
+  // A history that is most of the request, as a run's is once it has read a few files.
+  const history = messages ? { role: 'user', content: 'x'.repeat(100_000) } : says('user', 'x'.repeat(100_000));
+  const before = { ...api.first, [field]: prompt(words), [api.list]: [...api.first[api.list], history] };
+  const policy = { inputAfter: api.after, inputMark: api.mark, inputAfterMark: api.afterMark };
+  const margin = messages ? 0 : LOCAL_COUNT_MARGIN.perItem + LOCAL_COUNT_MARGIN.perRequest;
+  const addedOf = (items) => bytes(items) + (messages ? 0 : LOCAL_COUNT_MARGIN.perItem * items.length + LOCAL_COUNT_MARGIN.perRequest);
+  const more = api.adds.slice(0, 1);
+  const changed = (text, from = before) => ({ ...from, [field]: prompt(text), [api.list]: [...from[api.list], ...more] });
+  const PROMPTS = {
+    grown: RECOVERY + words, shrunk: 'Briefly.', replaced: 'Answer in French. '.repeat(900),
+  };
+
+  test(`${name}: under another system prompt the bound is the bill, the whole new prompt, and what is added, never below the bill`, async (t) => {
+    const billed = standIn(before);
+    const recorded = JSON.parse(JSON.stringify({ mark: api.mark(before), inputTokens: billed }));
+    const { [field]: _prompt, ...without } = changed('');
+    for (const [what, body] of [...Object.entries(PROMPTS).map(([what, text]) => [what, changed(text)]), ['dropped', without]]) {
+      const figure = billed + (body[field] === undefined ? 0 : bytes(body[field])) + addedOf(more);
+      assert.deepEqual(api.afterMark(recorded, body), { atMost: figure, promptChanged: true }, what);
+      assert.ok(figure >= standIn(body), what);
+      const later = await processOn(t, await sentBefore(t, { body: before, billed, policy }), { policy });
+      assert.equal(await later.send(body), 200);
+      assert.equal(later.asked[0].inputTokensMax, figure, what);
+      assert.ok(figure < bytes(body), what);
+      assert.equal(later.bounds()[0].by, 'recorded_prompt_changed', what);
+    }
+  });
+
+  test(`${name}: a bill near the old body's bytes leaves the new request its bytes, never more`, async (t) => {
+    const later = await processOn(t, await sentBefore(t, { body: before, billed: bytes(before), policy }), { policy });
+    const body = changed(PROMPTS.grown);
+    assert.equal(await later.send(body), 200);
+    assert.equal(later.asked[0].inputTokensMax, bytes(body));
+    assert.equal(later.bounds()[0].by, 'bytes');
+  });
+
+  test(`${name}: another prompt with a tool, the model or an earlier item changed, or a record from before, keeps the bytes`, async (t) => {
+    const body = changed(PROMPTS.grown);
+    const [one, ...rest] = body[api.list];
+    const cases = {
+      'one tool changed': { ...body, tools: [{ ...body.tools[0], name: 'search' }] },
+      'another model': { ...body, model: 'n' },
+      'an earlier item changed': { ...body, [api.list]: [{ ...one, role: 'other' }, ...rest] },
+    };
+    for (const [what, later] of Object.entries(cases)) {
+      const process = await processOn(t, await sentBefore(t, { body: before, policy }), { policy });
+      assert.equal(await process.send(later), 200, what);
+      assert.equal(process.asked[0].inputTokensMax, bytes(later), what);
+      // A request on another model than the session's writes no input bound line.
+      assert.equal(process.bounds()[0]?.by, what === 'another model' ? undefined : 'bytes', what);
+    }
+    const { withoutPrompt: _without, ...old } = api.mark(before);
+    const process = await processOn(t, await withMark(await sentBefore(t, { body: before, policy }), old), { policy });
+    assert.equal(await process.send(body), 200);
+    assert.equal(process.asked[0].inputTokensMax, bytes(body));
+    assert.equal(process.bounds()[0].by, 'bytes');
+  });
+
+  test(`${name}: under another system prompt all of the shared thinking counts, with and without a note before`, async (t) => {
+    const thought = messages
+      ? { role: 'assistant', content: [{ type: 'thinking', thinking: 'Vérifier. '.repeat(100), signature: 's'.repeat(120) }, { type: 'redacted_thinking', data: 'd'.repeat(240) }] }
+      : { type: 'reasoning', summary: [], encrypted_content: 'x'.repeat(480) };
+    const thinking = messages ? bytes(thought.content[0]) + bytes(thought.content[1]) : bytes(thought);
+    const shared = { ...before, [api.list]: [...before[api.list], thought] };
+    const body = changed(PROMPTS.grown, shared);
+    for (const noted of [false, true]) {
+      const billed = standIn(shared);
+      const noting = { ...policy, addNote: (sent, text) => ({ ...sent, [api.list]: [...sent[api.list], messages ? { role: 'user', content: text } : says('developer', text)] }) };
+      const store = await sentBefore(t, { body: shared, billed, policy: noting, note: noted ? () => 'Finish.' : undefined });
+      const later = await processOn(t, store, { policy });
+      assert.equal(await later.send(body), 200);
+      assert.equal(later.asked[0].inputTokensMax, billed + bytes(body[field]) + thinking + addedOf(more), `noted ${noted}`);
+      assert.ok(later.asked[0].inputTokensMax >= standIn(body));
+    }
+  });
+
+  test(`${name}: a mark under another prompt again, a second process later, is bounded by that process's bill`, async (t) => {
+    const store = await sentBefore(t, { body: before, billed: 900, policy });
+    const second = changed(`${RECOVERY}One call. ${words}`);
+    assert.equal(await (await processOn(t, store, { billed: 3_000, policy })).send(second), 200);
+    const third = await processOn(t, store, { policy });
+    const body = changed(`${RECOVERY}Two calls. ${words}`, second);
+    assert.equal(await third.send(body), 200);
+    // The Responses item both now share is a reasoning item: under another prompt it counts again, at its bytes.
+    assert.equal(third.asked[0].inputTokensMax, 3_000 + bytes(body[field]) + addedOf(more) + (messages ? 0 : bytes(more[0])));
+    assert.equal(third.bounds()[0].by, 'recorded_prompt_changed');
+  });
+
+  test(`${name}: the record keeps counts and hashes of a request, never its words`, async (t) => {
+    const records = await (await sentBefore(t, { body: before, policy })).read('chat:c');
+    const mark = records.find((r) => r.kind === RUNNER_RECORDS.request).data.inputMark;
+    assert.deepEqual(Object.fromEntries(Object.entries(mark).map(([key, value]) => [key, typeof value])), { items: 'number', hash: 'string', withoutPrompt: 'string', noted: 'boolean' });
+    for (const hash of [mark.hash, mark.withoutPrompt]) assert.match(hash, /^[A-Za-z0-9+/]{43}=$/);
+    assert.doesNotMatch(JSON.stringify(records), /You look things up|capital of France|xxxxxxxx/);
+  });
+}
+
+// The run's cap as it prices a run whose host expects what was cached: the last request held 59,000 tokens, nearly all of
+// them from the cache, and the replaced process's first is billed with all of them newly written.
+test('Messages: a replaced process sets aside no less than a bill that writes the whole prompt to the cache again', async (t) => {
+  const billed = 59_000;
+  const rates = { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 };
+  const system = (text) => [{ type: 'text', text, cache_control: { type: 'ephemeral' } }];
+  const words = 'You look things up. '.repeat(400);
+  const before = { ...first, system: system(words), messages: [...first.messages, { role: 'user', content: 'x'.repeat(230_000) }] };
+  const body = { ...before, system: system(RECOVERY + words), messages: [...before.messages, ...adds.slice(0, 1)] };
+  const judge = beforeRequestOf({ capUsd: () => 10, capPricing: 'expected', modelOf: () => ({ id: 'm', api: 'anthropic-messages', price: rates, outputCeiling: 4_096 }) });
+  const verdicts = [];
+  const options = {
+    billed, policy: { cachedAfter: messagesCachedAfter, outputAsked: () => 4_096, limitOutput: (sent, n) => ({ ...sent, max_tokens: n }) },
+    admit: async (request) => { const verdict = await judge(request); verdicts.push(verdict); return verdict; },
+  };
+  const later = await processOn(t, await sentBefore(t, { ...options, body: before }), options);
+  assert.equal(await later.send(body), 200);
+  const request = later.asked[0];
+  assert.equal(later.bounds()[0].by, 'recorded_prompt_changed');
+  assert.equal(request.inputTokensCached, undefined);
+  const written = billed + bytes(adds.slice(0, 1));
+  assert.ok(request.inputTokensMax >= written && request.inputTokensMax < bytes(body), String(request.inputTokensMax));
+  assert.ok(verdicts.at(-1).holdUsd >= (written * rates.cacheWrite + 4_096 * rates.output) / 1e6, String(verdicts.at(-1).holdUsd));
+});
 
 async function withMark(source, mark) {
   const records = await source.read('chat:c');

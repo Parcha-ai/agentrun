@@ -59,8 +59,8 @@ function processes(root, log) {
     const end = Date.now() + ms;
     while (!done() && Date.now() < end) await new Promise((resolve) => { const wake = () => { waiting.delete(wake); clearTimeout(timer); resolve(); }; const timer = setTimeout(wake, Math.max(1, end - Date.now())); waiting.add(wake); });
   };
-  return {
-    all,
+  const machine = { all, deaf: false };
+  return Object.assign(machine, {
     methods: {
       "process.start": ({ argv }) => {
         const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, startedAt: Date.now(), out: "", exitCode: null, signal: null };
@@ -81,11 +81,11 @@ function processes(root, log) {
         const text = stream === "stdout" ? one.out.slice(offset) : "";
         return { data: b64(text), nextOffset: offset + text.length, dropped: 0, exited: !one.running, size: one.out.length };
       },
-      "process.signal": ({ id, signal }) => { log.push(`${signal} to ${id}`); const one = all.get(id); if (signal === "KILL") setTimeout(() => over(one, { signal: "KILL" }), 5); return {}; },
+      "process.signal": ({ id, signal }) => { log.push(`${signal} to ${id}`); const one = all.get(id); if (signal === "KILL" && !machine.deaf) setTimeout(() => over(one, { signal: "KILL" }), 5); return {}; },
       "process.wait": async ({ id, timeoutMs }) => { const one = all.get(id); await waitFor(() => !one.running, timeoutMs); return { running: one.running, exitCode: one.exitCode, signal: one.signal }; },
-      "process.list": () => ({ processes: [...all.values()].map(({ id, argv, running, exitCode, signal, startedAt, endedAt }) => ({ id, argv, running, exitCode, signal, startedAt, endedAt: endedAt ?? null, pty: false })), truncated: false, next: all.size }),
+      "process.list": () => ({ processes: [...all.values()].map(({ id, pid, argv, running, exitCode, signal, startedAt, endedAt }) => ({ id, pid, argv, running, exitCode, signal, startedAt, endedAt: endedAt ?? null, pty: false })), truncated: false, next: all.size }),
     },
-  };
+  });
 }
 
 /** A sandbox any runner reaches (Daytona's stand-in), the run's folder copied into it, kept at a runner's stop. */
@@ -111,7 +111,7 @@ function sandboxes(log) {
       const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } });
       const running = processes(root, log);
       Object.assign(computer.overrides, running.methods);
-      held.set(ref.id, { ref, labels: spec.labels, computer, processes: running.all });
+      held.set(ref.id, { ref, labels: spec.labels, computer, processes: running.all, machine: running });
       return { ok: true, value: ref };
     },
     async connect(ref) {
@@ -136,14 +136,37 @@ function sandboxes(log) {
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
     async release(ref) {
+      for (const one of held.get(ref.id)?.processes.values() ?? []) if (one.running) { clearTimeout(one.timer); one.running = false; log.push(`${one.id} gone with ${ref.id}`); }
       log.push(`${ref.id} deleted`);
-      for (const one of held.get(ref.id)?.processes.values() ?? []) if (one.running) { clearTimeout(one.timer); one.running = false; }
       held.delete(ref.id);
       return { ok: true, value: undefined };
     },
   };
   return box;
 }
+
+/** `target` as a runner that may die sees it: once `life.over`, nothing it asks there is done or answered, as of a process
+ *  that was killed. */
+const mortal = (target, life) => {
+  const serves = (value) => value !== null && typeof value === "object" && Object.getPrototypeOf(value) !== Array.prototype && !ArrayBuffer.isView(value) && Reflect.ownKeys(value).concat(Reflect.ownKeys(Object.getPrototypeOf(value) ?? {})).some((key) => key !== "constructor" && typeof value[key] === "function");
+  const own = (value) => (serves(value) && !(value instanceof AbortSignal) && !(value instanceof Map) && !(value instanceof Set) && !(value instanceof Date) ? mortal(value, life) : value);
+  return new Proxy({}, {
+    get: (_, key) => {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return own(value);
+      return (...args) => {
+        // Its row's end has it refused, so nothing of it waits on.
+        const never = () => new Promise((_, refuse) => life.left.push(() => refuse(new Error("the runner is dead"))));
+        if (life.over) return never();
+        const answer = value.apply(target, args);
+        return answer instanceof Promise ? answer.then((it) => (life.over ? never() : own(it))) : own(answer);
+      };
+    },
+    has: (_, key) => key in target,
+    ownKeys: () => Reflect.ownKeys(target),
+    getOwnPropertyDescriptor: (_, key) => (key in target ? { value: Reflect.get(target, key, target), configurable: true, enumerable: true, writable: true } : undefined),
+  });
+};
 
 /** What each harness is run on here, and its name for bash. Codex's model is asked at the server's own gateway: one of
  *  its classic ones, which calls bash by name and so needs no jail for its code mode. */
@@ -203,16 +226,19 @@ async function opened(t, { where, commands, harness = "pi" }) {
   const control = archilControlFetch();
   const say = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ...modelEnv(gw.url), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
-  const computerDeps = { kinds: KINDS, providers: { daytona: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none" }), check: { readBackOf }, log: say };
-  const start = async (name) => {
-    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
-    stores.push(store);
+  const depsOf = (provider) => ({ kinds: KINDS, providers: { daytona: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none" }), check: { readBackOf }, log: say });
+  /** Starts runner `name`. With `life`, it dies as `life.over` is set: its store and the computers' vendor hear no more of it. */
+  const start = async (name, { life, timing = TIMING } = {}) => {
+    const opened = await openSqliteStore({ dataDir: dir, role: "runner" });
+    stores.push(opened);
+    const store = life ? mortal(opened, life) : opened;
+    const computerDeps = depsOf(life ? mortal(docker.provider, life) : docker.provider);
     const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log: say };
     const createLoop = where === "process"
       ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: say })
       : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
-    const runner = startRunner({ store, name, ...TIMING, createLoop, onEvent: () => {} });
-    runners.push(runner);
+    const runner = startRunner({ store, name, ...timing, createLoop, onEvent: () => {} });
+    runners.push(life ? { close: () => { life.over = false; for (const refuse of life.left.splice(0)) refuse(); return runner.close(); } } : runner);
     return runner;
   };
   const ended = () => until(async () => { const row = await server.runs.get(RUN); return !["queued", "running"].includes(row.state) && row.runner === null && row; }, "the run ends", 60_000)
@@ -239,6 +265,10 @@ for (const [where, harness] of [["runner", "pi"], ["process", "pi"], ["process",
     assert.ok(!run.log.includes("p1 ran to its end"), "the cut command did not go on");
     const ended = closed.indexOf("p1 ended by KILL");
     assert.ok(ended >= 0 && ended < closed.indexOf("connection to c1 closed"), "it was ended before the runner let go of the computer");
+    // The next claim's model is told what is known of it, in place of an outcome nobody knows.
+    const asked = JSON.stringify(run.gw.requests.at(-1).body);
+    assert.match(asked, /the server running this command had to stop, so it ended the command after \d+ seconds?, before it was finished/);
+    assert.doesNotMatch(asked, /may or may not have taken effect|outcome is unknown|it may have taken effect/);
   });
 }
 
@@ -279,4 +309,58 @@ test("two stops, one right after the other: the command each one cuts is ended b
   assert.equal((await run.ended()).state, "ended");
   assert.deepEqual(run.docker.made, ["c1"]);
   assert.deepEqual(run.log.filter((line) => /^p\d (starts|ended|ran)/.test(line)), ["p1 starts one.txt", "p1 ended by KILL", "p2 starts two.txt", "p2 ended by KILL"]);
+});
+
+for (const [where, harness] of [["runner", "pi"], ["process", "claude-agent"]]) {
+  test(`a command whose end the stopping runner could not see is looked for by the next one in the same computer, and ended before its model hears a word (${harness}, ${where})`, { timeout: 120_000 }, async (t) => {
+    const run = await opened(t, { where, harness, commands: ["slow 60000 once.txt"] });
+    const first = await run.start("runner-a");
+    await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 60_000);
+    // The computer takes the signal and nothing comes of it, as of a program that hangs in the kernel.
+    const { machine } = run.docker.held.get("c1");
+    machine.deaf = true;
+    await first.close();
+    assert.equal(machine.all.get("p1").running, true);
+    machine.deaf = false;
+    const asked = run.gw.requests.length;
+    await run.start("runner-b");
+    await until(() => run.gw.requests.length > asked, "the next model request", 60_000);
+    assert.equal(machine.all.get("p1").running, false, "ended before the model was asked");
+    assert.equal((await run.ended()).state, "ended");
+    assert.deepEqual(run.docker.made, ["c1"]);
+    assert.match(JSON.stringify(run.gw.requests.at(-1).body), /The command still ran when the next server took over, which ended it before it was finished/);
+  });
+}
+
+test("a command that neither runner can see end holds the next claim up for the bound alone: the run goes on, and its model is told that the outcome is not known", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t, { where: "runner", commands: ["slow 60000 once.txt"] });
+  const first = await run.start("runner-a");
+  await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 60_000);
+  run.docker.held.get("c1").machine.deaf = true;
+  await first.close();
+  await run.start("runner-b");
+  assert.equal((await run.ended()).state, "ended");
+  assert.deepEqual(run.docker.made, ["c1"]);
+  const body = JSON.stringify(run.gw.requests.at(-1).body);
+  assert.doesNotMatch(body, /had to stop/, "never said ended");
+  assert.match(body, /interrupted before it reported an outcome/);
+});
+
+test("a runner that dies at once ends nothing: the next one lets the old computer go, the command with it, before it asks the model, and says that the outcome is not known", { timeout: 120_000 }, async (t) => {
+  const timing = { ...TIMING, leaseMs: 4_000, renewEveryMs: 500, stopMarginMs: 1_000 };
+  const run = await opened(t, { where: "runner", commands: ["slow 60000 once.txt"] });
+  const life = { over: false, left: [] };
+  await run.start("runner-a", { life, timing });
+  await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 60_000);
+  life.over = true;
+  const asked = run.gw.requests.length;
+  await run.start("runner-b", { timing });
+  await until(() => run.gw.requests.length > asked, "the next model request", 60_000);
+  assert.ok(run.log.indexOf("p1 gone with c1") >= 0 && run.log.includes("c1 deleted"), run.log.join("\n"));
+  assert.equal((await run.ended()).state, "ended");
+  assert.deepEqual(run.docker.made.slice(0, 2), ["c1", "c2"], "a new computer");
+  const body = JSON.stringify(run.gw.requests.at(-1).body);
+  assert.doesNotMatch(body, /had to stop/);
+  assert.match(body, /interrupted before it reported an outcome/);
+  assert.match(body, /your computer was replaced/);
 });

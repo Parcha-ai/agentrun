@@ -129,10 +129,15 @@ export const isGmailAccount = (account: Pick<EmailAccount, "preset" | "imap">): 
 
 /** The authserv-id Gmail's receiving servers write on the Authentication-Results they put on every message they take in. */
 export const GMAIL_AUTHSERV_ID = "mx.google.com";
+/** Each provider whose authserv-id is known, by the IMAP server it is reached at. */
+const AUTHSERV_IDS: ReadonlyMap<string, string> = new Map([[PRESETS.gmail!.imap.host, GMAIL_AUTHSERV_ID]]);
 /** The authserv-id (RFC 8601) the account's provider's receiving servers write on their own Authentication-Results, the
- *  only ones a starter's DMARC pass is read from (authentication.ts dmarcPassed): Gmail's (isGmailAccount). Undefined for
- *  any other provider, whose id isn't known here, so no message there carries a verdict (fail closed). */
-export const authservIdOf = (account: Pick<EmailAccount, "preset" | "imap">): string | undefined => (isGmailAccount(account) ? GMAIL_AUTHSERV_ID : undefined);
+ *  only ones a starter's DMARC pass is read from (authentication.ts dmarcPassed). The provider is the server the account
+ *  connects to, by its exact name, never its preset or its address. Undefined for any other server, whose id isn't known
+ *  here, so no message there carries a verdict (fail closed). */
+export const authservIdOf = (account: Pick<EmailAccount, "preset" | "imap">): string | undefined =>
+  // key-gate: loopback-rule the loopback fakes stand in for the preset they are saved under
+  AUTHSERV_IDS.get(account.imap.host === PLAINTEXT_HOST ? (PRESETS[account.preset]?.imap.host ?? "") : account.imap.host.toLowerCase());
 
 /** The account's public part as kept now, never its password; undefined when none is kept or it does not open. */
 export async function keptAccount(store: AccountStore, sealKey: Buffer, account = DEFAULT_ACCOUNT): Promise<EmailAccount | undefined> {

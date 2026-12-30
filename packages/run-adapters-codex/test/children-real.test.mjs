@@ -358,6 +358,72 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   await a.close();
 });
 
+test("a message that comes as the main thread's turn ends, before that end is heard, reaches it while its sub-agent works", { skip, timeout: 60_000 }, async (t) => {
+  let finish, sent;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    const said = JSON.stringify(body.input);
+    return [words(said.includes('child done') ? 'all in' : said.includes('hurry') ? 'told it' : 'waiting')];
+  });
+  const a = await w.open_();
+  // This process stands still while Codex ends the turn: the message leaves for a turn that is over.
+  const push = w.events.push.bind(w.events);
+  w.events.push = (event) => {
+    if (event.type === 'text' && event.delta === 'waiting') {
+      for (const end = Date.now() + 700; Date.now() < end;);
+      sent = a.steer('hurry');
+    }
+    return push(event);
+  };
+  await a.send('go');
+  const main = () => w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta);
+  try {
+    await until(() => main().includes('told it'), 15_000);
+    assert.equal(w.children().get('child_a').state, 'running', 'its sub-agent works still');
+  } finally {
+    finish();
+  }
+  await sent;
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual(main(), ['waiting', 'told it', 'all in']);
+  assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
+  await a.close();
+});
+
+for (const model of [CLASSIC, CODE]) test(`${model}: a turn whose main thread rests has not ended for its terminals until its sub-agent has`, { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, model, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    const said = JSON.stringify(body.input);
+    return [words(said.includes('child done') ? 'all in' : said.includes('hurry') ? 'told it' : 'waiting')];
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const ends = [];
+  let joined = false;
+  const tui = a.attach({ send: (m) => void (m.id === 1 ? (joined = true) : m.method === 'turn/completed' && ends.push([a.turning, a.ending])) }, { submit: async () => {}, interrupt: async () => {} });
+  tui.receive({ id: 1, method: 'thread/resume', params: {} });
+  await until(() => joined);
+  const says = (text) => until(() => w.events.some((e) => e.type === 'text' && e.delta === text));
+  await a.send('go');
+  await says('waiting');
+  await until(() => ends.length === 1);
+  await a.steer('hurry');
+  await says('told it');
+  await until(() => ends.length === 2);
+  assert.equal(w.children().get('child_a').state, 'running');
+  assert.deepEqual([a.turning, a.ending], [true, false], 'a stop is this turn\'s, and so is a message');
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual([a.turning, a.ending], [false, true]);
+  assert.deepEqual(ends.slice(0, 2), [[true, false], [true, false]], 'as each terminal is told that the main thread rests');
+  tui.close();
+  await a.close();
+});
+
 for (const taken of [true, false]) test(`a message sent while the main thread rests, then a stop: ${taken ? 'one the main thread was asked with is said taken and stays' : 'one it was not asked with is not said taken and is gone'}, and it is never given to the sub-agent`, { skip, timeout: 60_000 }, async (t) => {
   const has = (one) => JSON.stringify(one.body.input).includes('hurry');
   const w = world(t, CLASSIC, async (who, k, body) => {
