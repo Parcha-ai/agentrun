@@ -42,6 +42,26 @@ export async function liveRows(store: Settings, runId: string, by: string, given
   return { [liveKey(runId)]: live, [liveByKey(runId)]: known.includes(by) ? known : [...known, by], [liveOverKey(runId)]: undefined };
 }
 
+/** Refuses a point that is not as fine as it should be, or that came too soon after the last. */
+function checkPoint(was: Live, body: Given, now: number): void {
+  const wrong = kindSpec("location").check(body, was.exact ? { exact: true } : {});
+  if (wrong) throw invalid([{ field: wrong.field || "body", reason: wrong.reason, message: "Send latitude, longitude, accuracy_m and at, as fine as the person's answer was." } as InputIssue]);
+  const wait = (was.put ?? -Infinity) + APART_MS - now;
+  if (wait <= 0) return;
+  const seconds = Math.ceil(wait / 1000);
+  throw new ApiError("rate_limited", `Points come too fast: send the next in ${seconds} s.`, { retry_after_ms: wait }, { "retry-after": String(seconds) });
+}
+
+/** putLive, with run `runId` read whole (`whole`) only for a point that is not refused before. `sees`: whether the caller's
+ *  credential reaches the run at all. Only the one who shares a place is refused early: any other gets `whole`'s answer. */
+export async function sendLive(store: Settings, runId: string, { sees, whole }: { sees(): Promise<boolean>; whole(): Promise<RunMoment> }, by: string | undefined, body: Given, now: () => number): Promise<Sharing> {
+  if (by !== undefined && (await sees())) {
+    const was = await read(store, runId);
+    if (was?.by === by && !timeOver(was, now())) checkPoint(was, body, now());
+  }
+  return putLive(store, await whole(), by, body, now());
+}
+
 /** What anybody gets who shares nothing with the run now and never did: the answer for a run there is none of. */
 async function requireSharer(store: Settings, run: RunMoment, by: string | undefined): Promise<string> {
   if (by === undefined || !(await sharers(store, run.id)).includes(by)) throw new ApiError("not_found", `no run ${run.id}`);
@@ -61,13 +81,7 @@ export async function putLive(store: Settings, run: RunMoment, by: string | unde
       if (await end(store, run.id, was, why)) return { sharing: "over", ended_by: why };
       continue;
     }
-    const wrong = kindSpec("location").check(body, was.exact ? { exact: true } : {});
-    if (wrong) throw invalid([{ field: wrong.field || "body", reason: wrong.reason, message: "Send latitude, longitude, accuracy_m and at, as fine as the person's answer was." } as InputIssue]);
-    const wait = (was.put ?? -Infinity) + APART_MS - now;
-    if (wait > 0) {
-      const seconds = Math.ceil(wait / 1000);
-      throw new ApiError("rate_limited", `Points come too fast: send the next in ${seconds} s.`, { retry_after_ms: wait }, { "retry-after": String(seconds) });
-    }
+    checkPoint(was, body, now);
     const held = run.waitsOnPerson || run.awaitingAnswer || run.waitingApprovalId !== undefined;
     const newer = Date.parse(body.at as string) - Date.parse(was.point.at as string);
     // One older than the kept one says nothing of now. The kept one sent again is no new place, but the device is still there.

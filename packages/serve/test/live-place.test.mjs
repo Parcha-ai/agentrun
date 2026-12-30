@@ -10,7 +10,7 @@ import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveKey, liveOverKey } from "../dist/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sweepLive } from "../dist/live-place.js";
+import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -77,7 +77,7 @@ async function until(done, ms = 30_000) {
   }
 }
 const over = async (answer, why) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "over", ended_by: why }]);
-/** What putLive told, in one word or two. */
+/** What putLive or sendLive told, in one word or two. */
 const said = async (telling) => Object.values(await telling).join(" ");
 const on = async (answer) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "on" }]);
 const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
@@ -685,6 +685,27 @@ test("another caller is told what one is told of a run there is none of", { time
   await follow(api, run.id, ["completed"]);
   assert.deepEqual(words(await run.put({}, theirs), run.id), words(none, "no-such-run"));
   await over(run.put({}, mine), "done");
+});
+
+test("the run is read whole only for a point that is not refused, and for whoever does not share", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  const moment = { id: "run-reads", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+  await begin(store, moment.id, "token:a", { ...gate(), live: true }, now);
+  let wholes = 0;
+  const send = async (by, point, ms, seen = true) => {
+    const before = wholes;
+    const run = { sees: async () => seen, whole: async () => (wholes++, moment) };
+    const told = await said(sendLive(store, moment.id, run, by, point, () => now + ms)).catch((error) => error.code);
+    return [told, wholes - before];
+  };
+  assert.deepEqual(await send("token:a", gate({ at: at(10) }), 1_000), ["on", 1]);
+  for (let n = 0; n < 5; n += 1) assert.deepEqual(await send("token:a", gate({ at: at(20) }), 1_500 + n), ["rate_limited", 0]);
+  assert.deepEqual(await send("token:a", gate({ latitude: 52.516272 }), 9_000), ["input_invalid", 0]);
+  for (const [by, seen] of [["token:b", true], [undefined, true], ["token:b", false]]) assert.deepEqual(await send(by, gate(), 1_500, seen), ["not_found", 1]);
+  // One whose credential no longer reaches the run gets the run's own answer too, whatever they shared.
+  assert.equal((await send("token:a", gate(), 1_500, false))[1], 1);
+  assert.deepEqual(await send("token:a", gate({ at: at(30) }), 7_000), ["on", 1]);
 });
 
 test("a point is as fine as the question asked and the person gave, and no refusal repeats it", { timeout: 120_000 }, async (t) => {
