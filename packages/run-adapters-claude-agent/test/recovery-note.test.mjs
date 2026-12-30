@@ -138,8 +138,11 @@ for (const late of [true, false]) test(`a message a person stops once the CLI re
   await session.stopCalls();
   // The message's own turn: its CLI has read it.
   await session.recover();
-  while (!users.some((text) => text.includes(words))) await new Promise((resolve) => setTimeout(resolve, 5));
-  while (!late && !taken.includes('typed')) await new Promise((resolve) => setTimeout(resolve, 5));
+  const until = async (check, what) => {
+    for (const end = Date.now() + 30_000; !check(); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, what);
+  };
+  await until(() => users.some((text) => text.includes(words)), 'its CLI reads the message');
+  if (!late) await until(() => taken.includes('typed'), 'the message written down');
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, 'interrupted');
   await session.stopUnread(['typed']);
