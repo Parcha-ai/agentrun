@@ -1349,6 +1349,7 @@ __all__ = [
     "RotateWebhookSecretResponseDisabled",
     "Run",
     "RunClaim",
+    "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
@@ -8475,6 +8476,7 @@ class Run(_RunRequired, total=False):
     file_ids: list[str]
     warnings: list[InputIssue]
     claim: RunClaim | None
+    claim_history: list[RunClaimHistoryItem]
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -8783,6 +8785,9 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+RunClaimHistoryItem = TypedDict("RunClaimHistoryItem", {"runner": "str", "epoch": "int", "from": "str", "until": "str | None"})
 
 
 class RunPlace1(TypedDict):

@@ -1446,6 +1446,12 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {

@@ -141,6 +141,15 @@ export function runReadRoutes({
     return waiting ? { ...run, waiting } : run;
   }
 
+  /** `run` with the claims that held it (`claim_history`), added to this read alone; as it is with no rows to say, as for a
+   *  run that has neither ended nor stopped. */
+  async function withClaimHistory(run: Record<string, unknown>, store: Store): Promise<Record<string, unknown>> {
+    const claims = await store.runAttempts.held(String(run.run_id));
+    if (!claims.length) return run;
+    const at = (ms: number) => new Date(ms).toISOString();
+    return { ...run, claim_history: claims.map((one) => ({ runner: one.runner, epoch: one.epoch, from: at(one.claimedAt), until: one.leftAt === null ? null : at(one.leftAt) })) };
+  }
+
   /** The wake a completed run has still to come, and the one it missed (run-wake-view.ts), added to this read alone, as withWaiting's. */
   const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut)).get(String(run.run_id));
 
@@ -179,7 +188,9 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)) });
+          // The run may have ended since `ended` was read, and this view be the last its client asks for.
+          const said = ended || run.poll_after_ms === 0 ? await withClaimHistory(run, readSources.store) : run;
+          return send(res, 200, { ...(await withWaiting(said)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)) });
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();
@@ -190,7 +201,7 @@ export function runReadRoutes({
       const kept = await keptAnswers.read(id, `run ${origin}`, async (from) => {
         const run = await runRead(id, origin, from);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
-        return { body: run, final: run.poll_after_ms === 0 };
+        return { body: await withClaimHistory(run, from.store), final: run.poll_after_ms === 0 };
       });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
@@ -200,7 +211,9 @@ export function runReadRoutes({
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const wake = wakes && (await wakeNow(read));
-    const run = { ...(await withWaiting(read)), ...(wake || {}), ...(await teamNow(read)) };
+    // A run that ended since `ended` was read answers its last view here; one at work pays no read for its claims.
+    const said = read.poll_after_ms === 0 ? await withClaimHistory(read, readSources.store) : read;
+    const run = { ...(await withWaiting(said)), ...(wake || {}), ...(await teamNow(read)) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 
