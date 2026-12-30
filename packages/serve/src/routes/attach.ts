@@ -34,6 +34,8 @@ interface AttachUpgradeDeps {
   /** Why `cli`'s harness is not one this server offers now, as a message to the run is refused (refuseHarness), else none. */
   harnessOff(cli: PanePath[2]): Promise<string | undefined>;
   runOver(runId: string): Promise<boolean>;
+  /** Why a parked run has no session to attach to now, in words for the person: paused idle, or at its cap. None otherwise. */
+  standsStill(runId: string): Promise<string | undefined>;
   /** Whether the attach names a person (AgentRun-Caller) it may not: on anything but a server token, or in no shape the
    *  HTTP routes take (request-headers.ts) or the session can be told (run-caller.ts SESSION_CALLER). */
   callerRefused(req: IncomingMessage): boolean;
@@ -71,7 +73,7 @@ async function paneSession(runs: AttachUpgradeDeps["runs"], runId: string): Prom
 export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
   const { attach, viewers, stopping, bearer, authFailed, workspaceRequired, canNameWorkspace, pane, runOver, proxy } = deps;
   return {
-    paneUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, agentAttach: PanePath, deny: (status: string, code?: string) => void) {
+    paneUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, raw: string, agentAttach: PanePath, deny: (status: string, code?: string, message?: string) => void) {
       const [, runId, cli] = agentAttach;
       if (!ID.test(runId)) return deny("404 Not Found");
       if (!bearer(req.headers.authorization, req)) return (authFailed(raw, "agent_attach"), deny("401 Unauthorized"));
@@ -116,7 +118,11 @@ export function attachUpgradeRoutes(deps: AttachUpgradeDeps) {
         if (await deps.harnessOff(cli)) return deny("409 Conflict");
         if (signal.aborted) return void socket.destroy();
         const handover = await pane(runId, cli, signal, req.headers[WAKE_HEADER] !== undefined);
-        if (!handover) return deny("404 Not Found");
+        if (!handover) {
+          // Still a 404, as for a session not up yet; a run that stands still says so, for the CLI prints a refusal's words.
+          const why = signal.aborted ? undefined : await deps.standsStill(runId).catch(() => undefined);
+          return why === undefined ? deny("404 Not Found") : deny("404 Not Found", "not_found", why);
+        }
         if (socket.destroyed || deps.closing) return void socket.destroy();
         // Held while the caller's credential still opens this server (a key revoked, a session signed out: closed within
         // LIVE_RECHECK_MS, the session's socket with it) and the run is not over.

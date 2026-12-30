@@ -146,6 +146,7 @@ import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY
 import { screenWaitEnded } from "./browser-wait-ended.js";
 import { durationMs, logLine } from "./print.js";
 import { stepMarks, stepNow } from "./step-marks.js";
+import { IDLE_PAUSED_WORDS, idlePaused } from "./idle-pause.js";
 import { type RunMoment, type State, type Status } from "./run-view.js";
 import { learningWriteRoutes } from "./routes/learning-writes.js";
 import { agentWriteRoutes } from "./routes/agent-writes.js";
@@ -5773,6 +5774,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A run's own TUI's harness first: a retired pane's CLI (Claude Code's) names no pane harness.
     harnessOff: async (cli) => harnessRefusal(await harnessesAllowed(), runAttachHarnessOf(cli) ?? paneHarnessOf(cli)),
     runOver: (runId) => runOver(store, runId),
+    standsStill: async (runId) => {
+      const run = await store.runs.get(runId);
+      if (run?.state !== "parked") return undefined;
+      if (idlePaused(run)) return IDLE_PAUSED_WORDS;
+      // `paused` is a pending budget alone (store-view.ts pausedWords): a run parked on a question or for anything else says nothing.
+      return (await momentOverStore(store, runId, viewDepsFor(ownOriginOf())))?.paused ? "The run is paused at its cap." : undefined;
+    },
     // A member's attach (message-check.ts memberAttach), on a server behind a launch hook's host: only while each of their
     // turns is checked and the host answers. A server with no launch hook attaches as it always did. With the check on,
     // no attach while a runner that writes a client's turns unchecked is live (messageCheckKnown).

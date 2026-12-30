@@ -174,8 +174,8 @@ export function httpListener(deps: ListenerDeps) {
     const raw = rawPathOf(req);
     const viewing = LIVE_PATH.exec(raw);
     // A refusal with a `code` says it in a JSON error body, as an API refusal does (message-check.ts PANE_UNCHECKED).
-    const deny = (status: string, code?: string) => {
-      const body = code === undefined ? "" : JSON.stringify({ error: { code, message: `The attach was refused: ${code}.` } });
+    const deny = (status: string, code?: string, message = `The attach was refused: ${code}.`) => {
+      const body = code === undefined ? "" : JSON.stringify({ error: { code, message } });
       void socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${code === undefined ? "" : "Content-Type: application/json\r\n"}Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
     };
     // On loopback, the Host check every route gets (host-check.ts), first: a page that rebound a name of its own to this
