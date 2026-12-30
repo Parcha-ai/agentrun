@@ -17,7 +17,7 @@
 //   the run's thread whatever id was sent, and `thread/list` lists it alone.
 // - A few read-only methods pass as asked. Every other is refused.
 // A turn that ended at its question to the person (ask_person) is one the harness cut, so app-server says it was
-// interrupted: clients are told it completed, and read the call back as the agent's question (told, askedAtEnd).
+// interrupted: clients are told it completed, and read the call back as the agent's question (atQuestion, told).
 // app-server's notifications go to every client; its requests (a tool call, an approval) are the harness's to answer.
 import { randomUUID } from 'node:crypto';
 import { RpcError } from './app-server.js';
