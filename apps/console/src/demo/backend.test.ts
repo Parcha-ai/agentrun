@@ -216,6 +216,8 @@ describe("demo mode's backend", () => {
   it("takes an answer to a run's question, and goes on to write its files", async () => {
     const { v2, now } = demo();
     expect((await v2.getRun("demo-run-brief-question")).pending).toMatchObject({ kind: "question" });
+    const asked = (await v2.getTimeline("demo-run-brief-question")).rows.find((r) => r.kind === "tool_result" && r.tool_name === "ask_person");
+    expect(asked?.tool_result_preview).toBe("Asked the person: The network's bulletin says the 9-day dispute window starts on the first of next quarter; a trade article says a month later. Which date should the brief give? Waiting for their answer.");
     expect((await v2.listFiles("demo-run-brief-question")).files.map((f) => f.path)).toEqual(["inputs/message.md"]);
     await v2.sendMessage("demo-run-brief-question", "Use the bulletin's date.", "key-1");
     now.ms += 5 * 60_000;

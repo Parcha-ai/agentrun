@@ -2281,6 +2281,10 @@ original format, the janitor skips unused disk cleanup, and deleting a run that 
 its agent's legacy learning files there. With a rule or a regional key, deleting a run on a workspace disk
 removes only that run's folder. Use the same configuration on all servers and runners sharing a store.
 
+Deleting an agent leaves its folder, `agents/<agent>`, on its workspace's disk, and the log names both
+(`workspace_disk_agent_folder_kept`). Set `AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1` on the server to delete the folder
+with the agent; while a computer still holds it, or the disk can't be reached, the delete then answers 503 and is sent again.
+
 Removing a rule changes where new disks are created. Serve still uses the recorded region of each existing
 disk. Keep its regional key available for access and for the janitor to finish outstanding disk deletions.
 
@@ -5499,7 +5503,7 @@ A sleeping run holds no computer of its own: its folder is there when it wakes, 
 left running may not be, unless the computer is one the agent keeps (`computer.persistent`).
 
 While it sleeps, the run reads `completed`, with `wake: {trigger_id, why, at}` beside it (and `pull_requests`, those it waits for), and makes no model call. The
-console shows it as Sleeping, with why and until when, and a person can remove the wake there. Each wake is a turn of
+console shows it as Resting, with why and until when, and a person can remove the wake there. Each wake is a turn of
 the run: a spend cap a person set on it holds over all of them, and pauses the run when it is reached. A run with no cap
 can wake itself too.
 
@@ -7883,6 +7887,13 @@ not have been looked at. Such a run is kept like one that was given a place, wit
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
 title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
 covered place is left out.
+
+With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
+answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
+answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
+gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
+the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
+question that a fifth was added to, are to be answered in words.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

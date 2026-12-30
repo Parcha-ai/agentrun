@@ -15,13 +15,15 @@ import type { Agents, Runs, Settings } from "../store/index.js";
 import type { ArchilClaim } from "./archil-claim.js";
 import { FolderHeld } from "./folder-takeover.js";
 import type { ArchilDisk } from "./archil-disk.js";
-import { agentFolderKey, type WorkspaceDisk, workspaceDiskOf } from "./workspace-disk.js";
+import { agentFolderKey, type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace-disk.js";
 
 /** The disk run `runId` of agent `agentId` keeps its pane on: its workspace's (the run's own, else its agent's), when that
  *  workspace has one made and available; undefined otherwise (the pane stays on the agent's own disk). */
 export async function paneDiskOf(store: { readonly settings: Pick<Settings, "get">; readonly runs: Pick<Runs, "workspace">; readonly agents: Pick<Agents, "workspace"> }, runId: string, agentId: string, defaultRegion: string, placement = false): Promise<WorkspaceDisk | undefined> {
   const workspace = (await store.runs.workspace(runId)) ?? (await store.agents.workspace(agentId)) ?? null;
   const disk = await workspaceDiskOf(store, workspace, defaultRegion, placement);
+  // A disk being deleted refuses the pane, never a quiet move to the agent's own disk.
+  if (disk?.removing) throw new Error(workspaceDiskDeletingWords(disk.diskId));
   return disk?.pending ? undefined : disk;
 }
 

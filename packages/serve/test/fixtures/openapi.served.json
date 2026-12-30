@@ -108,6 +108,7 @@
         "POST /workspace/archil/test",
         "GET /workspace/disk",
         "POST /workspace/disk",
+        "DELETE /workspace/disk",
         "GET /workspace/disk/files",
         "GET /workspace/disk/files/{path}",
         "PUT /workspace/disk/files/{path}",
@@ -353,6 +354,7 @@
         "Cost.credits_charged",
         "Cost.credits_held",
         "Cost.limits",
+        "Cost.allowances_used",
         "Cost.unknown",
         "Cost.repair",
         "Cost.cut_at_end",
@@ -665,6 +667,7 @@
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
         "Capabilities.budgets.most_usd",
+        "Capabilities.budgets.allowances_used",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -1270,7 +1273,7 @@
           "agents"
         ],
         "summary": "Delete an agent another system owns, or purge an archived agent made here",
-        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
+        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. The agent's folder on its workspace's disk stays, unless the server is set to delete it (`AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1`). Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -20271,6 +20274,88 @@
           },
           "424": {
             "description": "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "delete": {
+        "x-agentrun-serve": "archil/1",
+        "operationId": "deleteWorkspaceDisk",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it",
+        "description": "Deletes the request's workspace's disk at Archil (DELETE /api/disks/{id}), with every file on it, and then forgets it; a request with no `AgentRun-Workspace` header deletes the server's own alone. A disk a cut-off create left under the workspace's name, with nothing stored, is found and deleted too. Refused with 412 precondition_failed, changing nothing: while the workspace has any agent (archived ones count), while a live run is on the disk, while a computer holds a folder of it, or in Mode 1 with a disk stored (with none stored, Mode 1 answers 200 with `on: false`). The disk is marked as being deleted before these are checked: meanwhile POST /workspace/disk is 412, its files are 503, and a run or pane on it is refused. 200 once Archil answers the disk is gone. 424 upstream_failed when Archil does not say who holds a folder (nothing is changed), or when the delete is sent and not confirmed: the disk then stays unused, and calling this again goes on from there. It answers within about 40 seconds: 503 unavailable, changing nothing, when another call for the workspace's disk is still running then.",
+        "responses": {
+          "200": {
+            "description": "The workspace's disk deleted, or none to delete. `removed` is always there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "on",
+                    "workspace_disk",
+                    "removed"
+                  ],
+                  "properties": {
+                    "on": {
+                      "type": "boolean",
+                      "description": "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here."
+                    },
+                    "workspace_disk": {
+                      "type": "null"
+                    },
+                    "removed": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "disk_id"
+                          ],
+                          "properties": {
+                            "disk_id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The disk deleted at Archil, or null when the workspace had none."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "424": {
+            "description": "`upstream_failed`: Archil did not answer who holds a folder, or did not confirm the delete (refused, or not reached).",
             "content": {
               "application/json": {
                 "schema": {
@@ -52927,7 +53012,7 @@
                                 "enum": [
                                   "read-only"
                                 ],
-                                "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                                "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                               },
                               "fal": {
                                 "type": "object",
@@ -53846,7 +53931,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -54717,7 +54802,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -55814,7 +55899,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -66590,6 +66675,11 @@
                 "description": "Whether the run read says the most a run can have cost where that is known: `cost.most_usd` once its job has ended, `cost.most_learning_usd` once its learning has. Absent on an earlier server.",
                 "x-agentrun-serve": "mostcost/1"
               },
+              "allowances_used": {
+                "type": "boolean",
+                "description": "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.",
+                "x-agentrun-serve": "allowancesused/1"
+              },
               "rates": {
                 "type": "boolean",
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
@@ -69663,7 +69753,7 @@
                     "enum": [
                       "read-only"
                     ],
-                    "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                    "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                   }
                 }
               },
@@ -73173,8 +73263,35 @@
                 "x-agentrun-serve": "rates/1"
               }
             },
-            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
+            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each allowance has paid is `allowances_used`. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
             "x-agentrun-serve": "budgets/1"
+          },
+          "allowances_used": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provider",
+                "usd"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string",
+                  "description": "The allowance's provider, as `limits.allowances` names it."
+                },
+                "usd": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "What the allowance has paid so far, in the dollars of `limits` (each charge at its provider's rate where the run has `rates`), never more than the allowance: what its provider charged past it drew the rest of the cap. Null while it is not known, never 0 for that."
+                }
+              }
+            },
+            "description": "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked; once the run has ended, an allowance such time is still to be booked of is null until it is. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+            "x-agentrun-serve": "allowancesused/1"
           },
           "unknown": {
             "type": "string",

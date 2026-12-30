@@ -71,7 +71,7 @@ export default {
     await page.getByRole("button", { name: "Open this run", exact: true }).click();
     await page.waitForURL((url) => url.hash === `#/runs/${encodeURIComponent(runId)}`);
     const head = page.getByRole("heading", { level: 1 }).locator("xpath=..");
-    await head.getByText("Completed", { exact: true }).waitFor({ timeout: 45_000 });
+    await head.getByText("Resting", { exact: true }).waitFor({ timeout: 45_000 });
     await head.getByText("Unattended", { exact: true }).waitFor();
 
     // What the page showed is the run's own: it never waited for an approval, its read ran, and it knows it never asks.

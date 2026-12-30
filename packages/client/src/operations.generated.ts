@@ -837,6 +837,10 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
+  allowances_used?: Array<{
+    provider: string;
+    usd: number | null;
+  }>;
   unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
@@ -2005,6 +2009,7 @@ export type Capabilities = {
     ceiling?: boolean;
     pane_ceiling?: boolean;
     most_usd?: boolean;
+    allowances_used?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
@@ -4691,6 +4696,15 @@ export type UploadFileResponse = File;
 export interface ReadWorkspaceDiskFileParams {
   download?: 0 | 1;
 }
+
+/** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+export type DeleteWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: null;
+  removed: {
+    disk_id: string;
+  } | null;
+};
 
 /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
 export type GetWorkspaceDiskResponse = {
@@ -10475,6 +10489,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDisk: {"method":"DELETE","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -10823,6 +10838,8 @@ export function resources(call: Call) {
     fs: {
       /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
       cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+      deleteDisk: (options?: RequestOptions): Promise<DeleteWorkspaceDiskResponse> => call("deleteWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */

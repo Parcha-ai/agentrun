@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -162,6 +162,8 @@ export interface ClaimLaunch extends ClaimIdentity {
  *  operator set that; and what the provider declares it makes (its capabilities()): its networks and its longest
  *  lifetime. Absent, the spec asks as the run allows. */
 export interface ComputerRun {
+  /** The held start's stored lifetime cap, including a server default. */
+  readonly holdSeconds?: number;
   readonly boxAllow?: readonly string[] | "none";
   readonly boxAllowSet?: true;
   readonly egress?: RunEgress;
@@ -296,6 +298,10 @@ export interface ComputerForClaimDeps {
    *  a new one started in its place (computer-lost.ts lostRecreatedWords). The run's caller says it on the run's
    *  timeline. */
   readonly onComputerNote?: (words: string) => void;
+  /** Told as the claim begins to wait for the pause of the run's kept computer to end (true), and as that wait is over,
+   *  before the computer is sent anything (false). Meanwhile the claim holds nothing that is at work, so a runner that
+   *  drains hands the run on (LoopDeps.heldForClients). Absent: nothing is told. */
+  readonly onPauseWait?: (waiting: boolean) => void;
   /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
@@ -1630,12 +1636,21 @@ type Renewal = {
   renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
+  /** Told a call of `held`'s has gone unanswered for two asks of the computer, once for all unanswered at the same time,
+   *  and whether it answered them, which touch no file (silentFor); then the same call's end, `then`. */
+  quiet(held: ProviderComputer, said: Quiet): void;
   /** `held`'s time ended, at that last answer. */
   untimed(held: ProviderComputer): Promise<void>;
 };
 
 /** An answer this recent is a sign of life by itself: the computer is not asked for another. */
 const FRESH_MS = 2_000;
+/** A call unanswered for `seconds`, by its method: `box`, whether the computer itself answered then; or `then`, its end:
+ *  reconnected, a second connection took the first one's place. */
+type Quiet = { readonly call: string; readonly seconds: number } & ({ readonly box: "answers" | "silent" } | { readonly then: "answered" | "failed" | "reconnected"; readonly code?: string });
+/** The calls that change nothing, so one whose connection went silent is asked again on the next: a program's output is
+ *  read from its offset and its end from its id, so a command goes on and is never run twice. */
+const ASKED_AGAIN: ReadonlySet<string> = new Set<DaemonMethod>(["ping", "files.stat", "files.list", "files.read", "process.read", "process.list", "process.wait"]);
 /** Calls made for the screen as it was last seen: one that waited for a desktop's connection is not run after it. */
 const FOR_THE_SCREEN = /^(?:input|ui|apps)\./;
 /** How long an unanswered ask for a sign of life stands before the computer is asked again. */
@@ -1911,7 +1926,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     const turn = line.turn();
     // One ask serves all who ask at once, or soon after it went unanswered: the run's end asks more than once.
     let sign = signs.get(held);
-    if (!sign || sign.heard !== line.answeredAt() || Date.now() - sign.at >= SIGN_MS) {
+    if (!sign || sign.heard !== line.answeredAt() || Date.now() - sign.at >= (renewal.bounds.quietMs ?? SIGN_MS)) {
       sign = { at: Date.now(), heard: line.answeredAt(), answer: within(held.client.call("ping", {}).catch(() => undefined), [], renewal.bounds.pingMs) };
       signs.set(held, sign);
     }
@@ -1919,6 +1934,99 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     if (answered?.ok || line.turn() !== turn || since() < FRESH_MS) return 0;
     if (answered && !answered.ok && answered.error.code === "gone" && !kept && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
     return since();
+  };
+  /** Those a call of has been told quiet, until that call ends. */
+  const quiet = new WeakSet<ProviderComputer>();
+  /** The calls under way, each with what ends its wait once a second connection took the place of the one it was sent on. */
+  const flying = new Set<{ readonly held: ProviderComputer; readonly turn: number; readonly cut: () => void }>();
+  /** The second connection being made to each silent computer: whether it took the first one's place. */
+  const relinks = new WeakMap<ProviderComputer, Promise<boolean>>();
+  /** `held`, whose connection stands and answers nothing: a second connection to the same computer is tried, once, and
+   *  takes the first one's place only when the computer answers on it, held to all that one that comes back is
+   *  (Line.reconnect). Otherwise nothing changes: silence alone never loses a computer. What its provider says of it
+   *  meanwhile, gone or another's, is its loss as ever (recover). */
+  const relink = (held: ProviderComputer): Promise<boolean> => {
+    const mayStill = (): boolean => !kept && !state.released && !state.spent && !superseded(state, held) && !cutOf(held);
+    const going = relinks.get(held);
+    if (going) return going;
+    const work = (async (): Promise<boolean> => {
+      if (!mayStill() || held.line.over()) return false;
+      const at = Date.now();
+      const bound = AbortSignal.timeout(renewal.bounds.quietMs ?? SIGN_MS);
+      const signal = renewal.signal ? AbortSignal.any([renewal.signal, bound]) : bound;
+      const tried = await within(held.line.reconnect(signal).catch((error: unknown): Tried => ({ is: "again", error: { code: "unreachable", message: String(error) } })), [signal]);
+      if (tried === undefined) return false;
+      renewal.asked(held, tried, Date.now() - at);
+      if (tried.is === "back") {
+        for (const one of [...flying]) if (one.held === held && one.turn !== held.line.turn()) one.cut();
+        return true;
+      }
+      if (tried.is !== "again" && mayStill()) recover(held, tried.error);
+      return false;
+    })().catch(() => false).finally(() => relinks.delete(held));
+    relinks.set(held, work);
+    return work;
+  };
+  /** `sent`, a call under way on `held`, and undefined once a second connection took the place of the one it was sent on
+   *  while it went unanswered. While it does, the computer is asked for a sign of life every SIGN_MS. At the second ask
+   *  the log is told once, with whether it answers; one that gave no answer of any kind since the call was sent is
+   *  connected to a second time then (relink), and at each ask after. A computer that answers is left alone. */
+  const watched = async <T extends Result<unknown>>(held: ProviderComputer, method: string, sent: Promise<T>): Promise<T | undefined> => {
+    const at = Date.now();
+    const turn = held.line.turn();
+    const everyMs = renewal.bounds.quietMs ?? SIGN_MS;
+    const seconds = (): number => Math.round((Date.now() - at) / 1000);
+    let ended = false;
+    let told = false;
+    let silent = 0;
+    let heard = held.line.answeredAt();
+    let timer: NodeJS.Timeout | undefined;
+    let cut: () => void = () => {};
+    const replaced = new Promise<undefined>((resolve) => (cut = () => resolve(undefined)));
+    const mine = { held, turn, cut };
+    flying.add(mine);
+    const look = async (n: number): Promise<void> => {
+      if (lost.has(held) || cutOf(held)) return;
+      const quietNow = (await silentFor(held)) > 0;
+      // An answer that came late, to this ask or the one before, is a sign of life: a busy computer is not a silent one.
+      const last = held.line.answeredAt();
+      silent = !quietNow ? 0 : last === heard ? silent + 1 : 1;
+      heard = last;
+      if (ended) return;
+      if (n >= 2 && !told && !quiet.has(held)) {
+        told = true;
+        quiet.add(held);
+        renewal.quiet(held, { call: method, seconds: seconds(), box: silent >= 2 ? "silent" : "answers" });
+      }
+      if (silent >= 2) await relink(held);
+      if (!ended) next(n + 1);
+    };
+    const next = (n: number): void => {
+      timer = setTimeout(() => void look(n).catch(() => undefined), everyMs);
+      timer.unref?.();
+    };
+    next(1);
+    const end = (then: "answered" | "failed" | "reconnected", code?: string): void => {
+      ended = true;
+      clearTimeout(timer);
+      flying.delete(mine);
+      if (!told) return;
+      quiet.delete(held);
+      renewal.quiet(held, { call: method, seconds: seconds(), then, ...(code === undefined ? {} : { code }) });
+    };
+    let answer: T | undefined;
+    try {
+      answer = await Promise.race([sent, replaced]);
+      // The first connection is closed as the second takes its place, so its calls may hear that before `cut` does.
+      if (answer && !answer.ok && answer.error.code === "gone" && (await relinks.get(held))) answer = undefined;
+    } catch (error) {
+      end("failed");
+      throw error;
+    }
+    if (answer === undefined) end("reconnected");
+    else if (answer.ok) end("answered");
+    else end("failed", answer.error.code);
+    return answer;
   };
   /** The last sign of life each was asked for: when, its last answer before that, and what came. */
   const signs = new WeakMap<ProviderComputer, { readonly at: number; readonly heard: number; readonly answer: Promise<Result<unknown> | undefined> }>();
@@ -1950,7 +2058,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           return { ok: false, error: lost.has(held) ? cutBy(held, { code: "gone", message: "" }) : { code: "gone", message: waitingWords(held.ref.name) } };
         }
         const turn = held.line.turn();
-        const answered = await held.client.call(method, params, options);
+        const answered = await watched(held, method, held.client.call(method, params, options));
+        // Its connection was replaced while it went unanswered: no step of a sync is asked again alone, the sync is made
+        // again whole.
+        if (answered === undefined) return { ok: false, error: state.spent ?? { code: "gone", message: unansweredInCallWords(renewal.replaces) } };
         if (answered.ok || state.spent || superseded(state, held) || answered.error.code !== "gone") return answered;
         if (kept) return { ok: false, error: { code: "gone", message: keptWords(held.ref.name) } };
         const unsent = answered.error.goneReason === "not_connected";
@@ -2076,7 +2187,16 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         sentBy.set(held, sent);
         const count = (by: 1 | -1): void => void (id !== undefined && sent.set(id, (sent.get(id) ?? 0) + by));
         count(1);
-        const answered = await held.client.call(method, params, options);
+        const answered = await watched(held, method, held.client.call(method, params, options));
+        if (answered === undefined) {
+          // The same computer on a new connection: what only reads is asked there, and nothing else is sent again.
+          if (ASKED_AGAIN.has(method) && !options?.signal?.aborted) {
+            count(-1);
+            continue;
+          }
+          if (!state.spent) over(held);
+          return { ok: false, error: state.spent ?? { code: "gone", message: unansweredInCallWords(renewal.replaces) } };
+        }
         if (answered.ok || state.spent) return answered;
         // Another call found `held` lost, or replaced it, while this one was in flight on it (a command's stdout and stderr
         // read side by side): an answer that says gone is this call's cut by the same loss, never sent again either. Any
@@ -2865,6 +2985,7 @@ export async function computerForClaim(
     note: (words) => deps.onComputerNote?.(words),
     asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms })),
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
+    quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
@@ -3096,7 +3217,15 @@ export async function computerForClaim(
       let overtaken = false;
       /** Whether this claim began to take the mark off its row (keptTaken). */
       let tookOff = false;
+      /** Told once each way (ComputerForClaimDeps.onPauseWait). */
+      let toldWait = false;
+      const tellWait = (waiting: boolean): void => {
+        if (toldWait === waiting) return;
+        toldWait = waiting;
+        deps.onPauseWait?.(waiting);
+      };
       const waited = (then: "same" | "new" | "stopped") => {
+        tellWait(false);
         if (pausedAt === undefined) return;
         (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(then === "new" ? { level: "warn" } : {}) }));
         pausedAt = undefined;
@@ -3157,7 +3286,9 @@ export async function computerForClaim(
           saidWaiting = waitingKept(settings, launch.runId, mark, fence).then((row) => void (taking = row), (error: unknown) => void (lost = error instanceof Fenced ? error : undefined));
           (deps.log ?? stderrLog)(logLine("paused_computer_wait", { run: launch.runId, provider: entry.id }));
           deps.onComputerNote?.(returningWords(record.kind));
+          tellWait(true);
         }, onWake: async () => {
+          tellWait(false);
           await saidWaiting;
           saidWaiting = undefined;
           if (!lost && taking) {
@@ -3260,7 +3391,11 @@ export async function computerForClaim(
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
-          await untakeKept(settings, launch.runId, taking, fence, ownUntil(record)).catch(() => false);
+          // One held past its own end while this claim took it (takeKept) has at least a whole keep from now, for the run's
+          // next claim: its own end may be long over.
+          const own = ownUntil(record);
+          const until = taking.taker === undefined ? own : await storeClock().then((at) => Math.max(own, at + KEEP_MS), () => own);
+          await untakeKept(settings, launch.runId, taking, fence, until).catch(() => false);
           // The row names this runner's listener now: let go, so its next claim is dialed and not this one.
           if (taking.from !== undefined) deps.dialHandover?.letGo(record.name);
           throw error;

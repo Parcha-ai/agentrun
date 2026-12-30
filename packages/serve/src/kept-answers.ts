@@ -56,7 +56,7 @@ const TOKEN_COST = 128;
 const ASKED_AGAIN: ReadonlySet<string> = new Set([
   "runs.get", "runs.launch", "runs.launchWithCensusDigest", "runs.timelineActivity", "runs.list", "commands", "refusedMessages", "live.read",
   "agents.get", "agents.revision",
-  "settings.get", "mcp.pin", "triggers.get", "computerIntervals.forRun", "runAttempts.forRun",
+  "settings.get", "mcp.pin", "triggers.get", "computerIntervals.forRun", "computerIntervals.owedForRun", "runAttempts.forRun",
   "learning.ledger", "learning.proposal", "learning.records", "learning.kept", "runs.learningStarts", "runs.seededBefore",
 ]);
 

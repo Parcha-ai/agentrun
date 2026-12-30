@@ -260,6 +260,7 @@ export interface components {
       ceiling?: boolean;
       pane_ceiling?: boolean;
       most_usd?: boolean;
+      allowances_used?: boolean;
       rates?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
@@ -468,6 +469,10 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    allowances_used?: {
+      provider: string;
+      usd: number | null;
+    }[];
     unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
@@ -3608,6 +3613,16 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
     };
   };
   deleteWorkspaceDiskFile: {
