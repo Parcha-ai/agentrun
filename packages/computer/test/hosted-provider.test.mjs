@@ -12,6 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { checkLifetime, computerNameFor as nameOf, failAs, pullTar, readFile, sweep } from "../dist/index.js";
+import { readFromCopy } from "../dist/hosted/copied-read.js";
 import { TREE_PIECE_BYTES } from "../dist/hosted/download.js";
 import { HostError } from "../dist/host.js";
 import { MAX_READ_BYTES } from "../dist/surface/index.js";
@@ -1787,6 +1788,26 @@ test("a read past one chunk on a host with download: the first chunk through the
 	await connection.close();
 });
 
+test("a ping between two chunks leaves the copy they are answered from; a call that may change the file lets it go", async () => {
+	for (const [what, call, chunks] of [
+		["a ping", ["ping", {}], [0]],
+		["a listing of the programs", ["process.list", {}], [0, CHUNK * 2]],
+	]) {
+		const { provider, fake } = setup({}, { download: true });
+		const ref = made(await create(provider));
+		only(fake).files.set("/work/big.bin", BIG);
+		const connection = made(await provider.connect(ref));
+		const before = fake.requests.length;
+		const read = async (offset) => Buffer.from(made(await connection.client.call("files.read", { path: "/work/big.bin", offset, length: CHUNK })).data, "base64");
+		const got = [await read(0), await read(CHUNK)];
+		await connection.client.call(...call);
+		got.push(await read(CHUNK * 2));
+		assert.deepEqual(daemonReads(fake, "/work/big.bin", before), chunks, `${what}: the chunks read through the bridge`);
+		assert.equal(Buffer.compare(Buffer.concat(got), BIG.subarray(0, CHUNK * 3)), 0, `${what}: every byte, in order`);
+		await connection.close();
+	}
+});
+
 test("a read past one chunk stays the daemon's, chunk by chunk, where the host has no download, the copy fails, or the copy is not the size the daemon read; no copy is left behind", async () => {
 	for (const [what, fakeOptions, stages, downloads] of [
 		["no download", {}, 0, 0],
@@ -1979,6 +2000,24 @@ test("a tar.pull stays the daemon's, from its first byte, where the host has no 
 		assert.equal(fake.trees.length, stages, `${what}: copies tried`);
 		assert.deepEqual(fake.downloads, [], `${what}: nothing downloaded`);
 		assert.deepEqual(await copiesLeft(m), [], `${what}: no copy left`);
+		await connection.close();
+	}
+});
+
+test("a read answered from a downloaded copy is noted as one, a file's and a pull's; what the daemon answered is not", async () => {
+	for (const [what, fakeOptions, copied] of [["a copy", { download: true }, true], ["no download", {}, false], ["the copies fail", { download: true, stage: "fail", treePieces: "fail" }, false]]) {
+		const { provider, fake } = setup({}, fakeOptions);
+		const ref = made(await create(provider));
+		treeIn(only(fake));
+		const connection = made(await provider.connect(ref));
+		const { client } = connection;
+		const file = "/work/tree/big.bin";
+		const first = made(await client.call("files.read", { path: file }));
+		assert.equal(readFromCopy(first), false, `${what}: the first chunk is the daemon's`);
+		assert.equal(readFromCopy(made(await client.call("files.read", { path: file, offset: Buffer.byteLength(first.data, "base64") }))), copied, `${what}: the file's next`);
+		const { id } = made(await client.call("tar.pull.begin", { path: "/work/tree" }));
+		assert.equal(readFromCopy(made(await client.call("tar.pull.read", { id }))), copied, `${what}: the pull's`);
+		made(await client.call("tar.pull.end", { id }));
 		await connection.close();
 	}
 });

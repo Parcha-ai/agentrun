@@ -196,7 +196,7 @@ class Slots {
 }
 
 /** What a sync is asked with (FolderSync.sync). */
-type SyncOptions = { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; moving?: (files: number, bytes: number) => void };
+type SyncOptions = { signal?: AbortSignal; listed?: (entries: number) => void; taken?: (bytes: number) => void; moved?: () => void; fetched?: () => void; moving?: (files: number, bytes: number) => void };
 
 /** Files not saved, in one sentence: each by its name, quoted where it holds what would break the line. */
 function unsavedWords(paths: readonly string[]): string {
@@ -551,6 +551,8 @@ export class FolderSync {
 	#left = 0;
 	/** Told each time the sync under way got further (sync's `moved`); one sync at a time, so one is held. */
 	#moved: (() => void) | undefined;
+	/** Told each file the sync under way read whole out of the computer (sync's `fetched`); held as `#moved` is. */
+	#fetched: (() => void) | undefined;
 	/** Whether the daemon pages a listing by offset alone: one from before `after` refused it. */
 	#byOffset = false;
 	/** Whether the last listing came from a connection that reads each tar from a downloaded copy (tarsAreCopied). */
@@ -664,7 +666,7 @@ export class FolderSync {
 	 * budget (each body's size, at its header, before the body comes; given back for a retry), at each change.
 	 * `moved`: told each time the sync got further: a page of the listing came, bytes of a file came, or a write to the
 	 * sink landed. A sync that waits, or whose call failed, tells nothing, so a caller can tell one still working from one
-	 * that stands still. A file refused until it changes is skipped while it is as it was, and holds back every delete.
+	 * that stands still. `fetched`: told once for each file read whole out of the computer, put or not. A file refused until it changes is skipped while it is as it was, and holds back every delete.
 	 * `moving`: this sync may leave a file larger than MOVING_BYTES that is being written: one whose size or time, looked at
 	 * once more after the listing, is not the listed one. The sink keeps what it held of it, or held where it is now, its
 	 * mode too, and nothing is deleted while one is left, as for a file gone when it was read. Files beside it that no tar of
@@ -692,6 +694,7 @@ export class FolderSync {
 	async #sync(options: SyncOptions): Promise<Result<SyncCounts>> {
 		const { signal } = options;
 		this.#moved = options.moved;
+		this.#fetched = options.fetched;
 		const at = this.#now();
 		const listed = await this.#list(signal, true);
 		if (!listed.ok) return listed;
@@ -1197,7 +1200,11 @@ export class FolderSync {
 				this.#moved?.();
 				const body = Buffer.from(read.value.data, "base64");
 				// One that grew past a chunk since the listing is read as a tar, below.
-				if (read.value.eof || body.length === 0) return take(body.length) ? await put(path, body, entry) : void failed("limit", over);
+				if (read.value.eof || body.length === 0) {
+					if (!take(body.length)) return void failed("limit", over);
+					this.#fetched?.();
+					return await put(path, body, entry);
+				}
 			} finally {
 				release();
 			}
@@ -1258,8 +1265,9 @@ export class FolderSync {
 			giveBack(again);
 			return this.#pullFile(path, entry, put, pieces, failed, went, take, giveBack, signal, false);
 		}
-		if (streamed) return;
+		if (streamed) return this.#fetched?.();
 		if (body === undefined) return void failed("refused", `${path}: its tar held no file`);
+		this.#fetched?.();
 		try {
 			return await put(path, body, entry);
 		} finally {
@@ -1340,6 +1348,7 @@ export class FolderSync {
 						release();
 					}
 					taken.set(path, size);
+					this.#fetched?.();
 					kept += size;
 					continue;
 				}
@@ -1351,6 +1360,7 @@ export class FolderSync {
 					throw error;
 				}
 				taken.set(path, body.length);
+				this.#fetched?.();
 				kept += body.length;
 				const slot = await puts(body.length).acquire();
 				writing.push(

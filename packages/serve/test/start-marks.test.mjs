@@ -581,8 +581,9 @@ test("a sync's line says the bytes it read out of the computer and the time it w
   assert.equal((await second).ok, true);
   const took = performance.now() - began;
   assert.deepEqual(put.toSorted(), ["a.txt", "b.txt"]);
-  const { fetch_bytes, fetch_ms, ...rest } = syncs()[1];
-  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0" }]);
+  const { fetch_bytes, fetch_ms, slowest_ms, ...rest } = syncs()[1];
+  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0", files: "2", way: "line", requests: "3" }]);
+  assert.ok(Number(slowest_ms) >= 119 && Number(slowest_ms) <= Math.ceil(took), `its slowest request took ${slowest_ms} ms`);
   assert.ok(Number(fetch_ms) >= 119 && Number(fetch_ms) <= Math.ceil(took), `waited ${fetch_ms} ms of the sync's ${took}`);
 });
 

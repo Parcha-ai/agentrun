@@ -27,7 +27,7 @@
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
-import { fetchTallied, SyncTally, syncTally } from "./sync-tally.js";
+import { fetchTallied, PING_AFTER_MS, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -517,7 +517,8 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) 
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
  *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, the
- *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
+ *  bytes it read out of the computer with the time it waited for them, the files and the requests that took, how they
+ *  came and, for a sync that takes long, how long one ping took beside it, the tries of its store calls that broke off and the
  *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. `failed`: told the code of each sync that
  *  failed, its second try included, once. A sync that programs' starts alone asked may leave a large file being written
@@ -553,8 +554,9 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
         }
         const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
+        const ping = mark ? setTimeout(() => tally.ping(), PING_AFTER_MS).unref() : undefined;
         try {
-          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
+          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries), fetched: () => void (tally.files += 1) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
@@ -574,6 +576,8 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...tally.fields() });
           throw error;
         } finally {
+          clearTimeout(ping);
+          tally.end();
           open?.close();
         }
       })
