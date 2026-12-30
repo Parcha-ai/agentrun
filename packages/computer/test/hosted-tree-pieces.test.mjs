@@ -210,6 +210,7 @@ async function folder(connection, files, { copied = true, more = [], shut = [], 
 			const answer = shut.includes(params.path) ? { ok: false, error: { code: "denied", message: `${params.path}: permission denied` } } : { ok: true, value: { entries, truncated: false } };
 			return Promise.resolve(copied ? byCopies(answer) : answer);
 		}
+		if (method === "files.stat" && params.path.includes("/.not-there-")) return Promise.resolve({ ok: false, error: { code: "not_found", message: "no such file or directory" } });
 		if (method === "files.stat" && shut.includes(params.path)) return Promise.resolve({ ok: true, value: { type: "dir", size: 0, mode: 0o700, mtimeMs: 1 } });
 		if (method === "files.stat" && stat) return Promise.resolve({ ok: true, value: stat(params.path) });
 		if (method === "files.read" && params.path.startsWith("/work/")) reads.push(params.path);

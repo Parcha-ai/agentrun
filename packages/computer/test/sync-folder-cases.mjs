@@ -146,6 +146,22 @@ export const CASES = [
 		},
 	},
 	{
+		name: "a folder its user may list and not enter: nothing of it is deleted, and it is named; entered again, the sync is whole",
+		setup: "mkdir -p d/in && printf 'a\\n' > d/a && printf 'b\\n' > d/in/b",
+		async run(folder) {
+			await folder.sh("chmod 644 d");
+			// Root enters it all the same.
+			const root = await folder.sh("test ! -x d").then(() => false, () => true);
+			const synced = await folder.asked(10_000);
+			if (!synced.ok) assert.deepEqual([synced.error.code, synced.error.unsaved.unkept], ["refused", { named: [{ path: "d", dir: true, reason: "unreadable" }], count: 1, entries: 1 }]);
+			else assert.ok(root);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove"), []);
+			await folder.sh("chmod 755 d && rm d/a");
+			assert.equal((await folder.asked(20_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove"), [["remove", "d/a", "file"]]);
+		},
+	},
+	{
 		name: "a move: the file put at its new path before it is removed from its old, each once",
 		setup: "printf 'a\\n' > a.txt && mkdir keep && printf 'k\\n' > keep/k",
 		async run(folder) {
