@@ -119,7 +119,12 @@ private final class FakeServer: @unchecked Sendable {
 
 private final class Press: @unchecked Sendable {
 	weak var on: AttachClient?
-	func now() { on?.stopByPerson() }
+	/// The client's first word is that its line is open.
+	let opened = DispatchSemaphore(value: 0)
+	func now() {
+		XCTAssertEqual(opened.wait(timeout: .now() + 10), .success, "the line opens")
+		on?.stopByPerson()
+	}
 }
 
 /// The person's Stop, as a server gets it.
@@ -240,8 +245,8 @@ final class StopTests: XCTestCase {
 		XCTAssertEqual(Leftovers.of(getpid()), [], "an app that another one is responsible for ends nothing of that one's")
 	}
 
-	/// Pressed in the moment a line is dialed, before there is anything on it to end: it goes all the same.
-	func testAStopPressedWhileItDialsLeavesNoLineUp() async throws {
+	/// Pressed when a line has just opened and nothing works on it yet, so that there is nothing to end: it goes all the same.
+	func testAStopPressedAsALineOpensLeavesNoneUp() async throws {
 		let server = FakeServer()
 		try server.start(first: hello)
 		defer { server.stop() }
@@ -249,7 +254,7 @@ final class StopTests: XCTestCase {
 		let one = AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: {
 			press.now()
 			return MacPlatform.driver(.attached)
-		}) { _ in }
+		}) { _ in press.opened.signal() }
 		press.on = one
 		one.start()
 		await until("the stop", on: server) { server.said.contains(["close 4410"]) }
