@@ -515,9 +515,10 @@ test("the agent is told of an entry asked in words that something in it was cove
 });
 
 test("where more than one reason holds, the agent reads the first", { timeout: 120_000 }, async t => {
-  withEnv(t, { FAUX_HELD_API_KEY: "held-answer-123456789" }, ["FAUX_HELD_API_KEY"]);
-  const kinds = ["confirm", "location"], covered = `Send held-answer-123456789? ${"a".repeat(2_001)}`;
-  const cover = (words) => words.replaceAll("held-answer-123456789", "[redacted]");
+  const held = "held-answer-123456789";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const kinds = ["confirm", "location"], covered = `Send ${held}? ${"a".repeat(2_001)}`;
+  const cover = (words) => words.replaceAll(held, "[redacted]");
   const told = (...questions) => {
     const read = questionsOf({ questions }, cover, kinds);
     return serverLines(answerText(read, [{ question: 0, text: "Yes" }]));
