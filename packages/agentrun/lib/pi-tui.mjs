@@ -32,6 +32,37 @@ const TALK_UNREAD = "agentrun: the conversation before this question was not rea
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
 const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
+/** A call can supply both forms. In a pending question the single string is already a summary of the list. */
+function questionsOf(args) {
+  const list = Array.isArray(args?.questions) ? args.questions : [];
+  const questions = [{ question: args?.question }, ...list].filter((q) => typeof q?.question === "string" && q.question.trim());
+  // As in the run's questionText, a plain question yields to a later copy with the same words.
+  return questions.filter((q, i) => q.header || q.wants || q.options?.length || !questions.slice(i + 1).some((later) => later.question.trim() === q.question.trim()));
+}
+
+const optionsOf = (q) => Array.isArray(q.options) ? q.options.filter((o) => typeof o?.label === "string" && o.label.trim()) : [];
+
+function questionText(q) {
+  const labels = optionsOf(q).map((o) => o.label);
+  return q.question.trim() + (labels.length ? ` [${labels.join(", ")}]` : "");
+}
+
+function questionNotice(question, questions) {
+  const prefix = "agentrun: the run asks you:";
+  const hint = "Your next message here is the answer.";
+  if (!questions.some((q) => optionsOf(q).length)) return `${prefix} ${question} ${hint}`;
+  const lines = questions.flatMap((q, i) => {
+    const options = optionsOf(q);
+    const number = questions.length > 1 ? `${i + 1}. ` : "";
+    const many = options.length && q.multiSelect === true ? " (choose one or more)" : "";
+    return [
+      number + q.question.trim() + many,
+      ...options.map(({ label, description }) => `  ${label}${description ? ` — ${description}` : ""}`),
+    ];
+  });
+  return `${prefix} ${lines.join("\n")}\n${hint}`;
+}
+
 /** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
 export function parkOf(answer) {
   if (answer?.idle_paused === true) return { park: "paused" };
@@ -41,7 +72,9 @@ export function parkOf(answer) {
   }
   if (answer?.pending?.kind === "question") {
     const question = inert(String(answer.pending.question ?? "")).trim();
-    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, notice: `agentrun: the run asks you: ${question} Your next message here is the answer.` };
+    const list = questionsOf({ questions: inert(answer.pending.questions) });
+    const questions = list.length ? list : [{ question }];
+    return { park: "question", id: answer.pending.asked_at ?? question, at: answer.pending.asked_at, questions, notice: questionNotice(question, questions) };
   }
   return undefined;
 }
@@ -347,6 +380,33 @@ class DimLine {
   invalidate() {}
 }
 
+/** Keep a plain question in the chat until a notice takes its place. Successful results repeat the call.
+ *  A terminal joining mid-call can get just the end, with the question in the result alone. */
+class QuestionLine extends T.Text {
+  constructor(questions) {
+    super("", 1, 0);
+    this.questions = questions;
+    this.compact();
+  }
+
+  compact() {
+    const text = this.questions.map(questionText).join("\n");
+    this.setText(text ? DIM(inert(text)) : "");
+  }
+
+  updateResult(result) {
+    if (result.isError) {
+      this.failed = true;
+      this.setText(RED(inert(`ask_person: ${resultText(result)}`)));
+    } else if (!this.questions.length) {
+      const question = /^Asked the person: (.+?)\.? Waiting for their answer\.$/s.exec(resultText(result))?.[1];
+      const list = questionsOf({ questions: result.details?.questions });
+      this.questions = list.length ? list : questionsOf({ question: result.details?.question ?? question });
+      this.compact();
+    }
+  }
+}
+
 /** A message's text as a timeline cuts it (at 2,000 characters, ending "..."): not the words the person sent. */
 const cutShort = (text) => text.length >= 1_999 && text.endsWith("...");
 
@@ -413,6 +473,8 @@ export class PiScreen {
     this.lastUser = undefined;
     /** The tool calls drawn that have no result yet, by call id. */
     this.tools = new Map();
+    /** Calls since the last answer, including ones whose results arrived before the run read. */
+    this.asks = [];
     /** The errors said since the last history was drawn, said again under the next. */
     this.held = [];
     this.lastClear = 0;
@@ -508,6 +570,10 @@ export class PiScreen {
           if (!cutShort(row.text)) said.push(text);
         } else if ((one.kind === "text_block" || one.kind === "final_answer") && text.trim()) {
           this.addMessage({ role: "assistant", content: [{ type: "text", text }] });
+        } else if (one.kind === "tool_use" && one.tool_name === "ask_person") {
+          const questions = questionsOf({ questions: one.questions });
+          const question = one.summary?.replace(/^Asked you: /, "");
+          this.addQuestion(questions.length ? questions : [{ question: question || one.tool_name }]);
         } else if (one.kind === "tool_use") {
           this.chat.addChild(new DimLine(inertPlain(one.summary || one.tool_name || "tool").replace(/\s+/g, " ")));
         }
@@ -692,9 +758,11 @@ export class PiScreen {
   }
 
   /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
-  pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
+  pause(mode = "paused", { id = mode, at, notice, answer, questions } = {}) {
     this.previews.clear();
     if (this.stopRequest) this.retireStop(mode === "question" ? "The stop was not sent: the run waits for your answer." : "The turn had already ended.");
+    const same = this.parkId === id;
+    if (!same && this.waitingQuestion) this.finishQuestion();
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     else this.clearStreaming(false);
@@ -705,7 +773,6 @@ export class PiScreen {
       if (notice) this.say(notice);
       return queued;
     }
-    const same = this.parkId === id;
     this.park = { mode, id, at };
     this.parkId = id;
     this.working = false;
@@ -719,7 +786,18 @@ export class PiScreen {
     this.background = 0;
     this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
     // A question is the run's own words: its joiners stay, as in a message.
-    if (!same && notice) this.say(notice, "info", inert);
+    if (!same && notice && questions) {
+      // The run read and the attach frames arrive independently. Only fold calls covered by this notice.
+      const words = new Set(questions.flatMap((q) => [q.question.trim(), ...q.question.split("\n\n"), questionText(q)]));
+      for (const line of this.asks) {
+        if (!line.failed && line.questions.every((q) => words.has(q.question.trim()))) this.chat.removeChild(line);
+      }
+      this.asks = [];
+      this.waitingQuestion = new QuestionLine(questions);
+      this.waitingQuestion.setText(DIM(inert(notice)));
+      this.chat.addChild(new T.Spacer(1));
+      this.chat.addChild(this.waitingQuestion);
+    } else if (!same && notice) this.say(notice, "info", inert);
     if (unsent) {
       for (const line of this.promise) this.chat.removeChild(line);
       this.say(NOT_SENT, "warning");
@@ -780,7 +858,25 @@ export class PiScreen {
     });
   }
 
+  addQuestion(questions) {
+    const line = new QuestionLine(questions);
+    this.chat.addChild(line);
+    this.asks.push(line);
+    return line;
+  }
+
+  finishQuestion() {
+    this.waitingQuestion?.compact();
+    this.waitingQuestion = undefined;
+    this.asks = [];
+  }
+
   tool(name, id, args) {
+    if (name === "ask_person") {
+      const line = this.addQuestion(questionsOf(args));
+      this.tools.set(id, line);
+      return line;
+    }
     // No image of a result is drawn: its bytes would be decoded here and written to the terminal in its image protocol.
     const plainName = typeof name === "string" ? inertPlain(name) : name;
     const component = new P.ToolExecutionComponent(plainName, id, args, { showImages: false }, this.definitions.get(plainName), this.ui, CWD);
@@ -846,6 +942,8 @@ export class PiScreen {
   history(frame) {
     this.streaming = undefined;
     this.chat.clear();
+    this.waitingQuestion = undefined;
+    this.asks = [];
     this.pending.clear();
     this.tools.clear();
     this.mine.clear();
@@ -928,6 +1026,7 @@ export class PiScreen {
         const text = userText(message);
         this.lastUser = text.trim();
         if (!text) return;
+        this.finishQuestion();
         this.mine.set(text.trim(), (this.mine.get(text.trim()) ?? 0) + 1);
         if (this.chat.children.length) this.chat.addChild(new T.Spacer(1));
         this.chat.addChild(new P.UserMessageComponent(text, this.md));
@@ -953,7 +1052,8 @@ export class PiScreen {
         return;
       }
       case "toolResult": {
-        this.tools.get(message.toolCallId)?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
+        const tool = this.tools.get(message.toolCallId) ?? (message.toolName === "ask_person" ? this.tool(message.toolName, message.toolCallId) : undefined);
+        tool?.updateResult({ ...message, content: plainNotes(message.content, message.isError) });
         this.tools.delete(message.toolCallId);
         return;
       }
@@ -1001,7 +1101,7 @@ export class PiScreen {
         if (event.message && typeof event.message === "object") this.addMessage(event.message), this.seen(), this.placed(event.message);
         return this.ui.requestRender();
       case "tool_execution_start":
-        (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted();
+        (this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args)).markExecutionStarted?.();
         return this.ui.requestRender();
       case "tool_execution_end": {
         const tool = this.tools.get(event.toolCallId) ?? this.tool(event.toolName, event.toolCallId, event.args);
@@ -1119,6 +1219,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   const wake = (asked, answer) => {
     if (!parked) return;
     turn++;
+    if (asked === false) screen.finishQuestion();
     screen.park = undefined;
     screen.setLink(typeof asked === "object" ? "sending" : waitWords(answer));
     parked.resolve(asked);
