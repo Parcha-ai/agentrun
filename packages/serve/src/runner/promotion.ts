@@ -1569,8 +1569,8 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   // No network (egress "none") only narrows, so every replay of a run that had it has it, whoever asked, and so does a
   // replay a claim of such a run makes of another. Open egress is a server token's grant alone (run-egress.ts), so only a
   // replay the server started (`launch.initiator` "server", a claim's check) carries it. One its owner asked for
-  // (askReplay) runs without it, on the run's list: the owner's session could not have asked for it. So does one reserved before replays named who started them (no
-  // `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
+  // (askReplay) runs without it, on the run's list: the owner's session could not have asked for it. So does one reserved before
+  // replays named who started them (no `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
   // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
   const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, existingComputer: _theirs, ...shared } = base;
   const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };

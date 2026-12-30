@@ -46,7 +46,7 @@ export const noNetworkProviderWords = (label: string): string =>
 
 /** Why a run can't be held to egress "none", in words, or undefined where it can. Asked at its start and again at each
  *  claim, over what the run would use: its `harness`, and whether that runs programs of its own on this server
- *  (`ownPrograms`, harness-table.ts runsProgramsHere); its computer's `setting`; that setting's provider (`entry`, from
+ *  (`ownPrograms`, harness-table.ts runsOwnPrograms); its computer's `setting`; that setting's provider (`entry`, from
  *  the registry the claim reads); and where its shell would be (`shell`, resolve-computer.ts runShellOf). Every place a
  *  shell can be: "computer", on a computer this run makes, which the provider must make with network none; "local",
  *  Archil's serverless exec on the folder's own storage, which has a network, so it is refused; "none", no program runs. */
