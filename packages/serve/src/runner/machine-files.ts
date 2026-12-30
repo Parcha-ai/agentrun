@@ -238,8 +238,10 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         const full = `does not fit in the ${megabytes(bounds.bytes)} a run keeps`;
         if (entry.size > bounds.fileBytes) return leave(path, `is larger than ${megabytes(bounds.fileBytes)}`);
         if (entry.size > room) return void noRoom.push({ ...file, why: full });
-        // Its place is taken before it is read, since others are read beside it, and given back where it does not come.
-        hold(path, entry.size);
+        // Its place is taken before it is read, since others are read beside it, and given back where it does not come. Until
+        // it is saved that is no less than the file it replaces, which stays where it does not come.
+        const taken = (size: number): number => Math.max(size, mine ?? 0);
+        hold(path, taken(entry.size));
         const giveBack = (): void => {
           hold(path, mine);
           freed = true;
@@ -256,11 +258,11 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
           return;
         }
         // One read of a file that grew since it was listed can bring more than the place it took.
-        if (total - entry.size + got.bytes.length > bounds.bytes) {
+        if (total - taken(entry.size) + taken(got.bytes.length) > bounds.bytes) {
           giveBack();
           return leave(path, full);
         }
-        hold(path, got.bytes.length);
+        hold(path, taken(got.bytes.length));
         const save = run.write(path, got.bytes).then(() => true, () => false);
         saving.add(save);
         void save.then(() => saving.delete(save));
@@ -271,10 +273,12 @@ export function outputsOf(machine: { readonly client: Pick<ComputerClient, "call
         }
         // One not done in time keeps its place: it may be there yet.
         if (saved === undefined) return leave(path, timeUpWords);
+        hold(path, got.bytes.length);
+        if (got.bytes.length < (mine ?? 0)) freed = true;
         copiedAs.set(path, stampOf(entry));
         copied.set(path, got.bytes.length);
       });
-      // One there was no room for has another go where a file beside it gave its place back.
+      // One there was no room for has another go where a file beside it gave its place back, or some of it.
       const again = freed && !timeUp.aborted;
       if (!again) for (const { path, why } of noRoom) leave(path, why);
       line = [...(again ? noRoom : []), ...changed];

@@ -263,6 +263,33 @@ test("a file that can't be read or saved takes no other's place", async () => {
   }
 });
 
+test("a file that got smaller gives its room to others once it is saved, and never where it can't be read or saved", async () => {
+  const bounds = { bytes: 20 };
+  const why = "does not fit in the 0 MB a run keeps";
+  const [ten, nine] = ["x".repeat(10), "n".repeat(9)];
+  /** A run that holds all it may, a and b; then a is 1 byte on the machine, and a new c needs the 9 that leaves. */
+  const world = async () => {
+    const one = setUp({ made: { "outputs/a": ten, "outputs/b": ten } });
+    const copy = one.outputs(bounds);
+    assert.deepEqual((await copy()).copied, ["outputs/a", "outputs/b"]);
+    lay(one.machine, { "outputs/a": "1", "outputs/c": nine });
+    return { ...one, copy };
+  };
+  const saved = await world();
+  assert.deepEqual(await saved.copy(), { copied: ["outputs/a", "outputs/c"], left: [] });
+  assert.deepEqual(held(saved.server), { "outputs/a": "1", "outputs/b": ten, "outputs/c": nine });
+  const unsaved = await world();
+  const write = unsaved.run.write.bind(unsaved.run);
+  unsaved.run.write = async (path, bytes) => { if (path.endsWith("/a")) throw new Error("no"); return write(path, bytes); };
+  const unread = await world();
+  const real = unread.computer.client.call;
+  unread.computer.client.call = async (method, params) => (method === "files.read" && params.path.endsWith("/a") ? { ok: false, error: { code: "denied", message: "no" } } : real(method, params));
+  for (const [one, said] of [[unsaved, "could not be saved"], [unread, "could not be read"]]) {
+    assert.deepEqual(await one.copy(), { copied: [], left: [{ path: "outputs/a", why: said }, { path: "outputs/c", why }] });
+    assert.deepEqual(held(one.server), { "outputs/a": ten, "outputs/b": ten }, "20 bytes and no more");
+  }
+});
+
 test("a listing that never ends does", async () => {
   const { computer, outputs, asked } = setUp({ made: { "outputs/ok.txt": "ok" } });
   let next = 0;
