@@ -132,8 +132,14 @@ export function openCodeToolName(name: string, offered: ReadonlySet<string>): st
 
 /** The drive speaks streamed Responses only. OpenCode may add even a broken-off sentence to the next
  *  input, so identify retries by the turn. A whole answer starts a fresh count even on the same input. `blank` is told of
- *  an answer that ended cleanly with no words and no call: it counts as one that gave nothing, and it fails no turn. */
-export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | "cut" | "unrun") => void, blank: () => void): StepApi {
+ *  an answer that ended cleanly with no words, no refusal and no call: it counts as one that gave nothing, and it fails
+ *  no turn. */
+export function openCodeSteps(
+  isSummary: () => boolean,
+  calls: (kind: "whole" | "cut" | "unrun") => void,
+  answer: () => { refusal?: string },
+  blank: () => void,
+): StepApi {
   return {
     isStep: () => !isSummary(),
     inputOf: (body) => body.model,
@@ -143,6 +149,10 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
       if (Array.isArray(body.tools)) for (const tool of body.tools) {
         if (isPlain(tool) && typeof tool.name === "string") offered.add(tool.name);
       }
+      const current = answer();
+      // The finished item can repeat the streamed words, supply them alone, or omit them.
+      // Keep one copy per output item until the provider confirms the answer is whole.
+      const refusals = new Map<number, string>();
       // Spaces and newlines alone show the person nothing: they are no words.
       let words = false;
       let called: "whole" | "cut" | "unrun" | undefined;
@@ -157,7 +167,11 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
         }
         if (!isPlain(part)) return useful;
         // A model that declines answers too: its words come as a refusal part.
-        if ((part.type === "response.output_text.delta" || part.type === "response.refusal.delta") && typeof part.delta === "string" && part.delta.trim()) words = true;
+        const index = typeof part.output_index === "number" ? part.output_index : 0;
+        if (typeof part.delta === "string" && part.delta) {
+          if (part.type === "response.output_text.delta" && part.delta.trim()) words = true;
+          if (part.type === "response.refusal.delta") refusals.set(index, (refusals.get(index) ?? "") + part.delta);
+        }
         if (part.type === "response.output_item.done" && isPlain(part.item)) {
           const item = part.item;
           // A single whole call makes progress. Say "incomplete" only when all the calls were cut.
@@ -167,21 +181,27 @@ export function openCodeSteps(isSummary: () => boolean, calls: (kind: "whole" | 
             else called = "whole";
           }
           if (item.type === "message" && Array.isArray(item.content)) {
-            words ||= item.content.some((p) => {
-              const said = isPlain(p) ? (p.type === "output_text" ? p.text : p.type === "refusal" ? p.refusal : undefined) : undefined;
-              return typeof said === "string" && said.trim() !== "";
-            });
+            let refusal = "";
+            for (const p of item.content) {
+              if (!isPlain(p)) continue;
+              if (p.type === "output_text" && typeof p.text === "string" && p.text.trim()) words = true;
+              if (p.type === "refusal" && typeof p.refusal === "string") refusal += p.refusal;
+            }
+            if (refusal) refusals.set(index, refusal);
           }
         }
         if (part.type === "response.completed" || part.type === "response.incomplete") {
           const details = isPlain(part.response) ? part.response.incomplete_details : undefined;
           const reason = isPlain(details) ? details.reason : undefined;
+          const said = [...refusals.values()].join("");
+          const declined = said.trim() ? said : undefined;
           if (called) calls(called);
+          else if (part.type === "response.completed" && reason == null && declined) current.refusal = declined;
           // OpenCode ends on length and the run decides what to do with the cut answer.
           if (reason === "max_output_tokens") useful = true;
           else if (reason === "tool_calls") useful = !!called;
-          else useful = part.type === "response.completed" && reason == null && (words || !!called);
-          if (part.type === "response.completed" && reason == null && !words && !called) blank();
+          else useful = part.type === "response.completed" && reason == null && (words || !!declined || !!called);
+          if (part.type === "response.completed" && reason == null && !words && !declined && !called) blank();
         }
         return useful;
       };
