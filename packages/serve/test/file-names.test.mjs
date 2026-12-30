@@ -306,6 +306,30 @@ test("a file with more than 2,000 lines in which something is covered is not sho
   assert.ok(reads < 10, `${reads} reads`);
 });
 
+test("another checkout in this one, or a new file gone before it is read, is left out of the diff and hides nothing else", async (t) => {
+  const { git, put, cwd, head } = await checkout(t, { "alpha.ts": "one\n" });
+  await mkdir(join(cwd, "inner"));
+  const inner = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test.invalid", ...args], { cwd: join(cwd, "inner") });
+  inner("init", "-q");
+  await put("inner/other", "other\n");
+  inner("add", "-A");
+  inner("commit", "-qm", "other");
+  await put("alpha.ts", "two\n");
+  await put("gone", "gone\n");
+  await put("new", "new\n");
+  // Listed and then removed, before its turn to be read.
+  const hands = shell(cwd);
+  const went = { exec: (command, ...rest) => hands.exec(command.replace("\n} | {\n", "\n  rm -f gone\n} | {\n"), ...rest) };
+  const diff = await diffOf(went)();
+  assert.deepEqual(diff.perFileStats.map((row) => row.path), ["alpha.ts", "new"]);
+  assert.deepEqual(diff.omitted, { files: 0, exact: true });
+  // With nothing else open, the commits are compared.
+  git("update-ref", "refs/repo/head", head);
+  git("add", "alpha.ts", "new");
+  git("commit", "-qm", "edit");
+  assert.deepEqual((await diffOf(hands)()).source, { kind: "branch", baseBranch: "repo/head", baseRef: head });
+});
+
 test("the diff accounts for files beyond 200", async (t) => {
   const { put, ask } = await checkout(t);
   for (let i = 0; i < 203; i++) await put("file" + i, "new\n");

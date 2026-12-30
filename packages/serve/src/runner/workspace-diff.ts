@@ -50,7 +50,8 @@ names() {
 }
 piece() {
   if [ "$status" = '?' ]; then
-    [ -f "$path" ] || [ -L "$path" ] || return 1
+    # Nothing to compare: another checkout in this one, listed as its folder, or a file that is gone by now.
+    [ -f "$path" ] || [ -L "$path" ] || return 0
     delta --no-index --numstat $patch -- /dev/null "./$path" || [ "$?" = 1 ]
   elif [ -n "$old" ]; then
     GIT_LITERAL_PATHSPECS=1 delta --numstat $patch "$@" -- "$old" "$path"
@@ -71,6 +72,7 @@ show() {
     if [ "$left" -le 0 ]; then patch=; fi
     # Drain the pipe to preserve git's exit status. Never send a partial patch as a whole one.
     raw=$(piece "$@" | { head -c ${BYTES * 2}; cat >/dev/null; } | tr '\\000' '?')
+    if [ "$status" = '?' ] && [ -z "$raw" ]; then count=$((count-1)); continue; fi
     size=\${#raw}
     left=$((left-size))
     if [ "$size" -ge ${BYTES * 2 - 1} ] || [ -z "$patch" ]; then raw=\${raw%%$'\\n'*}; fi
