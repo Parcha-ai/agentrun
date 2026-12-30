@@ -423,6 +423,12 @@ test("a new process's first note is asked with the cache the recorded answer lef
   assert.equal(notes[1].inputTokensCached, 896, 'its own answer, from then on');
 });
 
+test("after an answer whose request carried the host's note, a new process's first note is asked with what that answer read alone", async (t) => {
+  const noting = { usageOf: () => ({ input: 4, output: 10, cacheRead: 600, cacheWrite: 296 }), addNote: (body, note) => ({ ...body, messages: [...body.messages, { role: 'user', content: note }] }) };
+  const { notes } = await notesOf(t, await sentBefore(t, { note: () => 'Finish.', policy: noting }), [second]);
+  assert.equal(notes[0].cachedByRecord.tokens, 600);
+});
+
 test('no cache is expected from the records for another prefix, another model, a prompt that changed, no mark, a policy that expects none, or an answer too old', async (t) => {
   const edited = { ...second, messages: [{ role: 'user', content: 'Summed up.' }, ...second.messages.slice(1)] };
   const cases = [['nothing recorded', memorySessionStore(), second], ['summed up', await sentBefore(t), edited], ['another model', await sentBefore(t, { body: { ...first, model: 'n' } }), second],

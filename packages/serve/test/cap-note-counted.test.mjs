@@ -251,6 +251,7 @@ rows("a run that gave one long answer before a second runner took it up may be t
 const LONG = (n) => (n <= 5 ? 30_000 : 1_500);
 const TIGHT = { capUsd: 0.66, capPricing: "expected", resultBytes: LONG };
 const second = (got) => got.asked.find(({ claim }) => claim === 2);
+// Claude Code tells of the interruption in its system prompt, ahead of the whole conversation: none of it is cached then.
 rows("a run a second runner takes up with its conversation still cached does all its steps, its first request held as if nothing were cached", { ...TIGHT, lostAt: 6, during: "command" }, (got, program) => {
   wholeTask(got);
   const { request, answer } = second(got);
@@ -282,4 +283,4 @@ rows("a run a second runner takes up with no room for its first request uncached
 rows("a run a second runner takes up once that cache has gone cold is told to finish, once", { ...TIGHT, lostAt: 6, during: "command", laterMs: 5 * 60_000 }, (got) => {
   assert.equal(got.noted, 1, "one request told the model to finish");
   assert.equal(got.row.state, "ended", JSON.stringify(got.row));
-}, ["Codex", "Pi"]);
+});
