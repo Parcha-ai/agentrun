@@ -504,7 +504,7 @@ test("while a stopped turn is ending, a stop that names it is not kept for the m
   assert.deepEqual([stops, wrote, front.stopped(message)], [1, [message], true]);
 });
 
-for (const [when, stopWaiting] of [["does not take it, for the message no longer waits", async () => false], ["cannot be written", async () => { throw new Error("db.internal:5432 refused"); }]]) {
+for (const [when, stopWaiting] of [["does not take it, for the message no longer waits", async () => false], ["cannot be written", async () => { throw new Error("the store took no write"); }]]) {
   test(`a stop kept for a message whose row ${when} is not said to be done, stays kept in this runner, and the next stop is that message's again`, { timeout: 60_000 }, async (t) => {
     let answers = stopWaiting;
     const { front, message, stop } = await frontWith(t, { submit: async () => {}, interrupt: assert.fail, stopWaiting: (id) => answers(id) });
