@@ -650,7 +650,7 @@ test("one Agent Factory page builds no run's view once its runs' listings are ke
     try {
       await server.listingSettled?.();
       const api = client(server.baseUrl, server.token);
-      for (const scope of ["active", "review"]) {
+      for (const scope of ["active", "review", "needs_person"]) {
         const answer = await api("GET", `/runs?scope=${scope}`);
         assert.equal(answer.status, 200, JSON.stringify(answer.body));
         assert.equal(answer.body.runs.length, 4, `${scope}: its four runs`);

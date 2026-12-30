@@ -8646,13 +8646,16 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API uses `GET /v2/runs?scope=active` and `scope=review` (also on an agent's runs route), with `limit`
-and opaque `next_cursor`. Scope is filtered before pagination; cursors are tied to the scope and agent filters.
+The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
+route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
+If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
+Scope is filtered before pagination with `limit` and opaque `next_cursor` bound to scope, agent and revision.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
-orders overlapping observations across the two scopes. A run's summary is built once per change of the run and
+orders overlapping observations across scopes. A run's summary is built once per change of the run and
 kept on its row, as the runs list keeps its items, so a refresh builds no view of a run that has not changed;
-only who observes the run and its computer are read at each request (a computer's read opens the run's journal
+wakes, who observes the run and its computer are read at each request (a computer's read opens the run's journal
 only for a desktop or phone that is up, or a computer held for its owner). GitHub provenance is what the server
 saved of the delivery that fired the run, never a payload tag found in its input; a run started before servers
 saved it (0.1.0-beta.39) shows no GitHub link. An online connector is transport health, not a heartbeat for each

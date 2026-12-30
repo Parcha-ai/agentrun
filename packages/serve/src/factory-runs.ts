@@ -3,9 +3,12 @@
 import { ApiError } from "./errors.js";
 import { limitOf } from "./http-list-params.js";
 import type { RunRow, Store } from "./store/store.js";
+import type { Pending } from "./run-view.js";
+import type { RunCut } from "./run-cut.js";
+import { interrupted, pageWakes } from "./run-wake-view.js";
 import { ID } from "./validate.js";
 
-export type FactoryScope = "active" | "review";
+export type FactoryScope = NonNullable<Parameters<Store["runs"]["list"]>[0]["scope"]>;
 type Filters = { scope: FactoryScope; agent?: string; revision?: string };
 type Cursor = Filters & { version: 1; before: { startedAt: number; id: string } };
 const badCursor = () => new ApiError("bad_request", "cursor is not a factory cursor for these filters");
@@ -24,17 +27,29 @@ function cursorOf(text: string | null, filter: Filters): Cursor["before"] | unde
   return value.before;
 }
 
+/** A wait in the served summary. A stopped turn needs action only when it broke off or lost its login.
+ *  A wake that can still open the run takes precedence over every reason to show it. */
+function needsPerson(run: Record<string, unknown>): boolean {
+  if (run.wake || interrupted(run)) return false;
+  if (run.status === "completed") return !!(run.review || run.wake_missed);
+  if (run.status === "failed" || run.status === "paused") return true;
+  if (run.status !== "input_required") return false;
+  const pending = run.pending as Pending;
+  return run.state === "waiting" || pending?.kind === "model_key_spent" || pending?.kind === "stopped";
+}
+
 /** `filter.workspace`: a scoped request's (workspace-scope.ts), its runs alone, selected in the query before the page is
  *  cut, as the plain list selects them (Runs.listed). */
 export async function factoryRunsPage(
-  store: Pick<Store, "runs">,
+  store: Pick<Store, "runs" | "commands" | "triggers">,
   url: URL,
   filter: { agent?: string; revision?: string; workspace?: string },
   summarize: (rows: readonly RunRow[]) => Promise<Record<string, unknown>[]>,
   now: () => number = Date.now,
+  cut: false | ((id: string) => Promise<RunCut>) = async () => "unreadable",
 ) {
   const scope = url.searchParams.get("scope");
-  if (scope !== "active" && scope !== "review") throw new ApiError("bad_request", "scope is active or review");
+  if (scope !== "active" && scope !== "review" && scope !== "needs_person") throw new ApiError("bad_request", "scope is active, review or needs_person");
   if (url.searchParams.has("status") || url.searchParams.has("archived")) throw new ApiError("bad_request", "scope cannot be combined with status or archived: active includes archived executions; review lists terminal reviews separately");
   const { workspace, ...ids } = filter;
   for (const [key, value] of Object.entries(ids)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
@@ -42,14 +57,46 @@ export async function factoryRunsPage(
   const bound = { ...ids, scope } satisfies Filters;
   const before = cursorOf(url.searchParams.get("cursor"), bound);
   const observed_at = new Date(now()).toISOString();
-  const rows = await store.runs.list({ scope, agentId: filter.agent, revisionId: filter.revision, ...(workspace !== undefined ? { workspace } : {}), before, limit: limit + 1 });
-  const page = rows.slice(0, limit);
-  // The page's rows go to the caller together, so what it reads beside them is read once for the page, never per run
-  // (routes/run-list.ts runsPage: each run's kept listing). Failures are surfaced, never hidden as empty.
-  const runs = await summarize(page);
-  const last = page.at(-1);
-  const next_cursor = rows.length > limit && last
-    ? `factory.${Buffer.from(JSON.stringify({ version: 1, ...bound, before: { startedAt: last.startedAt, id: last.id } } satisfies Cursor)).toString("base64url")}`
-    : null;
-  return { runs, next_cursor, scope, observed_at };
+  const list = (before: Cursor["before"] | undefined) => store.runs.list({
+    scope, agentId: filter.agent, revisionId: filter.revision, ...(workspace !== undefined ? { workspace } : {}), before, limit: limit + 1,
+  });
+  const cursor = ({ startedAt, id }: RunRow) =>
+    `factory.${Buffer.from(JSON.stringify({ version: 1, ...bound, before: { startedAt, id } } satisfies Cursor)).toString("base64url")}`;
+  if (scope !== "needs_person") {
+    const rows = await list(before);
+    const page = rows.slice(0, limit);
+    const runs = await summarize(page);
+    const next_cursor = rows.length > limit ? cursor(page.at(-1)!) : null;
+    return { runs, next_cursor, scope, observed_at };
+  }
+
+  // A wake can change without moving its run. Read it once for selection and display. Look ahead to the
+  // next match, advancing internally past nonmatches but giving the caller the last returned run's key.
+  const wake = cut && await pageWakes(store, cut);
+  const unreadable: string[] = [];
+  const runs: Record<string, unknown>[] = [];
+  let next_cursor: string | null = null;
+  let last: RunRow | undefined;
+  for (let after = before; ; ) {
+    const rows = await list(after);
+    const summaries = new Map((await summarize(rows)).map((run) => [run.run_id, run]));
+    for (const row of rows) {
+      const id = row.id;
+      const summary = summaries.get(id);
+      if (!summary || summary.archived_at) continue;
+      let run = summary;
+      if (wake) {
+        try { run = { ...summary, ...await wake(summary) }; }
+        catch { unreadable.push(id); continue; }
+      }
+      if (!needsPerson(run)) continue;
+      if (runs.length === limit) { next_cursor = cursor(last!); break; }
+      runs.push(run);
+      last = row;
+    }
+    if (next_cursor || rows.length <= limit) break;
+    const { startedAt, id } = rows.at(-1)!;
+    after = { startedAt, id };
+  }
+  return { runs, next_cursor, scope, observed_at, ...(unreadable.length ? { wake_unreadable: unreadable } : {}) };
 }

@@ -6,8 +6,10 @@ import { factoryRunsPage } from "../dist/factory-runs.js";
 import { keptFactory, listingOverStore, summaryOverStore } from "../dist/store-view.js";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
+import { pageWakes, runWakesOf } from "../dist/run-wake-view.js";
 import { wakeTarget } from "../dist/run-wakes.js";
-import { serverStoreOnTarget } from "./store-target.mjs";
+import { openStore } from "../dist/store/index.js";
+import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { firings, made } from "./trigger-support.mjs";
@@ -260,7 +262,7 @@ const idsOf = (page) => page.runs.map((run) => run.run_id);
 const summarize = (store) => (rows) => Promise.all(rows.map(({ id }) => summaryOverStore(store, id, { origin: "https://run.test", serverSecrets: () => [] })));
 
 async function ownWake(store, run, id, missed = false) {
-  const nextAt = Date.now() + 3600_000;
+  const nextAt = missed ? T0 : Date.now() + 3_600_000;
   await store.triggers.create({
     id, agentId: "agent-1", name: id, enabled: !missed, source: { kind: "schedule", at: new Date(nextAt).toISOString() },
     target: wakeTarget(run, { by: "run", reason: "Check again." }), nextAt: missed ? null : nextAt, catchupWindowS: 3600,
@@ -269,7 +271,7 @@ async function ownWake(store, run, id, missed = false) {
 }
 
 test("needs_person selects waits and broken turns from fresh summaries, excluding stops, sleeping runs and internal work", async (t) => {
-  const { store } = await storeOn(t);
+  const { store, file } = await storeOn(t);
   await agentWithRevision(store);
   const shown = new Map();
   for (const kind of ["question", "approval", "budget", "browser", "computer", "model_key_spent"]) {
@@ -282,11 +284,18 @@ test("needs_person selects waits and broken turns from fresh summaries, excludin
   }
   await ownWake(store, "opens", "opening");
   t.mock.method(store.triggers, "opensEnd", async (id, run) => id === "opening" && run === "opens");
-  for (const id of ["failed", "archived", "audit.failed"]) {
+  for (const id of ["failed", "archived", "audit.failed", "learn"]) {
     await make(store, id, { state: "failed" });
     shown.set(id, { status: "failed" });
   }
   await store.runs.archive("archived", true);
+  const db = await raw(file);
+  try {
+    await db.run(`INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, learning_run_id, created_at)
+      VALUES ('failed', 1, 'agent-1', '{}', '{}', 'learn', ?)`, T0);
+  } finally {
+    await db.close();
+  }
   for (const id of ["review", "sleeping"]) {
     await make(store, id, { state: "ended", outcome: "escalated" });
     shown.set(id, { status: "completed", review: { reason: "Check." } });
@@ -298,6 +307,25 @@ test("needs_person selects waits and broken turns from fresh summaries, excludin
   assert.deepEqual(idsOf(await page()).sort(), ["approval", "broken", "browser", "budget", "computer", "failed", "login", "model_key_spent", "question", "review"]);
   await store.agents.archive("agent-1", true);
   assert.deepEqual(idsOf(await page()), []);
+});
+
+test("an interrupted turn holds its wake, a broken turn still needs a person when the wake cannot open it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const id of ["interrupted", "broken"]) {
+    await make(store, id, { state: "stopped", outcome: "stopped" });
+    await ownWake(store, id, "wake-" + id);
+  }
+  const summaries = async (rows) => rows.map(({ id }) => ({
+    run_id: id, agent_id: "agent-1", status: "input_required", state: "idle",
+    pending: { kind: "stopped", ...(id === "broken" ? { broke_off: true } : {}) },
+  }));
+  const cut = async () => ({ values: [] });
+  const [stopped] = await summaries([{ id: "interrupted" }]);
+  const wake = await pageWakes(store, cut);
+  assert.deepEqual(await wake(stopped), { wake_held: true });
+  assert.deepEqual(await wake(stopped), (await runWakesOf(store, [stopped], cut)).get("interrupted"));
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(needs), {}, summaries)), ["broken"]);
 });
 
 test("needs_person follows an applied workflow pause until resume", async (t) => {
@@ -364,7 +392,8 @@ test("needs_person reads only the missed wake's run among 200 completions", asyn
 test("HTTP needs_person shows the run's missed wake, isolates an unreadable firing and drops the run on a message", async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   await serverStoreOnTarget();
-  const { store, api } = await serve(t, { runner: false });
+  let host;
+  const { store, api } = await serve(t, { runner: false, openStore: async (options) => (host = await openStore(options)) });
   await agentWithRevision(store);
   for (const id of ["miss", "other", "asleep"]) {
     await make(store, id, { state: "ended", outcome: "completed" });
@@ -374,8 +403,8 @@ test("HTTP needs_person shows the run's missed wake, isolates an unreadable firi
   const read = (await api("GET", "/runs/miss")).body;
   assert.equal(read.wake_missed.reason, "not_ready");
   assert.equal(read.wake, undefined);
-  const firings = store.triggers.firings.bind(store.triggers);
-  t.mock.method(store.triggers, "firings", async id => {
+  const firings = host.triggers.firings.bind(host.triggers);
+  t.mock.method(host.triggers, "firings", async id => {
     if (id === "wake-other") throw new Error("unavailable");
     return firings(id);
   });

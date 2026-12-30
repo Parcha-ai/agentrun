@@ -1075,7 +1075,7 @@ async function serverStoreOnTarget() {
   });
 }
 
-test("a scoped request's Agent Factory pages (scope=active, scope=review) hold its workspace's runs alone, paged within it", { timeout: 120_000 }, async (t) => {
+test("a scoped request's Agent Factory pages (scope=active, scope=review, scope=needs_person) hold its workspace's runs alone, paged within it", { timeout: 120_000 }, async (t) => {
   await serverStoreOnTarget();
   const server = await scopedServer(t);
   assert.equal((await server.store.schemaState()).version, onPostgres ? Math.max(...migrationsIn().map((one) => one.version)) : SCHEMA_VERSION, "the server's store is this run's: Postgres or SQLite");
@@ -1106,6 +1106,8 @@ test("a scoped request's Agent Factory pages (scope=active, scope=review) hold i
   assert.deepEqual(await ids(inW1, "/v2/runs?scope=review"), new Set([w1Review]));
   assert.deepEqual(await ids(inW2, "/v2/runs?scope=active"), new Set([w2Active]));
   assert.deepEqual(await ids(inW2, "/v2/runs?scope=review"), new Set([w2Review]));
+  assert.deepEqual(await ids(inW1, "/v2/runs?scope=needs_person&limit=1"), new Set([w1Review]));
+  assert.deepEqual(await ids(inW2, "/v2/runs?scope=needs_person"), new Set([w2Review]));
   assert.deepEqual(await ids(inW1, `/v2/agents/${a1}/runs?scope=active`), new Set([w1Active, w1Unscoped]));
   // A page of one, then the next by its cursor: W1's two active runs and no more, none of W2's filling a page.
   const paged = [];

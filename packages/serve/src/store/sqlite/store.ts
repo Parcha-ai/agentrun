@@ -1710,7 +1710,8 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     // The triggers a run set for itself, by the server's own mark: an agent called "wake" is none. Parsed only where the text names it.
-    const ownWakes = `SELECT id FROM triggers WHERE CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
+    const ownWake = `CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
+    const ownWakes = `SELECT id FROM triggers WHERE ${ownWake}`;
     const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
     // A run with no workspace of its own is its agent's (Runs.workspace).
     const workspaceOf = (run: string) => `COALESCE(${run}.workspace, (SELECT agents.workspace FROM agents WHERE agents.id = ${run}.agent_id), '')`;
@@ -2367,7 +2368,7 @@ class SqliteStore implements Store, LeaseStore {
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
         // scope keeps the runs list's boundary (listed, below): no learning run and no audit's shadow run.
-        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
+        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
         const params: SqliteValue[] = [];
         if (agentId !== undefined) (where.push("agent_id = ?"), params.push(agentId));
         if (revisionId !== undefined) (where.push("revision_id = ?"), params.push(revisionId));
@@ -2385,9 +2386,22 @@ class SqliteStore implements Store, LeaseStore {
         // history. A person's stopped agentic turn remains continuable; an imported session never executes here.
         if (scope !== undefined) {
           where.push("imported_from IS NULL");
-          where.push(scope === "active"
-            ? activeRun
-            : "((state = 'ended' AND outcome = 'escalated') OR state = 'failed') AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
+          if (scope === "active") where.push(activeRun);
+          else {
+            where.push("archived_at IS NULL", "NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
+            const review = "((state = 'ended' AND outcome = 'escalated') OR state = 'failed')";
+            if (scope === "review") where.push(review);
+            else {
+              // A current listing knows a wait or pause. Recheck stale unsettled runs, but never rebuild a
+              // completion just because its listing is stale. Only a wake's target can have missed that wake.
+              const n = clock();
+              const behind = listingBehind(n.sql);
+              const targets = `SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers WHERE ${ownWake}`;
+              where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
+                OR (${activeRun} AND (list_status IN ('input_required', 'paused') OR ${behind.sql})))`);
+              params.push(...behind.params(n.params));
+            }
+          }
         }
         if (before !== undefined) {
           where.push("(started_at < ? OR (started_at = ? AND id < ?))");

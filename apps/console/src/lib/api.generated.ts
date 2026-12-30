@@ -1972,7 +1972,8 @@ export interface components {
   RunList: {
     runs: components["RunSummary"][];
     next_cursor: string | null;
-    scope?: "active" | "review";
+    wake_unreadable?: components["Id"][];
+    scope?: "active" | "review" | "needs_person";
     observed_at?: string;
     working?: {
       run_id: string;
