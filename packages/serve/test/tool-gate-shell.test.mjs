@@ -7,16 +7,18 @@
 // this run's own ids only: another run's id, or one never started, is the tool's own "no background process" answer.
 // capabilities and an agent's tools show the same split, so what the console shows is what the gate enforces.
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { existsSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { BACKGROUND_TOOLS } from "@parcha/agentrun-kernel/kernel";
 import { permissionFrom } from "../dist/tool-gate.js";
 import { builtinKeyOf, runnerGate } from "./gate-support.mjs";
 import { loadToolSettings, settingsIssues, TOOL_SETTINGS_KEY } from "../dist/tool-plane.js";
 import { openSqliteStore, STORE_FILE } from "../dist/store/sqlite/store.js";
-import { agent, follow, runDir, scratch, serve } from "./support.mjs";
+import { dockerHost } from "./docker-host-fake.mjs";
+import { agent, follow, runDir, scratch, serve, withEnv } from "./support.mjs";
 
 /** The gate's answer for a call of `name` on a pi run with the server's `settings`, and the name it is asked under. */
 async function onPi(settings, name, { overrides = {}, approvers = true } = {}) {
@@ -196,73 +198,87 @@ const PROBE = new URL("./fixtures/faux-probe.mjs", import.meta.url).pathname;
 const SANDBOX = { mode: "sandbox", box: "docker" };
 const SHELL = ["bash", ...BACKGROUND_TOOLS];
 
-/** Each tool call of run `runId` and its answer, in order, from its store. */
-function answers(data, runId) {
-  const db = new DatabaseSync(join(runDir(data, runId), "store", "run.sqlite"), { readOnly: true });
-  try {
-    return db.prepare("SELECT record FROM entries ORDER BY id").all()
-      .flatMap((row) => JSON.parse(row.record).model ?? [])
-      .filter((message) => message.role === "toolResult")
-      .map((message) => ({ tool: message.toolName, error: message.isError === true, text: (message.content ?? []).map((c) => c.text ?? "").join("") }));
-  } finally {
-    db.close();
-  }
+// The Docker computer's daemon file, which the computer package's build:daemon makes (CI's build job does). The fake docker
+// never runs it: the provider copies and binds the file.
+const DAEMON = fileURLToPath(new URL("../../computer/dist/computerd-linux-amd64", import.meta.url));
+const NO_DAEMON = !existsSync(DAEMON) && "no computerd-linux-amd64: run pnpm --filter @parcha/agentrun-computer run build:daemon (CI's build job does)";
+
+/** Each tool call of run `runId` and its whole answer, in order, from its timeline. */
+async function answers(api, runId) {
+  const { status, body } = await api("GET", `/runs/${runId}/timeline?calls=whole`);
+  assert.equal(status, 200, JSON.stringify(body));
+  assert.equal(body.has_more, false, "the run's rows are one page");
+  return body.rows.filter((row) => row.kind === "tool_result").map((row) => ({ tool: row.tool_name, status: row.tool_status, text: row.tool_result_text }));
 }
 
-/** A probe run of agent `id` (bash's tools in a faux box) on `server`, making `plan`'s calls in order. */
+/** A probe run of agent `id` on `server`, making `plan`'s calls in order. */
 async function probe(server, id, plan) {
   const run = await server.api("POST", `/agents/${id}/runs`, { input: { content: JSON.stringify({ probe: plan }) } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   return run.body.run_id;
 }
 
-const groupAlive = (group) => {
-  try {
-    process.kill(-group, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+/** A shell command that waits for `check` to hold, and fails after 100 s. */
+const waitFor = (check) => `i=0; until ${check}; do i=$((i+1)); [ $i -le 1000 ] || exit 1; sleep 0.1; done`;
 
-// SKIP (#3551): waits on a rewrite onto the runner. It waits for run A's pid file in the server's run directory
-// (<run>/work/background/1/pid) and reads run B's tool answers from <run>/store/run.sqlite, both from before the one
-// store: on the runner the kernel's bash_background writes output.log and answers the pid, with no pid file, the process
-// lives in run A's computer, and the answers are in the one store. So it fails at "run A's process started" before run B
-// makes a call. The rewrite waits for run A's start through its recorded answer, reads run B's answers from its timeline,
-// and checks run A's process through its computer (its own bash_list and log), never process.kill on this host; it needs
-// Docker and the computer daemon, so it is checked in CI.
-test.skip("the watchers reach only this run's own processes: another run's id, live in its own box, is the tool's own no-such answer, and nothing of it is read or signalled", { timeout: 150_000 }, async (t) => {
-  const server = await serve(t, { faux: PROBE, fauxDocker: true });
+// Each run has a Docker computer of its own, the real provider over the computer package's fake docker and fake computerd
+// (docker-host-fake.mjs), so the kernel's tools reach real processes with no Docker. A run's computer is made at its first
+// command or file call, and until then the watchers answer without asking any: run B first writes a file, so its watchers'
+// answers come from a computer of its own. The order is the runs' own records: run B starts once run A's timeline has its
+// process's start and its log's line, and run A goes on, to look at its process through its own tools, only when the test
+// lets it, after run B has ended.
+test("the watchers reach only this run's own processes: another run's id, live in its own box, is the tool's own no-such answer, and nothing of it is read or signalled", { timeout: 150_000, skip: NO_DAEMON }, async (t) => {
+  const docker = dockerHost({ computerd: true });
+  withEnv(t, { PATH: `${docker.dir}:${process.env.PATH}`, AGENTRUN_BOXES: "docker" }, ["AGENTRUN_DOCKER_IMAGE", "AGENTRUN_BOX_ALLOW"]);
+  const server = await serve(t, { faux: PROBE });
   const { api } = server;
   assert.equal((await api("PUT", "/settings/tools", { bash: { permission: "ask" } })).status, 200);
   const made = await api("POST", "/agents", { definition: { id: "bg", name: "bg", instructions: "Probe.", place: SANDBOX, tools: SHELL, tool_settings: { bash: { permission: "allow" } } } });
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const other = await api("POST", "/agents", { definition: { id: "watcher", name: "watcher", instructions: "Probe.", place: SANDBOX, tools: SHELL } });
+  const other = await api("POST", "/agents", { definition: { id: "watcher", name: "watcher", instructions: "Probe.", place: SANDBOX, tools: ["write", ...SHELL] } });
   assert.equal(other.status, 201, JSON.stringify(other.body));
-  // Run A starts a process and stays up while run B looks for it.
-  const runA = await probe(server, "bg", [{ tool: "bash_background", args: { command: "echo a-secret-line; sleep 30" } }, { tool: "bash", args: { command: "sleep 25" } }]);
-  const pidFile = join(runDir(server.data, runA), "work", "background", "1", "pid");
-  for (const end = Date.now() + 30_000; !existsSync(pidFile); ) {
-    assert.ok(Date.now() < end, "run A's process started");
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  const group = Number(readFileSync(pidFile, "utf8"));
+  // Run A starts a process, waits for its line in its log, then stays up until the test lets it go on.
+  const runA = await probe(server, "bg", [
+    { tool: "bash_background", args: { command: "echo a-secret-line; exec sleep 600" } },
+    { tool: "bash", args: { command: waitFor("grep -q a-secret-line background/1/output.log") } },
+    { tool: "bash", args: { command: `${waitFor("[ -e go-on ]")}; echo let go` } },
+    { tool: "bash_list", args: {} },
+    { tool: "bash_output", args: { id: "1" } },
+    { tool: "bash_signal", args: { id: "1", signal: "KILL" } },
+  ]);
+  await follow(api, runA, ["working"], { deadlineMs: 60_000, done: (rows) => rows.filter((row) => row.kind === "tool_result").length === 2 });
+  const started = await answers(api, runA);
+  assert.deepEqual(started.map((answer) => [answer.tool, answer.status]), [["bash_background", "success"], ["bash", "success"]], JSON.stringify(started));
+  assert.match(started[0].text, /^Started background process 1 /);
   // Run B, bash: ask from the server: its watchers run unasked, on its own ids only (it has none), plus a made-up id.
+  // The write before them is what makes run B's computer.
   const runB = await probe(server, "watcher", [
+    { tool: "write", args: { path: "made", content: "b" } },
     { tool: "bash_output", args: { id: "1" } },
     { tool: "bash_signal", args: { id: "1", signal: "KILL" } },
     { tool: "bash_list", args: {} },
     { tool: "bash_output", args: { id: "77" } },
   ]);
   await follow(api, runB, ["completed"], { deadlineMs: 60_000 });
-  const said = answers(server.data, runB);
-  assert.deepEqual(said.map((answer) => [answer.tool, answer.error]), [["bash_output", true], ["bash_signal", true], ["bash_list", false], ["bash_output", true]], JSON.stringify(said));
-  assert.match(said[0].text, /there is no background process 1 in this run: bash_list shows them/);
-  assert.match(said[1].text, /there is no background process 1 in this run: bash_list shows them/);
-  assert.equal(said[2].text, "No background processes in this run's box: bash_background starts one.");
-  assert.match(said[3].text, /there is no background process 77 in this run/);
-  assert.ok(!said.some((answer) => answer.text.includes("a-secret-line")), "nothing of run A's log is read");
-  assert.ok(groupAlive(group), "run A's process is not signalled");
+  const [wrote, ...said] = await answers(api, runB);
+  assert.deepEqual([wrote?.tool, wrote?.status], ["write", "success"], JSON.stringify(wrote));
+  // The computers docker was asked to run, by their run's label: the egress proxies' containers have no agentrun.computer=1.
+  const computers = docker.calls().filter((args) => args[0] === "run" && args.includes("agentrun.computer=1"));
+  assert.deepEqual(computers.map((args) => args.find((arg) => arg.startsWith("agentrun.run="))), [`agentrun.run=${runA}`, `agentrun.run=${runB}`], "each run has one computer, its own");
+  assert.deepEqual(said, [
+    { tool: "bash_output", status: "failed", text: "there is no background process 1 in this run: bash_list shows them" },
+    { tool: "bash_signal", status: "failed", text: "there is no background process 1 in this run: bash_list shows them" },
+    { tool: "bash_list", status: "success", text: "No background processes in this run's box: bash_background starts one." },
+    { tool: "bash_output", status: "failed", text: "there is no background process 77 in this run: bash_list shows them" },
+  ]);
+  // Run B has ended: run A goes on, and its own tools still find its process running, its log its own, and end it.
+  assert.equal((await answers(api, runA)).length, 2, "run A is still held");
+  await writeFile(join(runDir(server.data, runA), "work", "go-on"), "");
   await follow(api, runA, ["completed"], { deadlineMs: 60_000 });
+  const own = (await answers(api, runA)).slice(2);
+  assert.deepEqual(own.map((answer) => [answer.tool, answer.status]), [["bash", "success"], ["bash_list", "success"], ["bash_output", "success"], ["bash_signal", "success"]], JSON.stringify(own));
+  assert.match(own[0].text, /let go/);
+  assert.match(own[1].text, /^1 of at most \d+ running\.\n1: is running; /, "run A's process is not signalled");
+  assert.match(own[2].text, /^Background process 1 is running\. [^\n]*\n\na-secret-line$/);
+  assert.match(own[3].text, /^Sent KILL to background process 1: it ended by signal KILL/, "the same call from its own run ends it");
 });

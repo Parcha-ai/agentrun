@@ -12,8 +12,8 @@ import { NO_MESSAGES } from "@/lib/runState";
 import { NO_ANSWER } from "@/lib/viewing";
 
 describe("StatusBadge", () => {
-  it("reads a paused workflow run as Paused", () => {
-    expect(renderToStaticMarkup(createElement(StatusBadge, { run: { status: "paused", state: "idle", kind: "workflow" } }))).toContain("Paused");
+  it("reads a paused workflow run as one that needs somebody", () => {
+    expect(renderToStaticMarkup(createElement(StatusBadge, { run: { status: "paused", state: "idle", kind: "workflow" } }))).toContain("Needs you");
   });
   it("reads a run working with no live turn as Resting, its icon still; a turn at work turns", () => {
     const between = renderToStaticMarkup(createElement(StatusBadge, { run: { status: "working", state: "idle", kind: "agentic" } }));

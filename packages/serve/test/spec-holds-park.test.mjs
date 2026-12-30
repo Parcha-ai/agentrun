@@ -34,6 +34,122 @@ test("a park of a claim whose desktop is on keeps it, as before: no tools' end, 
   assert.deepEqual(asked, ["park approval", "release"]);
 });
 
+// A park or a lost claim that ends up keeping nothing lets the computer go itself: it is handed the step to run first.
+for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["leave", undefined, () => true]]) {
+  test(`a ${what} that keeps nothing runs the step before it lets the computer go: the tools end, then the checkout's removal, each once`, async () => {
+    const asked = [];
+    const holds = new SpecHolds();
+    const keepsNothing = async (beforeLetGo) => {
+      await beforeLetGo();
+      asked.push("let go");
+      return false;
+    };
+    holds.hold({
+      tools: { end: async () => void asked.push("tools") },
+      checkout: { end: async () => void asked.push("checkout") },
+      computer: { keeps: "sandbox", park: async (_cause, beforeLetGo) => keepsNothing(beforeLetGo), leave: keepsNothing, release: async () => void asked.push("release") },
+      ...(lost ? { lost } : {}),
+    });
+    assert.deepEqual(await holds.release(how), { kind: "released" });
+    assert.deepEqual(asked, ["tools", "checkout", "let go", "release"]);
+  });
+}
+
+// The step is waited for 5 s at most. What the tools' end answers past that changes nothing.
+for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["leave", undefined, () => true]]) {
+  test(`a ${what}'s step is given up after 5 s: a later failure of the tools' end says nothing and sweeps nothing, and the checkout's removal comes once, after the computer`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const asked = [], lines = [];
+    let sweep, fail, stepFailed;
+    const holds = new SpecHolds();
+    holds.logTo((line) => void lines.push(line));
+    const keepsNothing = async (beforeLetGo) => {
+      await beforeLetGo().catch((error) => void (stepFailed = error.message));
+      asked.push("let go");
+      return false;
+    };
+    holds.hold({
+      tools: { end: (options) => (asked.push("tools"), (sweep = options.sweep), new Promise((_, reject) => void (fail = reject))) },
+      stillHolds: () => true,
+      checkout: { end: async () => void asked.push("checkout") },
+      computer: { keeps: "sandbox", park: async (_cause, beforeLetGo) => keepsNothing(beforeLetGo), leave: keepsNothing, release: async () => void asked.push("release") },
+      ...(lost ? { lost } : {}),
+    });
+    let outcome;
+    void holds.release(how).then((answer) => void (outcome = answer));
+    await turn();
+    t.mock.timers.tick(4_999);
+    await turn();
+    assert.deepEqual(asked, ["tools"]);
+    t.mock.timers.tick(1);
+    await turn();
+    assert.deepEqual([outcome, asked], [{ kind: "released" }, ["tools", "let go", "checkout", "release"]]);
+    assert.match(stepFailed, /did not end within 5 s/);
+    assert.equal(await sweep(), false);
+    fail(new Error("the connection was cut"));
+    await turn();
+    assert.deepEqual([asked.length, lines], [4, []]);
+  });
+}
+
+/** A park that keeps nothing, with a tools' end that says whether the computer answered it, and the close's cut. */
+function letGo({ unanswered, cut = new AbortController(), end } = {}) {
+  const asked = [], lines = [], said = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => void lines.push(line));
+  holds.hold({
+    tools: { end: end ?? (async () => void asked.push("tools")), unanswered: () => unanswered },
+    letGoCut: () => cut.signal,
+    letGoAskMs: () => 500,
+    stillHolds: () => true,
+    checkout: { end: async () => void asked.push("checkout") },
+    computer: {
+      keeps: "sandbox",
+      park: async (_cause, beforeLetGo) => {
+        said.push(await beforeLetGo().catch((error) => error));
+        asked.push("let go");
+        return false;
+      },
+      release: async () => void asked.push("release"),
+    },
+  });
+  return { holds, asked, lines, said, cut };
+}
+
+const NOT_AGAIN = /^the run's end got no answer from its computer, so it is not asked to end the run's tools again: whether they ended is not known$/;
+for (const [why, given, line, found] of [
+  ["whose silence the run's end found", { unanswered: "silent" }, NOT_AGAIN, { silent: true, askMs: 500 }],
+  ["whose answer to the run's end a close cut off", { unanswered: "cut" }, NOT_AGAIN, { askMs: 500 }],
+  ["with no time left before the close's cut", { cut: AbortSignal.abort() }, /^no time is left before the close's cut to end the run's tools on its computer: whether they ended is not known$/, { askMs: 500 }],
+]) {
+  test(`a computer ${why} is not asked to end the run's tools, one line says so, and the checkout's removal comes once, after it`, async () => {
+    const run = letGo(given.cut ? { cut: { signal: given.cut } } : given);
+    assert.deepEqual(await run.holds.release({ parked: "shutdown" }), { kind: "released" });
+    assert.deepEqual(run.asked, ["let go", "checkout", "release"]);
+    assert.deepEqual(run.said, [found]);
+    assert.equal(run.lines.length, 1, run.lines.join("\n"));
+    assert.match(run.lines[0], line);
+  });
+}
+
+test("a close that cuts the step while it waits gives the tools' end up: its calls are cut, its late failure says nothing", { timeout: 5_000 }, async () => {
+  let cutSeen, fail, sweep;
+  const run = letGo({ end: (options) => ((sweep = options.sweep), (cutSeen = options.cut), new Promise((_, reject) => void (fail = reject))) });
+  const released = run.holds.release({ parked: "shutdown" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(run.asked, []);
+  run.cut.abort();
+  assert.deepEqual(await released, { kind: "released" });
+  assert.equal(cutSeen, run.cut.signal);
+  assert.match(run.said[0].message, /did not end before the close's cut$/);
+  assert.deepEqual(run.said[0].found, { askMs: 500 }, "a cut of ours is no word of the computer");
+  assert.equal(await sweep(), false);
+  fail(new Error("the call was aborted"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([run.asked, run.lines], [["let go", "checkout", "release"], []]);
+});
+
 test("a fulfilled computer release reports success even when it returns a value", async () => {
   const holds = new SpecHolds();
   const lines = [];
@@ -75,4 +191,28 @@ test("a failed spec build reports the computer release outcome and throws its or
   }), (caught) => caught === error);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /event=claim_computer_release_failed .*vendor did not confirm/);
+});
+
+test("at the run's end a computer kept for files its last save left stays, its mount credential with it; else it is let go as at any end", async () => {
+  for (const [keeps, kind, after] of [[true, "kept", []], [false, "released", ["revoke"]]]) {
+    const asked = [];
+    const holds = new SpecHolds();
+    holds.hold({
+      computer: { keeps: "sandbox", park: async () => (asked.push("park"), true), parkUnsaved: async () => (asked.push("parkUnsaved"), keeps), release: async () => void asked.push("release") },
+      archil: { revoke: async () => void asked.push("revoke") },
+    });
+    assert.deepEqual(await holds.release(), { kind });
+    assert.deepEqual(asked, ["parkUnsaved", "release", ...after]);
+  }
+});
+
+test("a computer that could not be kept at the run's end is let go, and the log says so", async () => {
+  const lines = [];
+  const asked = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => lines.push(line));
+  holds.hold({ computer: { keeps: "sandbox", parkUnsaved: async () => { throw new Error("no answer"); }, release: async () => void asked.push("release") } });
+  assert.deepEqual(await holds.release(), { kind: "released" });
+  assert.deepEqual(asked, ["release"]);
+  assert.match(lines.join("\n"), /could not be kept for its files: no answer/);
 });

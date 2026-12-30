@@ -13,6 +13,7 @@ import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
+import { samePerson } from "../../workspace/owned-computers.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
 import { COMPUTER_LABEL, heldKeyUsed } from "../../held-key-used.js";
 import { browserHoldKey } from "../../browser-hold.js";
@@ -320,12 +321,12 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
 
 /** Whether a command brings the model somebody's words: a message, or a tool call declined with a note. */
 const isWords = (kind: string, body: unknown): boolean => kind === "steer" || (kind === "deny" && !!(body as { note?: unknown } | null)?.note);
-/** A place is shared while nobody but the one who shares it writes to the run (live-place.ts): `by`'s words, or with none
+/** A place is shared while nobody but the one who shares it (samePerson) writes to the run (live-place.ts): `by`'s words, or with none
  *  words of a sender not known (a trigger's, a wake's), end the sharing in their own write, so before any model reads them.
  *  Under the commands lock, as a sharing begins. `moves`: that write goes on to take the run's row "update". */
 async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, moves = false): Promise<void> {
   const live = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", liveKey(runId));
-  if (!live || (by !== undefined && (JSON.parse(live.value) as { by?: string }).by === by)) return;
+  if (!live || samePerson((JSON.parse(live.value) as { by?: string }).by, by)) return;
   await tx.dialect.lockRow(tx, "runs", "id", runId, moves ? "update" : undefined);
   await tx.run(...endsLive(runId, by === undefined ? "other" : "message"));
 }
@@ -333,7 +334,7 @@ async function endLiveOfOther(tx: Tx, runId: string, by: string | undefined, mov
  *  their own, a message that waits or the record of somebody else's command in a terminal. */
 async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Promise<Ended | undefined> {
   const rows = liveFromRows(runId);
-  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => by === undefined || sender !== by);
+  const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => !samePerson(sender ?? undefined, by));
   if (others.some((sender) => sender !== null)) return "message";
   return others.length > 0 || (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId)) ? "other" : undefined;
 }
@@ -1728,6 +1729,8 @@ class SqliteStore implements Store, LeaseStore {
         return row && triggerOf(row);
       },
       list: async (agentId) => (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id = ? ORDER BY name`, agentId)).map(triggerOf),
+      ofAgents: async (agentIds) =>
+        agentIds.length === 0 ? [] : (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE agent_id IN (${marks(agentIds)}) ORDER BY created_at, id`, ...agentIds)).map(triggerOf),
       all: async (about) =>
         (await db.all<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers${about === undefined ? "" : " WHERE target LIKE ?"} ORDER BY created_at, id`, ...(about === undefined ? [] : [`%${about}%`]))).map(triggerOf),
       workersOf: async (leads) => {
@@ -3873,6 +3876,11 @@ class SqliteStore implements Store, LeaseStore {
       },
       forRun: async (runId) =>
         (await db.all<RunAttemptRecord>("SELECT run_id, epoch, turn, attempt, cause, cut, runner, from_state, journal_from, claimed_at FROM run_attempts WHERE run_id = ? ORDER BY epoch", runId)).map(attemptOf),
+      // A claim that ended or stopped the run moved its epoch once in that same commit (run-patch.ts applyRunPatch).
+      held: async (runId) =>
+        (await db.all<{ runner: string; epoch: number | string; claimed_at: number | string; left_at: number | string | null }>(
+          "SELECT a.runner, a.epoch, a.claimed_at, CASE WHEN r.epoch = a.epoch + 1 AND r.left_running_at >= a.claimed_at THEN r.left_running_at END AS left_at FROM run_attempts a JOIN runs r ON r.id = a.run_id WHERE a.run_id = ? AND r.state IN ('ended', 'stopped', 'failed') AND r.runner IS NULL ORDER BY a.epoch", runId,
+        )).map((row) => ({ runner: row.runner, epoch: Number(row.epoch), claimedAt: Number(row.claimed_at), leftAt: row.left_at === null ? null : Number(row.left_at) })),
       forRuns: async (runIds) => {
         const out = new Map<string, RunAttemptRow[]>(runIds.map((runId) => [runId, []]));
         if (runIds.length === 0) return out;
@@ -4963,6 +4971,18 @@ class SqliteStore implements Store, LeaseStore {
       await tx.run(...forgetsRead(claim.runId, outcome === "refused" ? [] : [commandId]));
     });
     wakeCommands(this.where, { runId: claim.runId, what: "answered" });
+  }
+
+  async stopWaiting(claim: Claim, messageId: string): Promise<boolean> {
+    return this.#db.transaction(async (tx) => {
+      // The run row first, as every write that takes one of its messages holds it: the stop or the take wins, never both.
+      await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
+      await underClaim(tx, claim, this.#now);
+      const waits = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", claim.runId);
+      const one = waits.map(({ id, body }) => ({ id, said: JSON.parse(body) as { message_id?: unknown } | null })).find(({ said }) => said?.message_id === messageId);
+      if (!one) return false;
+      return (await tx.runCounted("UPDATE commands SET body = ? WHERE id = ? AND run_id = ? AND taken_at IS NULL AND refused IS NULL", json({ ...one.said, stopped: true }), one.id, claim.runId)) === 1;
+    });
   }
 
   async retry(claim: Claim, commandId: number): Promise<number> {

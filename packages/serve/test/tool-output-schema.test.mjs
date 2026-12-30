@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { schemaCheck } from "../dist/answer-json.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { pdfPages } from "../dist/pdf-pages.js";
@@ -39,6 +40,7 @@ test("GET /v2/capabilities's tools carry the same output_schema", async () => {
 });
 
 test("pdf_pages's output_schema takes what pdf_pages returns for a real PDF", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const work = join(dir, "work");
   await mkdir(work);

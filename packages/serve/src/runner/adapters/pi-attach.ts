@@ -11,8 +11,8 @@
 // - Then each commit to the conversation, as its watch sees it, goes to every client as pi's events: a run's start and
 //   end, each new message once its entry is committed, each tool call's start and result, and the messages waiting for
 //   the turn; while a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as `{ live }` frames,
-//   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A message
-//   the console, the API or a trigger sent looks the same as a client's.
+//   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A user
+//   message from a trigger or the server also names that kind of origin.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
 //   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
 // - The run's background commands alive now (`background`) go to every client when the list changes, and to a new client
@@ -29,7 +29,7 @@ import { LEGACY_CAP_REFUSAL_PREFIX, legacyCapRefusal, requestOutcomeOf } from ".
 import { HOST_PHASE } from "../../timeline/index.js";
 import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
-import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
+import { recordCallRunsOf, recordMessagesOf, recordTurnOf, withInputOrigin } from "./record-attach.js";
 
 type Frame = Record<string, unknown>;
 
@@ -74,8 +74,8 @@ const SESSION_OPS = new Set(["new_session", "switch_session", "fork", "clone", "
 /** A client's turn: the run's next message, whichever it is (the run decides when it goes in). */
 const TURNS = new Set(["prompt", "steer", "follow_up"]);
 /** The entries a client is shown, each with the role of its messages: pi's user, assistant and tool result entries, and
- *  the host's input entry, which pi places in place of a user entry for a message with an origin (a trigger's): its user
- *  message alone, never its data. */
+ *  the host's input entry, which pi places in place of a user entry for a message with an origin: its user message
+ *  and the kind of origin alone. */
 const SHOWN: ReadonlyMap<string, string> = new Map([["pi.user", "user"], [KINDS.input, "user"], ["pi.assistant", "assistant"], ["pi.tool-result", "toolResult"]]);
 /** A content part's opaque provider data, never shown. */
 const SIGNATURES = new Set(["textSignature", "thinkingSignature", "thoughtSignature"]);
@@ -133,7 +133,10 @@ function shown(message: Frame): Frame {
 function piMessagesOf(entry: EntryRecord): Frame[] {
   if (entry.kind === HOST_PHASE && entry.model?.length) return [{ role: "assistant", content: [], stopReason: "aborted" }];
   const role = SHOWN.get(entry.kind);
-  return role === undefined ? [] : ((entry.model ?? []) as readonly unknown[]).filter((message): message is Frame => isObject(message) && message.role === role).map(shown);
+  if (role === undefined) return [];
+  return ((entry.model ?? []) as readonly unknown[])
+    .filter((message): message is Frame => isObject(message) && message.role === role)
+    .map((message) => role === "user" ? withInputOrigin(entry, shown(message)) : shown(message));
 }
 
 /** The messages waiting for the turn, split by how each goes in (pi's inbox; a write is none). */
@@ -517,8 +520,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           }
           if (type === "abort") {
             const before = taken;
+            // A stop its client was told failed is not tried again behind it: its next one would be a second.
             let found = false;
-            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), refused);
+            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), (error: unknown) => ((found = true), refused(error)));
             const held = waiting > 0 ? Promise.all([turns, stopped]).then(() => (taken > before && !found ? door.interrupt() : undefined)).catch(() => undefined) : turns;
             turns = Promise.all([held, stopped]).then(() => undefined);
             return;

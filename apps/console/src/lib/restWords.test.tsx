@@ -1,8 +1,10 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { RunDetail } from "@/components/RunDetail";
 import { StatusBadge } from "@/components/StatusBadge";
+import { messageFeatures } from "@/fixtures";
 import { madeRun } from "./team.fixture";
-import { stateWords } from "./runState";
+import { keyOnlyWords, stateWords } from "./runState";
 import type { Run } from "./v2";
 import { TEAM_NEWS } from "./wake";
 import teamWorkers from "../../../../packages/serve/src/team-workers.ts?raw";
@@ -38,10 +40,12 @@ const ROWS: [string, object, string, string | null][] = [
   ["leading workers, two of which wait for their person", { status: "completed", state: "idle", team: { workers: 3, waiting: 2 } }, "Needs you", "2 of its workers wait for you."],
   ["at work while a worker waits", { status: "working", state: "working", team: { workers: 3, waiting: 1 } }, "Working", null],
   ["leading workers", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null } }, "Resting", "Wakes when a worker has news."],
-  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Paused", null],
+  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Needs you", "It was paused. No new step starts until somebody resumes it."],
   // Nothing wakes a cancelled run, and one in line does not work yet: no other word is true of them.
-  ["cancelled", { status: "cancelled", state: "idle" }, "Cancelled", null],
-  ["in line", { status: "queued", state: "idle" }, "Queued", null],
+  ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled."],
+  ["in line", { status: "queued", state: "idle" }, "Working", "Waits for a free place."],
+  ["its computer starts", { status: "queued", state: "working", computer: { kind: "desktop", state: "starting" } }, "Working", "It hasn't begun yet."],
+  ["it has a sandbox and hasn't begun", { status: "queued", state: "working", computer: { kind: "sandbox", state: "starting" } }, "Working", "It hasn't begun yet."],
 ];
 
 describe("how a run stands, in a person's words", () => {
@@ -50,6 +54,84 @@ describe("how a run stands, in a person's words", () => {
     expect(renderToStaticMarkup(<StatusBadge run={one} />).replace(/<[^>]+>/g, "")).toBe(word);
     if (why === null) expect(stateWords(one)).toBeNull();
     else expect(stateWords(one)).toContain(why);
+  });
+});
+
+describe("a run that takes no more messages", () => {
+  const stopped = { status: "input_required", state: "idle", pending: { kind: "stopped" }, error: null, review: null, wake: null };
+  it.each([
+    ["a native session", { native: { runtime: "codex" } }],
+    ["one in a person's own backend", { sdk: { runtime: "codex-sdk" } }],
+    ["one in a person's own CLI", { cli_learning: { runtime: "codex", connection_id: "c1", project: "shop" } }],
+  ])("asks nobody to write to it: %s", (_, over) => {
+    expect(stateWords(run({ ...stopped, ...over }))).toBe("It was stopped. It takes no more messages.");
+    expect(stateWords(run({ ...stopped, ...over, wake_held: true }))).toBe("This run was interrupted, so it won't wake by itself.");
+    // Nobody could wake it: the sentence ends after the time, with no blank and no half sentence.
+    expect(stateWords(run({ ...stopped, ...over, status: "completed", pending: null, wake_missed: { at: "2026-11-18T10:39:00Z", reason: "wakes_off" } }))).toMatch(/^It couldn't be woken at [^.]+\.$/);
+    expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", broke_off: true } }))).toBe("Its turn broke off, and gave no reason.");
+    expect(stateWords(run({ ...stopped, ...over, pending: { kind: "stopped", reason: "plan_limit_reached" } }))).toBe("Its model login could not go on.");
+  });
+});
+
+// A run started with on_model_key_spent "wait" takes a message that starts a turn only with a new model key, which the
+// console sends none of: the last column is what stands in place of its message box, none while the box stays.
+const ONLY_BY_KEY = "It takes a message only with a new model key. Send it through the API, with model_key.";
+const BY_KEY = "It goes on once a message brings a new model key.";
+const SPENT = { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" };
+const stoppedAt = (over: object = {}) => ({ status: "input_required", state: "idle", pending: { kind: "stopped" }, ...over });
+const KEY_ONLY: [string, object, string, string | null, string | null][] = [
+  ["its turn ended", { status: "completed", state: "idle" }, "Resting", null, ONLY_BY_KEY],
+  ["between its turns", { status: "working", state: "idle" }, "Resting", null, null],
+  ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", "A message wakes it.", null],
+  ["its model key is spent", { status: "input_required", state: "idle", pending: SPENT }, "Needs you", `The key's budget is spent. ${BY_KEY}`, ONLY_BY_KEY],
+  ["it was stopped", stoppedAt(), "Resting", `It was stopped. ${BY_KEY}`, ONLY_BY_KEY],
+  ["its lead stopped it", stoppedAt({ pending: { kind: "stopped", by_team: true } }), "Resting", `Stopped by its lead. ${BY_KEY}`, ONLY_BY_KEY],
+  ["it was interrupted, and holds its wake back", stoppedAt({ wake_held: true }), "Resting", `This run was interrupted, so it won't wake by itself. ${BY_KEY}`, ONLY_BY_KEY],
+  ["it rests until a wake", { status: "completed", state: "idle", wake: WAKE }, "Resting", "look again", ONLY_BY_KEY],
+  ["its wake was missed", { status: "completed", state: "idle", wake_missed: { at: "2026-11-18T09:00:00Z", reason: "wakes_off" } }, "Needs you", BY_KEY, ONLY_BY_KEY],
+  ["at work", { status: "working", state: "working" }, "Working", null, null],
+  ["in line", { status: "queued", state: "working" }, "Working", "Waits for a free place.", null],
+  ["asks", at({ kind: "question", question: "Which?", asked_at: "2026-11-18T10:39:00Z" }), "Needs you", null, null],
+  ["waits for an approval", at({ kind: "approval", id: "a", tool: "bash" }), "Needs you", null, null],
+  ["it failed", { status: "failed", state: "idle", error: { code: "harness_error", message: "The model refused the key." } }, "Needs you", "The model refused the key.", null],
+  ["cancelled", { status: "cancelled", state: "idle" }, "Resting", "It was cancelled.", null],
+];
+
+// An archived run takes no message until it is unarchived, so its sentence asks nobody to write to it.
+describe("what an archived run says", () => {
+  it.each([
+    ["it was stopped", stoppedAt(), "It was stopped."],
+    ["its lead stopped it", stoppedAt({ pending: { kind: "stopped", by_team: true } }), "Stopped by its lead."],
+    ["it was interrupted, and holds its wake back", stoppedAt({ wake_held: true }), "This run was interrupted, so it won't wake by itself."],
+    ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, null],
+    ["its model key is spent", { status: "input_required", state: "idle", on_model_key_spent: "wait", pending: SPENT }, "The key's budget is spent."],
+    ["it was cancelled", { status: "cancelled", state: "idle" }, "It was cancelled."],
+  ])("%s", (_, over, why) => {
+    const words = (archived_at: string | null) => stateWords(run({ pending: null, error: null, review: null, wake: null, ...over, archived_at }));
+    expect(words("2026-11-19T09:00:00Z")).toBe(why);
+    if (!("status" in over && over.status === "cancelled")) expect(words(null)).toMatch(/Write to it|A message wakes it|once a message brings/);
+  });
+});
+
+describe("how a run that spends only its caller's model keys stands", () => {
+  it.each(KEY_ONLY)("%s", (_, over, word, why, inPlaceOfBox) => {
+    const one = run({ pending: null, error: null, review: null, wake: null, on_model_key_spent: "wait", ...over });
+    expect(renderToStaticMarkup(<StatusBadge run={one} />).replace(/<[^>]+>/g, "")).toBe(word);
+    if (why === null) expect(stateWords(one)).toBeNull();
+    else expect(stateWords(one)).toContain(why);
+    expect(keyOnlyWords(one)).toBe(inPlaceOfBox);
+    // A run without the option keeps its box.
+    expect(keyOnlyWords({ ...one, on_model_key_spent: undefined })).toBeNull();
+  });
+
+  it("keeps Stop and archive where the box is gone", () => {
+    const one = run({ status: "input_required", state: "idle", pending: { kind: "stopped" }, on_model_key_spent: "wait" });
+    const html = renderToStaticMarkup(<RunDetail run={one} agentName="coder" messages={messageFeatures} harnessSteers rows={[]} files={[]}
+      actions={{ onStop: () => {}, onArchive: () => {} }} team={{ workers: 1, open: true, opened: false, view: null }} />);
+    expect(html).not.toContain('id="composer"');
+    expect(html).toContain(ONLY_BY_KEY);
+    expect(html).toContain("Stop team");
+    expect(html).toMatch(/>\s*(<svg.*?<\/svg>)?\s*Archive</);
   });
 });
 

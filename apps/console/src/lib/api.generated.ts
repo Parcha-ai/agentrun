@@ -823,6 +823,7 @@ export interface components {
       answer: boolean;
       follow_up: boolean;
       steer_workflow_runs: boolean;
+      time_zone?: boolean;
       revision?: boolean;
       files?: boolean;
       durable_after_message?: boolean;
@@ -990,6 +991,7 @@ export interface components {
       public_url?: boolean;
     };
     launch_hook?: boolean;
+    launch_hook_news?: true;
     email?: {
       mode: "account" | "host";
     };
@@ -1113,6 +1115,7 @@ export interface components {
       text?: string;
       note?: string;
     }[];
+    time_zone?: string;
     file_ids?: components["Id"][];
     max_cost_usd?: number;
     after_message_id?: string | null;
@@ -1426,6 +1429,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
@@ -1450,6 +1454,12 @@ export interface components {
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {
@@ -1715,6 +1725,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    time_zone?: string;
     host_scope?: {
       source: string;
       kind: string;
@@ -1832,6 +1843,7 @@ export interface components {
     effort?: components["Effort"];
     max_cost_usd?: number;
     quote_id?: string;
+    time_zone?: string;
     host_scope?: {
       source: string;
       kind: string;

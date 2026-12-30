@@ -52,9 +52,10 @@ for (const [id, name, input, answer] of [
 }
 const got = [];
 // `effort`, the run's, is the launch's; `running` has the history end at a call still running; `endsMs` is how long a
-// stopped turn takes to end, and `writes` what it writes instead of its call; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
+// stopped turn takes to end, and `writes` what it writes instead of its call; `refuses`, which Esc the run refuses, counted from 1, and it stops nothing; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
 // the shim's.
-const { effort, running, endsMs, writes, asks, ...options } = JSON.parse(optionsJson ?? "{}");
+let escs = 0;
+const { effort, running, endsMs, writes, refuses, asks, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -105,9 +106,12 @@ front.on("upgrade", (req, sock) => {
     got.push(frame);
     const event = frame.event;
     if (event?.type === "control_request") {
-      const response = event.request?.subtype === "interrupt" ? { subtype: "success", request_id: event.request_id } : { subtype: "error", request_id: event.request_id, error: "agentrun: not served" };
+      const isEsc = event.request?.subtype === "interrupt";
+      const refused = isEsc && (escs += 1) === refuses;
+      if (refused) return send({ message: { type: "control_response", response: { subtype: "error", request_id: event.request_id, error: "agentrun: the message may not be stopped yet: stop it again" } } });
+      const response = isEsc ? { subtype: "success", request_id: event.request_id } : { subtype: "error", request_id: event.request_id, error: "agentrun: not served" };
       send({ message: { type: "control_response", response } });
-      return event.request?.subtype === "interrupt" && (endsMs ? setTimeout(() => cut?.(), endsMs) : cut?.());
+      return isEsc && (endsMs ? setTimeout(() => cut?.(), endsMs) : cut?.());
     }
     if (event?.type !== "user") return;
     if (JSON.stringify(event.message?.content).includes("refuse")) return send({ ack: frame.ack, error: { message: "agentrun: the run refused this turn (stand-in)" } });

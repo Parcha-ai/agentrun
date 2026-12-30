@@ -505,6 +505,60 @@ test("a create whose answer was lost: one list without its computer closes nothi
   assert.deepEqual(await one.rows(), []);
 });
 
+test("a create whose answer was lost: two looks whose lists were asked for at one moment are one miss, however late the second list comes", async (t) => {
+  const answers = [];
+  const one = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "timeout", message: "no answer" } }), list: () => new Promise((resolve) => answers.push(() => resolve({ ok: true, value: [] }))) } });
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers.shift()();
+  assert.equal((await taking).ok, false);
+  one.clock.at += OFFLOAD_LAND_MS;
+  const looks = [lookAt(one), lookAt(one)];
+  await until(() => answers.length === 2, "both ask for their lists");
+  answers[0]();
+  assert.equal(await looks[0], 1, "the first miss");
+  one.clock.at += MINUTE;
+  answers[1]();
+  assert.equal(await looks[1], 1, "its list is as old as the first one: no second miss");
+  const last = lookAt(one);
+  await until(() => answers.length === 3, "a later look asks for its own");
+  answers[2]();
+  assert.equal(await last, 0, "a list asked for a minute after the first closes the row");
+  assert.deepEqual(await one.rows(), []);
+});
+
+test("a create whose answer was lost: a list asked for before the one that saw its computer counts nothing, however late it comes", async (t) => {
+  const computers = [];
+  const answers = [];
+  const one = await setUp(t, { on: { create: async (make) => (computers.push(make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const list = one.account.provider.list;
+  one.account.provider.list = (labels) => new Promise((resolve) => answers.push(async (seen) => resolve(seen ? await list(labels) : { ok: true, value: [] })));
+  one.account.provider.releaseById = async () => ({ ok: false, error: { code: "timeout", message: "no answer" } });
+  const look = async () => {
+    const nth = answers.length;
+    const said = lookAt(one);
+    await until(() => answers.length > nth, "it asks for its list");
+    return async (seen) => (answers[nth](seen), said);
+  };
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers[0](false);
+  assert.equal((await taking).ok, false);
+  computers[0]();
+  one.clock.at += OFFLOAD_LAND_MS;
+  const a = await look();
+  one.clock.at += 1_000;
+  const b = await look();
+  one.clock.at += 1_000;
+  assert.equal(await b(true), 1, "seen, and its delete not answered");
+  assert.equal(await a(false), 1, "older than the one that saw it");
+  one.clock.at += MINUTE;
+  assert.equal(await (await look())(false), 1, "the first miss since it was seen");
+  one.clock.at += 10_000;
+  assert.equal(await (await look())(false), 0, "the second closes its row");
+  assert.deepEqual(await one.rows(), []);
+});
+
 test("one made and never reached is not billed: nothing booked, held or owed, its usage lines at $0 and the host told 0 s; one that worked is billed from its create's answer, its connecting too", async (t) => {
   let reached = false;
   const ended = [];
@@ -816,6 +870,42 @@ test("a runner closes while the provider never answers the second one's delete: 
   await turns(() => one.account.names().includes("release"));
   t.mock.timers.tick(15_000);
   await turns(() => over);
+});
+
+for (const [what, isReached] of [["up", true], ["still being reached", false]]) test(`a run ends with files not saved while its second computer is ${what}: the own one is kept and its kept minutes are its alone, the second goes at once and is billed ${isReached ? "once" : "nothing"}`, async (t) => {
+  const one = await setUp(t);
+  const connect = one.account.provider.connect;
+  let answer;
+  if (!isReached) one.account.provider.connect = (ref) => new Promise((resolve) => (answer = () => resolve(connect(ref))));
+  const written = intervalWrites(one.store, () => {}, () => one.clock.at);
+  const own = computeMeter({ env: PRICES, ledger: one.run.ledger, booked: written.booked, owed: written.owed, now: () => one.clock.at, every: one.time.every, log: () => {} });
+  const small = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+  await written.opened("daytona", "own-1", "run-1", "sandbox", small);
+  await own.start("daytona", "own-1", small);
+  one.clock.at += MINUTE;
+  const claim = await one.claim();
+  const taking = claim.offload.take(4);
+  if (isReached) assert.equal((await taking).ok, true);
+  else await until(() => answer !== undefined, "it is being reached");
+  one.clock.at += MINUTE;
+  const { withOffload } = await import("../dist/workspace/offload-computer.js");
+  const closing = withOffload({ settle: () => own.stop("daytona", "own-1"), ending() {}, parkUnsaved: async () => true, release: async () => {} }, claim.offload);
+  await closing.settle();
+  answer?.();
+  assert.equal(await closing.parkUnsaved(), true, "kept");
+  assert.equal((await taking).ok, isReached);
+  assert.equal(one.account.machines.size, 0, "the second one is gone");
+  await closing.release();
+  one.clock.at += 10 * MINUTE;
+  await written.ended("daytona", "own-1");
+  assert.equal(one.account.names().filter((name) => name === "release").length, 1);
+  assert.deepEqual((await one.rows()).map((row) => [row.provider, row.bookedMs, row.endedAt]).sort(), [["daytona", 2 * MINUTE, T0 + 12 * MINUTE], ["modal", isReached ? MINUTE : 0, T0 + 2 * MINUTE]]);
+  assert.ok(Math.abs(one.run.spent() - usd(2, 4, 120) - (isReached ? usd(4, 16, 60) : 0)) < 1e-9, `${one.run.spent()}`);
+  assert.equal(one.run.held(), 0, "nothing stays held");
+  const at = { attempt: null, billable: null };
+  const lines = computeLinesOf(await one.rows(), one.clock.at, new Map(), (from, to) => [{ at, ms: to - from }]);
+  const second = isReached ? 0 : 1;
+  assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity]).sort(), [["daytona", "memory", 2880, 2400], ["daytona", "vcpu", 1440, 1200], ["modal", "memory", 960, 960 * second], ["modal", "vcpu", 240, 240 * second]]);
 });
 
 test("one listing is no proof: a row whose computer is missing from it is deleted by its id where its labels fit, and only that answer closes the row", async (t) => {

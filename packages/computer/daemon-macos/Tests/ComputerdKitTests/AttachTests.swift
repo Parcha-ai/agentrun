@@ -14,8 +14,30 @@ final class AttachTests: XCTestCase {
 		XCTAssertEqual(Attach.redialDelayMs(-3, random: 0.5), 900)
 	}
 
+	func testAMovedLineIsDialedAtOnceAndNotCounted() {
+		var wait = Attach.RedialWait()
+		func after(_ code: Int, stood: Double = 1000, at: Double) -> Int { wait.after(code, stoodMs: stood, nowMs: at, random: 0).delayMs }
+		XCTAssertEqual((0..<8).map { after(4411, at: Double($0) * 1000) }, Array(repeating: 1000, count: 8))
+		// What is refused or breaks waits longer each time, a move between or not.
+		XCTAssertEqual([after(1006, stood: 0, at: 8000), after(4411, at: 9000), after(1006, stood: 0, at: 10_000), after(1001, at: 11_000)], [1000, 1000, 2000, 4000])
+		XCTAssertTrue(wait.after(4411, stoodMs: 1000, nowMs: 12_000).moved)
+		XCTAssertFalse(wait.after(1001, stoodMs: 1000, nowMs: 13_000).moved)
+	}
+
+	func testTheEleventhMoveInAMinuteWaitsLikeAnyCloseUntilALineHasStoodAMinute() {
+		var wait = Attach.RedialWait()
+		func after(_ code: Int, stood: Double = 1000, at: Double) -> Int { wait.after(code, stoodMs: stood, nowMs: at, random: 0).delayMs }
+		for i in 0..<10 { XCTAssertEqual(after(4411, at: Double(i) * 1000), 1000) }
+		XCTAssertEqual([after(4411, at: 10_000), after(4411, at: 11_000), after(4411, at: 12_000)], [1000, 2000, 4000])
+		// A minute that only passed lifts nothing, nor does a person's own press.
+		XCTAssertEqual(after(4411, stood: 59_999, at: 200_000), 8000)
+		wait.restart()
+		XCTAssertFalse(wait.after(4411, stoodMs: 0, nowMs: 300_000).moved)
+		XCTAssertTrue(wait.after(4411, stoodMs: 60_000, nowMs: 400_000).moved)
+	}
+
 	func testOnlyTheFourCodesThatNeedAPersonStop() {
-		for code in [1000, 1001, 1003, 1006, 1009, 4408, 4409, 4999] { XCTAssertNil(Attach.stop(code), "\(code)") }
+		for code in [1000, 1001, 1003, 1006, 1009, 4408, 4409, 4411, 4999] { XCTAssertNil(Attach.stop(code), "\(code)") }
 		XCTAssertTrue(Attach.stop(4400)!.hasSuffix(Attach.addAgain))
 		XCTAssertTrue(Attach.stop(4401)!.hasSuffix(Attach.addAgain))
 		XCTAssertTrue(Attach.stop(4426)!.contains("Update this program"))

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { fakeObjects } from "./fake-archil.mjs";
 import { fakeCommands, recorder } from "./fake-groundbox.mjs";
 import { refusesHttp } from "./https-refusal.mjs";
 
@@ -71,7 +72,10 @@ const textOf = async (stream) => Buffer.concat(await Array.fromAsync(stream, (ch
 
 test("the descriptor: a sandbox under GROUNDBOX_API_KEY, every network form through init, the run's folder a synced folder, no default image but the box image prepareImage() answers", async () => {
 	assert.deepEqual([GROUNDBOX.id, GROUNDBOX.label, GROUNDBOX.metered], ["groundbox", "Groundbox", true]);
-	assert.deepEqual(GROUNDBOX.keys, [{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true }]);
+	assert.deepEqual(GROUNDBOX.keys, [
+		{ name: "GROUNDBOX_API_KEY", option: "apiKey", required: true },
+		{ name: "GROUNDBOX_ARCHIL_MOUNT", option: "archilMount", required: false },
+	]);
 	assert.equal(GROUNDBOX.defaultImage, undefined);
 	assert.equal(GROUNDBOX.prepareImage, true);
 	assert.equal(GROUNDBOX_OWN_IMAGE, "default");
@@ -88,6 +92,37 @@ test("the descriptor: a sandbox under GROUNDBOX_API_KEY, every network form thro
 	// A day unless the provider is given another, up to Groundbox's 30 days less the backstop's margin.
 	assert.equal(capabilities.maxLifetimeMs, 24 * 3_600_000);
 	assert.deepEqual([host.facts.lifetime, host.facts.arch, host.facts.vendorAgentPorts, host.facts.maxLifetimeMs], ["janitor", "amd64", [], (30 * 24 * 60 - 6) * 60_000]);
+});
+
+const ARCHIL_SPEC = {
+	image: "agentrun-debian", lifetimeMs: 600_000, network: "none",
+	labels: { "agentrun.run": "r1", "agentrun.epoch": "3" },
+	mount: { kind: "archil", disk: "dsk-00000000000baf76", region: "aws-us-east-1", folder: "agents/a1/runs/r1/work", token: "tok-groundbox-archil-0123456789abcdef" },
+};
+
+test("without the opt-in Groundbox refuses Archil before any request", async () => {
+	const { calls, fetch } = recorder(() => undefined);
+	const provider = new GroundboxProvider({ apiKey: KEY, fetch });
+	const message = "Groundbox uses a synced folder unless the operator sets GROUNDBOX_ARCHIL_MOUNT=1 to allow Archil mounts";
+	assert.deepEqual(provider.check(ARCHIL_SPEC), [{ field: "mount", message }]);
+	const made = await provider.create(ARCHIL_SPEC, { requestId: "r-archil" });
+	assert.equal(made.error.code, "refused");
+	assert.ok(made.error.message.includes(message));
+	assert.deepEqual(calls, []);
+});
+
+test("archilMount enables Archil alongside sync only on the configured Groundbox provider", () => {
+	const provider = new GroundboxProvider({ apiKey: KEY, archilMount: "1" });
+	assert.deepEqual(provider.capabilities().mount, ["archil", "sync"]);
+	assert.deepEqual(provider.host.descriptor.unmounted, {});
+	assert.deepEqual(provider.check(ARCHIL_SPEC), []);
+	assert.deepEqual(new GroundboxProvider({ apiKey: KEY }).capabilities().mount, ["sync"]);
+});
+
+test("Groundbox rejects any archilMount other than the string 1 at construction", () => {
+	for (const archilMount of ["", "0", "true", " 1", 1, true, null]) {
+		assert.throws(() => new GroundboxProvider({ apiKey: KEY, archilMount }), /archilMount.*GROUNDBOX_ARCHIL_MOUNT.*1/);
+	}
 });
 
 test("the options are checked in words that never hold the key: the key, the API URL, the disk, and a daemon user that is the sandbox's own", async () => {
@@ -264,14 +299,43 @@ test("exec starts argv as a resumable command under the fifo's sh, its output as
 	await proc.end();
 	assert.deepEqual([await textOf(proc.stdout), await textOf(proc.stderr), await proc.wait()], [`got ${text.trimEnd()} and it's\n`, "to stderr\n", 7]);
 	const writes = calls.filter((call) => call.path === `/v1/sandboxes/${ID}/exec`);
-	// The write's script, its directory and its stdin; what the script takes is tested by sh below.
+	// The write's script, its directory and its bytes, in env alone: Groundbox says it never writes env's values down.
 	assert.deepEqual(
 		writes.map(({ body: { args, ...rest } }) => [args.slice(0, 2), args.slice(3), rest]),
-		[[["sh", "-c"], ["sh", dir], { timeout_s: 60, stdin_base64: Buffer.from(text).toString("base64") }]],
+		[[["sh", "-c"], ["sh", dir], { timeout_s: 60, env: { AGENTRUN_WRITE_B64: Buffer.from(text).toString("base64") } }]],
 	);
 	assert.equal(existsSync(dir), false, "the sh removed its directory, with its fifo and its pid record");
 	assert.doesNotMatch(JSON.stringify(opened.sent), new RegExp(KEY));
 	await assert.rejects(proc.write(Buffer.from("a secret line\n")), (error) => !/secret/.test(error.message));
+});
+
+test("a write of 64 KiB, the most that rides in env, and one byte more, which is stdin, both reach the command whole", async (t) => {
+	for (const [size, inEnv] of [[64 * 1024, true], [64 * 1024 + 1, false]]) {
+		const { calls, host, streams } = hostOf(() => undefined);
+		t.after(streams.stopAll);
+		const bytes = Buffer.alloc(size, "0123456789\n");
+		const proc = await host.exec(ID, ["head", "-c", String(size)], CTX);
+		await proc.write(bytes);
+		const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
+		assert.ok(out.equals(bytes), `${size} bytes came back as they were written`);
+		const { body } = calls.find((call) => call.path.endsWith("/exec"));
+		assert.deepEqual([body.env !== undefined, body.stdin_base64 !== undefined], [inEnv, !inEnv]);
+	}
+});
+
+test("an empty write sends nothing and holds nothing up; a write of NULs, control characters and a character cut in two reaches the command whole", { timeout: 30_000 }, async (t) => {
+	const { calls, host, streams } = hostOf(() => undefined);
+	t.after(streams.stopAll);
+	// A command's input is text (framedExec decodes it for every vendor): every character below U+0080, then one of four bytes.
+	const bytes = Buffer.concat([Buffer.from(Array.from({ length: 128 }, (_, at) => at)), Buffer.from("\u{1F600}")]);
+	const proc = await host.exec(ID, ["head", "-c", String(bytes.length)], CTX);
+	await proc.write(Buffer.alloc(0));
+	assert.equal(calls.filter((call) => call.path.endsWith("/exec")).length, 0, "no call for no bytes");
+	await proc.write(bytes.subarray(0, 130));
+	await proc.write(bytes.subarray(130));
+	const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
+	assert.deepEqual([...out], [...bytes]);
+	assert.equal(await proc.wait(), 0);
 });
 
 test("a long write goes in calls of at most 256 KiB, one after another, and every byte comes back as it was written", async (t) => {
@@ -284,8 +348,10 @@ test("a long write goes in calls of at most 256 KiB, one after another, and ever
 	const out = Buffer.concat(await Array.fromAsync(proc.stdout, (chunk) => Buffer.from(chunk)));
 	assert.ok(out.equals(bytes), "every byte came back as it was written");
 	assert.equal(await proc.wait(), 0);
-	const sizes = calls.filter((call) => call.path.endsWith("/exec")).map((call) => Buffer.from(call.body.stdin_base64, "base64").length);
+	const sizes = calls.filter((call) => call.path.endsWith("/exec")).map((call) => Buffer.from(call.body.stdin_base64 ?? call.body.env.AGENTRUN_WRITE_B64, "base64").length);
 	assert.deepEqual(sizes, [262_144, 262_144, bytes.length - 524_288]);
+	// One variable holds 128 KiB on Linux: a long write is the command's stdin, a short one its env.
+	assert.deepEqual(calls.filter((call) => call.path.endsWith("/exec")).map((call) => call.body.env === undefined), [true, true, false]);
 });
 
 test("a socket that goes while the command runs is no end: another attaches from the position read to, no output lost or read twice, and writes go on meanwhile", { timeout: 30_000 }, async (t) => {
@@ -420,9 +486,40 @@ test("the exec passes every check of the exec pre-check, over the command stream
 	assert.equal(report.pass, true, formatExecStream(report));
 });
 
+test("Groundbox conformance supplies fresh Archil folders only with the opt-in, live switch and disk settings", async () => {
+	const { mountFor } = await import("../dist/conformance/groundbox.js");
+	const objects = fakeObjects();
+	const disk = {
+		COMPUTER_ARCHIL_DISK: ARCHIL_SPEC.mount.disk,
+		COMPUTER_ARCHIL_REGION: ARCHIL_SPEC.mount.region,
+		COMPUTER_ARCHIL_TOKEN: ARCHIL_SPEC.mount.token,
+		COMPUTER_ARCHIL_API_KEY: "fake-test-key",
+		COMPUTER_ARCHIL_S3_URL: "https://s3.test.us-east-1.aws.archil.com",
+	};
+	const options = (env) => ({ env, archil: { objects } });
+	const enabled = { [ENV.live]: "1", [ENV.archilMount]: "1" };
+	assert.equal(await mountFor("archil", options({ ...disk, [ENV.live]: "1" })), undefined);
+	assert.equal(await mountFor("archil", options(enabled)), undefined);
+	assert.equal(await mountFor("bind", options({ ...enabled, ...disk })), undefined);
+	await assert.rejects(mountFor("archil", options({ ...disk, [ENV.archilMount]: "1" })), /AGENTRUN_COMPUTER_LIVE_GROUNDBOX/);
+	const folders = [];
+	for (const kind of ["linux", "desktop"]) {
+		const folder = await mountFor("archil", options({ ...disk, ...enabled, [ENV.kind]: kind }));
+		assert.equal(folder.mount.disk, disk.COMPUTER_ARCHIL_DISK);
+		folders.push(folder.mount.folder);
+		await folder.write("test.txt", Buffer.from("hello"));
+		assert.equal(Buffer.from(await folder.read("test.txt")).toString(), "hello");
+		await folder.close();
+		assert.equal(objects.objects.size, 0);
+	}
+	assert.notEqual(folders[0], folders[1]);
+});
+
 test("the conformance module reads COMPUTER_GROUNDBOX_* alone, after its live switch; the sweep's host needs none and its scope never shows the key", async () => {
 	assert.throws(() => settingsFromEnv({ GROUNDBOX_API_KEY: KEY }), (error) => /set COMPUTER_GROUNDBOX_API_KEY/.test(error.message) && !error.message.includes(KEY));
 	const env = { [ENV.key]: KEY };
+	assert.deepEqual(settingsFromEnv({ ...env, GROUNDBOX_ARCHIL_MOUNT: "1" }), { apiKey: KEY });
+	assert.deepEqual(settingsFromEnv({ ...env, COMPUTER_GROUNDBOX_ARCHIL_MOUNT: "1" }), { apiKey: KEY, archilMount: "1" });
 	assert.deepEqual(settingsFromEnv({ ...env, [ENV.apiUrl]: API, [ENV.user]: "3000:3000" }), { apiKey: KEY, apiUrl: API, daemonUser: "3000:3000" });
 	assert.deepEqual(settingsFromEnv({ ...env, [ENV.kind]: "desktop" }), { apiKey: KEY, kind: "desktop" });
 	await assert.rejects(createProvider({ env }), /set AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1/);
@@ -678,7 +775,7 @@ async function endedCommand() {
 test("a write and the kill wait for the mark the start's sh puts on stderr once its directory, fifo and pid record are made: none runs before it, the mark is no output, and a stream that ends with none lets them through", async () => {
 	const steps = [];
 	const streams = scriptedSockets();
-	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.stdin_base64 === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
+	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.env === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
 	const exec = async () => {
 		const starting = host.exec(ID, ["cat"], CTX);
 		const socket = streams.opened.at(-1);
@@ -717,7 +814,7 @@ test("a write and the kill wait for the mark the start's sh puts on stderr once 
 test("the mark is one whole line naming the command's own directory: stderr before it (a wrapper's warning, another command's mark) passes through and lets nothing go; a mark split across chunks, or sharing one with output after it, is taken off whole", async () => {
 	const steps = [];
 	const streams = scriptedSockets();
-	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.stdin_base64 === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
+	const { host } = hostOf((method, path, body) => (method === "POST" && path.endsWith("/exec") ? (steps.push(body.env === undefined ? "kill" : "write"), [200, { exit_code: 0, timed_out: false }]) : undefined), streams);
 	const exec = async () => {
 		steps.length = 0;
 		const starting = host.exec(ID, ["cat"], CTX);
