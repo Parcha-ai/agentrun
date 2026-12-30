@@ -108,7 +108,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // that doesn't know `cut`).
   const named = await underCut(() => deps.cutValues(store, runId), async (held) => {
     if (held === "unreadable") return undefined;
-    if (held.censusDigest !== undefined) return { files: listed, ...state(lost && { reason: lost.reason, at: lost.at }) };
+    if (held.censusDigest !== undefined) return { files: listed, ...state(lost && { reason: lost.reason, at: lost.at, ...(lost.left_out === undefined ? {} : { left_out: lost.left_out }) }) };
     return { files: listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) })), ...state(lost && { ...lost, message: cutFileText(lost.message, held.values) }) };
   });
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
