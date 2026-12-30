@@ -252,6 +252,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionComputer, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
+import { holdOpenRouterData } from "./openrouter-data.js";
 import { handedSecret, hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
@@ -1389,6 +1390,8 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
   jevOperatorLimit(process.env);
+  // Which of OpenRouter's hosts its own requests may reach, read once: an unknown word refuses the start.
+  holdOpenRouterData(process.env, handedSecret);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
