@@ -33,7 +33,7 @@ import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-r
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { PARKED_BEFORE_SEND } from "./cap-terminal.js";
 import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
-import { armBackground, backgroundAlive, backgroundLost, type Hands, lookBackground, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
+import { armBackground, backgroundAlive, backgroundLost, type Hands, lookBackground, lostKey, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
 import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
@@ -57,7 +57,7 @@ import { CONTINUE_ORIGIN, CONTINUE_REQUEST, OUTPUT_RETRY_ORIGIN, OUTPUT_RETRY_RE
 import { type CliRecord, openCliRecord } from "./loop/cli-record.js";
 import { claimMcpLifetime } from "./loop/claim-mcp.js";
 import { landedNote } from "./final-sync.js";
-import { cliStoppedAnswer, type ComputerNote, computerNoteRow, dueComputerNotes, piComputerNote, piStoppedAnswer, rowWords, stoppedNote } from "./loop/computer-notes.js";
+import { cliStoppedAnswer, type ComputerNote, computerNoteRow, dueComputerNotes, lostNote, piComputerNote, piStoppedAnswer, rowWords, stoppedNote } from "./loop/computer-notes.js";
 import { cutWordsOf, lookAtLeftCommands } from "./loop/cut-commands.js";
 import { observeTrace } from "./loop/observe.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
@@ -3808,6 +3808,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           },
           told: async (words) => {
             const told = computerNotes.filter((note) => words.includes(note.words));
+            for (const { lost } of told) if (lost) toldNow.add(lost);
             computerNotes = computerNotes.filter((note) => !told.includes(note));
             await notesTo.commit(async (tx) => {
               for (const note of told) await tx.appendEntry(wrapUpRoot.id, computerNoteRow(note, notesAnswered));
@@ -3891,7 +3892,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         const landed = landedNote(rootEntries ?? [], spec.savedWhole);
         if (landed) await harness.commit(async (tx) => void (await tx.appendEntry(wrapUpRoot.id, landed)), context);
-        computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...stoppedAnswerIn(rootEntries ?? [])];
+        // pi takes the loss of a command into its turn in flight (tellBackground), and may have none to say it beside.
+        const lostHere = record && spec.computerNote !== undefined ? (backgroundIn(rootEntries ?? [], true).lost ?? []) : [];
+        computerNotes = [...dueComputerNotes(spec, rootEntries ?? []), ...lostHere.map((one) => lostNote({ key: lostKey(one), command: one.command }, deps.redact)), ...stoppedAnswerIn(rootEntries ?? [])];
         // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
         const [journalNow, commitTo] = [gate.journal, harness];
         const tellPiStopped = async (conversation: Conversation) => {
@@ -4511,11 +4514,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 if (!readNow.has(key)) computerNotes.push(stoppedNote({ key, ranMs }));
                 await notesTo.commit((tx) => tx.appendEntry(wrapUpRoot.id, { kind: KINDS.backgroundStopped, data: { key, ranMs } }), context);
               }
-              const own = (ends ?? []).filter((end) => !stopped.includes(end));
+              // One an earlier claim's computer took with it is said beside this claim's message, so it asks none either. A
+              // run that waits (`holding`) with no such message is woken for it.
+              const beside = holding ? [] : computerNotes.flatMap(({ lost }) => lost ?? []);
+              const own = (ends ?? []).filter((end) => !stopped.includes(end) && !beside.includes(end.key));
               if (!own.length || (await wrapUp()) !== undefined) return;
               for (const group of await tellTogether(own)) {
                 const keys = group.map((end) => end.key);
-                if (await tellBackground(backgroundWords(group, deps.redact), keys)) for (const key of keys) toldNow.add(key);
+                if (!(await tellBackground(backgroundWords(group, deps.redact), keys))) continue;
+                for (const key of keys) toldNow.add(key);
+                computerNotes = computerNotes.filter(({ lost }) => lost === undefined || !keys.includes(lost));
               }
             } catch (error) {
               options.log?.(`run ${claim.runId}: the look at its background processes failed: ${(error as Error).message}`);
