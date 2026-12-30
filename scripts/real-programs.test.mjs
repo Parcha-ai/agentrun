@@ -57,6 +57,7 @@ test('the rows run with no secret and a read-only token; the report alone writes
   assert.equal(workflow.jobs.rows.permissions, undefined);
   assert.ok(!/secrets\./.test(JSON.stringify(workflow)));
   const { report, rows } = workflow.jobs;
+  assert.equal(rows.steps.find((step) => step.uses?.startsWith('actions/upload-artifact@')).with.overwrite, true, 'a share run again replaces its result');
   assert.deepEqual([report.needs, report.if, report.permissions], [['rows'], 'always()', { contents: 'read', issues: 'write' }]);
   const steps = report.steps.filter((step) => / report /.test(step.run ?? ''));
   assert.ok(steps.every((step) => step.run.includes(`report "$RUNNER_TEMP/results" ${rows.strategy.matrix.share.length}`)));
