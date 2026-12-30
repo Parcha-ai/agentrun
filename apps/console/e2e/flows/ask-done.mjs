@@ -60,6 +60,8 @@ export default {
     await box.press("Enter");
     await page.getByRole("alert").getByText("Not sent: what the run waits on changed while you wrote.").waitFor();
     check(messages.length === 0 && await box.inputValue() === "Sign in with the second account", `the first Enter must send nothing and keep the words: ${JSON.stringify(messages)}`);
+    // The run's end closes its browser: the Screen tab's live view is up by then, or its socket would find the browser gone.
+    await page.frameLocator('iframe[title="The run\'s screen"]').locator("#hands:not([hidden]), #watching:not([hidden])").first().waitFor();
     const ended = readAs((run) => run?.status === "completed");
     await box.press("Enter");
     await ended;
