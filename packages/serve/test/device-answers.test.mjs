@@ -178,7 +178,7 @@ test("free times answer their question, the agent reads whose calendars they are
   const { api, ask, store } = await setup(t, CALENDAR);
   const run = await ask(free, { ...free, hours: { from: "9", to: "18:00" } });
   // Hours that are no hours are left out, and the usual ones hold.
-  assert.deepEqual(run.pending.questions, [{ ...free, multiSelect: false }, { ...free, multiSelect: false }]);
+  assert.deepEqual(run.pending.questions, [{ ...free, not_all: true, multiSelect: false }, { ...free, not_all: true, multiSelect: false }]);
   for (const given of [
     { free: [{ ...span, title: "Dentist" }] }, { free: [{ ...span, from: "2027-01-04T07:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-05T10:00:00+01:00" }] },
     { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-04T20:00:59+01:00" }] }, { free: Array(201).fill(span) },
@@ -196,6 +196,21 @@ test("free times answer their question, the agent reads whose calendars they are
   assert.ok(!JSON.stringify(shared.body).includes("09:00"));
   assert.equal((await store.commands(run.id, 0))[0].body.learn, false);
   await assert.rejects(traceOf(store, run.id, []));
+});
+
+test("a phone can say that not every calendar was looked at, and no more than that", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CALENDAR);
+  const run = await ask(free, free);
+  for (const [not_all, reason] of [[false, "wrong_type"], ["Team", "wrong_type"], [2, "wrong_type"]]) refused(await run.post([{ question: 0, given: { free: [span], not_all } }]), "answers[0].given.not_all", reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  assert.equal((await run.post([{ question: 0, given: { free: [span], not_all: true } }, { question: 1, given: { free: [span] } }])).status, 202);
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  const said = "Not every calendar on the phone was looked at, so the person may be busy at these times.";
+  assert.equal(row.text.split(`${span.from} to ${span.to}. ${said}`).length, 2, row.text);
+  // The other answer says nothing of it, and that is not that all were looked at.
+  assert.equal(row.text.split("(others may not have been looked at)").length, 2, row.text);
+  assert.deepEqual(row.answers.map(one => one.given), [{ free: [span], not_all: true }, { free: [span] }]);
+  assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 409);
 });
 
 test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {

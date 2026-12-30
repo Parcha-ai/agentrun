@@ -7919,7 +7919,9 @@ and `to`, 31 at most, and in `hours` the part of each day, 08:00 to 20:00 withou
 200 at most, each within one day, by the calendars the person counts as their own on that device:
 `"given": {"free": [{"from": "2027-01-04T09:00:00+01:00", "to": "2027-01-04T10:30:00+01:00"}]}`. Nothing of what is in the
 calendar can be sent, and a time outside the days and hours asked about is refused. The agent reads that other calendars may
-not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
+not have been looked at. Where the question carries `not_all: true` the answer may say so for certain, with `not_all: true` beside
+`free` and nothing of which calendar or how many; then the agent reads that not every calendar was looked at. An answer
+without it says nothing of that, not that all were. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
