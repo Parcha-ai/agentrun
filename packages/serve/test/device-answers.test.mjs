@@ -287,7 +287,8 @@ test("the tool says when to ask for a place, and the setting names only kinds th
 });
 
 test("a proposed entry's title and place are covered as a question's words are", { timeout: 120_000 }, async t => {
-  const held = "held-answer-123456789", signed = "https://files.example/a?X-Amz-Signature=0123456789abcdef0123456789abcdef&X-Amz-Expires=900";
+  const held = "held-answer-123456789", mark = "0123456789abcdef".repeat(2);
+  const signed = "https://files.example/a?" + new URLSearchParams({ "X-Amz-Signature": mark, "X-Amz-Expires": 900 });
   withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
   const { api, ask } = await setup(t, CALENDAR);
   for (const [words, carried] of [[{ title: "Lunch HELD_VALUE" }, false], [{ title: `Lunch ${signed}` }, false], [{ place: "HELD_VALUE" }, true], [{ place: signed }, true]]) {
@@ -295,7 +296,7 @@ test("a proposed entry's title and place are covered as a question's words are",
     assert.deepEqual([question.wants, question.title, "place" in question], carried ? ["calendar_entry", "Lunch", false] : [undefined, undefined, false], JSON.stringify(question));
     for (const read of ["", "/timeline", "/timeline?calls=whole"]) {
       const shown = JSON.stringify((await api("GET", `/runs/${id}${read}`)).body);
-      assert.ok(!shown.includes(held) && !shown.includes("0123456789abcdef0123456789abcdef"), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
+      assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
     }
   }
 });
