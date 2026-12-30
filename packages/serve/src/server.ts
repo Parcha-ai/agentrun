@@ -385,18 +385,17 @@ import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
 import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
 
-/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run whose computer has
- *  open egress, a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's agent asked,
- *  and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with a
- *  note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
-/** Why a grade with words is refused on a run whose computer has open egress from any caller but a server token: its
- *  feedback round would reopen the run for another turn on them (runner/feedback-round.ts). */
-/** Why a caller other than a server token sends no label with its grade of a run that is its host's to drive. */
+/** Why a grade with words is refused from any caller but a server token on a run that is its host's to drive: its feedback
+ *  round would reopen the run for another turn on them (runner/feedback-round.ts). */
 const HOST_DRIVEN_LABEL: Readonly<Record<HostDriven, string>> = {
   open_egress: "This run's computer has open egress, and a grade's label would reopen it for another turn on the open network, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.",
   existing_computer: "This run works on a computer its host named, and a grade's label would reopen it for another turn there, which only this server's token drives. Nothing was graded: grade it again without a label, or send the label from the host.",
 };
 
+/** The routes that drive a run (its agent's next turn, a raise that resumes it, its computer): on a run that is its host's
+ *  to drive (HostDriven), a server token's alone (routeOf). An approval's answer is not one: it answers a call the run's
+ *  agent asked, and adds none, and it takes the owner's session alone, so the run would wait on it for good. An answer with
+ *  a note, words the model would read, is refused on such a run (routes/run-commands.ts answerApproval). */
 const OPEN_RUN_DRIVES: ReadonlySet<string> = new Set(["sendMessage", "resumeRun", "startRun", "raiseRunCap", "takeOverRunComputer", "createRunComputerViewer", "callRunComputer"]);
 
 export const CONTRACT = "agentrun.v2/0";
