@@ -17,8 +17,8 @@ export interface DeviceKindSpec<Asks extends object = object> {
   /** What a question may carry beside those where the server also takes this kind while the agent works (`live`): the
    *  tool's field, and as the served document says it in a question and in an answer. */
   readonly live?: { readonly tool: Json; readonly served: Json; readonly given: Json };
-  /** The answer is to the question's own words. One the person can't read whole, for it was covered, cut or run together
-   *  with another, goes out without `wants`, to be answered in words. */
+  /** The answer is to the question's own words. One the person can't read whole, for it was covered or cut, goes out
+   *  without `wants`, to be answered in words. */
   readonly whole?: true;
   /** What the answer gives, as the served document says it. */
   readonly given: Json;
@@ -33,6 +33,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
    *  what such a run was given. */
   readonly stays?: string;
 }
+
+/** Signs that are not drawn, that end a line or that turn it around. */
+export const invisible = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
 
 /** A field that is there and not one of `known`. */
 export const unknownField = (given: Json, known: readonly string[]): GivenIssue | undefined =>

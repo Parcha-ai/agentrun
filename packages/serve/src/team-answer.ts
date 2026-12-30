@@ -30,15 +30,15 @@ function fitting(texts: readonly string[], room: number, each: number): string[]
   return kept;
 }
 
-export type ReadOf = { readonly name: string; readonly runId: string; readonly words: string; readonly question?: string; readonly letters: readonly string[]; readonly files: readonly string[] };
+export type ReadOf = { readonly name: string; readonly runId: string; readonly state: string; readonly words: string; readonly question?: string; readonly letters: readonly string[]; readonly files: readonly string[] };
 /** `read` with no path: of its messages the newest are kept, in the order they were written. */
-export function readAnswer({ name, runId, words, question, letters, files }: ReadOf): string {
+export function readAnswer({ name, runId, state, words, question, letters, files }: ReadOf): string {
   const [last, asked] = [cutJson(words, WORDS_ROOM), question === undefined ? undefined : cutJson(question, QUESTION_ROOM)];
   const newest = fitting([...letters].reverse(), LETTERS_ROOM, LETTER_ROOM).reverse();
   const named = fitting(files, FILES_ROOM, FILES_ROOM);
   const whole = last === words && asked === question && newest.length === letters.length && newest.every((text, i) => text === letters[i]);
   return JSON.stringify({
-    name, run_id: runId, last_words: last, ...(asked === undefined ? {} : { question: asked }), letters: newest, files: named,
+    name, run_id: runId, state: cutJson(state, FIELD_SHOWN), last_words: last, ...(asked === undefined ? {} : { question: asked }), letters: newest, files: named,
     ...(newest.length < letters.length ? { older_letters_left_out: letters.length - newest.length } : {}),
     ...(named.length < files.length ? { files_left_out: files.length - named.length } : {}),
     ...(whole ? {} : { note: "Not all of its words fit here: have it write them to a file, and read that." }),

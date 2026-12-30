@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, PACKUMENT_ACCEPT, commandArgs } from './verify-published.mjs';
+import { verifyPublished, waitForPins, waitForRegistryVersions, registryBackoffMs, installRegistryConsumer, registryConsumers, LISTING_POLL_MS, UNSERVED_POLL_MS, UNSERVED_WAIT_MS, PACKUMENT_ACCEPT, commandArgs, errorNote } from './verify-published.mjs';
 import { ownVersionPackages, releasePackageNames, releasePackages } from './release-preflight.mjs';
 
 const exec = promisify(execFile);
@@ -277,6 +277,7 @@ test('slow requests cannot stretch the wait past its wall budget', async () => {
 const FAMILY = '@earendil-works/';
 async function familyRegistry(work) {
   const tarballs = new Map();
+  const unserved = new Set();
   const versions = {};
   const add = async (name, version, files, dependencies = {}) => {
     const source = join(work, `src-${name.replace('/', '-')}-${version}`);
@@ -292,6 +293,7 @@ async function familyRegistry(work) {
   let base = '';
   const server = createServer((request, response) => {
     const path = decodeURIComponent(new URL(request.url, 'http://registry.test').pathname);
+    if (unserved.has(path)) { response.statusCode = 404; return response.end('{}'); }
     if (path.startsWith('/tarballs/') && tarballs.has(path.slice('/tarballs/'.length))) return response.end(tarballs.get(path.slice('/tarballs/'.length)));
     const name = path.slice(1);
     if (!versions[name]) { response.statusCode = 404; return response.end('{}'); }
@@ -304,7 +306,7 @@ async function familyRegistry(work) {
   await add(`${FAMILY}pi-codemode`, '1.1.0', { 'index.js': 'export {};\n', 'declarations.js': "export const MCP_TYPESCRIPT_PREAMBLE = 'preamble';\n" });
   await add(`${FAMILY}pi-codemode`, '1.2.0', { 'index.js': 'export {};\n', 'declarations.js': "export const MCP_DECLARATIONS = 'declarations';\n" });
   await add(`${FAMILY}pi-coding-agent`, '1.1.0', { 'index.js': "import { MCP_TYPESCRIPT_PREAMBLE } from '@earendil-works/pi-codemode/declarations';\nexport const preamble = MCP_TYPESCRIPT_PREAMBLE;\n" }, { [`${FAMILY}pi-codemode`]: '^1.1.0' });
-  return { registry: `${base}/`, close: () => new Promise(done => server.close(done)) };
+  return { registry: `${base}/`, unserved, close: () => new Promise(done => server.close(done)) };
 }
 // The repository's pnpm lockfile (JSON is YAML): the root develops on the coding agent, which resolved pi-codemode at `codemode`.
 const familyLock = (codemode = '1.1.0') => JSON.stringify({
@@ -326,7 +328,7 @@ async function inRegistryFixture(fn, extraEnv = {}) {
     await writeRootLock(root);
     const env = { ...process.env, npm_config_cache: join(work, 'cache'), npm_config_userconfig: join(work, 'npmrc'), npm_config_update_notifier: 'false' };
     Object.assign(env, extraEnv);
-    await fn({ root, consumer, registry: registry.registry, run: (command, args, options) => exec(command, args, { ...options, env }), load: () => exec(process.execPath, ['-e', "import('@earendil-works/pi-coding-agent').then(m => console.log(m.preamble))"], { cwd: consumer, env }) });
+    await fn({ root, consumer, registry: registry.registry, unserved: registry.unserved, run: (command, args, options) => exec(command, args, { ...options, env }), load: () => exec(process.execPath, ['-e', "import('@earendil-works/pi-coding-agent').then(m => console.log(m.preamble))"], { cwd: consumer, env }) });
   } finally { await registry.close(); await rm(work, { recursive: true, force: true }); }
 }
 
@@ -374,6 +376,23 @@ test('the registry consumer pins a family edge to the version the repository loc
 test('the registry consumer fails when the pins cannot be met', () => inRegistryFixture(async ({ root, consumer, registry, run }) => {
   await writeRootLock(root, '1.0.9');
   await rejectsWithNpmError(installRegistryConsumer(consumer, { requested: [`${FAMILY}pi-coding-agent@1.1.0`], root, registry, run }), consumer, /ETARGET|No matching version/);
+}));
+test('a version npm lists and does not serve yet is waited for, and one it never serves fails the install', () => inRegistryFixture(async ({ root, consumer, registry, run, unserved }) => {
+  const tarball = `/tarballs/${FAMILY.replace('/', '-')}pi-codemode-1.1.0.tgz`;
+  unserved.add(tarball);
+  let refusal;
+  const install = (wait, npm, now) => installRegistryConsumer(consumer, { requested: [`${FAMILY}pi-coding-agent@1.1.0`], root, registry, run: npm, wait, now });
+  const lock = await install(async () => { unserved.delete(tarball); }, (...args) => run(...args).catch(error => { refusal = error; throw error; }));
+  assert.match(refusal.stderr, /E404/);
+  assert.equal(lock.packages[`node_modules/${FAMILY}pi-codemode`].version, '1.1.0');
+  // Each install takes 20 s of the wait.
+  let clock = 0, installs = 0;
+  await assert.rejects(install(async ms => { clock += ms; }, async (command, args) => { if (args[0] !== 'install') return { stdout: '11.21.0' }; installs++; clock += 20_000; throw refusal; }, () => clock), refusal);
+  assert.equal(installs, 9);
+  assert.ok(clock <= UNSERVED_WAIT_MS + 20_000, `${clock} ms`);
+}));
+test('a package npm does not know fails the install at once', () => inRegistryFixture(async ({ root, consumer, registry, run }) => {
+  await assert.rejects(installRegistryConsumer(consumer, { requested: ['not-a-package-here@1.0.0'], root, registry, run, wait: async () => assert.fail('it waited') }), error => /E404/.test(error.stderr));
 }));
 // `npm run -s` hands its children npm_config_loglevel=silent, which empties npm's stderr: the refusal must still say why.
 test('the registry consumer\'s refusal names npm\'s reason when the caller silenced npm', () => inRegistryFixture(async ({ root, consumer, registry, run }) => {
@@ -627,4 +646,23 @@ test("the workflow views install in a registry consumer of their own, with the D
     requested: ['@parcha/agentrun-workflow-ui@0.1.0-beta.9', '@parcha/agentrun-dsl@0.1.0-beta.9', 'react@18.3.1', 'react-dom@18.3.1'] }]);
   assert.deepEqual(registryConsumers(packages.slice(0, 2), lock).views, [], 'no views in the plan, no consumer for them');
   assert.throws(() => registryConsumers(packages, {}), /installs no react and react-dom/);
+});
+
+test("a failed check's note holds npm's error lines, or its first line, and no address", () => {
+  const refused = ['Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0', 'npm error code E404', 'npm error 404', 'npm error 404 Not Found - GET https://registry.npmjs.org/one/-/one-1.0.0.tgz - Not found',
+    'npm error A complete log of this run can be found in: debug-0.log'].join('\n');
+  assert.equal(errorNote(refused), '::error::npm error code E404; npm error 404 Not Found - GET [address] - Not found');
+  assert.equal(errorNote('Command failed: npm install --registry=https://registry.npmjs.org/ one@1.0.0\n'), '::error::Command failed: npm install --registry=[address] one@1.0.0');
+  const conflict = ['npm error code ERESOLVE', 'npm error ERESOLVE unable to resolve dependency tree', 'npm error', 'npm error While resolving: three@1.0.0', 'npm error Could not resolve dependency:', 'npm error peer react@"19.3.0" from one@1.0.0'].join('\n');
+  assert.equal(errorNote(conflict), '::error::npm error code ERESOLVE; npm error ERESOLVE unable to resolve dependency tree; npm error peer react@"19.3.0" from one@1.0.0');
+  assert.equal(errorNote('100% of it\r\n::warning::two'), '::error::100%25 of it');
+  assert.equal(errorNote('x'.repeat(900)).length, '::error::'.length + 300);
+});
+
+test('a failed check ends red and writes its note at GitHub alone', async () => {
+  const run = GITHUB_ACTIONS => exec(process.execPath, [new URL('./verify-published.mjs', import.meta.url).pathname, '--package', 'nothing-here', '--pins'], { env: { ...process.env, GITHUB_ACTIONS } })
+    .then(() => assert.fail('it ended green'), ({ code, stderr }) => [code, stderr.trim().split('\n')]);
+  const said = '--pins selects one release package, not nothing-here';
+  assert.deepEqual(await run(''), [1, [said]]);
+  assert.deepEqual(await run('true'), [1, [said, `::error::${said}`]]);
 });

@@ -10,7 +10,7 @@
         "url": {
           "type": "string",
           "minLength": 1,
-          "description": "The merchant's public home page. The examples name invented merchants, whose pages exist nowhere: a run on one ends with a person (its page can't be read)."
+          "description": "The merchant's public home page, as a URL or a bare domain (example.com is read as https://example.com). The examples name invented merchants, whose pages exist nowhere: a run on one ends with a person (its page can't be read)."
         }
       },
       "examples": [
@@ -90,11 +90,17 @@
     "node": "chain",
     "steps": [
       {
+        "node": "code",
+        "label": "site_address",
+        "as": "site",
+        "code": "(s) => { const given = s.url.trim(); const bare = /^([\\p{L}\\p{M}\\p{N}-]+\\.)+\\p{L}[\\p{L}\\p{M}\\p{N}-]*\\.?(:\\d+)?([\\/?#]\\S*)?$/u.test(given); return { url: bare ? \"https://\" + given : s.url }; }"
+      },
+      {
         "node": "call",
         "label": "fetch_site",
         "via": "tool",
         "tool": "web_fetch",
-        "args": { "url": "{url}" },
+        "args": { "url": "{site.url}" },
         "out": "Page",
         "as": "page",
         "deadline_s": 200
@@ -105,7 +111,7 @@
         "when": { "predicate": "field_equals", "path": "page.ok", "value": false },
         "kind": "merchant_review",
         "stage": "merchant-mcc",
-        "summary": "A person reviews {merchant_name}: its page at {url} could not be read."
+        "summary": "A person reviews {merchant_name}: its page at {site.url} could not be read."
       },
       {
         "node": "code",
@@ -146,7 +152,7 @@
         "provider": "parallel",
         "evidence": "if_supported",
         "timeoutMs": 120000,
-        "state": { "merchant_name": "{merchant_name}", "url": "{url}", "category": "{mcc.option}" },
+        "state": { "merchant_name": "{merchant_name}", "url": "{site.url}", "category": "{mcc.option}" },
         "out": "WebRisk",
         "as": "web"
       },

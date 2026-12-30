@@ -57,6 +57,14 @@ test("pi through ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY: POST /v1/messages at 
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.deepEqual(rows.findLast((r) => r.kind === "usage")?.usage, { usd: Math.round(posts.length * AT_PRICE * 1e6) / 1e6, requests: posts.length }, "each answer once, from its usage, at the catalog's price");
   assert.deepEqual(refusedSince(mark), [], "nothing left this machine");
+  // The trace names the tools the gateway was sent, on the first request, and again only where they change.
+  const { spans } = (await api("GET", `/runs/${started.body.run_id}/trace`)).body;
+  const sent = posts.map((r) => JSON.stringify((r.body.tools ?? []).map((tool) => tool.name).sort()));
+  assert.deepEqual(
+    spans.filter((s) => s.kind === "model").map((s) => s.tools_offered && JSON.stringify([...s.tools_offered].sort())),
+    sent.map((names, i) => (names === sent[i - 1] ? undefined : names)),
+  );
+  assert.ok(JSON.parse(sent[0]).length > 0, "the agent has tools");
 });
 
 for (const [host, settings] of [

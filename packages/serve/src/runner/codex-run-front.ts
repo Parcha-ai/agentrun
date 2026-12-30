@@ -51,6 +51,8 @@ export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
   record?(text: string): Promise<void>;
+  /** The session's folders on the runner, each with the name a client is shown for it (CodexAttachHub.folders). */
+  folders?(): ReadonlyMap<string, string>;
   /** Whether a turn of the session runs now and no stop has reached it (AdapterSession.turning). */
   readonly turning?: boolean;
   /** A Claude session's background commands alive now (the hub's `background`): each list replaces the last. */
@@ -71,6 +73,8 @@ export interface AttachableSession {
 export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean): Promise<void>;
   interrupt(named?: boolean): Promise<boolean | void>;
+  /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
+  stopWaiting?(id: string): Promise<boolean>;
   stopTask?(id: string): Promise<void>;
   files?(query: string): Promise<FileSuggestions>;
   diff?(): Promise<Record<string, unknown> | undefined>;
@@ -176,6 +180,8 @@ export interface RunFrontOptions {
   /** A run started with no input: held this long for its first client. */
   readonly firstMs?: number;
   readonly graceMs?: number;
+  /** How long a client's stop of its waiting message is unanswered at most (STOP_ANSWER_MS). */
+  readonly stopWaitMs?: number;
   /** Whether a background command still runs (the loop's look, no look of its own): the run then holds `backgroundMs` past
    *  the last client, not `graceMs`. */
   readonly alive?: () => boolean;
@@ -290,13 +296,40 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
   const unbegun = unbegunMessages();
-  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. One that names its
-   *  turn is that turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+  /** How many clients' stops of the turn that runs are not done yet: it still reads as running. */
+  let stopping = 0;
+  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
+   *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
+   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. A stop of a message is
+   *  answered once it is on the message's row, or once the message was taken or refused. Where that fails
+   *  the client is told to stop it again, and its next stop is this message's: the stop stays kept in this runner, and a
+   *  write whose answer was lost may stand. One still open after `stopWaitMs` is answered as done: it is kept here and
+   *  written once it can be, and an error reads as not stopped. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (!named && turning === false && unbegun.stopNext()) return true;
-    await opts.pressed?.();
-    await stopTold(() => given.interrupt());
+    const kept = !named && (turning === false || stopping > 0) ? unbegun.stopNext() : undefined;
+    if (kept) {
+      // Where no row of it waits any more, this runner took it, and stops its turn as that begins: only this runner's own
+      // loss in between lets it run.
+      const holds = async (): Promise<void> => {
+        if ((await kept.sent) && !kept.used()) await given.stopWaiting?.(kept.id);
+      };
+      let timer: NodeJS.Timeout | undefined;
+      const late = new Promise<true>((resolve) => (timer = setTimeout(() => resolve(true), opts.stopWaitMs ?? STOP_ANSWER_MS)));
+      const held = holds().then(() => true as const, (error: unknown) => kept.used() || { cause: error });
+      const told = await Promise.race([held, late]);
+      clearTimeout(timer);
+      if (told === true) return true;
+      kept.untold();
+      throw new Error(STOP_NOT_KEPT, told || {});
+    }
+    stopping += 1;
+    try {
+      await opts.pressed?.();
+      await stopTold(() => given.interrupt());
+    } finally {
+      stopping -= 1;
+    }
     return turning === true;
   };
   /** The clients' messages the door has and has not answered. */
@@ -422,7 +455,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       // rewritten: checked one piece at a time, a value cut across pieces would pass each check and join whole in the
       // client. Its item's end carries the whole text, rewritten as one frame.
       const streamed = typeof message.method === "string" && STREAMED.some(([kind]) => kind.test(message.method as string));
-      const shown = streamed ? text : asRunFolderText(text, sessionFolder);
+      const shown = streamed ? text : asRunFolderText(text, sessionFolder, opts.session.folders?.());
       try {
         if (shown !== text && redact(shown) === shown) text = shown;
       } catch {}
@@ -839,16 +872,20 @@ export function sessionFolderOf(message: RpcMessage, answers?: string): string |
 }
 
 /** `text`, a message's JSON as a client is sent it, with the session's folder on the runner (`folder`), and every path
- *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: the folder alone, or
- *  followed by a `/`, a closing quote or an escape. A path split, encoded, or counted (a text element's byte range) is
- *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. */
-export function asRunFolderText(text: string, folder: string | undefined): string {
-  if (!folder) return text;
-  const said = JSON.stringify(folder).slice(1, -1);
-  if (!text.includes(said)) return text;
+ *  under it, named as the run's folder (RUN_FOLDER) where it is written as a whole path in a string: never the start of a
+ *  longer name (`<folder>-old`, `<folder>.bak`). A path split, encoded, or counted (a text element's byte range) is
+ *  left as it is: this is the client's view, cosmetic only, and the session's own folder is unchanged. `others`: more of
+ *  the session's folders, each with its own name (AttachableSession.folders). */
+export function asRunFolderText(text: string, folder: string | undefined, others?: ReadonlyMap<string, string>): string {
+  const names = new Map([...(others ?? []), ...(folder ? [[folder, RUN_FOLDER] as const] : [])].map(([path, name]) => [JSON.stringify(path).slice(1, -1), JSON.stringify(name).slice(1, -1)]));
+  // The longest first: a folder inside another has its own name.
+  const said = [...names.keys()].filter((path) => path.length > 1 && text.includes(path)).sort((a, b) => b.length - a.length);
+  if (!said.length) return text;
   // As a whole path only: never inside a longer one (`/var<folder>/x`: a path character before it), and at its end only
-  // (the folder itself, or a path under it, never a longer name it begins).
-  return text.replace(new RegExp(`(?<![A-Za-z0-9._~/-])${said.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=/|"|\\\\|$)`, "g"), RUN_FOLDER);
+  // (the folder itself, or a path under it, never a longer name it begins). A line's start or a tab before it is an
+  // escape in this text, its letter no part of a path.
+  const paths = said.map((path) => path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  return text.replace(new RegExp(`(?:(?<![A-Za-z0-9._~/-])|(?<=\\\\[nrt]))(?:${paths})(?![\\p{L}\\p{N}_~+@%=#-]|\\.[\\p{L}\\p{N}_])`, "gu"), (path) => names.get(path)!);
 }
 
 /** `message` as a client is shown it (asRunFolderText). */
@@ -1253,6 +1290,11 @@ async function refusalForClient(error: unknown): Promise<boolean> {
 /** What a client is told of a stop of the run's turn that failed (the session's, whose failure may name the runner's
  *  insides: an address, a socket): STOP_FAILED, the failure its cause, never sent. */
 export const STOP_FAILED = "agentrun: the run's turn was not stopped: stop it again";
+/** What a client is told of a stop of its waiting message that could not be written on it. */
+export const STOP_NOT_KEPT = "agentrun: the message may not be stopped yet: stop it again";
+/** How long a client's stop of its waiting message is unanswered: the message's check may still be out, and what the client
+ *  sends next waits for the answer. */
+const STOP_ANSWER_MS = 10_000;
 async function stopTold(interrupt: () => Promise<boolean | void>): Promise<void> {
   try {
     await interrupt();

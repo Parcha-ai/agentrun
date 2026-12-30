@@ -270,7 +270,9 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
       assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
+      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-2).schema);
+      assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-2).schema.enum);
       const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");
@@ -369,6 +371,14 @@ test("the contract's operations are as vendored; this server's own are added and
       const { description: _a, responses: _r, ...same } = rest;
       const { description: _b, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "sendMessage is the contract's but for its description and its 412");
+      continue;
+    }
+    if (op.operationId === "getRun") {
+      // claimhistory/1: a read that asks for the claims has them; one that does not is the contract's.
+      assert.deepEqual(changes, { claims: "claimhistory/1" });
+      assert.deepEqual(op.parameters.map(({ description, ...p }) => p), [{ name: "claims", in: "query", required: false, schema: { type: "string", enum: ["whole"] } }]);
+      const { parameters: _p, "x-agentrun-options-second": _o, ...same } = rest;
+      assert.ok(isDeepStrictEqual(same, original), "getRun is the contract's but for claims");
       continue;
     }
     if (op.operationId === "cancelRun" || op.operationId === "stopRun") {

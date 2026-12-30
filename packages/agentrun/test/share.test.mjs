@@ -813,7 +813,12 @@ test("share --to and share delete against a real share host: 201, the stored byt
   const fake = await fakeServer(t, run, sendBundle(body));
   const token = shareToken();
   const data = fresh();
-  const hostServer = await startServe({ data, port: 0, shareHost: true, tokens: [{ id: "publisher", token }], drainTimeout: "5s" });
+  // The host's share page is the test's own: a server built without the console (apps/console) has none, and answers 404
+  // for every share's page, a live share's and a deleted one's alike.
+  const pages = fresh();
+  const sharePage = "<!doctype html><title>Shared run</title>\n";
+  writeFileSync(join(pages, "share.html"), sharePage);
+  const hostServer = await startServe({ data, port: 0, shareHost: true, console: pages, tokens: [{ id: "publisher", token }], drainTimeout: "5s" });
   t.after(() => hostServer.close());
   const host = new URL(hostServer.baseUrl).origin;
   const { home } = configHome();
@@ -825,6 +830,8 @@ test("share --to and share delete against a real share host: 201, the stored byt
   assert.equal(shared.code, 0, shared.err);
   const { url, id } = JSON.parse(shared.out);
   assert.equal(url, `${host}/r/${id}`);
+  const page = await fetch(url);
+  assert.deepEqual([page.status, await page.text()], [200, sharePage], "the live share's page");
   const stored = await fetch(`${url}/bundle.json`);
   assert.equal(stored.status, 200);
   assert.ok(Buffer.from(await stored.arrayBuffer()).equals(Buffer.from(body)), "the host serves the export's bytes");

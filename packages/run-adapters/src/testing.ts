@@ -300,7 +300,9 @@ export function fauxAdapter(options: FauxOptions): FauxAdapter {
             }
             // The output it asks for at most (a CLI's max_tokens), as a real adapter's proxy reads it from the body.
             const asked = { ...("outputTokensAsked" in action && typeof action.outputTokensAsked === "number" ? { outputTokensAsked: action.outputTokensAsked } : {}), ...("outputTokensLeast" in action && typeof action.outputTokensLeast === "number" ? { outputTokensLeast: action.outputTokensLeast } : {}), ...("effort" in action && typeof action.effort === "string" ? { effort: action.effort } : {}) };
-            const admit = () => io.models.beforeRequest({ model: own, inputTokensMax: note ? measured + Buffer.byteLength(note, "utf8") : measured, ...asked, ...(note ? { noted: true as const, inputTokensMaxWithoutNote: measured } : {}) });
+            // The tools listed to the model, by name, as a real adapter's proxy reads them from the body.
+            const offered = spec.tools.filter((tool) => !tool.deferred).map((tool) => tool.name).sort();
+            const admit = () => io.models.beforeRequest({ model: own, offered, inputTokensMax: note ? measured + Buffer.byteLength(note, "utf8") : measured, ...asked, ...(note ? { noted: true as const, inputTokensMaxWithoutNote: measured } : {}) });
             let ticket: Awaited<ReturnType<typeof admit>>;
             try {
               ticket = await admit();

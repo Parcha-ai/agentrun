@@ -1349,6 +1349,7 @@ __all__ = [
     "RotateWebhookSecretResponseDisabled",
     "Run",
     "RunClaim",
+    "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
     "RunComputer",
@@ -4368,7 +4369,8 @@ class _RunListRequired(TypedDict):
 
 
 class RunList(_RunListRequired, total=False):
-    scope: Literal["active", "review"]
+    wake_unreadable: list[Id]
+    scope: Literal["active", "review", "needs_person"]
     observed_at: str
     working: list[RunListWorkingItem]
 
@@ -8473,8 +8475,10 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None
+    claim_history: list[RunClaimHistoryItem]
     computer: RunComputer
     learning: RunLearning | None
     review: RunReview | None
@@ -8759,10 +8763,14 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
-class RunFolderSyncFailed(TypedDict):
+class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
     at: str | None
+
+
+class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
+    left_out: int
 
 
 class RunRefusedMessagesItem(TypedDict):
@@ -8783,6 +8791,9 @@ class RunClaim(TypedDict):
     runner: str
     epoch: int
     until: str
+
+
+RunClaimHistoryItem = TypedDict("RunClaimHistoryItem", {"runner": "str", "epoch": "int", "from": "str", "until": "str | None"})
 
 
 class RunPlace1(TypedDict):
@@ -12210,6 +12221,7 @@ class _GetRunTraceResponseSpansItemRequired(TypedDict):
 class GetRunTraceResponseSpansItem(_GetRunTraceResponseSpansItemRequired, total=False):
     tier: str
     billable_units: float | None
+    tools_offered: list[str] | None
 
 
 class _GetRunTraceResponseSpansItemTokensRequired(TypedDict):
@@ -12621,6 +12633,7 @@ class Features(_FeaturesRequired, total=False):
     egress_open: bool
     files_from_run: bool
     existing_computer: bool
+    run_files_incomplete: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -12798,9 +12811,13 @@ class FeaturesFetchBudget(TypedDict):
     groups: Literal[True]
 
 
-class FeaturesBrowserSends(TypedDict):
+class _FeaturesBrowserSendsRequired(TypedDict):
     header: Literal["AgentRun-Browser-Sends"]
     note_header: Literal["AgentRun-Browser-Sends-Note"]
+
+
+class FeaturesBrowserSends(_FeaturesBrowserSendsRequired, total=False):
+    none: Literal[True]
 
 
 class FeaturesApiKeys(TypedDict):
@@ -12913,6 +12930,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     allowances_used: bool
     rates: bool
     host_cap: bool
+    host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -17005,7 +17023,7 @@ OPERATIONS: dict[str, Operation] = {
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("claims",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunBrowser": Operation(method="GET", path="/runs/{run_id}/browser", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunComputer": Operation(method="GET", path="/runs/{run_id}/computer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "gradeRun": Operation(method="PUT", path="/runs/{run_id}/grade", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17169,7 +17187,7 @@ class AgentsResource(Group):
         """Acknowledge exact unresolved run receipts and allow later runs to use the saved project (POST /agents/{agent_id}/source/project-review)."""
         return self._call("reviewSourceProject", (agent_id,), body, None, timeout=timeout)
 
-    def runs(self, agent_id: str, *, limit: int | None = None, cursor: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, label: str | None = None, timeout: float | None = None) -> ListRunsResponse:
+    def runs(self, agent_id: str, *, limit: int | None = None, cursor: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review", "needs_person"] | None = None, label: str | None = None, timeout: float | None = None) -> ListRunsResponse:
         """The agent's runs index (GET /agents/{agent_id}/runs)."""
         return self._call("listRuns", (agent_id,), None, {"limit": limit, "cursor": cursor, "status": status, "scope": scope, "label": label}, timeout=timeout)
 
@@ -17865,9 +17883,9 @@ class RunsResource(Group):
         """The files the run wrote (GET /runs/{run_id}/files)."""
         return self._call("listRunFiles", (run_id,), None, {"cut": cut}, timeout=timeout)
 
-    def get(self, run_id: str, *, timeout: float | None = None) -> GetRunResponse:
+    def get(self, run_id: str, *, claims: Literal["whole"] | None = None, timeout: float | None = None) -> GetRunResponse:
         """One run (GET /runs/{run_id})."""
-        return self._call("getRun", (run_id,), None, None, timeout=timeout)
+        return self._call("getRun", (run_id,), None, {"claims": claims}, timeout=timeout)
 
     def grade_run(self, run_id: str, body: GradeRunBody, *, timeout: float | None = None) -> GradeRunResponse:
         """Grade an ended run's answer: right or wrong, and the fields a right answer holds (PUT /runs/{run_id}/grade)."""
@@ -17889,7 +17907,7 @@ class RunsResource(Group):
         """What the run proposed, file by file (GET /runs/{run_id}/learning/diff)."""
         return self._call("getRunLearningDiff", (run_id,), None, None, timeout=timeout)
 
-    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, spend: Literal["true"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
+    def list(self, *, limit: int | None = None, cursor: str | None = None, agent: str | None = None, revision: str | None = None, status: Literal["queued", "working", "paused", "input_required", "completed", "failed", "cancelled"] | None = None, scope: Literal["active", "review", "needs_person"] | None = None, archived: bool | None = None, label: str | None = None, source: str | None = None, from_: str | None = None, to: str | None = None, model: str | None = None, view: Literal["light"] | None = None, spend: Literal["true"] | None = None, timeout: float | None = None) -> ListAllRunsResponse:
         """Every agent's runs, newest first (GET /runs)."""
         return self._call("listAllRuns", (), None, {"limit": limit, "cursor": cursor, "agent": agent, "revision": revision, "status": status, "scope": scope, "archived": archived, "label": label, "source": source, "from": from_, "to": to, "model": model, "view": view, "spend": spend}, timeout=timeout)
 

@@ -1,4 +1,5 @@
 // Files in and out of a computer past one call's limit: whole files in chunks, and tar archives both ways.
+import { readFromCopy } from "./hosted/copied-read.js";
 import { type ComputerClient, MAX_CHUNK_BYTES, type TarPushEndResult } from "./protocol.js";
 import { type ComputerError, fail, ok, type Result } from "./result.js";
 
@@ -163,10 +164,11 @@ async function abandon<T>(client: ComputerClient, id: string, why: Result<T>): P
 
 /**
  * Pulls the tar of a file or directory in the computer, a chunk each time the loop asks. The pull is ended, which frees
- * it in the daemon, when the archive ends, the loop is left, a read fails, or the signal aborts.
+ * it in the daemon, when the archive ends, the loop is left, a read fails, or the signal aborts. `copiedOnly`: a tar that
+ * does not come out of a downloaded copy (hosted/copied-read.ts) fails as invalid at its first read, and gives no byte.
  */
-export function pullTarStream(client: ComputerClient, path: string, options: { signal?: AbortSignal } = {}): PulledTar {
-	const { signal } = options;
+export function pullTarStream(client: ComputerClient, path: string, options: { signal?: AbortSignal; copiedOnly?: boolean } = {}): PulledTar {
+	const { signal, copiedOnly = false } = options;
 	let settle!: (result: Result<{ bytes: number }>) => void;
 	const done = new Promise<Result<{ bytes: number }>>((resolve) => (settle = resolve));
 	const aborted: ComputerError = { code: "aborted", message: `the pull of ${path} was aborted` };
@@ -194,6 +196,11 @@ export function pullTarStream(client: ComputerClient, path: string, options: { s
 				if (!read.ok) {
 					ended = read;
 					throw thrown(read.error);
+				}
+				if (copiedOnly && !readFromCopy(read)) {
+					const none: ComputerError = { code: "invalid", message: `no copy of the tar of ${path} could be made` };
+					ended = { ok: false, error: none };
+					throw thrown(none);
 				}
 				const data = Buffer.from(read.value.data, "base64");
 				bytes += data.length;

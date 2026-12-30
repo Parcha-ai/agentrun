@@ -23,6 +23,7 @@ const ALLOWED = {
   "decisions.ts": "Jev's OpenRouter route on an openrouter.ai gateway's key: a decision key, never a run's model route",
   "model-gateway.ts": "a package's apply asks the gateway which models it lists (gatewayLists, GET /v1/models) on the gateway's key: a read that spends nothing, never a run's model route",
   "run-model-key.ts": "whether the server holds a key for a run's route (serverKeyMissing, noServerKeyFor)",
+  "openrouter-data.ts": "digests the keys the server was started with that can go to OpenRouter, a provider's only where its base address is OpenRouter's: never a saved or a run's key, and no route",
   "runner/claim-secrets.ts": "defines savedModelKeys, tierModelKeys and subagentTierKeys (tierModelKeys on the runner, its runner's answer in a run's process), and claimSpendOff's check of the server's key",
   "runner/harness-loops.ts": "an SDK run's compile turn: asked after its backend reported it complete, with no caller's key, on the server's key or skipped",
   // These two read the saved keys only where the run holds no key of its own: checked line by line below.

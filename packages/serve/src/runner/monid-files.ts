@@ -5,7 +5,7 @@
 import { randomUUID } from "node:crypto";
 import type { PublicFetchOptions } from "@parcha/pi-browser";
 import type { MonidAnswer } from "../monid.js";
-import { extensionFor, MEDIA_DIR, SAVED_EXTENSIONS, type SaveSlots, webSave } from "../web-save.js";
+import { extensionFor, MEDIA_DIR, SAVED_EXTENSIONS, SAVED_OUTPUTS, type SaveSlots, webSave } from "../web-save.js";
 import { FAUX_ENV } from "../model.js";
 import { fakeSaveOptions, type WebFake } from "../web-fake.js";
 import { fetchOptions } from "../web-run.js";
@@ -40,19 +40,21 @@ function monidLink(value: unknown): string | undefined {
 }
 
 /** A file an answer names. */
-export type MonidFile = { readonly url: string; readonly content_type?: string };
+export type MonidFile = { readonly url: string; readonly content_type?: string; readonly file_name?: string };
 
 /** The files `output` names, each link once, in order: an object's own `download_link` on monid's storage, with the
- *  `content_type` beside it. A link inside a text, under another name or on another host is no file of monid's. */
+ *  `content_type` and `file_name` beside it. A link inside a text, under another name or on another host is no file of monid's. */
 export function monidFilesOf(output: unknown): MonidFile[] {
   const found = new Map<string, MonidFile>();
   let values = 0;
   const walk = (value: unknown, depth: number): void => {
     if (value === null || typeof value !== "object" || depth > DEPTH_MAX) return;
     if (!Array.isArray(value)) {
-      const { download_link, content_type } = value as Record<string, unknown>;
+      const { download_link, content_type, file_name } = value as Record<string, unknown>;
       const url = monidLink(download_link);
-      if (url && !found.has(url)) found.set(url, { url, ...(typeof content_type === "string" ? { content_type } : {}) });
+      if (url && !found.has(url)) found.set(url, {
+        url, ...(typeof content_type === "string" ? { content_type } : {}), ...(typeof file_name === "string" ? { file_name } : {}),
+      });
     }
     for (const item of Object.values(value)) {
       if ((values += 1) > VALUES_MAX) return;
@@ -73,7 +75,11 @@ export function handedMonid(answer: unknown, cut: Redact): unknown {
   const files = error === undefined ? monidFilesOf(output) : [];
   if (!files.length) return given;
   const held = answersCutOf(cut);
-  const files_to_save = files.map(({ url, content_type }): MonidFile => ({ url: held(url) === url ? url : cut(url), ...(content_type === undefined ? {} : { content_type: cut(content_type) }) }));
+  const files_to_save = files.map(({ url, content_type, file_name }): MonidFile => ({
+    url: held(url) === url ? url : cut(url),
+    ...(content_type === undefined ? {} : { content_type: cut(content_type) }),
+    ...(file_name === undefined ? {} : { file_name: cut(file_name) }),
+  }));
   return { ...given, files_to_save };
 }
 
@@ -102,7 +108,7 @@ export async function withMonidFiles(answer: MonidAnswer, work: () => Workspace,
     try {
       const extension = extensionFor(file);
       if (n >= MONID_FILES_MAX) unsaved.push({ ...at, refused: `not saved: one answer saves ${MONID_FILES_MAX} files at most` });
-      else if (!SAVED_EXTENSIONS.has(extension)) unsaved.push({ ...at, refused: "not saved: only images, audio, video and .glb 3D models are saved" });
+      else if (!SAVED_EXTENSIONS.has(extension)) unsaved.push({ ...at, refused: `not saved: only ${SAVED_OUTPUTS} are saved` });
       else if (signal?.aborted) unsaved.push({ ...at, error: "not saved: the call was stopped" });
       else if (Date.now() >= until) unsaved.push({ ...at, error: `not saved: this answer's files took longer than ${ms / 1000} s` });
       else {

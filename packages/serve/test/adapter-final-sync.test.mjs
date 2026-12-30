@@ -22,7 +22,7 @@ after(closeOpenSessions);
 
 /** A runner playing one answer, its claim's computer a synced folder whose final sync answers `sync()`; the run's ended
  *  row, what the root says of the sync, at which epoch, and how long the end took from the sync's start. */
-async function ended(t, sync, deadlineMs) {
+async function ended(t, sync, deadlineMs, keep) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const suite = suiteTools();
@@ -32,10 +32,11 @@ async function ended(t, sync, deadlineMs) {
   const loop = createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
     const computer = {
-      finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); } },
+      finalSync: { provider: "daytona", sync: async () => { syncAt = Date.now(); order.push(["sync", (await opened.server.runs.get("run-1")).state]); return sync(); },
+        keepUnsaved: async () => { order.push(["keep", (await opened.server.runs.get("run-1")).state]); return keep ? keep() : true; } },
       settle: async () => void order.push(["settle"]),
     };
-    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, ...(deadlineMs ? { deadlineMs } : {}) });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, redact: (text) => text.replaceAll("made-up-secret", "[redacted]"), ...(deadlineMs ? { deadlineMs } : {}) });
     return { ...(await spec(claim, run)), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const runner = startRunner({ store: opened.runners[0], createLoop: loop, name: "runner-a", ...TIMING });
@@ -47,7 +48,8 @@ async function ended(t, sync, deadlineMs) {
   const tookMs = row.endedAt - syncAt;
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   const said = entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED);
-  return { row, said, order, tookMs };
+  const view = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
+  return { row, said, order, tookMs, view };
 }
 
 const outcomeOf = (row) => ({ state: row.state, outcome: row.outcome, summary: row.summary });
@@ -59,7 +61,8 @@ test("a final sync that fails is said once on the run's root, before the end, an
   const failed = await ended(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
   assert.equal(failed.said.length, 1, "said once");
   assert.equal(failed.said[0].data.code, "unavailable");
-  assert.deepEqual(failed.order, [["sync", "running"], ["settle"]]);
+  assert.ok(!("left_out" in failed.said[0].data) && !("left_out" in failed.view.folder_sync_failed), "what is missing is not known");
+  assert.deepEqual(failed.order, [["sync", "running"], ["keep", "running"], ["settle"]], "its computer is asked to be kept before the end is written");
   assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row), "the run's outcome is its own");
 });
 
@@ -68,7 +71,95 @@ test("a final sync of a folder over a cap, what fits saved: the run says how man
   const words = "the run's folder holds 30002 entries, more than 20000, the most a synced folder holds, so this is not saved: deps/ (30001 entries, 212 MiB). The rest is saved";
   const over = await ended(t, () => ({ ok: false, error: { code: "limit", message: words, unsaved: { paths: [], left: () => false, leftEntries: 30001 } } }));
   assert.deepEqual(over.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["limit", false, "The run's folder holds more than can be saved, so 30001 files and folders of it were not saved. The rest is saved."]]);
+  assert.deepEqual([over.said[0].data.left_out, over.view.folder_sync_failed.left_out], [30001, 30001]);
   assert.deepEqual(outcomeOf(over.row), outcomeOf(clean.row));
+  assert.deepEqual(over.order, [["sync", "running"], ["settle"]], "no computer is kept for what no later save takes either");
+});
+
+/** A run's last copy as its claim makes it (synced-folder.ts), of a folder saved as `before` whose computer now lists `now`,
+ *  the directory `shut` unreadable at the client's answer ("" the folder itself, which lists as empty and is not entered): the guarded final sync, and the saved copy's paths. */
+async function lastCopy(before, now, shut) {
+  const { FolderSync } = await import("@parcha/agentrun-computer");
+  const { syncOf, finalGuarded } = await import("../dist/workspace/synced-folder.js");
+  const at = (path) => `/workspace/${path}`;
+  const entry = (path) => ({ path: at(path.replace(/\/$/, "")), type: path.endsWith("/") ? "dir" : "file", size: 1, mode: path.endsWith("/") ? 0o755 : 0o644, mtimeMs: 1 });
+  const state = { entries: before.map(entry) };
+  const client = {
+    async call(method, { path }) {
+      if (method === "files.list" && shut !== undefined && path === at(shut)) return { ok: false, error: { code: "denied", message: "permission denied" } };
+      if (method === "files.list") return { ok: true, value: { entries: state.entries, truncated: false } };
+      if (method === "files.stat" && path.includes("/.not-there-")) return { ok: false, error: { code: shut === "" ? "denied" : "not_found", message: "no" } };
+      if (method === "files.stat" && path === "/workspace") return { ok: true, value: { type: "dir", size: 1, mode: 0o644, mtimeMs: 1 } };
+      if (method === "files.stat" && !state.entries.some((one) => one.path === path)) return { ok: false, error: { code: "not_found", message: "no" } };
+      if (method === "files.stat") return { ok: true, value: { ...state.entries.find((one) => one.path === path), mode: 0o700 } };
+      if (method === "files.read") return { ok: true, value: { data: "eA==", size: 1, eof: true } };
+      return { ok: false, error: { code: "unsupported", message: method } };
+    },
+    close() {},
+  };
+  const files = new Set(before.filter((path) => !path.endsWith("/")));
+  const done = { ok: true, value: undefined };
+  const folder = new FolderSync(client, { put: async (path) => (files.add(path), done), mkdir: async () => done, remove: async (path) => (files.delete(path), done), meta: async () => done });
+  assert.equal((await folder.baseline()).ok, true);
+  state.entries = now.map(entry);
+  const guarded = finalGuarded(syncOf({ folder }));
+  return { files, final: () => guarded.final({ last: true }) };
+}
+
+test("the last copy of a folder with a name that can't be stored, or a folder its user can't read: every other file is there, nothing saved is gone, and the run says which entry is missing, why and what to do, cut of the run's secrets", async (t) => {
+  const clean = await ended(t, () => ({ ok: true, value: undefined }));
+  const fresh = Array.from({ length: 100 }, (_, i) => `n${i}`);
+  const named = await lastCopy(["old"], [...fresh, "made-up-secret\\b\nc"]);
+  const one = await ended(t, named.final);
+  assert.deepEqual([...named.files].sort(), ["old", ...fresh].sort());
+  const words = "Not saved in the run's folder: \"[redacted]\\\\b\\nc\" (its name holds a backslash: rename or remove it). The rest is saved.";
+  assert.deepEqual(one.said.map((entry) => [entry.data.code, entry.data.timed_out, entry.data.words]), [["refused", false, words]]);
+  assert.deepEqual([one.view.folder_sync_failed.reason, one.view.folder_sync_failed.message, one.view.folder_sync_failed.left_out], ["failed", words, 1]);
+  assert.deepEqual(outcomeOf(one.row), outcomeOf(clean.row));
+
+  const shut = await lastCopy(["d/", "d/a", "d/b", "old"], ["d/", ...fresh], "d");
+  const two = await ended(t, shut.final);
+  assert.deepEqual([...shut.files].sort(), ["d/a", "d/b", "old", ...fresh].sort());
+  assert.deepEqual(two.said.map((entry) => entry.data.words), ["Not saved in the run's folder: \"d/\" (the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it). The rest is saved."]);
+  assert.deepEqual(outcomeOf(two.row), outcomeOf(clean.row));
+});
+
+test("the last copy of a folder whose user can't enter the folder itself: nothing saved is gone, and the run says that files may be missing, with no number", async (t) => {
+  const whole = await lastCopy(["d/", "d/a", "old"], [], "");
+  const shut = await ended(t, whole.final);
+  assert.deepEqual([...whole.files].sort(), ["d/a", "old"]);
+  const words = "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.";
+  assert.deepEqual(shut.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["denied", words, false]]);
+  assert.deepEqual([shut.view.folder_sync_failed.reason, "left_out" in shut.view.folder_sync_failed], ["failed", false]);
+  assert.deepEqual(shut.order, [["sync", "running"], ["keep", "running"], ["settle"]], "its computer is asked to be kept, as after any last save that failed");
+  const emptied = await lastCopy(["d/", "d/a", "old"], []);
+  assert.deepEqual((await ended(t, emptied.final)).said, []);
+  assert.deepEqual([...emptied.files], [], "really emptied");
+});
+
+test("no computer is kept for a last save that only left out entries no save can keep: all the rest is saved, and the run names them", async (t) => {
+  const named = await ended(t, (await lastCopy(["old"], ["n", "a\\b"])).final);
+  assert.deepEqual(named.order, [["sync", "running"], ["settle"]]);
+  assert.deepEqual(named.said.map(({ data }) => [data.words, data.left_out]), [["Not saved in the run's folder: \"a\\\\b\" (its name holds a backslash: rename or remove it). The rest is saved.", 1]]);
+  const shut = await ended(t, (await lastCopy(["d/", "d/a"], ["d/", "n"], "d")).final);
+  assert.deepEqual(shut.order, [["sync", "running"], ["settle"]]);
+  assert.equal(shut.said[0].data.left_out, 1);
+});
+
+test("a last save that left out such an entry and a file it could not read has its computer kept, and says no number; over a cap none is kept", async (t) => {
+  const unkept = { named: [{ path: "a\\b", dir: false, reason: "name" }], count: 1, entries: 1 };
+  for (const [code, more, keep] of [["refused", {}, [["keep", "running"]]], ["limit", { leftEntries: 3 }, []]]) {
+    const both = await ended(t, () => ({ ok: false, error: { code, message: "one file changed while it was read", unsaved: { paths: ["slow.bin"], left: () => false, unkept, ...more } } }));
+    assert.deepEqual(both.order, [["sync", "running"], ...keep, ["settle"]], code);
+    assert.equal(both.said.length, 1);
+    assert.ok(!("left_out" in both.said[0].data), code);
+  }
+});
+
+test("a last save with a folder that was still changing has its computer kept, and the run says that files may be missing", async (t) => {
+  const run = await ended(t, () => ({ ok: false, error: { code: "refused", message: "a folder was still changing at the last save, so files in it may be missing", changing: true } }));
+  assert.deepEqual(run.order, [["sync", "running"], ["keep", "running"], ["settle"]]);
+  assert.deepEqual(run.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["refused", "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", false]]);
 });
 
 test("a final sync that hangs is cut at its deadline: said as timed out, and the run ends at once after, with its own outcome", async (t) => {
@@ -97,7 +188,7 @@ async function lookedBack(t, copy, endOfRun = true, deadlineMs = 10_000) {
       copy: async () => { order.push(["copy", await state()]); return copy(); },
       sync: async () => { order.push(["sync", await state()]); return { ok: true, value: undefined }; },
     };
-    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs });
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs });
     const step = async () => {
       during = await viewOverStore(opened.server, "run-1", { origin: "http://127.0.0.1:7100", serverSecrets: () => [] });
       return undefined;
@@ -151,7 +242,7 @@ async function copiedUnder(t, copy, fails = () => false, lands = false) {
   const loop = createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
     const finalSync = { provider: "daytona", copy: () => copy(++copies, opened.server), sync: async () => ({ ok: true, value: undefined }) };
-    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, deadlineMs: 5_000 });
+    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 5_000 });
     return { ...(await spec(claim, run)), agentId: "agent-1", endOfRun: async ({ cut }) => void steps.push(cut ?? "look-back"), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const journalOf = (journal) => new Proxy(journal, {
@@ -347,7 +438,7 @@ async function capturedEnd(t, final) {
       settle: async () => void asked.push("settle"),
     };
     // As every run registers it now, a run that captures a moved project too.
-    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, deadlineMs: 100 });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 100 });
     const projectCheckpoint = {
       capture: async () => {
         asked.push("capture");
@@ -391,14 +482,14 @@ test("a run that captures a moved project after a final sync that landed: the ca
 
 /** A run whose first runner stops in the middle of its turn, its last sync hanging, and whose second one's claim answers
  *  `savedWhole` for the computer it took back: the view after each, the root's entries and the timeline. */
-async function handedOver(t, savedWhole, again = () => ({ ok: true, value: undefined })) {
+async function handedOver(t, savedWhole, again = () => ({ ok: true, value: undefined }), { beside, now = async () => "c1" } = {}) {
   const opened = await stores({ runners: 2 });
   await queue(opened.server, "run-1");
   const suite = suiteTools();
   const spec = piAdapterSpec({ script: [{ call: "slow" }, { say: "done" }], tools: suite.tools, hooks: quiet });
   const loopOf = (sync, extra) => createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
-    registerComputerRelease(life.register, { finalSync: { provider: "daytona", computer: async () => "c1", sync } }, { runId: claim.runId, log: () => {}, deadlineMs: 200 });
+    registerComputerRelease(life.register, { finalSync: { provider: "daytona", computer: now, sync }, ...(beside ? { savedBeside: beside } : {}) }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 200 });
     return { ...(await spec(claim, run)), ...extra, lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const a = startRunner({ store: opened.runners[0], createLoop: loopOf(() => new Promise(() => {}), {}), name: "runner-a", ...TIMING });
@@ -429,8 +520,27 @@ test("a run whose runner stopped while its files were still being saved says so 
   }
 });
 
+test("a run whose files of the turn before are saved beside the next one says they may be missing until that turn's last save landed out of the same computer; lost meanwhile, or not saved, it goes on saying it", async (t) => {
+  const whole = await handedOver(t, undefined, undefined, { beside: "c1" });
+  assert.deepEqual(whole.kinds, [FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED]);
+  assert.ok(!("folder_sync_failed" in whole.after));
+  const lost = await handedOver(t, undefined, undefined, { beside: "c0" });
+  assert.deepEqual(lost.kinds, [FOLDER_SYNC_FAILED]);
+  assert.equal(lost.after.folder_sync_failed?.reason, "timeout");
+  const away = await handedOver(t, undefined, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }), { beside: "c1" });
+  assert.ok(!away.kinds.includes(FOLDER_SYNC_LANDED));
+  assert.ok(away.after.folder_sync_failed);
+});
+
 test("a copy that does not land after such a save is said again", async (t) => {
   const run = await handedOver(t, "c1", () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }));
   assert.deepEqual(run.kinds, [FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, FOLDER_SYNC_FAILED]);
   assert.equal(run.after.folder_sync_failed?.reason, "failed");
+});
+
+test("a computer that can't be kept for the files its last save left changes nothing of the run's end", async (t) => {
+  const clean = await ended(t, () => ({ ok: true, value: undefined }));
+  const failed = await ended(t, () => ({ ok: false, error: { code: "unavailable", message: "the disk is away" } }), undefined, () => { throw new Error("the store is away"); });
+  assert.equal(failed.said.length, 1);
+  assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row));
 });

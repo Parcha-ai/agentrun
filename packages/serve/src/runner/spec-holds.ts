@@ -34,7 +34,7 @@ type Held = {
    *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
    *  running for the runner's next claim (ClaimComputer.leave). Each runs `beforeLetGo` before it lets a computer go
    *  because it keeps nothing. */
-  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; leave?(beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; readonly keeps?: string };
+  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; parkUnsaved?(): Promise<boolean>; leave?(beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; readonly keeps?: string };
   /** The runner's word that it lost the claim while it goes on claiming (LoopDeps.claimLost), read at the release. */
   readonly lost?: () => boolean;
   /** Whether this claim's gate turned the run's computer off for the rest of the run (RunGate.computerOff): a park lets
@@ -248,8 +248,14 @@ export class SpecHolds {
           log(`the run's computer could not be kept: ${words(error)}`);
           return false;
         })
-      : false;
-    const left = parked === undefined && keepable && computer?.leave && this.#lost()
+      // At the run's end: kept only where the end's last save failed and it was kept for that (finalSync.keepUnsaved).
+      : parked === undefined && keepable && !this.#checkoutNeedsNewComputer && computer?.parkUnsaved
+        ? await computer.parkUnsaved().catch((error: unknown) => {
+            log(`the run's computer could not be kept for its files: ${words(error)}`);
+            return false;
+          })
+        : false;
+    const left = !parkedHere && parked === undefined && keepable && computer?.leave && this.#lost()
       ? await computer.leave(beforeLetGo).catch((error: unknown) => {
           log(`the run's computer could not be left for the runner's next claim: ${words(error)}`);
           return false;

@@ -117,6 +117,15 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   return one;
 }
 
+test("without a launch hook a lead with browser send limits starts nobody", async (t) => {
+  const one = await teamed(t);
+  const { body, status } = await one.api("POST", "/agents/lead/runs", { input: { content: "Hello." } }, { "agentrun-browser-sends": "run=3" });
+  assert.equal(status, 202, JSON.stringify(body));
+  await one.is(body.run_id);
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: body.run_id }), /holds limits a worker would not/);
+  assert.ok(!(await one.store().triggers.get(startRowId(body.run_id, "a"))));
+});
+
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const task = `Tag w.\n${calls([team({ action: "list" }), team({ action: "start", agent_id: "w1", name: "deeper", content: "x" }), team({ action: "message", to: "lead", content: "the secret letter" })])}`;
@@ -146,6 +155,28 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   const [listed] = (await one.call({ action: "list" })).workers;
   assert.deepEqual([listed.name, listed.agent, listed.state, listed.last_words], ["a", "w1", "ended: completed", "Done."]);
   assert.equal(typeof listed.cost_usd, "number");
+});
+
+test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const done = await one.worker("done", calls([["write", { path: "out/notes.txt", content: "notes" }]]), { agentId: "w3" });
+  await one.is(done);
+  const hold = join(one.dir, "never");
+  const held = calls([team({ action: "list" })], `Hold until ${hold}.`);
+  const [busy, halted] = [await one.worker("busy", held), await one.worker("halted", held)];
+  for (const run of [busy, halted]) await follow(one.api, run, ["working"], { deadlineMs: 60_000 });
+  await one.call({ action: "stop", name: "halted" });
+  await one.stands("halted", "ended: stopped");
+  const said = {};
+  for (const name of ["busy", "done", "halted"]) {
+    const read = await one.call({ action: "read", name });
+    said[name] = { fields: Object.keys(read).slice(0, 3), read: read.state, list: await one.state(name) };
+  }
+  const as = (state) => ({ fields: ["name", "run_id", "state"], read: state, list: state });
+  assert.deepEqual(said, { busy: as("working"), done: as("ended: completed"), halted: as("ended: stopped") });
+  const part = await one.call({ action: "read", name: "done", path: "out/notes.txt" });
+  assert.deepEqual([part.text, "state" in part], ["notes", false]);
+  await writeFile(hold, "");
 });
 
 test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
@@ -1340,4 +1371,13 @@ test("a worker is never offered a place shared while it works, and takes none", 
   assert.equal((await answer({})).status, 202);
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);
+});
+
+test("model downloads let a lead read a worker's OBJ under the worker's cut", { timeout: 240_000 }, async (t) => {
+  const one = await handedWorker(t);
+  await one.put("mesh.obj", `# ${HANDED}\nv 1 2 3\n`);
+  await one.hand();
+  one.end();
+  await one.ended();
+  assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
 });

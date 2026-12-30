@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, pollSettled, rerunBody } from "./needs";
+import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, needsPerson, pollSettled, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -7,6 +7,21 @@ const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_
   created_at: "2026-11-03T16:08:00Z", ended_at: "2026-11-03T16:08:30Z", result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, ...over,
 });
 const failed = (id: string, message: string, over: Partial<Run> = {}) => run(id, { error: { code: "run_failed", message, retryable: false }, ...over });
+
+describe("needsPerson", () => {
+  it("takes an open run that asks or that nothing wakes, and leaves one that rests", () => {
+    const wake = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+    const open = (pending: object | null, over: object = {}) => needsPerson(run("r", { status: "input_required", state: "idle", error: null, pending, ...over } as unknown as Partial<Run>));
+    expect(open({ kind: "question", question: "Which?", asked_at: "2026-11-03T16:08:00Z" }, { state: "waiting" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true })).toBe(true);
+    expect(open({ kind: "stopped", reason: "plan_limit_reached" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true }, { wake })).toBe(false);
+    expect(open({ kind: "stopped" })).toBe(false);
+    expect(open({ kind: "stopped", by_team: true })).toBe(false);
+    expect(open(null, { status: "paused", kind: "workflow" })).toBe(true);
+    expect(open(null, { status: "queued", state: "working" })).toBe(false);
+  });
+});
 
 // The answers a question offers, as one-tap choices: only when it plainly offers them.
 describe("choicesOf", () => {
@@ -87,13 +102,14 @@ describe("mergeNeeds", () => {
   const ok = <T,>(value: T) => ({ status: "fulfilled" as const, value });
   const no = (message: string) => ({ status: "rejected" as const, reason: new Error(message) });
   it("takes each read that landed, keeps the last answer of one that failed, and names what could not be read", () => {
-    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")] };
-    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([])]);
+    const prev = { asking: [run("q")], failed: [run("f")], live: [run("w")], paused: [run("p")] };
+    const next = mergeNeeds(prev, [ok([run("q2")]), no("Failed to fetch"), ok([]), no("Failed to fetch")]);
     expect(next.needs.asking.map((r) => r.run_id)).toEqual(["q2"]);
     expect(next.needs.failed.map((r) => r.run_id)).toEqual(["f"]);
     expect(next.needs.live).toEqual([]);
-    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch");
-    expect(mergeNeeds(null, [ok([]), ok([]), ok([])]).problem).toBeNull();
+    expect(next.needs.paused.map((r) => r.run_id)).toEqual(["p"]);
+    expect(next.problem).toBe("The failed runs could not be read: Failed to fetch · The paused runs could not be read: Failed to fetch");
+    expect(mergeNeeds(null, [ok([]), ok([]), ok([]), ok([])]).problem).toBeNull();
   });
 });
 

@@ -6,6 +6,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
 import { LIVE, type Offer, STAYING } from "./device-kinds/index.js";
+import { FILES_INCOMPLETE, filesUnfinished } from "./earlier-run.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
 import { pauseTakesWakes } from "./going-on.js";
@@ -1487,7 +1488,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
-  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind)));
+  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {

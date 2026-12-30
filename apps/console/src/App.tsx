@@ -79,7 +79,8 @@ import { createConnection } from "@/lib/connection";
 import type { ChatGPTView } from "@/lib/v2";
 import { appendRuns, keeper, keepersByRun, sendOnce, uuid } from "@/lib/idempotency";
 import { waitingOf } from "@/lib/learning";
-import { asksPerson, FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, pollSettled, rerunBody } from "@/lib/needs";
+import { FAILED_WINDOW_MS, failureCount, hasOwnRun, mergeNeeds, type Needs, needsPerson, pollSettled, rerunBody } from "@/lib/needs";
+import { wakeOf } from "@/lib/wake";
 import { placesOf } from "@/lib/place";
 import { type Problem, problem } from "@/lib/problem";
 import { type Template, templatePick, tryTemplate } from "@/lib/templates";
@@ -759,13 +760,14 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         setMissionAgents(agents);
         setMissionAgentsError(null);
       } }, (error) => { if (live) setMissionAgentsError(problemOf(error)); });
-    const read = () => Promise.allSettled([upTo("input_required"), upTo("failed"), upTo("working"), waiting()])
-      .then(([asking, failed, working]) => {
+    const read = () => Promise.allSettled([upTo("input_required"), upTo("failed"), upTo("working"), upTo("paused"), waiting()])
+      .then(([asking, failed, working, paused]) => {
         if (!live) return;
-        const reads = [asking, failed, working];
+        const reads = [asking, failed, working, paused];
         const day = Date.now() - FAILED_WINDOW_MS;
         setNeedsProblem(mergeNeeds(null, reads).problem);
-        if (reads[0]?.status === "fulfilled") setAskingRead(true);
+        // The tile counts the paused runs with those that ask, so it says no number before both were read once.
+        if (reads[0]?.status === "fulfilled" && reads[3]?.status === "fulfilled") setAskingRead(true);
         if (reads[1]?.status === "fulfilled") {
           setFailedRead(true);
           const ids = reads[1].value.map((r) => r.run_id);
@@ -776,7 +778,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         if (reads[2]?.status === "fulfilled") setLiveRead(true);
         setNeeds((prev) => {
           const { needs: next } = mergeNeeds(prev, reads);
-          return { asking: next.asking.filter(asksPerson), failed: next.failed.filter((r) => Date.parse(r.ended_at ?? r.created_at) > day), live: next.live };
+          return { asking: next.asking.filter(needsPerson), failed: next.failed.filter((r) => !wakeOf(r) && Date.parse(r.ended_at ?? r.created_at) > day), live: next.live, paused: next.paused.filter(needsPerson) };
         });
       });
     // Never two reads at once: the next starts 10 s after the last has settled, so an older one can't land last.
@@ -1015,8 +1017,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
                   ? <CodingAgentAction label="Ask about this session" prompt={queryObservedSessionPrompt(location.origin, statsAgent, rangeFrom(statsRange))} playgroundHref={observationHash(statsAgent)} playgroundLabel="Connected agent" />
                   : <CodingAgentAction label="Ask about runs" prompt={queryRunsPrompt(location.origin, statsAgent ?? undefined)} playgroundHref={queryPlaygroundHref(statsAgent ?? undefined)} />}<ConnectExistingAgents variant="primary" /></>}
                 scope={{ range: statsRange, onRange: setStatsRange, agent: statsAgent, onAgent: id => { setSessionSelected(!!id && !!observations.data?.sessions.some(session => session.id === id)); setStatsAgent(id); }, refreshing: missionReading && mission !== null }}
-                asking={needs && askingRead ? needs.asking.length : null} failed={needs && failedRead ? failureCount(needs.failed) : null} live={needs && liveRead ? needs.live.length : null}
-                needsYou={needs && <NeedsYouStrip asking={needs.asking} failed={needs.failed} failedAll={mission?.runs.failed} live={needs.live} learning={learningWaits} problem={needsProblem} agentName={agentName} onAnswer={answer} onApprove={approve} onHandBack={handBack} onRunAgain={runAgain} onStop={stop} />}
+                asking={needs && askingRead ? needs.asking.length + needs.paused.length : null} askingHref={needs?.paused.length ? (needs.asking.length ? null : "#/runs?status=paused") : undefined} failed={needs && failedRead ? failureCount(needs.failed) : null} live={needs && liveRead ? needs.live.length : null}
+                needsYou={needs && <NeedsYouStrip asking={[...needs.asking, ...needs.paused]} failed={needs.failed} failedAll={mission?.runs.failed} live={needs.live} learning={learningWaits} problem={needsProblem} agentName={agentName} onAnswer={answer} onApprove={approve} onHandBack={handBack} onRunAgain={runAgain} onStop={stop} />}
                 startHere={ownRun === false && !observations.data?.sessions.length ? <StartHere harnesses={editorCaps.harnesses} tools={editorCaps.tools} onTry={tryIt} imported={importedRuns}
                   keySettings={caps?.features?.tool_keys?.routes === true && caps.features.tool_keys.at_rest === "sealed"}
                   modelSetup={caps && (caps.models.ready === false || planShown || localShown) ? <>

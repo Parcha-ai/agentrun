@@ -132,16 +132,16 @@ function sharedAccount(id, foreignEpoch = 1, options) {
 }
 
 for (const foreignEpoch of [1, 3]) {
-  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}`, async () => {
+  test(`server-scoped releaseOlder leaves the other server's computer at epoch ${foreignEpoch}, and one with no server label`, async () => {
     const { account, run } = sharedAccount("daytona", foreignEpoch);
     const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.deepEqual(account.released, [["local", "delete"], ["legacy", "delete"]]);
-    assert.deepEqual(account.computers.map((one) => one.name), ["foreign"]);
+    assert.deepEqual(account.released, [["local", "delete"]]);
+    assert.deepEqual(account.computers.map((one) => one.name), ["foreign", "legacy"]);
   });
 }
 
-test("server-scoped releaseOlder leaves the other server's leftover parts", async () => {
+test("server-scoped releaseOlder leaves the other server's leftover parts, and those with no server label", async () => {
   const { account, run } = sharedAccount("docker");
   const parts = account.computers.map(({ name, labels: held }) => ({ name, held }));
   account.made.sweepLeftovers = async ({ mine }) => {
@@ -150,7 +150,7 @@ test("server-scoped releaseOlder leaves the other server's leftover parts", asyn
     return { ok: true, value: removed };
   };
   const result = await releaseOlder(account.made, run, 2, { serverId: HERE });
-  assert.deepEqual(result.value?.leftovers, ["local", "legacy"]);
+  assert.deepEqual(result.value?.leftovers, ["local"]);
 });
 
 test("server-scoped run end leaves the other store's live computer on a shared account", async () => {
@@ -1098,8 +1098,9 @@ test("the runner's own composition sweeps Docker past a labelled container made 
   const said = [];
   const runner = await startRunnerProcess({ dataDir: dir, name: "runner-docker", janitor: true, warn: (line) => said.push(line) });
   t.after(() => runner.close());
-  await until(async () => said.some((line) => line.includes("docker")), "the start's sweep of docker");
-  assert.deepEqual(said.filter((line) => line.includes("docker")), ["the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
+  await until(async () => said.some((line) => line.includes("docker's computers")), "the start's sweep of docker");
+  // The one made by hand names a run and no server, so the sweep counts it.
+  assert.deepEqual(said.filter((line) => line.includes("docker")).map((line) => line.replace(/^at=\S+ /, "")), ["event=computers_without_server provider=docker computers=1 past_deadline=0", "the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
   assert.deepEqual(fake.names(), ["computer-0000000000dd"]);
 });
 
@@ -1485,6 +1486,38 @@ test("a sweep says a provider's prepaid credit in one line, a failed read in one
     assert.equal(said.length, line === undefined ? 0 : 1, said.join());
     if (line !== undefined) assert.ok(said[0].includes(line), said[0]);
     assert.ok(!said.join().includes("own words"));
+  }
+});
+
+test("a sweep says in one line how many listed computers name a run but no server and how many of them are past their deadline, and nothing when there is none", async () => {
+  const noServer = { "agentrun.run": "run-secret", "agentrun.epoch": "1" };
+  const unlabelled = [
+    { name: "box-ahead", labels: noServer, deadline: AHEAD },
+    { name: "box-late", labels: noServer, deadline: PAST },
+    { name: "box-unread", labels: noServer, deadline: undefined },
+  ];
+  // Each has a server its labels prove, or names no run: none of them is counted.
+  const others = () => [
+    ...theThree(),
+    { name: "by-hash", labels: { "agentrun.run.hash": hashOf("run-live"), "agentrun.epoch": "3" }, deadline: PAST },
+    { name: "owned", labels: { ...noServer, ...ownerLabels({ agent: "agent-1", server: SERVER }) }, deadline: PAST },
+    { name: "no-run", labels: {}, deadline: PAST },
+  ];
+  for (const lifetime of ["janitor", "vendor"]) {
+    for (const [listed, line] of [[[...others(), ...unlabelled], "computers_without_server provider=orgo computers=3 past_deadline=1"], [others(), undefined]]) {
+      const orgo = provider("orgo", listed, { lifetime, listing: lifetime === "vendor" ? "bulk" : undefined });
+      const { list } = orgo.made;
+      let lists = 0;
+      orgo.made.list = async (...asked) => { lists += 1; return list(...asked); };
+      const lines = [];
+      const swept = await sweepServerComputers({ store: store(), computers: computers([orgo], { ORGO_KEY: "k" }), now: () => NOW, log: (said) => lines.push(said) });
+      assert.equal(swept[0].swept.ok, true, JSON.stringify(swept));
+      assert.equal(lists, 1);
+      const said = lines.filter((one) => one.includes("computers_without_server"));
+      assert.equal(said.length, line === undefined ? 0 : 1, said.join());
+      if (line !== undefined) assert.ok(said[0].endsWith(line), said[0]);
+      assert.ok(!said.join().includes("run-secret") && !said.join().includes("box-"));
+    }
   }
 });
 

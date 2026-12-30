@@ -263,6 +263,7 @@ export interface components {
       allowances_used?: boolean;
       rates?: boolean;
       host_cap?: boolean;
+      host_cap_with_caller?: boolean;
       cap_pricing?: boolean;
       raises?: boolean;
       tool_providers?: string[];
@@ -886,6 +887,7 @@ export interface components {
     egress_open?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
+    run_files_incomplete?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -956,6 +958,7 @@ export interface components {
     };
     browser_sends?: {
       header: "AgentRun-Browser-Sends";
+      none?: true;
       note_header: "AgentRun-Browser-Sends-Note";
     };
     api_keys?: {
@@ -1423,6 +1426,7 @@ export interface components {
       reason: "timeout" | "computer_gone" | "failed";
       message: string;
       at: string | null;
+      left_out?: number;
     };
     refused_messages?: {
       message_id: string;
@@ -1440,12 +1444,19 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    not_exportable?: string;
     warnings?: components["InputIssue"][];
     claim?: {
       runner: string;
       epoch: number;
       until: string;
     } | null;
+    claim_history?: {
+      runner: string;
+      epoch: number;
+      from: string;
+      until: string | null;
+    }[];
     place: {
       mode: "runner";
     } | {
@@ -1972,7 +1983,8 @@ export interface components {
   RunList: {
     runs: components["RunSummary"][];
     next_cursor: string | null;
-    scope?: "active" | "review";
+    wake_unreadable?: components["Id"][];
+    scope?: "active" | "review" | "needs_person";
     observed_at?: string;
     working?: {
       run_id: string;
@@ -5218,6 +5230,7 @@ export interface operations {
         result_preview: string | null;
         result_size_bytes: number | null;
         billable_units?: number | null;
+        tools_offered?: string[] | null;
       }[];
       dropped: number;
     };
