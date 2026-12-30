@@ -7477,8 +7477,6 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
-  // wakeheld/1: a wake that its interrupted run holds back, on the trigger's row (TRIGGER).
-  fields.push("Trigger.wake_held");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
   fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
   // email/1: the email read tools' scope, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).

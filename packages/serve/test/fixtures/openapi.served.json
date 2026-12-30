@@ -667,7 +667,6 @@
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
-        "Trigger.wake_held",
         "Run.wake.pull_requests",
         "RunSummary.wake.pull_requests",
         "DefinitionInput.tool_settings.email_search.scope",
