@@ -5,6 +5,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { TSchema } from "typebox";
 import { browserSection, browserToolsFor, listedFor } from "./core/contract.js";
+import type { PictureRule } from "./core/images.js";
 import { BrowserFailureError, QueuedReconnectAbort, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
 import { forModel } from "./durable/result.js";
 import type { Decisions } from "./core/decisions.js";
@@ -82,6 +83,10 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
    *  redactor also runs on page reads and snapshots before their content is checked, clipped or filed. */
   redact?: { values: () => readonly string[]; page?: Redact };
   section?: { addendum?: string };
+  /** What the browser's screenshots may be, for a host that does not trust what answers for the browser: `refused`, in the
+   *  words the model reads, or a limit in pixels and bytes. Each capture is checked against it by its own header, without
+   *  decoding it, before it is shown, filed or saved (core/images.ts PictureRule). Absent: the package's own size limits. */
+  pictures?: PictureRule;
   decisions?: Decisions;
   /** How long a create may still land at the provider after its caller stopped waiting; default 60 s. */
   createDeadlineMs?: number;
@@ -986,7 +991,7 @@ const withSessionTime = (own: ToolOutput["usage"], charged: ToolUsage | null): T
 };
 
 function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<string, ToolImpl<D>>>): ToolRegistration[] {
-  return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault, c.options.driver)
+  return browserToolsFor(c.options.signIns ?? !!c.options.sessionVault, c.options.driver, c.options.pictures)
     .filter((contract) => impls[contract.name] && listedFor(contract, { downloads: !!c.options.workspace, upload: !!c.options.files, handoff: !!c.options.handoff }))
     .map((contract) => defineTool({
       name: contract.name,
@@ -1029,7 +1034,7 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
 function sectionText<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>, tools: readonly string[], policy: { readonly idleReleaseS: number }): string | undefined {
   if (!tools.some((tool) => names.has(tool))) return undefined;
   const offered = (tool: string) => names.has(tool) && tools.includes(tool);
-  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver }), c.options.section?.addendum].filter(Boolean).join("\n\n");
+  return [browserSection(policy, { downloads: offered("browser_downloads"), upload: offered("browser_upload"), signedIn: c.options.signIns ?? !!c.options.sessionVault, driver: c.options.driver, pictures: c.options.pictures }), c.options.section?.addendum].filter(Boolean).join("\n\n");
 }
 
 function sectionFor<D extends PageDriver>(c: Custody<D>, names: ReadonlySet<string>): PromptSection {
@@ -1109,7 +1114,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
   };
   // Every browser tool is a model call on its session's driving gate: refused while a person drives the live view, and the viewer's input is held while it runs. The host's own
   // implementations (`options.tools`) are merged in first, so they are guarded too: one that calls `port.session()` could otherwise act while a person drives.
-  const own = drivingGuarded({ ...custodyTools, ...pageTools({ guards: c.guards }), ...options.tools } as Partial<Record<string, ToolImpl<D>>>, options.gates) as Partial<BrowserToolImpls<D>>;
+  const own = drivingGuarded({ ...custodyTools, ...pageTools({ guards: c.guards, pictures: options.pictures }), ...options.tools } as Partial<Record<string, ToolImpl<D>>>, options.gates) as Partial<BrowserToolImpls<D>>;
   // pi checks a call's arguments against the tool's schema before execute, so each implementation receives its own shape.
   const tools = toolsFor(c, own as Partial<Record<string, ToolImpl<D>>>);
   const names = new Set(tools.map((tool) => tool.name));

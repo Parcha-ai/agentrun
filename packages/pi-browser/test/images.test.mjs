@@ -175,3 +175,65 @@ test("a driver that does not scale: a full page is the viewport, and a viewport 
   assert.equal(error.name, "ScreenshotBudgetError");
   assert.match(error.message, /does not take this capture smaller than 2576x1422/);
 });
+
+const PICTURES = { maxWidthPx: 1280, maxHeightPx: 720, maxBytes: 300_000 };
+const shown = { maxEdgePx: SCREENSHOT_MAX_EDGE_PX, maxBase64Bytes: 900_000, pictures: PICTURES };
+const saved = { ...shown, maxBase64Bytes: Infinity };
+
+test("a host's limit on pictures: a capture is asked for within its width and height, whatever its shape, and a PNG to be saved is held to it as a PNG", async () => {
+  const wide = page({ dpr: 2 });
+  const shot = await captureWithinBudget(wide.capture, {}, shown);
+  assert.deepEqual([shot.size.width, shot.size.height], [1280, 707], "1288x711 at two device pixels each");
+  const column = page({ viewport: { width: 500, height: 1400 } });
+  assert.deepEqual((await captureWithinBudget(column.capture, {}, shown)).size, { type: "jpeg", width: 257, height: 720 }, "held by its height, though its long edge is under 1,280");
+  assert.equal((await captureWithinBudget(page({ viewport: { width: 1280, height: 720 } }).capture, {}, shown)).adjusted, null, "one that fits is the first capture");
+  // Two base64 bytes a pixel: 1280x707 is over 300,000 bytes, and quality is no way out for a PNG.
+  const busy = page({ dpr: 2, bytes: (pixels) => pixels * 2 });
+  const file = await captureWithinBudget(busy.capture, { type: "png" }, saved);
+  assert.equal(file.size.type, "png");
+  assert.ok(Buffer.from(file.data, "base64").length <= PICTURES.maxBytes, `${Buffer.from(file.data, "base64").length} bytes`);
+  assert.equal(busy.calls.every((options) => options.type === "png"), true);
+});
+
+test("under a host's limit what the browser answers is measured, never believed: anything but a PNG or JPEG within it is refused", async () => {
+  const answers = [
+    ["a PNG larger than it was asked for", png(20_000, 20_000)],
+    ["a JPEG one row too high", jpeg(1280, 721)],
+    ["a JPEG that leaves its height for later", jpeg(1280, 0)],
+    ["a PNG of no width", png(0, 720)],
+    ["a file over the byte limit", png(10, 10, PICTURES.maxBytes)],
+    ["a GIF", Buffer.from("GIF89a\x0a\x00\x0a\x00")],
+    ["a WebP", Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ")],
+    ["an SVG", Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>')],
+    ["nothing", Buffer.alloc(0)],
+  ];
+  for (const [what, bytes] of answers) for (const budget of [shown, saved]) for (const type of ["png", "jpeg"]) {
+    let asked = 0;
+    const error = await captureWithinBudget(async () => ((asked += 1), { data: bytes.toString("base64"), mimeType: "image/png" }), { type }, budget).catch((e) => e);
+    assert.ok(error instanceof ScreenshotBudgetError, `${what}, asked for as a ${type}: ${error}`);
+    assert.ok(asked <= 12, `${what}: ${asked} captures`);
+  }
+});
+
+test("a capture's type and bytes are the ones its header was read from, not what the browser called them", async () => {
+  const bytes = jpeg(640, 480);
+  const shot = await captureWithinBudget(async () => ({ data: `${bytes.toString("base64").replace(/=+$/, "")}\n====AAAA`, mimeType: "image/svg+xml" }), {}, shown);
+  assert.equal(shot.mimeType, "image/jpeg");
+  assert.equal(shot.data, Buffer.from(shot.data, "base64").toString("base64"), "plain base64, with nothing a stricter or looser reader takes otherwise");
+  assert.deepEqual(imageSize(Buffer.from(shot.data, "base64")), { type: "jpeg", width: 640, height: 480 });
+});
+
+test("a full page under a host's limit is tiles of its shape, each within its width and height", () => {
+  assert.equal(tilesOf({ width: 1280, height: 720, scale: 1 }, undefined, undefined, PICTURES), null, "a page that fits is one capture");
+  for (const page of [{ width: 1200, height: 5000, scale: 1 }, { width: 1288, height: 5000, scale: 1 }, { width: 1288, height: 5000, scale: 2 }, { width: 2400, height: 700, scale: 1 }]) {
+    const plan = tilesOf(page, undefined, undefined, PICTURES);
+    let y = 0;
+    for (const tile of plan.tiles) {
+      const [width, height] = [tile.width, tile.height].map((edge) => Math.round(edge * page.scale * (plan.scale ?? 1)));
+      assert.ok(width <= 1280 && height <= 720, `${JSON.stringify(page)}: ${width}x${height}`);
+      assert.equal(tile.y, y, "consecutive, from the top");
+      y += tile.height;
+    }
+    assert.equal(y, plan.cutAt ?? page.height, "the whole page, or down to where it says it was cut");
+  }
+});

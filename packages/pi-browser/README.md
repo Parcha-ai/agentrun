@@ -221,7 +221,7 @@ One session at a time may save to a profile in one process. A second saver is re
 | Tool | Does | Replay after a crash |
 |---|---|---|
 | `snapshot` | The page's accessibility tree with bracketed ids: a working view for the next `run`. Never filed, so it is not citable evidence. | Reruns. |
-| `screenshot`, `browser_read` | Read the page. Each read is filed as evidence with its URL, SHA-256 and the offset into the session's recording. A screenshot is held to 2,000 px on its long edge; a full page longer than that is captured as tiles from the top (each the page's full width, at most 16), on a driver whose `locate()` reports the page's size. `save_as` saves the capture into the workspace (one numbered file per tile: `page-1.png`, `page-2.png`, ...), and the answer lists each `saved:` path; without it the answer says the capture is not in the agent's files. A `screenshot` can take a `clip` (CSS pixels from the viewport's top-left corner), an `id` from the latest snapshot or a CSS `selector` (scrolled into view first) to capture one region (a blank `id` or `selector`, or a clip of zero width and height, counts as not given); an empty or off-screen region, or an element that matches nothing or more than one, is refused with the typed envelope before any capture. Its `details.media` gives the image's path, type, size and the region. | Reruns. A read whose session was lost answers `session_replaced`. |
+| `screenshot`, `browser_read` | Read the page. Each read is filed as evidence with its URL, SHA-256 and the offset into the session's recording. A screenshot is held to 2,000 px on its long edge, and to the host's own limit where it gives one (`pictures`); a full page longer than that is captured as tiles from the top (each the page's full width, at most 16), on a driver whose `locate()` reports the page's size. `save_as` saves the capture into the workspace (one numbered file per tile: `page-1.png`, `page-2.png`, ...), and the answer lists each `saved:` path; without it the answer says the capture is not in the agent's files. A `screenshot` can take a `clip` (CSS pixels from the viewport's top-left corner), an `id` from the latest snapshot or a CSS `selector` (scrolled into view first) to capture one region (a blank `id` or `selector`, or a clip of zero width and height, counts as not given); an empty or off-screen region, or an element that matches nothing or more than one, is refused with the typed envelope before any capture. Its `details.media` gives the image's path, type, size and the region. | Reruns. A read whose session was lost answers `session_replaced`. |
 | `browser_downloads` | Copy what the session downloaded into the host's workspace, with a manifest of SHA-256 sums. The durable adapter lists it only when the host supplies `workspace`. | Reruns; files already there are skipped. |
 | `run` | Act: code, or a batch of ref actions (`goto` takes a URL instead of an id). An AgentRun browser computer (raw CDP) takes actions only, `scroll`, `wait` and `back` among them. | Never reruns. The model is told the call may have taken effect and where the page was, and the identical code is refused once (`effect_unknown`). |
 | `browser_release`, `browser_relaunch` | End the session; end it and open another. | Idempotent. A create carries a tag, so a rerun finds its session. |
@@ -342,7 +342,7 @@ The pi peers are `@earendil-works/pi-durable` and `chord` `1.12.0` exactly. CI t
     page it is refused and the page stays where it is. A form whose result it returns to is not sent again.
 
   The factory marks itself `actionsOnly`, and what the model reads follows from that: pass the factory to
-  `browserToolsFor(signIns, driver)` and to `browserSection(policy, { driver })`, as `/durable` does, and `run`'s schema and
+  `browserToolsFor(signIns, driver, pictures)` and to `browserSection(policy, { driver, pictures })`, as `/durable` does, and `run`'s schema and
   every text leave code out and offer these three. Code sent anyway is refused in words. A host that calls `pageTools`
   itself sets `actionsOnly: true` on each `ToolCall`, for the same words and for the signal that ends a wait. A frame another site runs in its own process (a cross-origin iframe) is not read:
   the snapshot names each one it left out. Adapted from Browser Use Pi's `ax.ts`, `cdp.ts` and `page.ts` under its MIT
@@ -399,6 +399,11 @@ await browser.reconcile(harness, () => true, context);   // settles what a dead 
 - `decisions`: `classifyPage` and `rankChunks`, answered with your judge. Absent, no page is classified and no find is ranked.
 - `redact.values`: exact strings to scrub besides the built-in shapes.
 - `section.addendum`: your text after the package's prompt section.
+- `pictures`: what a screenshot may be, for a host that does not trust what answers for the browser. `{ refused: "why" }`
+  answers every `screenshot` with those words, before any browser call, and the prompt sends the model to none.
+  `{ maxWidthPx, maxHeightPx, maxBytes }` asks for every capture within it, tiles included, and passes a picture on (shown,
+  filed or saved) only when its own bytes are a PNG or JPEG whose header says a size within the limit. Nothing here decodes a
+  picture to know that. Absent, the package's own size limits hold.
 - `signIns`: `true` when the plane's sessions open on the agent's saved sign-ins (your kept profile or context). `run`'s
   description then tells the model the browser keeps them, for a page behind a sign-in; without it, it says only that the
   browser keeps cookies across pages. Absent, it is whether a `sessionVault` is given.
