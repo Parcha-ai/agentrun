@@ -1262,6 +1262,7 @@ __all__ = [
     "QuestionAnswerCreateModelAccess2",
     "QuestionAnswerCreateTriggerFiring",
     "RaiseRunCapBody",
+    "RaiseRunCapBodyHostCap",
     "RaiseRunCapBodyLimits",
     "RaiseRunCapBodyLimitsAllowancesItem",
     "RaiseRunCapResponse",
@@ -1357,10 +1358,12 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
+    "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
+    "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -4391,6 +4394,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     idle_paused: Literal[True]
     wake: RunSummaryWake
     wake_missed: RunSummaryWakeMissed
+    wake_held: Literal[True]
     team: RunSummaryTeam
     computer: RunSummaryComputer
     sdk: RunSummarySdk | RunSummarySdk2
@@ -8457,6 +8461,7 @@ class Run(_RunRequired, total=False):
     takes_wakes: Literal[True]
     wake: RunWake
     wake_missed: RunWakeMissed
+    wake_held: Literal[True]
     team: RunTeam
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
@@ -10929,6 +10934,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     quote_id: str
     host_scope: RunCreateInlineHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateInlineHostCap
     operator_system: str
     media_program: RunCreateInlineMediaProgram
     limits: RunCreateInlineLimits
@@ -10972,6 +10978,11 @@ class RunCreateInlineHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateInlineHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateInlineMediaProgram(TypedDict):
@@ -11630,8 +11641,14 @@ class PauseRunResponse(TypedDict):
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
     ceiling_usd: float
+    host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
+
+
+class RaiseRunCapBodyHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RaiseRunCapBodyLimits(TypedDict, total=False):
@@ -11726,6 +11743,7 @@ class RunCreate(_RunCreateRequired, total=False):
     quote_id: str
     host_scope: RunCreateHostScope
     turn_rates: dict[str, float]
+    host_cap: RunCreateHostCap
     operator_system: str
     media_program: RunCreateMediaProgram
     revision: str
@@ -11765,6 +11783,11 @@ class RunCreateHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class RunCreateHostCap(TypedDict):
+    usd: float | Literal["none"]
+    rate: float
 
 
 class RunCreateMediaProgram(TypedDict):
@@ -12889,6 +12912,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     pane_ceiling: bool
     allowances_used: bool
     rates: bool
+    host_cap: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]
@@ -14636,6 +14660,7 @@ class _CreateTriggerResponseRequired(TypedDict):
 
 
 class CreateTriggerResponse(_CreateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: CreateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15082,6 +15107,7 @@ class _GetTriggerResponseRequired(TypedDict):
 
 
 class GetTriggerResponse(_GetTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: GetTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -15466,6 +15492,7 @@ class _ListTriggersResponseTriggersItemRequired(TypedDict):
 
 
 class ListTriggersResponseTriggersItem(_ListTriggersResponseTriggersItemRequired, total=False):
+    wake_held: Literal[True]
     last_check: ListTriggersResponseTriggersItemLastCheck | None
     hook_url: str
     secret: SecretMeta
@@ -16144,6 +16171,7 @@ class _UpdateTriggerResponseRequired(TypedDict):
 
 
 class UpdateTriggerResponse(_UpdateTriggerResponseRequired, total=False):
+    wake_held: Literal[True]
     last_check: UpdateTriggerResponseLastCheck | None
     hook_url: str
     secret: SecretMeta

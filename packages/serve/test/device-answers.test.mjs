@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
 import { kindSpec } from "../dist/device-kinds/index.js";
 import { openapiDocument } from "../dist/openapi.js";
-import { askParameters, prepareAsk, questionsOf } from "../dist/questions.js";
+import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
@@ -52,6 +52,9 @@ test("a place answers its question, and its run is not exported or learned from"
   const [message] = await store.commands(run.id, 0);
   assert.equal(message.body.learn, false);
   await assert.rejects(traceOf(store, run.id, []), /where a person is/);
+  // Nor does another run start with its files.
+  const next = await api("POST", "/agents/forms/runs", { input: { content: "Go on." }, files_from_run: run.id });
+  assert.deepEqual([next.status, next.body.error?.details?.reason], [409, "earlier_run_not_exportable"], JSON.stringify(next.body));
 });
 
 test("a question in words alone leaves its run as every other: exported, and read by learning", { timeout: 120_000 }, async t => {
@@ -356,4 +359,36 @@ test("a proposed entry's title and place are covered as a question's words are",
       assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
     }
   }
+});
+
+test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {
+  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm"];
+  const read = (...questions) => questionsOf({ questions }, undefined, kinds);
+  const where = { question: "Where are you?", wants: "location", exact: true }, who = { question: "Who?", wants: "contact", fields: ["phone"] };
+  for (const one of [where, who, free, entry, pay]) {
+    const alone = read(pay, pay, pay, one)[3];
+    assert.equal(alone.wants, one.wants);
+    for (const fifth of [{ question: "And the invoice?" }, one]) {
+      const last = read(pay, pay, pay, one, fifth)[3];
+      assert.deepEqual(Object.keys(last).sort(), ["multiSelect", "question"], JSON.stringify(last));
+      assert.ok(last.question.includes(one.question) && last.question.includes(fifth.question));
+    }
+    // Two calls of one round: the fifth question stands alone, and asks for nothing.
+    const round = [...read(pay, pay, pay, pay), ...read(one)];
+    fitQuestions(round);
+    assert.deepEqual([round[3].wants, Object.keys(round[4]).sort()], ["confirm", ["multiSelect", "question"]]);
+  }
+  // Too long to be read whole: in words, on one reading and on Pi's two, and nobody tells the agent that a title is missing.
+  const long = { ...entry, question: "a".repeat(2_001) };
+  for (const args of [{ questions: [long] }, prepareAsk({ questions: [long] }, kinds)]) {
+    assert.deepEqual(Object.keys(questionsOf(args, undefined, kinds)[0]).sort(), ["multiSelect", "question"]);
+    assert.equal(unaskable(args, kinds), undefined);
+  }
+  const covered = questionsOf({ questions: [{ ...entry, question: "Add the dinner with Ada?" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0];
+  assert.deepEqual([covered.question, "wants" in covered, "title" in covered], ["Add the dinner with [covered]?", false, false]);
+  // Signs nobody sees are in no title and no place; what they hid is covered.
+  const [hidden] = read({ ...entry, title: "Lu\u200bnch \u202ewith Ada", place: "Lake\u2066side" });
+  assert.deepEqual([hidden.title, hidden.place], ["Lunch with Ada", "Lakeside"]);
+  assert.ok(unaskable({ questions: [{ ...entry, title: "\u200b\u3164" }] }, kinds));
+  assert.equal("wants" in questionsOf({ questions: [{ ...entry, title: "Lunch with A\u200bda" }] }, (words) => words.replaceAll("Ada", "[covered]"), kinds)[0], false);
 });

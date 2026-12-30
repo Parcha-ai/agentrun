@@ -82,12 +82,15 @@ export interface TranscriptToolCall {
  * - `message` / `user` with `synthetic`: a message the harness sent itself,
  *   such as a recovery note;
  * - `turn`: a turn boundary. A turn is open from the first placement after
- *   the last `turn` entry until the next one.
+ *   the last `turn` entry until the next one;
+ * - `stopped`: a person stopped the open turn, which stays open for their next
+ *   message to go on in (`stoppedOpen`).
  */
 export type TranscriptEntry =
   | { type: 'message'; role: 'assistant'; text: string; toolCalls?: TranscriptToolCall[] }
   | { type: 'message'; role: 'user'; text: string; synthetic: string }
-  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string };
+  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string }
+  | { type: 'stopped' };
 
 export interface BatchRef {
   batch: JournalBatch;
@@ -266,4 +269,13 @@ export function openTurn(state: SessionState): OpenTurn | undefined {
   const entries = tail.filter((r) => r.at > failed).map((r) => ({ ...r }));
   if (placed.length === 0 && calls.length === 0 && entries.length === 0) return undefined;
   return { since, placed, calls, entries };
+}
+
+/** Where a person stopped the open turn, when nothing of it ran since: no process was lost, so no recovery note is due.
+ *  Once the next message is placed in it, a turn found open is one a lost process left. What the harness wrote of a message
+ *  it was about to place (`synthetic`) is no message placed. */
+export function stoppedOpen(state: SessionState): number | undefined {
+  const last = openTurn(state)?.entries.findLast(({ data }) => !(data?.type === 'message' && 'synthetic' in data));
+  if (last?.data?.type !== 'stopped' || state.effectOrder.slice(last.at + 1).some((e) => e.placed.length > 0 || e.name.startsWith('tool.'))) return undefined;
+  return last.at;
 }

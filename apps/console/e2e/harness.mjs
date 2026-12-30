@@ -370,6 +370,15 @@ export async function stood(card) {
   }));
 }
 
+/** Run `id` as the API reads it once it has ended, or after 15 s as it is. A page says Resting from the end of a turn, a
+ *  moment before the run itself has ended. */
+export async function endedRun(api, id) {
+  for (const from = Date.now(); ; await new Promise((done) => setTimeout(done, 50))) {
+    const run = await api("GET", `/runs/${encodeURIComponent(id)}`);
+    if (["completed", "failed", "cancelled"].includes(run.body.status) || Date.now() - from > 15_000) return run;
+  }
+}
+
 /** Throws with `what` unless `ok`. */
 export function check(ok, what) {
   if (!ok) throw new Error(what);

@@ -12,6 +12,7 @@ export const CHILD_ASKS_NOBODY = "Not asked: a sub-agent cannot ask the person. 
 export const CHILD_NEVER: Readonly<Record<string, string>> = {
   wake: "Not done: only the run's main agent can set a wake; tell it what to wait for.",
   team: "Not done: only the run's main agent can lead a team; tell it what another agent should do.",
+  person_location: "Not read: only the run's main agent can read where the person is; work without it, or tell it what you need.",
 };
 /** What the model reads of a call that only reads, cut by its runner's stop (a deploy): the next runner never runs it again. */
 export const CUT_BY_STOP = "This call was interrupted because the server stopped. It has no result. Call it again if you still need it.";

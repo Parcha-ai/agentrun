@@ -21,7 +21,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
-import { copyEnv, encode, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
+import { copyEnv, encode, OPENROUTER_OWN_PAIR, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
+import { openRouterDataChildEnv, openRouterOwnDigests } from "../openrouter-data.js";
 import { commandGrantsAllowed, forRun } from "./run-env.js";
 import { bashPolicyOf } from "../bash-read-only.js";
 import { projectChildEndpoint, RUN_CHILD_ENDPOINTS } from "./run-child-endpoints.js";
@@ -91,6 +92,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
@@ -103,7 +105,7 @@ import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { attachSlot, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
+import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -166,6 +168,7 @@ import { TOOL_PLANE_ENV } from "../tool-plane.js";
 import { TOOL_SETTINGS_SAVED_BY_KEY } from "../tool-settings-saved-by.js";
 import { runnerAdmit, withFetchRun } from "../fetch-budget.js";
 import { runnerSendDay } from "../browser-sends.js";
+import { moneyOf } from "../host-cap.js";
 import { launchOnItsDisk, personStarted, readLaunchBody, type RunLaunch } from "../run-launch.js";
 import { claimRefusal, MODEL_ACCESS_CODES, MODEL_LOGIN_FAILURES } from "../model-access.js";
 import { HostModelLoginRefused, runnerModelLogin } from "./host-model-login.js";
@@ -1797,6 +1800,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -1862,13 +1866,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const call = teamLine.then(() => accountCall(TEAM_TOOL, input, callId, async (args) => {
         const id = typeof callId === "string" ? callId : undefined;
         return (await import("./team-rows.js")).teamCall({ store, env: deps.env, data: deps.data, sealKey, moderate: (text, asked) => teamChecked(text, asked, id) },
-          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, ...(launch.maxCostUsd === undefined ? {} : { maxCostUsd: launch.maxCostUsd }) }, args, id, Date.now());
+          { runId: claim.runId, agentId: run.agentId, labels: run.labels ?? {}, money: moneyOf(launch, await store.commands(claim.runId, 0)) }, args, id, Date.now());
       }));
       teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
+    personLocation: async () => {
+      if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
+    },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
-    offloadCall: async (input, callId, signal) => {
+    offloadCall: async (input, callId, signal, say) => {
       if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
       const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
       return accountCall(OFFLOAD_TOOL, input, callId, async (args) => {
@@ -1884,7 +1892,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");
         const workspace = await store.runs.workspace(claim.runId);
         const check = offloadCheckOf(store.settings, sealKey, deps.data, { run_id: claim.runId, ...(workspace ? { workspace } : {}), ...(launch.caller ? { caller: launch.caller } : {}), ...(typeof callId === "string" ? { call_id: callId } : {}) });
-        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
+        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, ...(typeof say === "function" ? { say: (words: string) => say(words) } : {}), log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
         return forModel(said.text, said.isError ? { isError: true } : {});
       });
     },
@@ -2880,7 +2888,9 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           const value = handed(name);
           return value === undefined ? [] : [[name, value] as const];
         });
-        const keys = encode(handedKeys);
+        // With them on the pipe, which OpenRouter keys are the server's (openrouter-data.ts), where it holds them.
+        const own = openRouterOwnDigests();
+        const keys = encode(own === undefined ? handedKeys : [...handedKeys, [OPENROUTER_OWN_PAIR, own]]);
         // Which of those the run carries (claimSecrets carried them into this runner's cut): their names alone, so the run's
         // process carries the same values into its own (redact.ts carryNamed) and its native journals cut them before they
         // name a record, as this runner cuts them from every commit.
@@ -2999,7 +3009,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // The OOM kill's choice (oom-score.ts): the run's process raises its own score above the runner's at its first line
           // (run-child.ts), as the slot's uid where it has one, and each process it starts inherits it.
           const score = runScoreOf(options);
-          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), [SERVER_PAYS_JEV_ENV]: serverPaysJev(claimEnv) ? "1" : "0", [RUN_HARNESS_ENV]: launch.harness ?? harnessOfBody(revision.body as { harness?: string }), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }), ...(isolation.kind === "uid" && options.compiled?.folder ? { [RUN_COMPILED_ENV]: options.compiled.folder } : {}) }, log);
+          const made = childEnv(claimEnv, keys, { ...extra, ...holdsEnv(), ...openRouterDataChildEnv(), ...(savedGateway ? { [SAVED_GATEWAY_ENV]: "1" } : {}), [SERVER_PAYS_JEV_ENV]: serverPaysJev(claimEnv) ? "1" : "0", [RUN_HARNESS_ENV]: launch.harness ?? harnessOfBody(revision.body as { harness?: string }), ...(viewer ? { [VIEWER_FD_ENV]: String(VIEWER_FD) } : {}), ...(front ? { [ATTACH_FD_ENV]: String(ATTACH_FD) } : {}), ...(carriedNames.length ? { [CARRIED_NAMES_ENV]: carriedNames.join(",") } : {}), ...(score === undefined ? {} : { [RUN_OOM_SCORE_ENV]: String(score) }), ...(isolation.kind === "uid" && options.compiled?.folder ? { [RUN_COMPILED_ENV]: options.compiled.folder } : {}) }, log);
           // Under the shim, perl's startup variables are the shim's to give back (subreaper.ts subreaperEnv).
           const env = shim ? subreaperEnv(made) : made;
           const [program, ...rest] = argv;

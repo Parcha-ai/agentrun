@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { SessionFenced } from '@parcha/agentrun-kernel';
 import { KERNEL_RECORDS, openDrive } from '@parcha/agentrun-kernel/kernel';
-import { BuiltinCalls, resumeUnstartedCalls, toolBridge } from '@parcha/agentrun-kernel/process';
+import { BuiltinCalls, isStoppedAnswer, resumeUnstartedCalls, STOPPED_BEGUN_CALL, STOPPED_CALL, stoppedCalls, toolBridge } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const starts = (records, callId) => records.filter((record) => record.kind === 'kernel.start' && record.data?.key === `tool:${callId}`);
@@ -196,4 +196,38 @@ test("a released call the bridge has no tool for (a built-in its harness calls r
   const settled = [];
   await resumeUnstartedCalls(second, bridge, [{ callId: 'r1', tool: 'Read', args: { file_path: 'notes.txt' } }], async (call, outcome) => { settled.push([call.callId, outcome]); });
   assert.deepEqual(settled, [], 'never settled as "unknown tool: Read": the bridge has no Read, so the CLI answers it interrupted');
+});
+
+test('a stopped call that made calls of its own is never told as not run: it had begun, and its answer names what became of them; one that made none was not run', async () => {
+  const store = memorySessionStore();
+  const stop = new AbortController();
+  const open = async (signal) => openDrive({ writer: await store.open('nests'), signal });
+  const drive = await open(stop.signal);
+  const own = (name, replay, execute) => ({ name, description: name, inputSchema: { type: 'object' }, replay, execute });
+  const cut = (signal) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true }));
+  let waits;
+  const waiting = new Promise((resolve) => (waits = resolve));
+  const script = { ...own('run_code', 'safe', async (_args, { nested }) => {
+    await nested.call('mail', { to: 'a' }, 'k1');
+    await nested.call('mail', { to: 'b' }, 'k2');
+    await nested.call('fetch', {}, 'k3').catch(() => {});
+    await nested.call('pay', {}, 'k4');
+  }), nests: true };
+  const tools = [
+    script,
+    own('mail', 'never', async () => 'sent'),
+    own('fetch', 'never', async () => { throw new Error('no such page'); }),
+    own('pay', 'never', async (_args, { signal }) => (waits(), cut(signal))),
+  ];
+  const running = toolBridge(drive, tools, { live: false }).call('run_code', {}, 'c1').catch(() => {});
+  await waiting;
+  stop.abort(new Error('stopped'));
+  await running;
+  const next = await open(new AbortController().signal);
+  const answers = stoppedCalls(next, ['c1', 'c2'].map((callId) => ({ callId, tool: 'run_code', args: {} }))).map(({ outcome }) => outcome);
+  assert.deepEqual(answers, [
+    { text: `${STOPPED_BEGUN_CALL}\nIts own calls: mail completed (2), fetch failed, pay may have run`, isError: true },
+    { text: STOPPED_CALL, isError: true },
+  ]);
+  assert.deepEqual([...answers.map(({ text }) => isStoppedAnswer(text)), isStoppedAnswer(`${STOPPED_BEGUN_CALL} (more detail)`)], [true, true, false]);
 });

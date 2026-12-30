@@ -361,3 +361,11 @@ export const ROUTES: readonly Route[] = [
 
 /** Whether the request to `path` (under /v2) is a PUT of a route marked `raw`. */
 export const takesBytes = (method: string | undefined, path: string): boolean => (method === "PUT" || method === "POST") && ROUTES.some((r) => r.raw === true && r.method === method && r.pattern.test(path));
+
+/** The routes of a place shared while an agent works (live-place.ts), only on a server that has it on: served to every
+ *  caller a message to a run is, the API-only server's and a workspace's too (api-only.ts). */
+export const LIVE_ROUTES: readonly Route[] = [
+  { method: "PUT", pattern: /^\/runs\/([^/]+)\/location$/, name: "putRunLocation" },
+  { method: "DELETE", pattern: /^\/runs\/([^/]+)\/location$/, name: "deleteRunLocation" },
+];
+export const isLiveRoute = (name: string): boolean => LIVE_ROUTES.some((route) => route.name === name);

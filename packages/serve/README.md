@@ -3721,7 +3721,8 @@ follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
-- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. The tool
+- **Tools and model.** A sub-agent has the run's tools, but can't ask the person, and works on the run's model. What the
+  main agent has read, a person's answer too, its sub-agents can know. The tool
   settings, not the definition's `tools` alone, decide on `web_search`, `web_fetch` and `browser`: they are
   [on by default](#tools), named or not, until a setting turns one off.
 - **The cap and approval.** Its requests count under the run's cap, and its calls go through the same approval as the
@@ -5574,9 +5575,9 @@ behind, and the answer names them. The computer has the network the run's launch
 
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
-end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
-its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
-goes on. A command whose computer is lost is said to be lost and never run again.
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, from its create's answer up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's; where the cap has no room for more of both, the second one is let go and the run
+goes on. One that was made and never reached is not billed: all of its time is in `unheld_quantity`. A command whose computer is lost is said to be lost and never run again.
 
 On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
 `{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
@@ -5584,7 +5585,7 @@ On a server with a launch hook its host is asked before each one is made, signed
 computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
 within the hook's time, is no computer. Once the computer is gone the host is told, once:
 `{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
-the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
@@ -6828,6 +6829,8 @@ the same with the switch on or off: for a wrong, used or expired code, and after
 them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
 the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
+itself in the store, its name included, also for ones removed earlier.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
@@ -7870,6 +7873,41 @@ is not exported (`409 not_exportable`), nor is any run of its team: each says `n
 that shares a run in another way, and nothing is learned from them. An agent that keeps files between its runs can write
 the place there: that is not checked. Unset, the tool, the routes and the served document are as they were.
 
+Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
+`AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
+servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
+start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
+for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
+beside a server is. A runner started apart is not told, so its agents read none. The
+question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
+one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
+`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
+answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
+with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
+earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
+sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
+a newer one comes. A question or an approval in between ends nothing, and neither does a message of the person's own: a
+sharing goes on with it to the end of its hour. Sharing ends for good when the agent is done (its answer, a failure, a
+pause at its cap), with a stop or a cancel, when anybody but the person who shares writes to the run (another person, a
+trigger, a wake, a worker's news, a sender not known) and before the agent reads that, an hour after the answer, after
+15 minutes without a point, with `DELETE /v2/runs/{id}/location`, and with the run; only a new answer begins another.
+`"over"` comes with `ended_by`: `message` (another person wrote), `stop` (a stop, a cancel or the person's own
+`DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
+agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
+attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
+answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
+command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
+holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
+worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model
+it runs in its code mode), that has [sub-agents of its harness's own](#codex-and-claude-code-sub-agents), or whose model
+requests go past the server (Cursor): there a question can ask for one place alone. On a server whose
+`AGENTRUN_SUBAGENTS_HARNESSES` names its harness, an agent that is to follow a person needs
+`subagents: {"enabled": false}`. The place in the answer itself stays in the run, as one given once does, and the
+model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
+files in the run's folder may hold what the tool answered.
+
 With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
 (experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with
 the one the person chose: `"given": {"name": "Ada Example", "phones": ["+49 30 5550 100"]}`. The server refuses what the
@@ -7885,15 +7923,17 @@ not have been looked at. Such a run is kept like one that was given a place, wit
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
-title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
-covered place is left out.
+title and place are read and covered as a question's words are: with a covered title, or in a question that is covered or
+longer than 2,000 characters, the question is one to answer in words, and a covered place is left out.
 
 With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
 answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
 answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
 gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
-the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
-question that a fifth was added to, are to be answered in words.
+the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
+answered in words.
+
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
@@ -8199,6 +8239,7 @@ that refuses the run's key (401) fails the run naming the key and where to set i
 OPENROUTER_API_KEY (401: User not found): set it where AgentRun starts, or save it in Settings → Model keys."), on every
 harness, with the provider's first sentence only.
 Every request to OpenRouter carries AgentRun's app attribution (`HTTP-Referer: https://github.com/Parcha-ai/agentrun`, `X-OpenRouter-Title: AgentRun`), so a self-hosted server's usage on its own key counts toward AgentRun's listing on OpenRouter; `AGENTRUN_OPENROUTER_ATTRIBUTION=off` where AgentRun starts sends none.
+`AGENTRUN_OPENROUTER_DATA=no-training` where AgentRun starts (default `off`; any other word refuses the start) asks OpenRouter only for hosts that do not train on prompts (`provider.data_collection: deny`) on every request made with a key the server was started with (`OPENROUTER_API_KEY`, and another provider's key where that provider's base address is set to OpenRouter's), never with a key a person, a workspace or a run brings; where no host of the model is allowed, the request is refused in words and nothing is booked. A runner started apart from its server reads its own environment, so set it on the server and on any separate runners.
 
 **Claude Code through a gateway.** Set `ANTHROPIC_BASE_URL` to a gateway that speaks Anthropic Messages, such as
 LiteLLM's `/v1/messages`, and `ANTHROPIC_API_KEY` to the key it wants, or any placeholder when it adds its own. No

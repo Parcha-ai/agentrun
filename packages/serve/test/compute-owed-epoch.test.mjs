@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { queued, storeOn } from "./store-helpers.mjs";
 
 const { bookOwed, computeMeter } = await import("../dist/compute-cost.js");
-const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
+const { endingDeletes, intervalWrites } = await import("../dist/workspace/computer-intervals.js");
 const { Fenced } = await import("../dist/store/store.js");
 const { heldComputeLedger } = await import("../dist/runner/run-child-host.js");
 
@@ -149,6 +149,46 @@ test("an owed stretch the next claim's ledger refuses too stays owed for the cla
   await bookOwed({ ledger: third.ledger, intervals: store.computerIntervals, runId: "run-1" });
   assert.equal(third.admitted.length, 2);
   assert.deepEqual(await store.computerIntervals.owedForRun("run-1"), []);
+});
+
+test("a runner that ends after its own computer's time is booked and before the end of its record is written: the next claim's clean-up finds the record open, and books nothing a second time", async (t) => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  await store.runs.create({ id: "run-live", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, features: { live_usage_v1: true } } });
+  const claim = await store.claim("run-live", "runner-a");
+  const clock = { at: T0 };
+  await store.computerIntervals.opened({ runId: "run-live", provider: "daytona", providerId: "sb-1", kind: "linux", ...FIGURES, startedAt: T0 });
+  const written = intervalWrites(store, () => {}, () => clock.at, claim);
+  const first = ledgerOf();
+  let write;
+  let closing = 0;
+  // The start of its record is written late, and the end of it never: the runner is gone by then.
+  const custody = (provider, id, from, to, prices) =>
+    to === undefined ? new Promise((resolve) => (write = resolve)).then(() => written.custody(provider, id, from, to, prices)) : (closing++, new Promise(() => {}));
+  const meter = computeMeter({ env: PRICES, ledger: first.ledger, runId: "run-live", booked: written.booked, owed: written.owed, custody, now: () => clock.at, every: () => () => {} });
+  const started = meter.start("daytona", "sb-1", FIGURES);
+  clock.at += 60_000;
+  await meter.stop("daytona", "sb-1");
+  const booked = (ledger) => ledger.admitted.filter((one) => one.ref !== undefined).map((one) => one.ref).sort();
+  assert.deepEqual(booked(first), [ref("memory", T0, T0 + 60_000), ref("vcpu", T0, T0 + 60_000)], "booked by the time its stop answers");
+  write();
+  await started;
+  await until(async () => closing === 1, "the end of its record is asked for");
+  const records = async () => (await store.usageSnapshots.computeHolds("run-live")).map(({ from, to }) => [from, to]);
+  assert.deepEqual(await records(), [[T0, undefined]], "its record is open");
+
+  // The next claim's clean-up, twice: what is owed booked, then the computer deleted through the store's interval writes.
+  const next = ledgerOf();
+  for (let pass = 0; pass < 2; pass++) {
+    clock.at += 60_000;
+    await bookOwed({ ledger: next.ledger, intervals: store.computerIntervals, runId: "run-live" });
+    await endingDeletes({ release: async () => ({ ok: true, value: undefined }) }, "daytona", intervalWrites(store, () => {}, () => clock.at)).release({ id: "sb-1", name: "sb-1" }, "delete");
+  }
+  assert.deepEqual([next.admitted, next.settled], [[], []], "nothing booked again");
+  const [row] = await store.computerIntervals.forRun("run-live");
+  assert.deepEqual([row.bookedMs, row.endedAt], [60_000, T0 + 120_000]);
+  assert.deepEqual(await store.computerIntervals.owedForRun("run-live"), []);
+  assert.deepEqual(await records(), [[T0, undefined]], "and the record is not closed for it");
 });
 
 test("a stretch the run's ledger booked is never owed", async (t) => {

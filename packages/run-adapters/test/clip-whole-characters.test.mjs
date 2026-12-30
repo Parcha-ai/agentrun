@@ -91,3 +91,34 @@ test("a note of many short messages between long results stays within its bound,
   assert.ok(Buffer.byteLength(note) <= 81_000, `${Buffer.byteLength(note)} bytes`);
   assert.ok(note.includes("- user: short 0.\n") && note.includes("- user: short 599."), "the first and the newest are there");
 });
+
+test("a recovery note keeps its bound with very many short messages in the open turn", async () => {
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open("many"), signal: new AbortController().signal });
+  const texts = Array.from({ length: 600 }, (_, n) => `message ${n}: ${"heron ".repeat(30)}end ${n}`);
+  for (const [n, text] of texts.entries()) await first.submit({ id: `m-${n}`, kind: n ? "followUp" : "prompt", text, ...(n % 2 && { origin: outside }) });
+  await placeSubmissions(first, first.pending());
+  const next = await openDrive({ writer: await store.open("many"), signal: new AbortController().signal });
+  for (const maxBytes of [8_000, 40_000]) {
+    const { text } = recoveryNote(next.state(), { prompts: true, maxBytes });
+    assert.ok(Buffer.byteLength(text) <= maxBytes, `${Buffer.byteLength(text)} of ${maxBytes}`);
+    for (const kept of [texts[0], texts[599], texts[598]]) assert.ok(text.includes(`> ${kept}\n`), kept);
+    const left = [...text.matchAll(/^\((\d+) messages? of that turn left out here\)$/gm)].reduce((sum, [, n]) => sum + Number(n), 0);
+    assert.equal(left + texts.filter((each) => text.includes(`> ${each}\n`)).length, 600);
+  }
+});
+
+test("a recovery note's room for the messages it cannot tell whole goes to the user's own first", async () => {
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open("own-first"), signal: new AbortController().signal });
+  const mine = `count the herons${", then the storks".repeat(40)}`;
+  const sent = [["the task"], [mine], ...Array.from({ length: 300 }, (_, n) => [`event ${n}: ${"stork ".repeat(30)}`, outside])];
+  for (const [n, [text, origin]] of sent.entries()) await first.submit({ id: `m-${n}`, kind: n ? "followUp" : "prompt", text, ...(origin && { origin }) });
+  await placeSubmissions(first, first.pending());
+  const next = await openDrive({ writer: await store.open("own-first"), signal: new AbortController().signal });
+  const { text } = recoveryNote(next.state(), { prompts: true, maxBytes: 8_000 });
+  assert.ok(text.includes(`(from the user:)\n> ${mine}\n`), text);
+  assert.ok(Buffer.byteLength(text) <= 8_000);
+});

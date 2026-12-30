@@ -1055,12 +1055,28 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const notFound = (res) => json(res, 404, { type: "error", error: { type: "not_found_error", message: "agentrun: not served here" } });
   const session = () => ({ id: sessionId, title: `AgentRun run ${runId}`, status: "active", worker_status: last === "result" ? "idle" : "running", connection_status: "connected", environment_id: "env_agentrun", environment_kind: "anthropic_cloud", created_at: events[0]?.created_at ?? new Date().toISOString(), last_event_at: events.at(-1)?.created_at ?? new Date().toISOString(), config: { sources: [], outcomes: null, ...(model ? { model } : {}) }, external_metadata: {}, tags: [] });
   const ownSession = sessionIdOf(runId).slice("session_".length);
+  // Where a page of the session ends, as an index in `events`. The TUI draws a call that a page leaves with no result as
+  // lost, and no turn as running, so its Esc stops nothing: while a turn runs, a page ends before the first call still
+  // running, and before each call whose result came after that one. The stream goes on from there.
+  const pageEnd = () => {
+    const callsOf = (event) => (event.event_type === "assistant" ? blocksOf(event.payload, "tool_use").map((block) => block.id) : []);
+    let end = last !== "result" && waiting.size ? events.findIndex((event) => callsOf(event).some((id) => waiting.has(id))) : -1;
+    if (end < 0) return events.length;
+    const resultsIn = (from, to) => events.slice(from, to).flatMap((event) => blocksOf(event.payload, "tool_result").map((block) => block.tool_use_id));
+    const after = new Set(resultsIn(end));
+    for (let at = end - 1; at >= 0; at--) {
+      if (!callsOf(events[at]).some((id) => after.has(id))) continue;
+      for (const id of resultsIn(at, end)) after.add(id);
+      end = at;
+    }
+    return end;
+  };
   const page = (url) => {
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
     const cursor = Number(url.searchParams.get("cursor"));
     const desc = url.searchParams.get("sort_order") === "desc";
     // An answer's pieces are for the stream alone: a page has it whole.
-    const kept = events.filter((event) => event.event_type !== "stream_event");
+    const kept = events.slice(0, pageEnd()).filter((event) => event.event_type !== "stream_event");
     const from = desc ? kept.filter((event) => !cursor || event.sequence_num < cursor).reverse() : kept.filter((event) => !cursor || event.sequence_num > cursor);
     const data = from.slice(0, limit);
     const more = from.length > limit;
