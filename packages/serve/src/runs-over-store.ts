@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Mounts } from "./workspace/run-places.js";
-import { LIVE, type Offer, stays } from "./device-kinds/index.js";
+import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { dayAtStart, type Starter } from "./person-zone.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
@@ -2018,16 +2018,15 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
-  // Where a person is, a contact, when they are free: nothing that stays with a run is asked for where what the run writes
-  // may outlast it, for others to read.
-  const outlasts = pane !== undefined || existing !== undefined || outlastsRun(rbody as { computer?: unknown });
-  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
   // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
-  // copies of its project beside its folder, which no computer is to be given. A run that may be answered with a person's
-  // place, a contact or free times keeps what it was told to its own folder.
+  // copies of its project beside its folder, which no computer is to be given.
   const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
-  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !deps.deviceAnswers?.length && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  // Where a person is, a contact, when they are free: nothing that stays with a run is asked for where what the run writes
+  // may outlast it, for others to read.
+  const outlasts = pane !== undefined || existing !== undefined || oneFolder !== undefined || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)) && !(oneFolder && !forOneFolder(offer)));
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),

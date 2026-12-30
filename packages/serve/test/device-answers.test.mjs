@@ -409,9 +409,9 @@ test("a proposed entry's title and place are covered as a question's words are",
   }
 });
 
-const launched = async (definition, body = {}, deviceAnswers = OFFERS) => {
+const launched = async (definition, body = {}, deviceAnswers = OFFERS, given = {}) => {
   const { deps, entry } = agentOf(definition);
-  return (await prepareLaunch({ ...deps, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
+  return (await prepareLaunch({ ...deps, ...given, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
 };
 
 test("nothing that stays with a run is asked for where what the run writes may outlast it", async () => {
@@ -436,6 +436,17 @@ test("nothing that stays with a run is asked for where what the run writes may o
     assert.deepEqual(launchBody(await launched(definition, body, [])).device_answers, [], what);
   }
   assert.ok(!("device_answers" in launchBody(await launched({ computer: box }, {}, []))));
+});
+
+test("a run on its agent's one folder is asked for nothing that stays with a run; one that keeps to its own folder is asked as ever", async () => {
+  const oneFileSystem = (takes) => ({ oneFileSystem: { gives: "agent", takes: async () => takes } });
+  // A kind it knows nothing of is not asked for there either.
+  const on = await launched({}, {}, [...OFFERS, "a_later_kind"], oneFileSystem(true));
+  assert.deepEqual([on.oneFileSystem, on.deviceAnswers], ["agent", ["calendar_entry", "confirm"]]);
+  for (const given of [oneFileSystem(false), {}]) {
+    const off = await launched({}, {}, OFFERS, given);
+    assert.deepEqual([off.oneFileSystem, off.deviceAnswers], [undefined, OFFERS]);
+  }
 });
 
 test("a run that may hold what stays with it is not moved to a version whose computer outlasts it", async () => {
