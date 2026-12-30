@@ -1212,7 +1212,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const messageFiles = runnerMessageFiles(deps, claim.runId, log);
   /** The CLI whose TUI the claim's run takes as a client (attach-clis.ts runAttachCliOf: by its harness, and a pi run's by
    *  its computer), or undefined. */
-  const frontCli = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place);
+  const frontCli = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined);
   // The runner's own ledger of the paid steps it makes for the claim (runner-ledger.ts): every booking the run's process
   // hands (with a channel call, with its computer's ask) is used only behind it.
   const binding = hostedJev(claimed);
@@ -1936,8 +1936,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       stepMarks(claim.runId, log)("computer.claim", at);
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
-      // API, which says in its answer that the file could not be saved.
-      if (mode === 2) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
+      // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
+      // there, in either mode.
+      if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
       });
@@ -2543,8 +2544,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** The run this loop's start claimed. */
   let claimed: string | undefined;
   let keeps = false;
-  /** Whether a client is attached to the front of the run's process (a TUI's session), as that process last said. */
-  let attached = false;
+  /** Whether the run is at rest with a client attached (Loop.heldForClients), as its process last said. */
+  let heldByClients = false;
   let latest: HeldState | undefined;
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
@@ -2890,7 +2891,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const viewer = await openRunViewer(deps, claim.runId, log);
         // The front's of a run whose session takes a TUI (attach-clis.ts runAttachCliOf: a codex or claude-agent run, a pi
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
-        const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
+        const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
@@ -3069,7 +3070,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // it a second margin.
                 return void (await endWaits.settled());
               case "clients":
-                return void (attached = args[0] === true);
+                heldByClients = args[0] === true;
+                return void loopDeps.heldForClients?.(heldByClients);
               case "releaseHeld": {
                 // Its release still gets further (LoopDeps.releaseHeld): a stop's grace moves by it, never past the most a
                 // last copy waits, however often its process asks.
@@ -3317,7 +3319,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
       return reason.kind === "command" && reason.cancel !== true && keeps;
     },
     heldForClients(): boolean {
-      return attached;
+      return heldByClients;
     },
     // The run's processes are the ones its kill ends: the tree under its process (process isolation), or every process of
     // its slot's uid while it holds the slot, its hold not settled (uid isolation). None before its process starts or once

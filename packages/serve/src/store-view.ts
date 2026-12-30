@@ -111,7 +111,7 @@ import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
-import { stoppedByTeam } from "./team.js";
+import { stoppedByTeam, stopsStanding } from "./team.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -875,7 +875,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // Its newest turn broke off by itself, and nobody has asked the run to stop since.
+  if (servedEnd?.byItself === true && stopsStanding(commands).length === 0) meta.broke_off = true;
   // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
   const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
@@ -1471,7 +1473,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // (loginStopOf), its code alone on a withheld run.
   const redactor = redactorOf(values);
   const loginStop = stoppedTurn(view, { status, state }) ? loginStopOf(run, runRow.summary, unshown || !runRow.summary ? undefined : shownWords(runRow.summary)) : {};
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(run.view.meta.stopped_by_team && !loginStop.reason ? { by_team: true as const } : {}) }) : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 

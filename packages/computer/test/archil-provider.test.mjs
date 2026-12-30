@@ -770,6 +770,27 @@ test("a pause that outlasts its request is read again and counts as parked; atta
 	made(await provider.release(computer, "delete"));
 });
 
+test("attach that waited for a pause asks before it touches the sandbox: one another claim took meanwhile is sent nothing", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const asked = [];
+	const back = provider.attach({ id: computer.id }, { onWake: async () => (asked.push(vendor.records.get(computer.id).status), false) });
+	await delay(100);
+	assert.deepEqual(asked, [], "not asked while it is being paused");
+	const opened = vendor.rootRuns?.length;
+	vendor.endPause(computer.id);
+	const answer = await back;
+	assert.deepEqual([answer.ok, answer.error?.code], [false, "aborted"]);
+	assert.deepEqual(asked, ["paused"]);
+	assert.deepEqual([vendor.named("resume"), vendor.rootRuns?.length, vendor.records.get(computer.id).status], [[], opened, "paused"]);
+	// One already paused is resumed at once: there was no wait, so nothing is asked.
+	assert.equal(made(await provider.attach({ id: computer.id }, { onWake: async () => (asked.push("again"), false) })).id, computer.id);
+	assert.equal(asked.length, 1);
+	made(await provider.release(computer, "delete"));
+});
+
 test("a sandbox still being paused is neither stopped nor deleted: the delete fails as parking, and takes once the pause ends", async () => {
 	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
 	const computer = made(await create(provider, archilSpec()));
@@ -1066,6 +1087,48 @@ for (const foreignEpoch of [1, 3]) {
 		made(await provider.release(foreign, "delete"));
 	});
 }
+
+test("a new claim's computer beside an older one that runs: the older one saves and lets the folder go, is deleted and read gone, and only then is the folder mounted; one the vendor does not end stops the mount", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10, goneMs: 300 } }, QUIET);
+	const older = made(await create(provider, archilSpec()));
+	made(await older.tripwire);
+	const told = [];
+	const next = (epoch) => provider.create(archilSpec({ labels: runLabels(RUN, epoch) }), { requestId: `req-order-${epoch}`, archilForce: { told: (said) => told.push(said) } });
+	const statusAtMount = [];
+	const runs = vendor.fake.rootRuns;
+	const push = runs.push.bind(runs);
+	runs.push = (ran) => {
+		if (ran.verb === "revoke" || ran.verb === "mount") statusAtMount.push(vendor.records.get(older.id).status);
+		return push(ran);
+	};
+	const current = made(await next(2));
+	// One that runs saves through its own daemon (archilRelease), so its helper is asked for the checkin alone.
+	assert.deepEqual(letGoSteps(vendor, older), { helper: ["checkin"], asked: ["stop", "delete"] });
+	assert.deepEqual(statusAtMount, ["deleted"], "read gone before the one mount");
+	assert.deepEqual(told.map(({ pausing, released, mounted }) => [pausing, released.map((ref) => ref.id), mounted]), [[[], [older.id], true]]);
+	const before = runs.filter(({ verb }) => verb === "revoke" || verb === "mount").length;
+	vendor.holdDeletes = true;
+	const stopped = await next(3);
+	assert.equal(stopped.ok, false);
+	assert.match(stopped.error.message, /nothing was revoked or mounted/);
+	assert.equal(runs.filter(({ verb }) => verb === "revoke" || verb === "mount").length, before, "not read gone, so not mounted beside");
+	assert.equal(told.length, 1);
+	vendor.holdDeletes = false;
+	vendor.records.get(current.id).status = "deleted";
+});
+
+test("a new claim's computer beside an older one still being paused mounts by force and says which one it was", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const older = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(older, "stop"));
+	const told = [];
+	const current = made(await provider.create(archilSpec({ labels: runLabels(RUN, 2) }), { requestId: "req-beside", archilForce: { held: async () => true, told: (said) => told.push(said) } }));
+	assert.deepEqual(told.map(({ pausing, released, held, mounted }) => [pausing.map((ref) => ref.id), released, held, mounted]), [[[older.id], [], true, true]]);
+	vendor.endPause(older.id);
+	made(await provider.release(older, "delete"));
+	made(await provider.release(current, "delete"));
+});
 
 test("Archil can force a mount while another server holds a different run's folder", async () => {
 	const { vendor, provider } = await setup({}, QUIET);

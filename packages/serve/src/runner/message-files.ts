@@ -9,12 +9,14 @@
 import { ApiError } from "../errors.js";
 import { filesLine, UNREAD_FILES } from "../run-manifest.js";
 import type { Command, Store } from "../store/index.js";
+import { type StepMarks, stepNow } from "../step-marks.js";
 import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads, uploadTestHooks } from "../uploads.js";
 import { archilUploads, type ArchilUploadsOptions } from "../uploads-archil.js";
 import { ID } from "../validate.js";
-import type { Workspace } from "../workspace/index.js";
+import { toldPath, type Workspace } from "../workspace/index.js";
 import { join } from "node:path";
 import { held } from "./held.js";
+import { copyIn } from "./machine-files.js";
 
 /** What the server answers for a message's files: the files or bytes, or why not in words for the person. A value, never
  *  a throw: an error loses its class on its way to a run's own process, which could then not tell words written for a
@@ -120,8 +122,9 @@ const whileCopying = (workspace: Workspace, over: AbortSignal): Workspace => new
  *  files are, as a run's first message names its own (run-manifest.ts). Throws NotDelivered when one cannot be put there,
  *  and when the copy takes longer than MESSAGE_FILES_MS. `stopped` ends it at once: the rows after this one wait for it, so
  *  a read or write that hangs is left behind, never waited on. `readable` false: the agent has no tool that
- *  reads files (opensFiles). */
-export async function placeMessageFiles(from: MessageFiles, workspace: Workspace, command: Command, readable: boolean, log: Log, stopped?: AbortSignal): Promise<Command> {
+ *  reads files (opensFiles). `machine`: the run's own files on the machine it works on (machine-files.ts), where the agent
+ *  finds them: put there too, and how long that took is said (`mark`). */
+export async function placeMessageFiles(from: MessageFiles, workspace: Workspace, command: Command, readable: boolean, log: Log, stopped?: AbortSignal, machine?: { readonly files: Workspace; readonly mark: StepMarks }): Promise<Command> {
   const given = <T>(answer: Answered<T>): T => {
     if ("refused" in answer) throw new NotPlaced(answer.refused);
     return answer.value;
@@ -154,7 +157,11 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
       }
       return Buffer.concat(pieces);
     }, { dir, signal: over.signal });
-    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: placed[i]!, size: file.size_bytes })))!;
+    if (machine) {
+      const began = stepNow();
+      machine.mark("computer.copy_in", began, await copyIn(into, whileCopying(machine.files, over.signal), { under: dir, signal: over.signal }));
+    }
+    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: toldPath(machine?.files ?? {}, placed[i]!), size: file.size_bytes })))!;
     const field = command.kind === "deny" ? "note" : "text";
     return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
   };
@@ -167,7 +174,7 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
   } catch (error) {
     throw new NotDelivered(`The message was not delivered: its files could not be copied into the run's workspace: ${wordsOf(error, log)}`, (goesOn) => {
       void copying.then(async () => {
-        if (emptied && goesOn()) await workspace.remove(dir, { recursive: true, force: true });
+        for (const each of machine ? [workspace, machine.files] : [workspace]) if (emptied && goesOn()) await each.remove(dir, { recursive: true, force: true });
       }).catch((failure: unknown) => log(`a refused message's files could not be removed: ${failure instanceof Error ? failure.message : String(failure)}`));
     });
   } finally {

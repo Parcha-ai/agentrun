@@ -51,4 +51,56 @@ final class AttachTests: XCTestCase {
 		let data = try Coders.encode(AttachSettings(server: "https://a.example", computer: "c1"))
 		XCTAssertEqual(String(decoding: data, as: UTF8.self), #"{"computer":"c1","server":"https://a.example"}"#)
 	}
+
+	func testAStopHoldsOverARestartUntilThePersonLiftsIt() throws {
+		let path = NSTemporaryDirectory() + "computerd-\(UUID().uuidString)/attach.json"
+		defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		var stop = PersonStop(path: path)
+		XCTAssertNil(stop.words)
+		stop.press()
+		stop.keep()
+		stop = PersonStop(path: path)
+		XCTAssertTrue(stop.stopped && stop.untold)
+		XCTAssertEqual(stop.words, "Stopped by you: the server can't use this Mac")
+		// Allowed again before the server heard: it is still to be told, over a restart too.
+		stop.allow()
+		stop.keep()
+		stop = PersonStop(path: path)
+		XCTAssertTrue(!stop.stopped && stop.untold)
+		stop.told()
+		XCTAssertEqual(AttachSettings.load(path), AttachSettings(server: "https://a.example", computer: "c1"))
+	}
+
+	func testAFileWrittenBySomebodyElseLiftsNoStop() throws {
+		let path = NSTemporaryDirectory() + "computerd-\(UUID().uuidString)/attach.json"
+		defer { try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent) }
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		var stop = PersonStop(path: path)
+		stop.press()
+		stop.keep()
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		stop.read()
+		XCTAssertTrue(stop.stopped && stop.untold)
+		XCTAssertEqual(AttachSettings.load(path)?.stopped, true, "and it is written down again")
+		try AttachSettings(server: "https://a.example", computer: "c2").save(path)
+		stop.read()
+		XCTAssertFalse(stop.stopped || stop.untold, "a new pairing begins without one")
+	}
+
+	func testAStopNeedsNoFileAndSaysWhenItIsNotKept() throws {
+		let dir = NSTemporaryDirectory() + "computerd-\(UUID().uuidString)"
+		defer { try? FileManager.default.removeItem(atPath: dir) }
+		let path = dir + "/attach.json"
+		try AttachSettings(server: "https://a.example", computer: "c1").save(path)
+		var stop = PersonStop(path: path)
+		// Gone, and its folder is a file now: nothing can be written there.
+		try FileManager.default.removeItem(atPath: dir)
+		XCTAssertTrue(FileManager.default.createFile(atPath: dir, contents: Data()))
+		stop.press()
+		stop.keep()
+		XCTAssertTrue(stop.stopped)
+		XCTAssertEqual(stop.words, "Stopped until this program starts again")
+		XCTAssertEqual(stop.settings?.computer, "c1")
+	}
 }
