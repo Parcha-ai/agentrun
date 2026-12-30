@@ -28,6 +28,14 @@ test('a list past the most noted is not noted in part', () => {
   assert.equal(offeredTools(many(1_001)), null);
 });
 
+test('a list with a name past the longest noted is not noted, and no name is cut', () => {
+  const long = 'n'.repeat(200);
+  assert.deepEqual(offeredTools({ tools: [tool(long), tool('read')] }), [long, 'read']);
+  assert.equal(offeredTools({ tools: [tool(`${long}n`), tool('read')] }), null);
+  assert.equal(offeredTools({ tools: [{ type: 'namespace', name: 'mcp', tools: [tool(long)] }] }), null);
+  assert.equal(offeredTools({ tools: [{ [`${long}n`]: {} }] }), null);
+});
+
 test('the tools an input item offers are offered: code mode\'s, and those a tool search found', () => {
   const input = [
     { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] },
