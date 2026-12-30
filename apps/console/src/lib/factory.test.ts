@@ -73,7 +73,9 @@ describe("factory session projection", () => {
       run("queued", { status: "queued", factory: unheld }),
       run("asking", { status: "input_required", state: "waiting", pending: { kind: "question", question: "Which scope?", asked_at: "2026-11-21T10:00:00Z" }, factory: unheld }),
     ], name);
-    expect(queued.reason).toBeNull();
+    expect(queued.reason).toBe("Waits for a free place.");
+    const starting = run("starting", { status: "queued", factory: unheld, computer: { kind: "desktop", provider: "daytona", state: "starting" } as never });
+    expect(factoryCards([starting], name)[0]!.reason).toBe("Starting.");
     expect(asking.reason).toBe("Which scope?");
   });
 

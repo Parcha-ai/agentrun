@@ -26,7 +26,7 @@ import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
 import type { ApiError, GradeBody, Run, RunFile, TimelineRow } from "@/lib/v2";
 
-const graphCostText = (g: RunGraph) => { const c = costOf(g); return `${usd(c.usd)}${c.unknown ? ` + ${c.unknown} unknown` : ""}`; };
+const graphCostText = (g: RunGraph, queued: boolean) => { const c = costOf(g); return queued && !c.usd && !c.unknown ? "" : `${usd(c.usd)}${c.unknown ? ` + ${c.unknown} unknown` : ""}`; };
 
 const asApiError = (e: unknown): ApiError => (e instanceof ClientError ? e.toApiError() : { code: "network", message: e instanceof Error ? e.message : String(e), retryable: true });
 
@@ -297,7 +297,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
           workers: team.workers.length + team.starts.length, open: !!wakeOf(run) || team.workers.some(isOpen), said: lastWords(rows, run), asks: team.workers.some((w) => teamState(w) === "needs_you"), opened: worker !== null,
           view: <TeamWall v2={v2} lead={costed} team={team} caps={caps} agentName={agentName} open={worker} onOpen={setWorker} onChanged={() => { void completeReadback("restart-after-read"); }} />,
         } : undefined}
-        costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data) : undefined}
+        costText={run.kind === "workflow" && !final && graph.data ? graphCostText(graph.data, run.status === "queued") : undefined}
         outputSchema={harness.state === "read" ? harness.outputSchema : undefined}
         rows={rows} files={files} readFile={(f) => v2.readFile(runId, f.path)} fileUrl={(path) => v2.fileUrl(runId, path)} readTrace={() => v2.runTrace(runId)} readUsage={() => v2.runUsage(runId)} readPaneFolder={() => paneFolderOf(v2, run.agent_id)} freeRequests={caps?.limits?.free_model_requests} readLearningDiff={() => v2.runLearningDiff(runId)} readLearning={() => v2.runLearning(runId)} readLearningResult={() => v2.runLearningResult(runId)} readComputer={() => v2.runComputer(runId)} onTakeOver={() => computerMove(() => v2.takeOverComputer(runId))} onHandBack={(outcome) => computerMove(() => v2.handBackComputer(runId, outcome))} readComputers={() => v2.computers()} onMessage={message} onApprove={approve} onGrade={grade}
         actions={{ onStop: () => void act("stop"), onCancel: () => void act("cancel"), onArchive: () => void archive(), onRaiseCap: raiseCap, onRemoveWake: (id) => void removeWake(id), busy }} />

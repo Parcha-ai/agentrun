@@ -341,6 +341,12 @@ describe("MissionControl, the counts as links and the latest runs in full", () =
       expect(html, label).toMatch(new RegExp(`<a[^>]*href="${href.replace(/[?]/g, "\\?")}"[^>]*>(?:(?!</a>).)*${label}`));
     }
   });
+  it("says of each latest run why it stands as its word says", () => {
+    const cancelled = { ...view.recent[0]!, run_id: "run-c", status: "cancelled" as const, result: null }, waits = { ...view.recent[1]!, run_id: "run-q", status: "queued" as const };
+    const html = render({ ...view, recent: [cancelled, waits] }).replaceAll("&#x27;", "'");
+    expect(html).toContain("It was cancelled.");
+    expect(html).toContain("It hasn't begun yet.");
+  });
   it("says the cost once, in the range's analytics, never again among the counts", () => {
     const html = render(view, scope);
     expect(html).not.toContain("Total cost");

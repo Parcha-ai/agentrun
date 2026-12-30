@@ -23,7 +23,7 @@ const STATS = {
   per_agent: [{ agent_id: "calc", name: "Calculator", runs: 2 }], cost: { usd: null, basis: null, unknown_runs: 2 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS,
 };
 
-function serve({ askingFails = false, paused = false, pausedFails = false } = {}) {
+function serve({ askingFails = false, paused = false, pausedFails = false, noQuestion = false } = {}) {
   vi.stubGlobal("fetch", async (url: string) => {
     const u = new URL(url, "http://serve.test");
     if (u.pathname === "/v2/auth/session") return json(200, { password_set: true, signed_in: true });
@@ -35,7 +35,7 @@ function serve({ askingFails = false, paused = false, pausedFails = false } = {}
       const status = u.searchParams.get("status");
       if (askingFails && status === "input_required") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
       if (pausedFails && status === "paused") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
-      return json(200, { runs: !status || status === "input_required" ? [STOPPED, ASKING] : paused && status === "paused" ? [PAUSED] : [], next_cursor: null });
+      return json(200, { runs: !status || status === "input_required" ? (noQuestion ? [STOPPED] : [STOPPED, ASKING]) : paused && status === "paused" ? [PAUSED] : [], next_cursor: null });
     }
     return json(404, { error: { code: "not_found", message: `no route ${u.pathname}`, retryable: false } });
   });
@@ -46,6 +46,7 @@ const wait = async (ok: () => boolean, what: string, ms = 4000) => {
   expect(ok(), what).toBe(true);
 };
 const tile = (host: HTMLElement, label: string) => [...host.querySelectorAll("li")].find((li) => li.querySelector("p")?.textContent === label)?.querySelectorAll("p")[1]?.textContent;
+const tileLink = (host: HTMLElement) => [...host.querySelectorAll("li")].find((li) => li.querySelector("p")?.textContent === "Needs input")!.querySelector("a")?.getAttribute("href") ?? null;
 const section = (host: HTMLElement, title: string) => [...host.querySelectorAll("section")].find((s) => s.querySelector("h2")?.textContent === title) as HTMLElement | undefined;
 
 describe("Mission Control's Needs input", () => {
@@ -73,6 +74,19 @@ describe("Mission Control's Needs input", () => {
     await wait(() => !!host.querySelector('[data-asking] [data-run="p1"]'), "Mission Control with the paused workflow");
     expect(host.querySelector('[data-run="p1"]')!.textContent).toContain("No new step starts until somebody resumes it.");
     expect(tile(host, "Needs input")).toBe("2");
+    // No one list holds both kinds: Needs you, on this page, does.
+    expect(tileLink(host)).toBeNull();
+  });
+
+  it("with paused workflows alone, the count opens the paused runs", async () => {
+    serve({ paused: true, noQuestion: true });
+    location.hash = "#/";
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(App)));
+    await wait(() => !!host.querySelector('[data-asking] [data-run="p1"]'), "Mission Control with the paused workflow");
+    expect(tile(host, "Needs input")).toBe("1");
+    expect(tileLink(host)).toBe("#/runs?status=paused");
   });
 
   it("a read of the paused runs that fails hides no question, is said, and leaves the count unknown", async () => {

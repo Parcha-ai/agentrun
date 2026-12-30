@@ -382,6 +382,25 @@ describe("LiveRun, a working run's cost", () => {
     expect(header()).toContain(cost(priced as Run["cost"]));
     expect(header()).not.toContain(cost(zero as Run["cost"]));
   });
+  it("says no cost of a queued workflow, though its graph is read and adds up to $0", async () => {
+    const zero = { usd: 0, basis: "estimate", charge_state: null, cap_usd: 2 };
+    const queued = { ...at("working", false), kind: "workflow" as const, status: "queued" as const, cost: zero };
+    const v2 = {
+      getRun: async () => queued,
+      listFiles: async () => ({ run_id: "r1", files: [], complete: true, truncated: false }),
+      getRunGraph: async () => ({ ...escalated.body, nodes: [], edges: [], decisions: [], totals: { cost_usd: 0, decisions: 0, effects: 0, elapsed_ms: 0 }, run: { ...escalated.body.run, status: "queued", paused: false, endedAt: null } }),
+      getTimeline: (_id: string, o: { signal?: AbortSignal }) => new Promise<TimelinePage>((_, reject) => o.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
+      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc" })));
+    for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const header = host.querySelector("header")?.textContent ?? "";
+    expect(header).toContain("Waits for a free place.");
+    expect(header).toContain("cap $2.00");
+    expect(header).not.toContain("$0");
+  });
   it("follows each later page's cost while the run works, then the run's own read once it ends", async () => {
     // Fake timers: the follow loop's pause between reads is stepped through, never waited for.
     vi.useFakeTimers();

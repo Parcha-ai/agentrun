@@ -85,7 +85,7 @@ function attention(run: FactoryRun): string | null {
   if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
-  if (run.status === "paused") return stateWords(run);
+  if (run.status === "paused" || run.status === "queued") return stateWords(run);
   if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
   return null;
 }

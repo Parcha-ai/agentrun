@@ -7,7 +7,7 @@ import { RunKind } from "@/components/RunKind";
 import { ScheduleChip } from "@/components/ScheduleChip";
 import { ListSkeleton } from "@/components/Skeleton";
 import { StatusBadge } from "@/components/StatusBadge";
-import { stateWords } from "@/lib/runState";
+import { listedWords } from "@/lib/runState";
 import { missedWakeOf } from "@/lib/wake";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Banner } from "@/components/ui/banner";
@@ -111,7 +111,7 @@ function RunsTable({ runs, agentName, onOpen }: { runs: Run[]; agentName: (id: s
                 <span className="line-clamp-2">{runTitle(r)}</span><ArrowUpRight className="mt-0.5 size-3 shrink-0 text-muted-foreground" aria-hidden />
               </button>
               {workersCount(r) > 0 && <span className="mt-1 block text-small text-muted-foreground">Leads {workersWords(workersCount(r))}</span>}
-              {stateWords(r) && <span className={cn("mt-1 line-clamp-2 break-words text-small", r.review || missedWakeOf(r) ? "text-warning-text" : "text-muted-foreground")}>{stateWords(r)}</span>}
+              {listedWords(r) && <span className={cn("mt-1 line-clamp-2 break-words text-small", r.review || missedWakeOf(r) ? "text-warning-text" : "text-muted-foreground")}>{listedWords(r)}</span>}
               {r.trigger && <span className="mt-1 flex"><ScheduleChip run={r} /></span>}
               <span className="mt-1 block font-mono text-label text-muted-foreground md:hidden">{agentName(r.agent_id)} · {when(r.created_at)}</span>
             </td>

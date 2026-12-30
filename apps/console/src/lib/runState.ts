@@ -144,3 +144,8 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (missed) return wake && !isPast(wake) ? `${missedWords(missed)} ${sleepWords(wake)}` : missedWords(missed);
   return wake && sleepWords(wake);
 }
+
+/** stateWords for a run as a list holds it. A list's rows don't say how a run's computer stands, so of a run that hasn't
+ *  begun they can't tell one that waits for a place from one whose computer starts: they say that it hasn't begun. */
+export const listedWords = (run: Parameters<typeof stateWords>[0]): string | null =>
+  run.status === "queued" && run.computer === undefined && stateWords(run) !== null ? "It hasn't begun yet." : stateWords(run);

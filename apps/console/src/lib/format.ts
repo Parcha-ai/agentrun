@@ -179,8 +179,9 @@ export function cost(c: Cost | null | undefined, { ended = false, queued = false
   const words = dollarWords(c, ended);
   return plan ? `${words} + ${beside}` : words;
 }
-/** Whether nothing at all is said of what a run spent: no dollars, no part of them, no plan and no reason why not. */
-export const unspent = (c: Cost | null | undefined): boolean => !c || (c.usd === null && !c.unknown && !soFar(c) && !planOf(c));
+/** Whether a run that waits to begin has spent nothing: no dollars, or the 0 the server says before any request, no part
+ *  of them, no plan, no free model and no reason why the cost is not known. */
+export const unspent = (c: Cost | null | undefined): boolean => !c || (!c.usd && !freeCost(c) && !c.unknown && !soFar(c) && !planOf(c));
 function dollarWords(c: Cost | null | undefined, ended: boolean): string {
   const known = soFar(c);
   const est = basisMark;

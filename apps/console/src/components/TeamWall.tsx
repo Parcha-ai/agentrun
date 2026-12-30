@@ -15,7 +15,7 @@ import { handedIn, inOrder, keepPlace, lastWords, plainWords, type Start, STATE_
 import { rowFailed } from "@/lib/timeline";
 import { inTurn, readOnce, type Team, useSteps } from "@/lib/useTeam";
 import { cn } from "@/lib/utils";
-import { stateWords } from "@/lib/runState";
+import { listedWords, stateWords } from "@/lib/runState";
 import type { Run, TimelineRow } from "@/lib/v2";
 
 const ICON = { needs_you: MessageCircleQuestion, failed: CircleAlert, not_started: CircleSlash, working: Loader, starting: Loader, between: Moon, asleep: Moon, done: Moon, paused: CirclePause, stopped: Moon, cancelled: Ban } as const;
@@ -182,7 +182,7 @@ const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS
 
 /** A tile's one sentence: why it stands as it does, what it does now, or what it said last. */
 function line(run: Run, task: string, state: TeamState, rows: readonly TimelineRow[]): ReactNode {
-  if (state === "failed" || state === "asleep" || state === "stopped" || state === "cancelled" || state === "paused" || state === "starting") return stateWords(run) ?? "Stopped.";
+  if (state === "failed" || state === "asleep" || state === "stopped" || state === "cancelled" || state === "paused" || state === "starting") return listedWords(run) ?? "Stopped.";
   if (state === "between" && stateWords(run)) return stateWords(run);
   if (state === "done" || state === "between") return lastWords(rows, run) ?? plainWords(task);
   const last = newest(rows).at(-1);
