@@ -75215,7 +75215,7 @@
                 }
               }
             },
-            "description": "On the run read (GET /v2/runs/{run_id}), never a list's, once the run has ended or was stopped: each claim that held it, oldest first. Absent for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+            "description": "On the run read (GET /v2/runs/{run_id}), never a list's, once the run has ended or was stopped: each claim that held it, oldest first. Absent while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
             "x-agentrun-serve": "claimhistory/1"
           },
           "place": {

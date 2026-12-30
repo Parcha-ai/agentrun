@@ -6507,7 +6507,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         from: { ...DATE_TIME, description: "When the runner claimed the run." },
         until: { ...DATE_TIME, type: ["string", "null"], description: "When the claim ended or stopped the run; after a look-back this is later than the run's `ended_at`, as the claim goes on until the look-back is done. Null for every other claim, whose end is not given: the run parked, was handed back, or its runner was lost, or a later message opened the run again. Such a claim ended some time before the next claim's `from` if there is one, and the run may have waited unheld between the two." },
       }),
-      description: "On the run read (GET /v2/runs/{run_id}), never a list's, once the run has ended or was stopped: each claim that held it, oldest first. Absent for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+      description: "On the run read (GET /v2/runs/{run_id}), never a list's, once the run has ended or was stopped: each claim that held it, oldest first. Absent while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
       "x-agentrun-serve": "claimhistory/1",
     },
     place: RUN_PLACE,

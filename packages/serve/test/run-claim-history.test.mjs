@@ -162,3 +162,83 @@ test("an ended run whose claims kept no row has no claim_history", sqliteOnly("e
   assert.ok(run.ended_at);
   assert.equal("claim_history" in run, false);
 });
+
+/** Edits run-1's row, or its claims' rows, beside the server, on either store. */
+async function edit(server, sql) {
+  const db = await raw(join(server.data, "store.sqlite"));
+  assert.equal((await db.run(sql, "run-1")).changes, 1, sql);
+}
+
+test("a claim gets the run's end only as the last one: once the epoch moved on after it, its end is not given", async (t) => {
+  const { server, read, claim, end, tick } = await fixture(t);
+  const held = await claim("runner-a");
+  tick(1_000);
+  await end(held);
+  assert.ok((await read()).claim_history[0].until, "the end is this claim's");
+  await edit(server, "UPDATE runs SET epoch = epoch + 1 WHERE id = ?");
+  assert.deepEqual((await read()).claim_history.map(({ runner, epoch, until }) => ({ runner, epoch, until })), [{ runner: "runner-a", epoch: held.epoch, until: null }]);
+});
+
+test("a claim never ends before it began: a time kept from an earlier stop is not given as its end", async (t) => {
+  const { server, store, read, claim, end, tick } = await fixture(t);
+  const first = await claim("runner-a");
+  tick(1_000);
+  await end(first, { state: "stopped", outcome: "stopped" });
+  const steer = await store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on.", message_id: "m-1" } });
+  tick(1_000);
+  const second = await claim("runner-b");
+  tick(1_000);
+  await store.runs.update(second, { state: "ended", summary: "Done." }, { take: [steer.id] });
+  assert.ok((await read()).claim_history[1].until, "the end is the second claim's");
+  await edit(server, "UPDATE runs SET left_running_at = (SELECT max(claimed_at) - 1 FROM run_attempts WHERE run_id = runs.id) WHERE id = ?");
+  assert.deepEqual((await read()).claim_history.map(({ runner, epoch, until }) => ({ runner, epoch, until })), [
+    { runner: "runner-a", epoch: first.epoch, until: null },
+    { runner: "runner-b", epoch: second.epoch, until: null },
+  ]);
+});
+
+test("no claim is said while a runner holds the run, whatever its state, nor of a run that only waits", async (t) => {
+  const { server, store, read, claim, end, tick } = await fixture(t);
+  const first = await claim("runner-a");
+  assert.deepEqual(await store.runAttempts.held("run-1"), [], "at work");
+  tick(1_000);
+  await store.release(first, { state: "parked", wakeAt: T + 10_000 });
+  assert.deepEqual(await store.runAttempts.held("run-1"), [], "parked, held by no runner");
+  tick(60_000);
+  await end(await claim("runner-b"));
+  assert.equal((await read()).claim_history.length, 2);
+  await edit(server, "UPDATE runs SET runner = 'runner-b' WHERE id = ?");
+  assert.deepEqual(await store.runAttempts.held("run-1"), [], "ended, a runner still on it");
+  assert.equal("claim_history" in (await read()), false);
+});
+
+test("an ended run read twice, then opened by a message and ended by a second runner, names both", async (t) => {
+  const { store, read, claim, end, tick } = await fixture(t);
+  const first = await claim("runner-a");
+  tick(1_000);
+  await end(first);
+  const kept = await read();
+  assert.deepEqual(await read(), kept);
+  assert.deepEqual(kept.claim_history.map((one) => one.runner), ["runner-a"]);
+  const steer = await store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on.", message_id: "m-1" } });
+  assert.equal((await read()).claim_history, undefined, "open again");
+  tick(1_000);
+  const second = await claim("runner-b");
+  tick(1_000);
+  await store.runs.update(second, { state: "ended", summary: "Done." }, { take: [steer.id] });
+  const after = (await read()).claim_history;
+  assert.deepEqual(after.map(({ runner, epoch }) => ({ runner, epoch })), [{ runner: "runner-a", epoch: first.epoch }, { runner: "runner-b", epoch: second.epoch }]);
+  assert.equal(after[0].until, null, "the first claim's end is the run's no more");
+  assert.ok(after[1].until);
+});
+
+test("a share of an ended run carries no claim_history", async (t) => {
+  const { server, read, claim, end } = await fixture(t);
+  await end(await claim("runner-a"));
+  assert.equal((await read()).claim_history.length, 1);
+  const share = await server.api("GET", "/runs/run-1/export");
+  assert.equal(share.status, 200, JSON.stringify(share.body).slice(0, 300));
+  assert.equal(share.body.run.status, "completed");
+  assert.equal("claim_history" in share.body.run, false);
+  assert.ok(!JSON.stringify(share.body).includes("runner-a"), "no runner is named anywhere in it");
+});
