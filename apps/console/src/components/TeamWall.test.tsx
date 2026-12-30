@@ -62,6 +62,16 @@ describe("the page of a run that leads a team", () => {
     const [id, text, , askedAt] = sendMessage.mock.calls[0]!;
     expect([id, text, askedAt]).toEqual(["run-refund-copy", "Only the amount", (t.asks.pending as { asked_at: string }).asked_at]);
   });
+  it("shows an archived lead's question with no field to answer it in", async () => {
+    const lead = { ...t.lead, status: "input_required", state: "waiting", pending: t.asks.pending } as Run;
+    const card = () => until(() => document.querySelector('[aria-label="The lead needs you"]'));
+    await page({ ...lead, archived_at: "2026-11-18T09:00:00Z" } as Run, [t.working]);
+    expect((await card()).textContent).toContain(QUESTION);
+    expect((await card()).querySelector("input, textarea, button")).toBeNull();
+    act(() => root?.unmount()); document.body.innerHTML = "";
+    await page(lead, [t.working]);
+    expect((await card()).querySelector("input, textarea")).not.toBeNull();
+  });
   it("says that nothing was sent when the question changed meanwhile, or this person may not answer", async () => {
     const sendMessage = vi.fn().mockRejectedValueOnce(new ClientError(412, "precondition_failed", "changed")).mockRejectedValueOnce(new ClientError(403, "forbidden", "You may not answer this run."));
     await page(t.lead, [t.asks], { sendMessage });
