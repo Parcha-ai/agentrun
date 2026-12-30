@@ -35,6 +35,8 @@ export const Queued: Story = story("run.queued.working.1");
 export const InputRequired: Story = story("run.input_required.waiting.1");
 export const Stopped: Story = story("run.input_required.idle.1");
 export const Cancelled: Story = story("run.cancelled.idle.1");
+/** A cancelled run whose files could not all be copied out of its computer before the copy's time was up. */
+export const FilesMayBeMissing: Story = story("run.cancelled.idle.1", { run: { ...recorded<Run>("run.cancelled.idle.1").body, folder_sync_failed: { reason: "timeout", message: "The run's final sync did not finish within 45 s, so files written in its computer since the last sync may be missing from the run's folder.", at: "2026-11-05T09:01:03Z" } } });
 export const FailedProvider: Story = story("failed:run_failed|503");
 export const FailedSpendCap: Story = story("failed:spend_cap_reached");
 export const FailedEscalated: Story = story("failed:escalated");

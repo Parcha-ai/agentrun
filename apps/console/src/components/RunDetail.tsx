@@ -415,6 +415,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           )}
           {refused && refused.id !== approval?.id && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {refused.text}</p>}
           {askRefused && askRefused.at !== ask?.asked_at && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">Your answer wasn't taken: {askRefused.text}</p>}
+          {run.folder_sync_failed && (
+            <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Files may be missing"><p className="caps text-label text-warning-text">Files may be missing</p>
+              <p className="mt-2 break-words text-body">{run.folder_sync_failed.message}</p>
+              {run.folder_sync_failed.at && <p className="mt-1 font-mono text-small text-muted-foreground">{new Date(run.folder_sync_failed.at).toLocaleString()}</p>}</section>
+          )}
           {!!run.refused_messages?.length && (
             <section className="border border-warning/50 bg-warning/10 p-4" aria-label="Messages not taken"><p className="caps text-label text-warning-text">Messages not taken</p>
               <ul className="mt-2 space-y-2">{run.refused_messages.map((one) => (

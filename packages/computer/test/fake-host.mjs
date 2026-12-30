@@ -171,7 +171,7 @@ const START = Date.now();
  *    symlinked directory's path to its target), which a file's open follows (opened): the daemon's, after it cleans the
  *    path as computerd does, and read-stage's cat, which opens the path as given; treePieces: how tree-pieces makes
  *    a pull's tar as the daemon's user, "ok" (the daemon's own tar, in pieces), "fail" (it makes none), "changed" (none,
- *    a file of it written meanwhile), or a function that answers one for each tar, or
+ *    a file of it written meanwhile), or a function that answers one for each tar (its number and path), or
  *    { failsAt: k } (it ends before piece k) or { waits: n } (each piece is there at the n-th question after the
  *    first); the daemon's tar.pull and tree-pieces both give tarOfPath's archive;
  *  - timer: "ok" (extend moves the end and the deadline label: the vendor's timer, or with lifetime janitor the label
@@ -835,7 +835,7 @@ export function fakeHost({
 			queueMicrotask(() => {
 				if (kind === "tree-pieces") {
 					const [uid, gid, path, , bytes] = script.args;
-					const how = typeof treePieces === "function" ? treePieces(fake.trees.length + 1) : treePieces;
+					const how = typeof treePieces === "function" ? treePieces(fake.trees.length + 1, path) : treePieces;
 					fake.trees.push({ machine: m.id, uid, gid, path, dir, bytes: Number(bytes), asked: [], how });
 					if (how === "changed") return proc.exit(1, "tar: secret-name.csv: file changed as we read it\n");
 					if (how === "fail" || tarOfPath(m, path) === undefined) return proc.exit(1, `find: '${path}': Permission denied\n`);
