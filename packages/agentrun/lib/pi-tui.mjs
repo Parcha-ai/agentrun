@@ -354,7 +354,7 @@ export class PiScreen {
       const text = next?.text ?? this.lastUser;
       // Keep the target across history(), which replaces both mine and unbegun.
       const copies = (this.mine.get(text) ?? 0) + (next && !next.drawn ? 1 : 0);
-      this.stopRequest = { text, ambiguous: copies !== 1, next };
+      this.stopRequest = { text, copies, next };
       if (next) next.stopped = true;
       if (this.synced) this.sendStop();
       else this.keepStop();
@@ -453,7 +453,10 @@ export class PiScreen {
     if (this.working) this.stopped = true;
     this.send({ type: "abort" }).then((answer) => {
       if (this.stopRequest !== request) return;
-      if (answer.disconnected) return this.keepStop();
+      if (answer.disconnected) {
+        if (answer.lostAck) request.lostAck = true;
+        return this.keepStop();
+      }
       this.stopRequest = undefined;
       if (answer.error) {
         this.stopped = false;
@@ -474,11 +477,16 @@ export class PiScreen {
   replayStop(frame) {
     const request = this.stopRequest;
     if (!request?.kept) return;
-    if (typeof frame.error !== "string" && !this.working) return this.retireStop("The turn had already ended.");
-    if (typeof frame.error === "string" || request.ambiguous || !request.text || this.mine.get(request.text) !== 1) {
+    const copies = this.mine.get(request.text) ?? 0;
+    if (typeof frame.error !== "string" && !this.working) {
+      // An earlier copy of the same words can already have an answer.
+      if (request.next && copies < request.copies) return this.retireStop("The stop was not sent. If your message starts, press Esc again.");
+      return this.retireStop("The turn had already ended.");
+    }
+    // A later user message can also be a steer in the still-open turn.
+    if (typeof frame.error === "string" || request.copies !== 1 || !request.text || copies !== 1 || this.lastUser !== request.text) {
       return this.retireStop("The run may have gone on to another turn. Press Esc again to stop it.");
     }
-    if (this.lastUser !== request.text) return this.retireStop("The turn had already ended.");
     this.stopNotice.clear();
     this.sendStop();
   }
@@ -577,7 +585,8 @@ export class PiScreen {
 
   /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
   pause(mode = "paused", { id = mode, at, notice, answer } = {}) {
-    if (this.stopRequest) this.retireStop("The turn had already ended.");
+    this.previews.clear();
+    if (this.stopRequest) this.retireStop(mode === "question" ? "The stop was not sent: the run waits for your answer." : "The turn had already ended.");
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     else this.clearStreaming(false);
@@ -650,9 +659,9 @@ export class PiScreen {
     const sent = { text: asked.send.message, preview };
     this.unbegun.push(sent);
     this.send(asked.send).then((answer) => {
-      this.previews.removeChild(preview);
-      this.ui.requestRender();
+      // Acceptance can precede both the echo and the queue update.
       if (!answer.error) return;
+      this.previews.removeChild(preview);
       if (!answer.disconnected) {
         this.unbegun = this.unbegun.filter((one) => one !== sent);
         if (this.stopRequest?.next === sent) this.stopRequest = undefined;
@@ -784,13 +793,12 @@ export class PiScreen {
     const text = userText(message).trim();
     const out = this.unbegun.filter((one) => !one.drawn);
     const own = out.find((one) => one.text === text) ?? (/\[redacted\]|^\[too large to show\]$/.test(text) ? out[0] : undefined);
+    // The next user message can arrive without agent_settled for the previous turn.
+    this.stopped = Boolean(own?.stopped);
     if (!own) return;
     this.previews.removeChild(own.preview);
     if (!this.working) own.drawn = true;
-    else {
-      if (own.stopped) this.stopped = true;
-      this.unbegun = this.unbegun.filter((one) => one !== own);
-    }
+    else this.unbegun = this.unbegun.filter((one) => one !== own);
   }
 
   /** The turn of what the run sent back has begun, or is over: an Esc is no longer its message's. */
@@ -844,8 +852,9 @@ export class PiScreen {
     switch (event.type) {
       case "agent_start":
         this.working = true;
-        // The echo can arrive before agent_start or after it (placed).
-        if (this.unbegun.some((one) => one.drawn && one.stopped)) this.stopped = true;
+        // Esc can also fall between the echo and agent_start.
+        const drawn = this.unbegun.findLast((one) => one.drawn);
+        if (drawn?.stopped && drawn.text === this.lastUser) this.stopped = true;
         this.turned();
         return this.drawStatus();
       case "agent_settled":
@@ -915,7 +924,8 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop awaiting reconnect says `unsentStop`. A `left` of a paused run says `paused`, one with a
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop awaiting reconnect says `unsentStop` or `unsureStop` if its
+ * answer was lost. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
@@ -1088,7 +1098,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again) screen.detached("reconnecting");
-      for (const resolve of waiting.values()) resolve({ disconnected: true, error: { message: LOST } });
+      for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
       if (paused) {
@@ -1115,5 +1125,7 @@ export async function runPiTui({ runId, attach, post, terminal = new T.ProcessTe
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
-  return { ...result, ...(screen.stopRequest?.kept ? { unsentStop: true } : {}), ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
+  const stop = screen.stopRequest;
+  const waitingStop = stop?.kept ? (stop.lostAck ? { unsureStop: true } : { unsentStop: true }) : {};
+  return { ...result, ...waitingStop, ...(result.left && screen.park ? (screen.park.mode === "paused" ? { paused: true } : { parked: screen.park.mode }) : {}), ...(screen.queued || screen.kept === "unsent" ? { unsent: true } : {}), ...(screen.kept === "unsure" || (screen.sending && !screen.kept) ? { unsure: true } : {}) };
 }

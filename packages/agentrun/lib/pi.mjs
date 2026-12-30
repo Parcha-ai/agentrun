@@ -302,7 +302,10 @@ export const PI = {
     holdUnheard();
     clearTimeout(watch);
     reads.abort();
-    if (how.unsentStop && how.signal !== "SIGHUP") io.stderr.write(`${say}: the stop was not sent. To stop the run, use agentrun runs stop ${inertPlain(runId)}.\n`);
+    if ((how.unsentStop || how.unsureStop) && how.ended === undefined && how.closed?.code !== 1000 && how.signal !== "SIGHUP") {
+      const outcome = how.unsureStop ? "the run may not have got your stop" : "the stop was not sent";
+      io.stderr.write(`${say}: ${outcome}. To stop the run, use agentrun runs stop ${inertPlain(runId)}${targetFlags(values)}\n`);
+    }
     // Left by a SIGTERM or SIGHUP: a run this command started that never sent the TUI anything is cancelled too;
     // otherwise the run goes on. A terminal hung up (SIGHUP) takes nothing.
     if (how.left === "signal") {
