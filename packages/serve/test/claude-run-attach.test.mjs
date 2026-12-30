@@ -177,12 +177,15 @@ test("out: an answer's text goes ahead of it as it is written, without a held va
   assert.deepEqual(sent.slice(pieces.length).map((one) => JSON.parse(one).message?.type), ["result"]);
 });
 
-test("out: each block of an answer is a text of its own; a piece in another form is dropped, and with no word of the held values there are no pieces", () => {
+test("out: each block of an answer is a text of its own, one's end sent once the next begins; a piece in another form is dropped, and with no word of the held values there are no pieces", () => {
   const words = "some words of an answer ".repeat(20);
   const { sent, hub } = screened(redact, undefined, ["hold-me"]);
   hub.send({ live: { id: "m-1", at: 0, text: `${words}hold-` } });
   hub.send({ live: { id: "m-1", at: 2, text: `me ${words}` } });
-  assert.deepEqual(sent.map((one) => JSON.parse(one).live).map(({ at, text }) => [at, words.startsWith(text) || `me ${words}`.startsWith(text)]), [[0, true], [2, true]]);
+  const said = sent.map((one) => JSON.parse(one).live);
+  assert.deepEqual(said.map(({ at }) => at), [0, 0, 2]);
+  assert.equal(`${said[0].text}${said[1].text}`, `${words}hold-`);
+  assert.ok(`me ${words}`.startsWith(said[2].text));
   sent.length = 0;
   for (const live of [null, words, { id: "m 1", at: 0, text: words }, { id: 1, at: 0, text: words }, { id: "m-3", at: "0", text: words }, { id: "m-3", at: 0.5, text: words }, { id: "m-3", at: 0, text: [words] }]) hub.send({ live });
   assert.deepEqual(sent, []);

@@ -38,7 +38,7 @@ function answer(step, i) {
 
 /** The end the host heard of one call of a tool answering BIG, on a session whose window is `options.contextWindow` (the
  *  adapter's) or `spec` (the session's own); and the result OpenCode handed the model. */
-async function ended({ options = {}, spec = {} } = {}) {
+async function ended({ options = {}, spec = {}, finder } = {}) {
   const dir = mkdtempSync(join(ROOT, `t${n++}-`));
   const trace = join(dir, "trace.jsonl");
   writeFileSync(trace, "");
@@ -52,7 +52,7 @@ async function ended({ options = {}, spec = {} } = {}) {
   const lookup = { name: "lookup", description: "Look a thing up.", inputSchema: { type: "object", properties: {} }, replay: "safe", call: async () => ({ text: BIG }) };
   const events = [];
   const store = memorySessionStore();
-  const io = { writer: await store.open(`s-${n}`), models: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) };
+  const io = { writer: await store.open(`s-${n}`), models: { beforeRequest: async () => ({ turn: 1 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event), ...(finder ? { crosses: finder } : {}) };
   const session = await adapter.open({ key: `s-${n}`, label: "task", system: ["You answer."], tools: [lookup], context: "fresh", ...spec }, io);
   try {
     await session.send("Look it up.");
@@ -85,4 +85,12 @@ test("OpenCode, the session's own 16k window wins over the adapter's: the same c
 test("OpenCode, no window known: a 50k result reaches the model whole, within the host bound", async () => {
   const { end } = await ended();
   assert.equal(end.result, BIG);
+});
+
+/** A finder naming one span across every bound: the cut comes back to its start, 100. */
+const crosses = (_text, at) => (at > 100 && at < 45_000 ? [100, 45_000] : undefined);
+
+test("OpenCode, the host's finder (SessionIO.crosses) reaches the tool bridge: the cut stands where it says", async () => {
+  const { end } = await ended({ options: { contextWindow: 16_384 }, finder: crosses });
+  assert.ok(end.result.startsWith(`${BIG.slice(0, 100)}\n[kept 100 of`), end.result.slice(0, 300));
 });

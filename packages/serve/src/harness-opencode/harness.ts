@@ -20,7 +20,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
-import type { GateAnswer, GateCall, HostNotes } from "@parcha/agentrun-kernel";
+import type { GateAnswer, GateCall, HostNotes, CutSpan } from "@parcha/agentrun-kernel";
 import { SessionHalt, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { hostNoteEntry, hostNoteText, journalRecords, journalTurn, NativeJournal, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, transcriptOf, type ResultBudget, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 import { peerModeOf, startModelProxy, type ModelProxyHooks, type ModelProxyOptions, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -104,6 +104,8 @@ export interface OpenCodeHarnessOptions {
   /** The host's gate (SessionIO.gate), which the kernel's tool bridge asks about each call before anything of it is
    *  written: allow, a deny in the host's words, or a park. Absent: every call runs. */
   gate?: (call: GateCall) => Promise<GateAnswer>;
+  /** The host's finder of spans no cut of a tool result may stand inside (SessionIO.crosses). */
+  crosses?: CutSpan;
 }
 
 /** What the adapter holds of the drive in flight, to stop its turn. */
@@ -380,6 +382,7 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
       ...(gate ? { gate: async (call: GateCall) => (await barrier(), gate(call)) } : {}),
       beforeNever: () => barrier(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
+      ...(options.crosses ? { crosses: options.crosses } : {}),
     });
     // A resumed session: each call OpenCode started and never ended goes through the shared decision before OpenCode
     // starts again. A call that never reached its intent runs through the bridge under its own id (the gate, its intent,

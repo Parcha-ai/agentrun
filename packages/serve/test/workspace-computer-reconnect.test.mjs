@@ -70,7 +70,7 @@ function syncedComputer(root, epoch) {
 
 /** A claim of one Modal sandbox, or a Daytona one or desktop with the run's folder synced into it (`synced`), at $0.002 a second, its
  *  clock moved by hand (`pass`). `machine`: the first computer's. */
-async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {}, before } = {}) {
+async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced = kind === "desktop", capUsd = 100, parks, listed = false, deps = {}, before, gone, making } = {}) {
   const { store, dir, clock } = await storeOn(t);
   await queued(store);
   const held = await store.claim("run-1", "runner", { leaseMs: 3_600_000 });
@@ -103,7 +103,9 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
     check: () => [], prepareImage: async () => ok("prepared"),
     // Those of an earlier claim its runner never let go: read only where a test asks for it (`listed`).
     list: async () => ok(listed ? [...machines.values()].filter((one) => !seen.released.includes(one.id)).map((one) => ({ ref: { id: one.id, name: one.id }, labels: one.labels })) : []),
-    async create(spec) { const id = `c${seen.created.length + 1}`; seen.created.push(id); newMachine(id).labels = spec.labels; return ok({ id, name: id }); },
+    // Whether its vendor says a computer let go is gone (`gone`): only a provider that can say it has it.
+    ...(gone ? { gone: async ({ id }) => (seen.asked = (seen.asked ?? 0) + 1, gone(id, seen)) } : {}),
+    async create(spec) { const id = `c${seen.created.length + 1}`; seen.created.push(id); const refused = making?.(id); if (refused) return refused; newMachine(id).labels = spec.labels; return ok({ id, name: id }); },
     async connect({ id }) {
       seen.connects += 1;
       const machine = machines.get(id);
@@ -892,10 +894,11 @@ const looks = (seen) => seen.sent.filter(([, method, params]) => method === "scr
 const LOOK = { withinMs: 200, pauseMs: 5 };
 /** A phone's start whose looks answer `shots` in turn (past them, a picture): "cut" ends the connection, "none" is an
  *  error, "empty" a picture of no bytes, "silent" never answers. */
-async function started(t, shots, { releases = [] } = {}) {
+async function started(t, shots, { releases = [], gone, signal, making, connecting } = {}) {
   let given;
   const take = (one) => {
     given = one;
+    one.machine.connect = connecting?.(one.machine.id);
     one.machine.hold = (method) => {
       if (method !== "screen.shot") return undefined;
       const shot = shots.shift();
@@ -907,7 +910,7 @@ async function started(t, shots, { releases = [] } = {}) {
     };
     Object.defineProperty(one.machine, "releasing", { get: () => (releases.shift() === "fails" ? err("vendor") : ok()) });
   };
-  const outcome = await claim(t, { kind: "phone", before: take, deps: { screenLook: LOOK } }).then((one) => ({ one }), (error) => ({ error }));
+  const outcome = await claim(t, { kind: "phone", before: take, ...(gone ? { gone } : {}), ...(making ? { making } : {}), ...(signal ? { signal } : {}), deps: { screenLook: LOOK } }).then((one) => ({ one }), (error) => ({ error }));
   const rows = await given.store.computerIntervals.forRun("run-1");
   return { ...outcome, ...given, rows, line: given.seen.lines.find((words) => words.includes("phone_no_picture")) };
 }
@@ -922,6 +925,61 @@ for (const shots of [["cut", "cut"], ["none", "none"], ["empty", "empty"], ["sil
     assert.ok(!seen.lines.concat(seen.notes).join().includes("SECRET"));
   });
 }
+
+test("a new phone that shows no screen is given back and one other is made once its vendor says it is gone; the second is an ordinary phone, and only it was ever connected to", async (t) => {
+  const says = [ok(false), err("vendor"), ok(true)];
+  const { one, seen, rows, line } = await started(t, ["cut", "none"], { gone: () => says.shift() });
+  assert.deepEqual([seen.created, seen.released, seen.asked, looks(seen)], [["c1", "c2"], ["c1"], 3, 3]);
+  assert.deepEqual(rows.map((row) => [row.providerId, row.connectedAt != null, row.endedAt !== null]), [["c1", false, true], ["c2", true, false]]);
+  assert.match(line, /phone_no_picture .*ended=true/);
+  await one.answer.release();
+  assert.deepEqual(seen.released, ["c1", "c2"]);
+});
+
+test("a second phone that shows no screen either is given back too, and no third is made", async (t) => {
+  const { error, seen, rows } = await started(t, ["none", "none", "none", "none"], { gone: () => ok(true) });
+  assert.match(error?.message, /the phone could not show its screen, so the run did not use it\. Start again for another one$/);
+  assert.deepEqual([seen.created, seen.released, looks(seen)], [["c1", "c2"], ["c1", "c2"], 4]);
+  assert.deepEqual(rows.map((row) => [row.connectedAt ?? null, row.endedAt !== null]), [[null, true], [null, true]]);
+});
+
+// What the ordinary start tries again (launchUnreached), never does so past the one phone made for a black one.
+const LATE = () => err("not_ready");
+for (const [how, options] of [["is not made in time", { making: (id) => (id === "c2" ? LATE() : undefined) }], ["can't be connected to in time", { connecting: (id) => (id === "c2" ? LATE() : undefined) }]]) {
+  test(`a second phone that ${how} is the start's failure: no third is asked for`, async (t) => {
+    const { error, seen } = await started(t, ["none", "none", "none", "none"], { gone: () => ok(true), ...options });
+    assert.ok(error);
+    assert.deepEqual(seen.created, ["c1", "c2"]);
+  });
+}
+
+test("a phone with no picture that is itself the second made, after one that could not be connected to, is the last", async (t) => {
+  const { error, seen } = await started(t, ["none", "none", "none", "none"], { gone: () => ok(true), connecting: (id) => (id === "c1" ? LATE() : undefined) });
+  assert.match(error?.message, /could not show its screen/);
+  assert.deepEqual([seen.created, seen.asked], [["c1", "c2"], undefined]);
+});
+
+for (const [how, says] of [["still says it is there", () => ok(false)], ["never answers right", () => err("vendor")], ["throws", () => { throw new Error("SECRET"); }]]) {
+  test(`no second phone beside a first one whose vendor ${how}, asked a few times and no more`, async (t) => {
+    const { error, seen } = await started(t, ["none", "none"], { gone: says });
+    assert.match(error?.message, /could not show its screen/);
+    assert.deepEqual([seen.created, seen.asked], [["c1"], 6]);
+    assert.ok(!seen.lines.concat(seen.notes).join().includes("SECRET"));
+  });
+}
+
+test("no second phone where the first one's delete never answered ok: its vendor is not even asked", async (t) => {
+  const { error, seen } = await started(t, ["none", "none"], { gone: () => ok(true), releases: ["fails", "fails", "fails", "fails", "fails", "fails"] });
+  assert.match(error?.message, /did not use it, and its provider has not ended it yet$/);
+  assert.deepEqual([seen.created, seen.asked], [["c1"], undefined]);
+});
+
+test("a stop while the first phone is given back ends the start: no second is made", async (t) => {
+  const stopped = new AbortController();
+  const { error, seen } = await started(t, ["none", "none"], { gone: () => (stopped.abort(), ok(true)), signal: stopped.signal });
+  assert.ok(error);
+  assert.deepEqual([seen.created, seen.asked], [["c1"], 1]);
+});
 
 test("a new phone that shows its screen at the second look is an ordinary phone, on the connection that look was made on, and is not looked at again when its connection comes back", async (t) => {
   const { one, seen, rows, line, machine } = await started(t, ["cut"]);
