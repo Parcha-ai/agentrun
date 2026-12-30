@@ -365,6 +365,9 @@ export interface AdapterRunSpec {
    *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. Absent
    *  (a harness module's own spec), a message with files is refused, never sent without them. */
   readonly messageFiles?: (command: Command, stopped: AbortSignal) => Promise<Command>;
+  /** What the agent takes for today (person-day.ts dayToSay): a message that was written on another day says so. Absent (a
+   *  harness module's own spec), each message that has a day says it. */
+  readonly runDays?: () => readonly string[];
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -1575,7 +1578,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       if (!("command" in filed)) return filed;
       command = filed.command;
     }
-    command = sayPersonDay(command);
     // The session is still new and this is no reopen's message (the claim has yet to send the run's input), or the run's
     // learned workflow runs first, or a message before it still waits for either: it waits for the input, off the runner's
     // delivery, as a computer channel's call does (channelCommand). The runner hands the run's rows on one at a time, each
@@ -1869,7 +1871,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // refuseLeftovers).
     if (claimPhase.reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
     if (handingBack) return { later: "the run has answered and waits for its computer to be handed back before it ends: the message opens it again as a new turn once its end is in" };
-    const text = typeof (command.body as { text?: unknown } | null)?.text === "string" ? (command.body as { text: string }).text : "";
+    // Its day is compared as it is handed over, for a message can wait here past midnight.
+    const textNow = (): string => {
+      const said = sayPersonDay(command, specNow?.runDays?.()).body as { text?: unknown } | null;
+      return typeof said?.text === "string" ? said.text : "";
+    };
+    const text = textNow();
     // A message that answers nothing (a trigger's, answers: false) waits for the turn's end and runs as a turn of its
     // own, never steering the turn in flight, and never as a waiting call's answer. A team's (mid_turn) is read at the
     // turn's next step instead, where no person's answer can be due: the run asks none, and no call waits for one.
@@ -2014,7 +2021,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // message's words, which one that joins the ending turn would not.
     if (!session.steer || holding || (session.ending && unreadSteers().length === 0) || (given !== undefined && !askedLast && stopKept(given)) || behindStopped(given) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
-      afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}) });
+      afterTurn.push({ commandId: command.id, text, textNow, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}) });
       return { taken: true };
     }
     if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientId, askOpen, placeInSession));
@@ -6097,7 +6104,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           wakeInbox();
           return { refused: `no call of this run waits for approval ${JSON.stringify(approval ?? "")}` };
         }
-        inbox.push(sayPersonDay(command));
+        inbox.push(sayPersonDay(command, specNow?.runDays?.()));
         wakeInbox();
         return { taken: true };
       }
