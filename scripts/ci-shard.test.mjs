@@ -193,6 +193,13 @@ test("a suite that runs as a whole gets a folder of its own for its results: pi-
   assert.equal(open.status, 1, open.output);
   assert.match(open.output, /^test-run: LEFT OPEN .*open\.test\.mjs was still there 1 s after its last test/m, open.output);
   assert.ok(open.seconds < 25, `${open.seconds} s`);
+  // The suite's own preload checks what a file left, and node runs no root hook after one that throws.
+  const checked = await run('whole-checked', {
+    'test/preload.mjs': "import { after } from 'node:test'; after(() => { throw new Error('planted: left behind'); });",
+    'test/open.test.mjs': "import { createServer } from 'node:net'; import test from 'node:test'; test('leaves a server', () => { createServer().listen(0, '127.0.0.1'); });",
+  }, { CI_SHARD_LEFT_OPEN_MS: '1000' });
+  assert.equal(checked.status, 1, checked.output);
+  assert.match(checked.output, /^test-run: LEFT OPEN .*open\.test\.mjs was still there 3 s after its last test, its clean-up not over/m, checked.output);
   const cut = await run('whole-cut', {
     'test/cut.test.mjs': "import test from 'node:test'; test('leaves', async () => { await new Promise((r) => setTimeout(r, 50)); process.exit(0); }); test('never ran', () => {});",
     'test/whole.test.mjs': whole,

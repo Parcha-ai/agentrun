@@ -44,7 +44,9 @@ const [{ leftOpenFlag, reporterFlags }, { describeResults, readResults }] = fold
   ? await Promise.all(["test-run.mjs", "test-run-results.mjs"].map((name) => import(`../../serve/scripts/${name}`))) : [{}, {}];
 const kept = folder && resolve(folder, "results.ndjson");
 if (kept) { mkdirSync(dirname(kept), { recursive: true }); writeFileSync(kept, ""); }
-const run = spawnSync(process.execPath, [...preload, "--test", ...concurrency, ...(kept ? reporterFlags("stdout", kept) : []), ...(kept && leftOpenMs ? [leftOpenFlag(leftOpenMs)] : []), ...files], { cwd: ROOT, stdio: "inherit", env });
+// Before the preload: node runs no root hook after one that throws, as the preload's check does.
+const leftOpen = kept && leftOpenMs ? [leftOpenFlag(leftOpenMs)] : [];
+const run = spawnSync(process.execPath, [...leftOpen, ...preload, "--test", ...concurrency, ...(kept ? reporterFlags("stdout", kept) : []), ...files], { cwd: ROOT, stdio: "inherit", env });
 let status = run.status ?? 1;
 if (kept) {
   const paths = files.map((file) => join(ROOT, file)), read = readResults(readFileSync(kept, "utf8"), paths);
