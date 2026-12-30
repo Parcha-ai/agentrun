@@ -12,7 +12,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
-import { loseClaim, releasedRunners } from "./store-target.mjs";
+import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";

@@ -2410,11 +2410,11 @@ for (const [name, client, drainMs] of [
 
 // A wake the run set on itself, once the run is paused idle under its open terminal.
 const WAKES = { name: "wake", arguments: JSON.stringify({ action: "set", reason: "Look again.", in_s: 36_000 }) };
-/** Runs whose model sets a wake when told to, and does as `then` says at any other request. */
-async function wakingServe(t, more = {}, then = () => "Codex answered.") {
+/** Runs whose model sets a wake when told to, and does as `then` says at any other request; `idle`: the bound they pause at. */
+async function wakingServe(t, more = {}, then = () => "Codex answered.", idle = IDLE) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
   const sets = (body) => JSON.stringify(body.input?.findLast((item) => item.role === "user") ?? "").includes("set a wake") && body.input.at(-1).type !== "function_call_output";
-  const server = await codexServe(t, { childRuns: {}, ...more }, { attachIdleMs: IDLE }, (body) => (sets(body) ? WAKES : then(body)), { FAKE_CODEX_MODEL: "responses" });
+  const server = await codexServe(t, { childRuns: {}, ...more }, { attachIdleMs: idle }, (body) => (sets(body) ? WAKES : then(body)), { FAKE_CODEX_MODEL: "responses" });
   assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
   return { ...server, asked: () => server.gw.seen.length };
 }
@@ -2444,17 +2444,18 @@ test("a codex run's own wake opens its idle pause on the key the run holds, also
   assert.deepEqual([...new Set(server.gw.seen.map(({ auth }) => auth))], [`Bearer ${key}`]);
 });
 
-for (const [what, stop] of [
+// `idle`: the late stop is sent some 2.5 s after the answer, before the pause.
+for (const [what, stop, idle] of [
   ["the turn was stopped from the terminal", async (tui, turn) => tui.ask("turn/interrupt", { threadId: "any", turnId: await turn("hold this") })],
   ["the turn was stopped from the terminal and its runner was lost", async (tui, turn, server, id) => {
     await tui.ask("turn/interrupt", { threadId: "any", turnId: await turn("hold this") });
     await until(async () => (await read(server.api, id)).state === "idle", "the turn over", 30_000);
     await loseClaim(server.data, id);
   }],
-  ["the stop came once the turn was over", async (tui, turn) => { const turnId = await turn("one more"); await answered(tui); await tui.ask("turn/interrupt", { threadId: "any", turnId }); }],
+  ["the stop came once the turn was over", async (tui, turn) => { const turnId = await turn("one more"); await answered(tui); const told = await tui.ask("turn/interrupt", { threadId: "any", turnId }); assert.ok(!Array.isArray(told), `the stop never arrived, the socket was closed: ${JSON.stringify(told)}`); }, IDLE_AGAINST + 1_000],
 ]) {
   test(`a codex run paused idle after ${what}: its own wake waits for the person's next turn, and comes once after it`, { timeout: 300_000 }, async (t) => {
-    const server = await wakingServe(t, {}, (body) => (JSON.stringify(body.input.findLast((item) => item.role === "user")).includes("hold this") ? new Promise((resolve) => setTimeout(resolve, 60_000, "Late.").unref()) : "Codex answered."));
+    const server = await wakingServe(t, {}, (body) => (JSON.stringify(body.input.findLast((item) => item.role === "user")).includes("hold this") ? new Promise((resolve) => setTimeout(resolve, 60_000, "Late.").unref()) : "Codex answered."), idle);
     const { id, tui } = await goes(t, server);
     const before = server.asked();
     tui.got.length = 0;
