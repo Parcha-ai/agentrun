@@ -991,7 +991,8 @@ export function openCodeHarness(options: OpenCodeHarnessOptions, control?: (driv
           if (declined) {
             trailing = "";
             text = text.trimEnd();
-            const delta = text ? "\n\n" + declined : declined;
+            const refused = declined.trimStart();
+            const delta = text ? "\n\n" + refused : refused;
             say(delta);
             text += delta;
           }

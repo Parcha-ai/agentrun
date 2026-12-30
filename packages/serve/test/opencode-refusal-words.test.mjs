@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { STEP_BROKE_ONCE, STEP_FAILED_CODE } from "@parcha/agentrun-harness-acp";
 import { foldSession } from "@parcha/agentrun-kernel/kernel";
 import { transcriptOf } from "@parcha/agentrun-kernel/process";
 import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
@@ -56,6 +55,8 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     ["text ending in a newline then refusal", { text: "Sorry.\n", refusal: words }, "Sorry.\n\n" + words],
     ["text ending in a blank line then refusal", { text: "Sorry.\n\n", refusal: words }, "Sorry.\n\n" + words],
     ["text ending in extra newlines then refusal", { text: "Sorry.\n\n\n", refusal: words }, "Sorry.\n\n" + words],
+    ["text then a refusal that starts with a blank line", { text: "Sorry.", deltas: ["\n\n", words], refusal: "\n\n" + words }, "Sorry.\n\n" + words],
+    ["a refusal alone that starts with a blank line", { refusal: "\n\n" + words }, words],
     ["blank text then refusal", { text: " \n ", refusal: words }, words],
     ["text then blank refusal", { text: "Sorry.", refusal: " \n " }, "Sorry."],
     ["ordinary text with trailing whitespace", { text: "Still here. \n\n\n" }, "Still here. \n\n\n"],
@@ -87,7 +88,8 @@ for (const [name, program] of [["stand-in", standIn], ["pinned", undefined]]) {
     t.after(async () => { await session.close(); rmSync(sessionsDir, { recursive: true, force: true }); });
     await session.send("Start.");
     if (expected === null) {
-      assert.deepEqual(await session.turnEnd(), { status: "failed", error: `${STEP_FAILED_CODE}: ${STEP_BROKE_ONCE}` });
+      // An answer that ended cleanly with nothing said: whether the model is asked to go on is the server's to decide.
+      assert.deepEqual(await session.turnEnd(), { status: "completed" });
       assert.deepEqual([live, await answers()], [[], []]);
       return;
     }
