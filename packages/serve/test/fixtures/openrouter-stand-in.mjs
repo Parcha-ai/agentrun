@@ -13,7 +13,9 @@ const real = globalThis.fetch;
 const pipe = Number(process.env.AGENTRUN_SECRETS_FD ?? NaN);
 if (dir && Number.isInteger(pipe)) {
   const read = fs.readSync;
-  const given = { environment: readFileSync("/proc/self/environ", "utf8"), arguments: readFileSync("/proc/self/cmdline", "utf8"), pipe: "" };
+  // Linux shows both as other processes read them; where there is no /proc (macOS), the process's own view as it starts.
+  const shown = (name, own) => (existsSync(`/proc/self/${name}`) ? readFileSync(`/proc/self/${name}`, "utf8") : own.join("\0"));
+  const given = { environment: shown("environ", Object.entries(process.env).map(([name, value]) => `${name}=${value}`)), arguments: shown("cmdline", [process.execPath, ...process.execArgv, ...process.argv.slice(1)]), pipe: "" };
   fs.readSync = (fd, buffer, offset, length, position) => {
     const got = read(fd, buffer, offset, length, position);
     if (fd === pipe) {
