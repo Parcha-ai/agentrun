@@ -644,7 +644,13 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "label",
@@ -4720,7 +4726,13 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "archived",
