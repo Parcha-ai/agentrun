@@ -9,10 +9,11 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { servedApiOnly, servedScoped } from "../dist/api-only.js";
 import { liveLocationFrom } from "../dist/device-answers.js";
+import { ONE_PLACE, SHARED } from "../dist/device-kinds/location.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
+import { asOnePlace, endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -919,6 +920,14 @@ for (const times of [0, 4]) test(`an answer that shares, taken by a runner not t
   await run.step("heard");
   await follow(api, run.id, ["completed"]);
   assert.equal((await run.view()).result.final_answer, "One place.");
+});
+
+test("an answer that shares has its words changed for a runner not told so, and none put in where it has none", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const answers = [{ question: 0, given: { ...gate(), live: true } }];
+  assert.deepEqual((await asOnePlace(store, "run-words", { kind: "steer", body: { answers } })).body, { answers });
+  const { text } = (await asOnePlace(store, "run-words", { kind: "steer", body: { answers, text: `Here${SHARED}` } })).body;
+  assert.equal(text, `Here${ONE_PLACE}`);
 });
 
 test("a read of the place that a runner's end cut off is no read at the next one, which is not told that its server offers it", { timeout: 120_000 }, async (t) => {

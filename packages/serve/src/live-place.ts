@@ -112,7 +112,7 @@ export async function asOnePlace(store: Settings, runId: string, command: Comman
   const body = command.body as { text?: unknown; answers?: unknown } | null;
   if (command.kind !== "steer" || !Array.isArray(body?.answers) || !body.answers.some((one) => one?.given?.live)) return command;
   await endUnread(store, runId);
-  return { ...command, body: { ...body, text: String(body.text).replaceAll(SHARED, ONE_PLACE) } };
+  return { ...command, body: { ...body, ...(typeof body.text === "string" ? { text: body.text.replaceAll(SHARED, ONE_PLACE) } : {}) } };
 }
 
 /** Words of `by` that the run's model reads and no command keeps (a terminal's `!command`): anybody's but the sharer's end
