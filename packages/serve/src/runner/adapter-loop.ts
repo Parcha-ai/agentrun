@@ -3918,7 +3918,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // The cap a raise left the run at, before any request of this claim, through the one reader the run view and its
         // budget card read too (capNowOf: the newest raise entry, else the launch's cap): a claim that takes over a raised
         // run (a resume, another runner's, a restarted server's) holds it to the raise, never the launch's cap.
-        // Its allowances the same way (allowancesNowOf: the same raise's, else the launch's from the spec).
+        // Its allowances the same way (allowancesNowOf: the newest raise's that names any, else the launch's from the spec).
         if (spec.cap) {
           let entries = await entriesOf(gate.journal, root.id, context);
           // A lower cap the message that reopened the run carried: journaled before anything else reads the cap.
