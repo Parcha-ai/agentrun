@@ -3235,8 +3235,9 @@ is `ollama/<tag>` in `harnesses[].models` and `harnesses[].free_models` for pi a
 route translates, and the console names it
 `<tag> · local (Ollama)`, on a run's page too (from the run's `tokens` usage line, `provider` `ollama` and `model` the
 tag), so a run on the default says which model it ran on. An embedding model is left out. A model pulled after the server shows in capabilities
-within half a minute (the listing is kept that long, and asked again behind the next answer). A down or stuck Ollama
-slows nothing: the listing has 2 seconds in all and follows no redirect. A listing that fails is never kept as one:
+within half a minute (the listing is kept that long, one with no models 3 seconds, and asked again behind the next
+answer). A down or stuck Ollama slows nothing: the listing has 2 seconds in all and follows no redirect. A listing
+that fails is never kept as one:
 past its deadline or with an answer of the wrong shape, the models listed before it stay; refused (Ollama is not
 running), none do. Either way Ollama is asked again behind the next answer, so an Ollama that comes back or starts
 after the server shows in the answer after that. A run never waits on the listing: one on `ollama/<tag>` asks that model's `/api/show` alone (10
@@ -3461,8 +3462,10 @@ loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare n
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
 declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
-among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
-extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. The run offers 3D and motion files as downloads.
+Binary glTF (`.glb`) keeps its own type. Files ending in `.fbx`, `.obj`, `.stl`, `.ply`, `.usdz`, `.gltf`, `.mtl` or `.bvh`
+are served as `application/octet-stream`. A response that declares HTML or starts with markup is refused for those files.
+Other types need an extension matching the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
 
@@ -3479,6 +3482,10 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
   Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
   `media_failed`, and files saved and jobs charged before it stay as they are.
+
+For a model or motion output with MIME type `application/octet-stream`, `media.save` keeps the original
+extension. For example, save an OBJ output as `mesh.obj`. These files are available for download only
+and cannot be staged as inputs to another job.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
@@ -3552,9 +3559,9 @@ is used in its place.
   request routes (`/fal-requests/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the
   URLs fal answers. For one release, a gateway whose `/fal-submit` answers 404 gets the submit once more on its older
   queue route (`/fal-queue/<model>`), and that job is read there (`/fal-queue/<owner>/<app>/requests/<id>`).
-  Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
-  result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
-  host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+  Every request carries the run's key, and a redirect is an error, never followed. Images, audio, video and the model
+  and motion files listed under `web_save` are saved under `media/` (at most 16) through the same download guard.
+  The key never goes to fal's file host. Other outputs, including ZIP archives, keep their URL in `unsaved`.
 - **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
   settled usage for the final charge. A host can credit the submission after the error. The tool reports
   `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
@@ -4378,7 +4385,7 @@ not waited on to the two minutes; a stop monid does not take (a 409) reads the r
 answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. A file an answer names (a
 `download_link` in its output, on monid's own storage) is saved in the run's files under `media/` before the link expires,
-with no shell needed: images, audio, video and `.glb` models, at most 16 an answer and two minutes in all, by the download
+with no shell needed: images, audio, video and the same model and motion files as fal, at most 16 an answer and two minutes in all, by the download
 `web_save` makes (public addresses alone, on every redirect, and its size limit). The answer then begins with
 `saved_files` (`file`, `path`, `bytes`, `content_type`) and, for a file that was not saved, `unsaved_files` (`file`, and
 why as `refused` or `error`); `file` is its place among the answer's download links, from 1, and neither list repeats a
@@ -5609,8 +5616,15 @@ revision saved it, another computer than the lead's (none at all is fine) or one
 provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
 a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
 back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
-don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+don't count. A run whose start gave it tool quotas or a budget for each turn starts no workers, nor does one
 that is denied the tool `wake`: no wake would tell it of their end.
+
+A lead with browser send limits can start workers only through a launch hook, and starts none if its start named
+no account. The host must send `AgentRun-Browser-Sends` for the same account (workspace or fetch group).
+For each of `run` and `day`, the worker keeps the lower limit when both the lead and host name one, or the only
+limit named. If the account no longer has limits, a server token can send `none` alone, without a note, on servers
+advertising `features.browser_sends.none`. The worker then runs without limits on sends. If the header is missing
+or the account differs, the worker does not start and the lead sees why in the team list.
 
 A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
 alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
@@ -5623,7 +5637,9 @@ message's `revision` is refused for a worker's run, and a launch hook is told th
 
 **How it hears of them.** The lead's first start writes its wake, one for all its workers. It wakes the lead when one
 ends, asks, stops at its cap or did not start, in ids and fixed words; the lead reads the rest with `team`. It stands while
-a worker is open and is off once the last one ended. A person who removes it keeps it off. A worker's file is copied into
+a worker is open and is off once the last one ended. A person who removes it keeps it off. Where a stop or a host's
+lasting refusal put it to rest, a person's message to the lead (`POST /runs/{run_id}/messages`) takes it up again; what is
+typed in the lead's open terminal doesn't. A worker's file is copied into
 the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
@@ -6117,7 +6133,7 @@ failed, 2 when nothing ran. The runner, the graders and the report are in
 | `GET /stats` | This server's own route, outside the contract (`x-agentrun-serve: "stats/1"`): the agents, the runs (`total`, `active`, `needs_input`, `failed`, `needs_review`, `status_unknown`), each agent's run count, the cost and what is archived, read from the agent store's aggregates and verified source reports; source completion counters are read when needed to separate overlapping usage. Archived agents and runs are left out of every number but `archived`. A completed or cancelled run counts only in `runs.total`, but for an escalated one (completed, waiting for a person's review), which `needs_review` (`stats/3`) counts; `failed` never does. Each running run is in exactly one of `active` (queued or working) and `needs_input` (`input_required`), both from the runs this server holds, and `status_unknown`: a running run it does not hold, or holds as ended before its end is written. `cost.usd` sums the runs that ended with a cost and is null when none did, never $0, with `basis` (`reported`, `estimate` or `unpriced`: [A run's cost](#a-runs-cost-its-tokens-and-its-basis)), or null beside a null `usd`; `unknown_runs` counts the rest. `analytics` (`stats/2`) sums the runs' metrics over the runs not archived that the `from` and `to` query parameters (RFC 3339 date-times to the millisecond, an impossible one or a finer fraction refused; runs started in [`from`, `to`)) and `agent` pick, each optional, 400 when malformed: `filter` echoes them; `totals` (runs, completed, an escalated run included, `needs_review` (`stats/3`), failed, never an escalated run, `runs_with_metrics`, `runs_with_token_metrics`, tokens and each token kind, requests, unmetered, `cost_usd` and `unknown_cost_runs`), `time` (`wall_ms` over the ended runs, `active_ms` where metrics have it), `by_harness_effort`, `by_day` (UTC), `by_source` (`live` or the import source) and the top 20 `tools`. Token totals sum only runs with every token counter reported, counted by `runs_with_token_metrics`; other runs remain in `runs` but cannot hide the known partial total. If runs exist but none reports a complete count, `tokens` is null; an empty scope is zero. Individual token-kind totals remain null when a measured run reports that counter as unknown. `analytics.usage` combines recorded runs and connected source reports ([Unified token usage](#unified-token-usage)). `learning` (`learning/1`) counts the runs that tried to learn over the same filters, from the store ([Learning](#learning)). The query bounds `analytics` and `learning` alone. |
 | `GET /runs/{id}/graph` | A workflow run drawn, live: its workflow, the DSL's `workflowGraph`, each node's state (a map's items with their labels and the branch each route took for them, a route's branch), every decision with its receipt (answers, evidence, the state the judge saw, image links), every call with its input and output, and the totals (cost, null when any part is unknown). While the run goes it reads the run process's `live.json`, rewritten every 300 ms, never the run's store, which the process holds; once it ended, its store is read lock-free, so a poll never waits on it and never answers `home_busy`. An agentic run has none (`404`). |
 | `GET /runs/{id}/usage` | This server's own (`runusage/1`): what one run cost, line by line: its model requests by model and provider, its paid tool calls by who charged for them, its browser time by provider, its computers' time by provider and resource (`runusage/4`), each line by the attempt it was made in and whether that attempt is billable, with `infra_usd` beside them (`runusage/5`) and the absorbed time of browsers a create race left (`runusage/7`), joining to its `cost.usd` ([A run's cost, line by line](#a-runs-cost-line-by-line)); beside them its browser sessions (`runusage/2`) and the computers it made, each from its create to its proven delete (`runusage/3`). Lines once the run ended; `reason` says why there are none. A purged run's usage outlives its content: its purge keeps this answer, served with `purged: true` and `purged_at` (`runusage/8`). |
-| `GET /runs/{id}/trace` | A run's trace, for a person who debugs it: each model request that answered and each tool call as one span, in the order they started. A span has its `kind` (`model` or `tool`), its `name` (the model, or the tool), when it started and ended, how it ended (`status`), and the span it ran under (`parent_id`: the request that made a call, the call a subagent's request was started by). A model request also has its `tokens` (`input` not read from cache, `cache_read`, `cache_write`, `output`, and `reasoning` where reported), and its `usd`. A tool call also has the head of its arguments and of its output, as its Timeline rows show them, and what was charged under it (`usd`, `charged`, `not_metered`). A call that asked for approval ends as its approval did: `waiting` until it is answered, `refused` on a deny, `interrupted` when it was withdrawn with its run. Nothing is measured again or estimated: `model_requests` says what the run's record keeps. `priced`: each request is a span with its cost. `tokens_only`: a workflow run. Its model nodes' requests carry tokens and no cost, since the run's cost is its booking's; each of its decisions (a judge's, a route's, a verify's request) is a span too (`decision: true`), named by the model its provider answered with and labelled by its node, with its own cost. On any harness, a request this server sent beside the harness's own through the session's model proxy is a span too, with its booked tokens and cost: a learned workflow's model node's, under the workflow's call, labelled by its node (`agent_label`) with the `tier` it named, where the call's record says which node it was (else labelled `learned_workflow`), and a replay's or an audit shadow's grader's, labelled `grader`. `not_recorded`: a CLI harness's record keeps no request, so its trace is its tool calls. A computer's own time is its provider's to bill and is in no span. Readable while the run goes; one read serves the run's first 2,000 spans and counts the rest in `dropped`. Its words are cut as the Timeline's are, and a run whose handed sign-in can't be read back is refused (`403`), as its graph is. The console's Dev tools tab reads it. |
+| `GET /runs/{id}/trace` | A run's trace, for a person who debugs it: each model request that answered and each tool call as one span, in the order they started. A span has its `kind` (`model` or `tool`), its `name` (the model, or the tool), when it started and ended, how it ended (`status`), and the span it ran under (`parent_id`: the request that made a call, the call a subagent's request was started by). A model request also has its `tokens` (`input` not read from cache, `cache_read`, `cache_write`, `output`, and `reasoning` where reported), and its `usd`; one that passed the session's model proxy has the names of the tools it offered its model (`tools_offered`: names alone, whether or not one was called), given only where the list changes: a span without it offered what the last model span before it with its `parent_id` and `agent_label` did. A tool call also has the head of its arguments and of its output, as its Timeline rows show them, and what was charged under it (`usd`, `charged`, `not_metered`). A call that asked for approval ends as its approval did: `waiting` until it is answered, `refused` on a deny, `interrupted` when it was withdrawn with its run. Nothing is measured again or estimated: `model_requests` says what the run's record keeps. `priced`: each request is a span with its cost. `tokens_only`: a workflow run. Its model nodes' requests carry tokens and no cost, since the run's cost is its booking's; each of its decisions (a judge's, a route's, a verify's request) is a span too (`decision: true`), named by the model its provider answered with and labelled by its node, with its own cost. On any harness, a request this server sent beside the harness's own through the session's model proxy is a span too, with its booked tokens and cost: a learned workflow's model node's, under the workflow's call, labelled by its node (`agent_label`) with the `tier` it named, where the call's record says which node it was (else labelled `learned_workflow`), and a replay's or an audit shadow's grader's, labelled `grader`. `not_recorded`: a CLI harness's record keeps no request, so its trace is its tool calls. A computer's own time is its provider's to bill and is in no span. Readable while the run goes; one read serves the run's first 2,000 spans and counts the rest in `dropped`. Its words are cut as the Timeline's are, and a run whose handed sign-in can't be read back is refused (`403`), as its graph is. The console's Dev tools tab reads it. |
 | `POST /runs/{id}/pause`, `POST /runs/{id}/resume` | A workflow run: what is in flight finishes, and no node, model call or decision starts until it is resumed. Its status reads `paused`, and stays so across a server restart. An agentic run is `501`, an ended one `409`. |
 | `POST /workflows/validate` | `{workflow, tools?}`: every issue a save would refuse (`[{path, code, message}]`, the DSL's validation with code not run) and what this host lacks as `warnings`. Writes nothing. A refused save's `422` carries each issue as a field under `definition.workflow`, with its `code`. |
 | `GET /settings/tool-keys`, `PUT` and `DELETE /settings/tool-keys/{id}` | [Tool keys](#tool-keys), this server's own routes (`x-agentrun-serve: "toolkeys/1"`): each key's fields by name and where each is set, never a value; save one sealed, or forget it. |
@@ -6831,6 +6847,7 @@ the workspace or their account ends. A removal ends the token for good and close
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
 Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
 itself in the store, its name included, also for ones removed earlier.
+A run whose own computer is removed from its account is stopped.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
@@ -7877,11 +7894,14 @@ Such a question can also ask to follow the person while the agent works (experim
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
 start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
-for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
-beside a server is. A runner started apart is not told, so its agents read none. The
-question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
-one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
-`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+for a single place. A runner started apart (`agentrun-serve runner`) takes both settings from its own environment:
+without them its agents are not offered this, a question that asks for it all the same is not asked, no shared place is
+read there, and one that is on ends as such a runner takes the run or the answer. Set both on the runners first and on
+the server last; to turn it off, begin with the server. Turn it on only once no runner of a build from before this
+setting works on the store: one that ends a run leaves the shared place there, and a message that opens the run again
+would find it, till its time is over. The question then carries `live: true`, and only an answer whose `given` has
+`live: true` too begins it: one without gives the one place. From then on the client that answered sends
+`PUT /v2/runs/{id}/location` with `latitude`, `longitude`, `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
 answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
@@ -8651,13 +8671,17 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API uses `GET /v2/runs?scope=active` and `scope=review` (also on an agent's runs route), with `limit`
-and opaque `next_cursor`. Scope is filtered before pagination; cursors are tied to the scope and agent filters.
+The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
+route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
+If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
+The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+a short or empty page. Cursors are bound to scope, agent, revision and label.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
-orders overlapping observations across the two scopes. A run's summary is built once per change of the run and
+orders overlapping observations across scopes. A run's summary is built once per change of the run and
 kept on its row, as the runs list keeps its items, so a refresh builds no view of a run that has not changed;
-only who observes the run and its computer are read at each request (a computer's read opens the run's journal
+wakes, who observes the run and its computer are read at each request (a computer's read opens the run's journal
 only for a desktop or phone that is up, or a computer held for its owner). GitHub provenance is what the server
 saved of the delivery that fired the run, never a payload tag found in its input; a run started before servers
 saved it (0.1.0-beta.39) shows no GitHub link. An online connector is transport health, not a heartbeat for each

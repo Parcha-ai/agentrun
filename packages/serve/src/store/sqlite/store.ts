@@ -81,6 +81,7 @@ import { createRunIn } from "../run-create.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
+import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -1710,7 +1711,8 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     // The triggers a run set for itself, by the server's own mark: an agent called "wake" is none. Parsed only where the text names it.
-    const ownWakes = `SELECT id FROM triggers WHERE CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
+    const ownWake = `CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
+    const ownWakes = `SELECT id FROM triggers WHERE ${ownWake}`;
     const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
     // A run with no workspace of its own is its agent's (Runs.workspace).
     const workspaceOf = (run: string) => `COALESCE(${run}.workspace, (SELECT agents.workspace FROM agents WHERE agents.id = ${run}.agent_id), '')`;
@@ -1767,8 +1769,8 @@ class SqliteStore implements Store, LeaseStore {
         // A compare-and-set (options.ifUpdatedAt): no row is changed once the trigger was updated or deleted since that read.
         // Its source too (options.ifSource, compared as the JSON text the store wrote): one millisecond's writes share an
         // updated_at, never a source. Its agent too (options.ifAgent): none is changed once the trigger was moved to another.
-        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}${options?.ifNextAt === undefined ? "" : " AND next_at = ?"}`;
-        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent]), ...(options?.ifNextAt === undefined ? [] : [options.ifNextAt])];
+        const unchanged = `${options?.ifUpdatedAt === undefined ? "" : " AND updated_at = ?"}${options?.ifSource === undefined ? "" : " AND source = ?"}${options?.ifAgent === undefined ? "" : " AND agent_id = ?"}${options?.ifNextAt === undefined ? "" : " AND next_at = ?"}${options?.ifDisabled === undefined ? "" : ` AND ${d.nullSafeEquals("disabled")}`}`;
+        const since = [...(options?.ifUpdatedAt === undefined ? [] : [options.ifUpdatedAt]), ...(options?.ifSource === undefined ? [] : [json(options.ifSource)]), ...(options?.ifAgent === undefined ? [] : [options.ifAgent]), ...(options?.ifNextAt === undefined ? [] : [options.ifNextAt]), ...(options?.ifDisabled === undefined ? [] : [options.ifDisabled === null ? null : json(options.ifDisabled)])];
         const row = await db.transaction(async (tx) => {
           // Moved to another agent (its target re-aimed): one the store holds, refused in words otherwise.
           if (patch.agentId !== undefined && !(await tx.get<{ id: string }>("SELECT id FROM agents WHERE id = ?", patch.agentId))) throw new StoreConstraint(`no agent ${patch.agentId}: a trigger belongs to an agent the store holds`);
@@ -2362,12 +2364,13 @@ class SqliteStore implements Store, LeaseStore {
       projectCheckpoints: (filter) => readProjectCheckpoints(db, filter),
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
+      openedAgain: (agentId) => readOpenedAgain(db, agentId, NOT_A_LEARNING_RUN),
       list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
         // scope keeps the runs list's boundary (listed, below): no learning run and no audit's shadow run.
-        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
+        const where: string[] = [...(scope === "active" ? [] : [NOT_A_LEARNING_RUN]), ...(scope === "review" || scope === "needs_person" ? [NOT_A_SHADOW_RUN] : []), ...(purged ? [] : ["purged_at IS NULL"])];
         const params: SqliteValue[] = [];
         if (agentId !== undefined) (where.push("agent_id = ?"), params.push(agentId));
         if (revisionId !== undefined) (where.push("revision_id = ?"), params.push(revisionId));
@@ -2385,9 +2388,29 @@ class SqliteStore implements Store, LeaseStore {
         // history. A person's stopped agentic turn remains continuable; an imported session never executes here.
         if (scope !== undefined) {
           where.push("imported_from IS NULL");
-          where.push(scope === "active"
-            ? activeRun
-            : "((state = 'ended' AND outcome = 'escalated') OR state = 'failed') AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
+          if (scope === "active") where.push(activeRun);
+          else {
+            where.push("archived_at IS NULL", "NOT EXISTS (SELECT 1 FROM agents WHERE agents.id = runs.agent_id AND agents.archived_at IS NOT NULL)");
+            const review = "((state = 'ended' AND outcome = 'escalated') OR state = 'failed')";
+            if (scope === "review") where.push(review);
+            else {
+              // A current listing knows a wait or pause. Recheck stale unsettled runs, but never rebuild a
+              // completion just because its listing is stale. Only a wake's target can have missed that wake.
+              const n = clock();
+              const behind = listingBehind(n.sql);
+              const targets = `SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers WHERE ${ownWake}`;
+              // A plain stop stays input_required indefinitely. Mirror interrupted() on current listings
+              // only. A stale listing may still name a stop the run has since left.
+              const listing = readableJson(d, "runs.listing");
+              const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
+              const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
+                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
+              where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
+                OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
+                  OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
+              params.push(...behind.params(n.params));
+            }
+          }
         }
         if (before !== undefined) {
           where.push("(started_at < ? OR (started_at = ? AND id < ?))");

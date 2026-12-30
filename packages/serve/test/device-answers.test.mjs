@@ -12,6 +12,7 @@ import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
@@ -20,6 +21,7 @@ const where = { question: "Where are you?", wants: "location" };
 const place = { latitude: 52.52, longitude: 13.4, accuracy_m: 40, at: "2026-12-28T14:03:00Z" };
 
 async function setup(t, options) {
+  await serverStoreOnTarget();
   const server = await serve(t, options);
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const ask = async (...questions) => {
@@ -109,7 +111,7 @@ test("off, the tool, the questions, an answer and the document are as without it
   // A document served with it leaves the next one without it as it was.
   const before = JSON.stringify(openapiDocument(() => undefined));
   const on = JSON.stringify(openapiDocument(() => undefined, undefined, ["location"]));
-  assert.ok(["deviceanswers/1", "not_exportable\":{", "latitude"].every((word) => on.includes(word)));
+  assert.ok(["deviceanswers/1", "latitude"].every((word) => on.includes(word)));
   assert.equal(JSON.stringify(openapiDocument(() => undefined)), before);
   assert.ok(!before.includes("deviceanswers/1"));
 });
@@ -285,10 +287,10 @@ test("the tool tells the agent never to say more than the calendars do", () => {
 
 test("the served document names every kind a run can hold, whichever is on now", () => {
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
-  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times"]);
+  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times", "files_incomplete"]);
   // An entry that was added holds nothing the agent did not write itself.
-  assert.equal(held("calendar_entry"), undefined);
-  assert.equal(held(), undefined);
+  // With no kind on that stays with a run, one given earlier still reads as it did: any word is allowed, this one is named.
+  for (const none of [held("calendar_entry"), held()]) assert.deepEqual([none.type, none.enum, none.examples], ["string", undefined, ["files_incomplete"]]);
 });
 
 const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };

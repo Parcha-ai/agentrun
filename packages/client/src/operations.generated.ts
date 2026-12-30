@@ -485,7 +485,8 @@ export type AgentList = {
 export type RunList = {
   runs: Array<RunSummary>;
   next_cursor: string | null;
-  scope?: "active" | "review";
+  wake_unreadable?: Array<Id>;
+  scope?: "active" | "review" | "needs_person";
   observed_at?: string;
   working?: Array<{
     run_id: string;
@@ -1181,6 +1182,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
     runner: string;
@@ -2025,6 +2027,7 @@ export type Capabilities = {
     allowances_used?: boolean;
     rates?: boolean;
     host_cap?: boolean;
+    host_cap_with_caller?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -2299,6 +2302,7 @@ export type Features = {
   egress_open?: boolean;
   files_from_run?: boolean;
   existing_computer?: boolean;
+  run_files_incomplete?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;
@@ -2369,6 +2373,7 @@ export type Features = {
   };
   browser_sends?: {
     header: "AgentRun-Browser-Sends";
+    none?: true;
     note_header: "AgentRun-Browser-Sends-Note";
   };
   api_keys?: {
@@ -3321,7 +3326,7 @@ export interface ListRunsParams {
   limit?: number;
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review";
+  scope?: "active" | "review" | "needs_person";
   label?: string;
 }
 export type ListRunsResponse = RunList;
@@ -7555,7 +7560,7 @@ export interface ListAllRunsParams {
   agent?: string;
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review";
+  scope?: "active" | "review" | "needs_person";
   archived?: boolean;
   label?: string;
   source?: string;
@@ -7744,6 +7749,7 @@ export type GetRunTraceResponse = {
     result_preview: string | null;
     result_size_bytes: number | null;
     billable_units?: number | null;
+    tools_offered?: Array<string> | null;
   }>;
   dropped: number;
 };

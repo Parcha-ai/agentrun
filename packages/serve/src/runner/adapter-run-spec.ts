@@ -335,7 +335,7 @@ export interface AdapterSpecDeps extends DirectDeps {
    *  decide whether its claim of a run's harness is refused, before any process or folder of the run is made
    *  (harness-loops.ts refuseHarnessOff). Where they say its server serves others, claude-agent's skills are handed no
    *  arguments from the model's Skill call (claude-skill-args.ts, cli-run-spec.ts). `livePlaces`: whether its server lets a
-   *  person share where they are while the agent works; absent, the runner is not told, and no run of its reads one. */
+   *  person share where they are while the agent works; absent, the runner is not told, and no run of its asks for that or reads one. */
   readonly serverFacts?: () => ServesOthersFacts & { readonly livePlaces?: boolean };
   /** The launch hook's host's check of a call a tool quota checks (learning-judge.ts toolCheckOf). A run in a process of
    *  its own is handed its runner's (run-child-deps.ts): the rows the check reads and writes are the server's, which a
@@ -1186,10 +1186,12 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   //   (adapter-loop waitInClaim, the browser's personWait below). It stays out of this session's host tools: a CLI
   //   harness gets the same tool as a host tool (cli-run-spec.ts), whose turn the loop cuts at the question.
   // - the browser's durable extension, when the run gets one (bindNonHandTools, below, before the session opens).
-  const native: Extension[] = granted.includes(ASK_TOOL) ? [askPersonExtensionWith(launch.deviceAnswers ?? [])] : [];
+  // It asks to follow the person only on a runner told that its server offers that.
+  const follows = deps.serverFacts?.()?.livePlaces === true;
+  const native: Extension[] = granted.includes(ASK_TOOL) ? [askPersonExtensionWith(launch.deviceAnswers ?? [], follows)] : [];
   // pi-native tools in the session's own extension (PiAdapterOptions.tools): the subagent tool, pushed below.
   const piTools: ToolRegistration[] = [];
-  if (readsLive(launch, granted)) piTools.push(liveRegistration());
+  if (follows && readsLive(launch, granted)) piTools.push(liveRegistration());
   // A run granted subagent (runner/subagent.ts): the model of each of its tiers, the revision's own (modelTiers) else the
   // host's for the tier (AGENT_MODEL_FAST, AGENT_MODEL_STRONG), each on a route of its own (its proxy on the session's
   // booking, adapters/pi.ts tiers). A tier with neither is the agent's own model, as a learned workflow's node of it runs

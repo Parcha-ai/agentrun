@@ -485,7 +485,7 @@ for (const [what, holds] of [["opens the run again", false], ["comes while its t
     let ends;
     const out = await run(t, [{ hang: () => hang() }], {
       woke: true,
-      attached: { held: () => held, stopped: () => false, begun: (id) => id === "early" && ((kept += 1), (held = false), true) },
+      attached: { held: () => held, stopped: (id) => id === "early" && kept === 0, begun: (id) => id === "early" && kept === 0 && ((kept += 1), (held = false), true) },
       drive: async ({ server, interrupt }) => {
         const message = { kind: "steer", body: { text: "Read the whole repository. Once more.", message_id: "early" } };
         await hung;
