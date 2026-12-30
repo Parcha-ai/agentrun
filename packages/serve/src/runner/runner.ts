@@ -2293,8 +2293,12 @@ export function startRunner(options: RunnerOptions): Runner {
     void announceStart(claim);
     if (options.livePlaces === false && store.settings) {
       const { settings } = store;
-      void import("../live-place.js").then(({ endUnread }) => endUnread({ settings }, claim.runId))
-        .catch((error) => emit({ type: "error", runId: claim.runId, step: "shared place", message: message(error) }));
+      // Tried until it is done, as long as this runner has the run: the person's client is told that it is on till then.
+      const endIt = (): void => void import("../live-place.js").then(({ endUnread }) => endUnread({ settings }, claim.runId)).catch((error) => {
+        emit({ type: "error", runId: claim.runId, step: "shared place", message: message(error) });
+        if (runs.get(claim.runId) === held && !shutdown.killed) setTimeout(endIt, commandPollMs).unref();
+      });
+      endIt();
     }
     const settled = after?.then(() => undefined, () => undefined);
     held.done = (async () => {

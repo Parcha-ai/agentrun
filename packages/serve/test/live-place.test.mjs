@@ -830,16 +830,24 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
 });
 
 /** A runner started apart, each of its runs a process of its own, as runner/main.ts makes one: all it is told of its server
- *  is `told`, in its own environment. */
-async function apart(t, { data, store }, told) {
+ *  is `told`, in its own environment. `watch`: its store, before it takes a run. */
+async function apart(t, { data, store }, told, watch = () => {}) {
   const { AGENTRUN_DEVICE_ANSWERS: _kinds, AGENTRUN_LIVE_LOCATION: _live, ...given } = withoutFaux(process.env);
   const env = { ...given, ...fauxEnvOf({ faux }), ...told };
-  const runner = await startRunnerProcess({ dataDir: data, name: "runner-apart", env, createLoop: ofStore((store, sealKey) => runnerLoop(store, data, env, sealKey, { kind: "process", why: "a test's runner" })), warn: () => {} });
+  const runner = await startRunnerProcess({ dataDir: data, name: "runner-apart", env, createLoop: ofStore((store, sealKey) => (watch(store), runnerLoop(store, data, env, sealKey, { kind: "process", why: "a test's runner" }))), warn: () => {} });
   t.after(() => runner.close());
   // A checkout's own version may be older than what a server asks of a runner apart before it takes an answer.
   const { seenAt: _, ...row } = (await store.runners.list()).find((one) => one.runner === "runner-apart");
   await store.runners.put({ ...row, version: "1.0.0" });
 }
+/** A runner's store that fails at the first `times` ends of a sharing. */
+const failing = (times) => ({ settings }) => {
+  const removeIf = settings.removeIf.bind(settings);
+  settings.removeIf = async (key, ...rest) => {
+    if (key.startsWith(liveKey("")) && times-- > 0) throw new Error("the store is not there");
+    return removeIf(key, ...rest);
+  };
+};
 const TOLD = { AGENTRUN_DEVICE_ANSWERS: "location", AGENTRUN_LIVE_LOCATION: "1" };
 
 test("a runner started apart asks for a place as it changes, and reads one, only where its own environment says that its server offers it", { timeout: 180_000 }, async (t) => {
@@ -873,14 +881,14 @@ test("a runner started apart asks for a place as it changes, and reads one, only
   assert.throws(() => runnerLoop({}, "/nowhere", { AGENTRUN_LIVE_LOCATION: "1" }, Buffer.alloc(32)), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
 });
 
-test("an answer that shares, taken by a runner not told that its server offers that, gives its one place and ends the sharing", { timeout: 120_000 }, async (t) => {
+for (const times of [0, 4]) test(`an answer that shares, taken by a runner not told that its server offers that, gives its one place and ends the sharing${times ? ", a store that fails meanwhile too" : ""}`, { timeout: 120_000 }, async (t) => {
   const { api, data, start, store, closeRunner } = await setup(t);
   const run = await start(live);
   await follow(api, run.id, ["input_required"]);
   await closeRunner();
   await run.share();
   assert.ok(await run.kept());
-  await apart(t, { data, store }, {});
+  await apart(t, { data, store }, {}, failing(times));
   await until(async () => !(await run.kept()));
   await over(run.put({ latitude: 52.51, at: at(10) }), "other");
   await run.step("heard");
@@ -923,7 +931,8 @@ test("a sharing begun under a runner told that its server offers it ends as one 
   await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"));
   await closeRunner();
   assert.ok(await run.kept());
-  await apart(t, { data, store }, {});
+  // Its store fails as it claims the run, and it tries again.
+  await apart(t, { data, store }, {}, failing(2));
   await until(async () => !(await run.kept()));
   await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
   await run.step("Bye.");
