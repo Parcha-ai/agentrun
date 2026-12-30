@@ -72,7 +72,9 @@ app-server.
   its computer is kept as for any park, and it still reads `working`/`idle`, with `idle_paused: true` and no
   `claim`. A host that ends a run no runner holds must read `idle_paused` first. Its clients' sockets close (1000, "the run is
   paused"). A message wakes it, and so does an attach that sends `AgentRun-Wake: 1`, which the CLI sends only for a
-  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A run
+  person's own action (starting the command, Enter, a typed turn): a reconnect or a status read wakes nothing. A wake
+  the run set on itself wakes it too while its read says `takes_wakes: true`: its last turn completed and nobody
+  stopped it. After a stop that wake waits for the person's next turn. A run
   whose agent uses `checkout: pull_request` does not pause, since that checkout is fetched anew by each claim. Claude
   Code's TUI is held and paused the same way ([claude-attach.md](claude-attach.md)).
 

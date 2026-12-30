@@ -506,6 +506,8 @@ export interface RunView {
   pane?: "live" | "parked" | "waiting";
   /** Parked with nothing to do (idle-pause.ts): a message wakes it. */
   idlePaused?: boolean;
+  /** Paused so, and the run's own wakes may open it. */
+  takesWakes?: boolean;
   /** A live pane whose session works now: a turn its loop told begun (runner/journal-kinds.ts PANE_TURN) and not yet ended. */
   paneBusy?: boolean;
   meta: RunViewMeta;

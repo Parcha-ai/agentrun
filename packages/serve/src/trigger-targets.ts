@@ -23,6 +23,7 @@ import { firingsOwe, keysOwedRefusal } from "./run-keys.js";
 import type { MessageOrigin } from "./timeline/index.js";
 import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
+import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import { startRowId, TEAM_STOPPED, teamOf, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -287,8 +288,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     // A host's launch secrets ride in whichever write takes it: the queued row's, or the reopen's.
     const queue = async (command: SteerCommand) => {
       // A wake never lands in a turn under way: it opens the run again, or waits.
-      if (wake || (await stopped())) throw new RunFinal(run.id);
-      const done = await store.triggers.message(firing, run.id, command, bound, handed?.sealed);
+      // One paused idle takes it as its next turn, where its wakes may open it: the write asks again.
+      const at = opens ? await store.runs.get(run.id) : undefined;
+      const atPause = at !== undefined && idlePaused(at);
+      if (wake ? !atPause : await stopped()) throw new RunFinal(run.id);
+      const done = await store.triggers.message(atPause ? { ...firing, atPause } : firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     // A run a person stopped waits for that person: only their message goes on with it.
@@ -299,7 +303,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state === undefined || isFinalRunState(state)) return state === "stopped";
       return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
     };
-    // But a wake may open a turn that failed or broke off (store.triggers.opensEnd); the write asks again.
+    // But a wake may open a turn that failed or broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
     if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
@@ -334,7 +338,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
-      if (sent.skipped !== undefined) return { skipped: sent.skipped };
+      if (sent.skipped !== undefined) return { skipped: sent.skipped, ...(wake && sent.skipped === WAKE_BEHIND_TURN ? { working: true as const } : {}) };
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };

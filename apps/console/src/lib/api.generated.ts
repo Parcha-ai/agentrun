@@ -1381,6 +1381,7 @@ export interface components {
     on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
+    takes_wakes?: true;
     wake?: {
       trigger_id: string;
       why: string;

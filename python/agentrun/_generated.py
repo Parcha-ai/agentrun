@@ -8411,6 +8411,7 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    takes_wakes: Literal[True]
     wake: RunWake
     goes_on: Literal[True]
     wake_missed: RunWakeMissed
