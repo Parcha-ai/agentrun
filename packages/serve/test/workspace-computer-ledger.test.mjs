@@ -4,6 +4,9 @@
 // back as it was put, and still there after a restart (a new store over the same file). The calls are the ones the
 // provider makes: put at create and attach, get by id, list filtered by labels, remove at release.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { PROVIDERS } from "@parcha/agentrun-computer";
 import { computerProviderMakers, storeLedger } from "../dist/workspace/index.js";
@@ -92,4 +95,43 @@ test("a restart keeps the ledger: a new store over the same file still lists the
   await first.store.close();
   const again = await storeOn(t, { file: first.file });
   assert.deepEqual(await storeLedger(again.store.computerLedger, "phone-harness").list(), [A]);
+});
+
+test("a provider's note is a line of the server's log, and none of the folder's token, the view's or the account key is in it, whatever the computer and the vendor printed", async (t) => {
+  const { ArchilProvider } = await import("@parcha/agentrun-computer/archil");
+  const { DISK, fakeArchil, KEY, REGION } = await import("../../computer/test/fake-archil-sandbox.mjs");
+  const token = "tok-archil-folder-0123456789abcdef";
+  const viewToken = "tok-archil-view-ro-fedcba9876543210";
+  const hex = Buffer.from(token).toString("hex");
+  const said = `mount: ${token} then ARCHIL_MOUNT_TOKEN=${viewToken}, "${encodeURIComponent(token)}" ${hex} key ${KEY}: busy`;
+  const lines = [];
+  t.mock.method(process.stderr, "write", (chunk) => (lines.push(String(chunk)), true));
+  const dir = mkdtempSync(join(tmpdir(), "computer-note-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "computerd"), "stand-in");
+  const folder = { kind: "archil", disk: DISK, region: REGION, folder: "agents/a1/workspace", token, view: true, viewToken };
+  // The computer's helper prints them as it lets the folder go, and as it ends the programs of a paused one.
+  for (const [step, end] of [["checkin", "running"], ["end-programs", "stop"]]) {
+    const vendor = fakeArchil({ host: { box: { reached: [] }, archil: { [step]: { exitCode: 4, output: said } } } });
+    t.after(() => vendor.cleanup());
+    let note;
+    const makers = computerProviderMakers({ load: async (_id, options) => {
+      note = options.onNote;
+      return new ArchilProvider({ ...options, Archil: vendor.Archil, daemonPath: join(dir, "computerd"), timeouts: { requestMs: 2_000, createMs: 2_000, uploadMs: 2_000, execMs: 2_000, helloMs: 1_000, probeMs: 1_000, listMs: 2_000, goneMs: 500, pollMs: 5, listedMs: 500, listedStableMs: 0, mountMs: 2_000 } });
+    } });
+    const provider = await makers.archil({ apiKey: KEY, region: REGION }, { ledger: storeLedger((await storeOn(t)).store.computerLedger, "archil") });
+    const made = await provider.create({ image: "ghcr.io/parcha-ai/agentrun-box:0123456789ab", lifetimeMs: 600_000, network: "none", labels: { "agentrun.run": "r0123456789", "agentrun.epoch": "1" }, mount: folder }, { requestId: `note-${step}` });
+    assert.equal(made.ok, true, made.error?.message);
+    await made.value.tripwire;
+    if (end === "stop") assert.equal((await provider.release(made.value, "stop")).ok, true);
+    lines.length = 0;
+    assert.equal((await provider.release(made.value, "delete")).ok, true);
+    // The vendor's own words, with the key it was asked with in them.
+    note({ computer: made.value.ref?.name ?? "computer-x", note: `the vendor refused the call with key ${KEY}` });
+    const told = lines.filter((line) => line.includes("event=computer_note"));
+    assert.equal(told.length, 2, `${step}: ${lines.join("")}`);
+    assert.match(told[0], /was deleted, and .*(not let go cleanly|not all ended).*busy/);
+    assert.match(told[1], /the vendor refused the call with key/);
+    for (const [what, value] of Object.entries({ token, viewToken, hex, key: KEY })) assert.ok(!lines.join("").includes(value), `${step}: ${what} is in the log`);
+  }
 });

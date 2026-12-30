@@ -593,7 +593,8 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
 
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
- *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
+ *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both; or
+ *  one that failed since the machine it was given could not be had).
  *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
  *  `firing`: marked sent in the reopen's own write (message `firing`). `queue`: the steer's write to a run that has not
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered).
@@ -1744,7 +1745,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // is its first client's message, runner/codex-run-front.ts), is a session a person types into; a native job on one of
   // those harnesses is not (its source's own session runs it, native-loop, with no front a terminal attaches to). A
   // server-built media run already has its program, so even an empty input object is useful.
-  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string }), revision.body, place) !== undefined);
+  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string }), revision.body, place, false) !== undefined);
   const blank = !inlineMedia && revision.kind === "agentic" && trigger === undefined && !typedInto && fileIds.length === 0 ? blankInputIssue(input) : undefined;
   if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.

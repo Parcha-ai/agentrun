@@ -57,6 +57,18 @@ test("the model's note, each kind and mode, exactly", () => {
   assert.equal(computerReplacedNote({ kind: "sandbox", folder: "sync" }), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The new one starts with the run folder as it was last saved; anything outside it is gone.", "sandbox, synced");
 });
 
+test("a new computer that took the mounted folder while the one before was still being paused: what was saved is there, the newest changes may be missing, to the person and the model", () => {
+  const kept = "The run folder is kept as it was last saved; the newest changes made on the one before may be missing.";
+  for (const kind of ["sandbox", "desktop", "phone"]) {
+    const replaced = { kind, folder: "archil", unsaved: true };
+    const said = { provider: "Archil", kind, hello: HELLO, replaced };
+    assert.equal(computerReadyWords(said), `The ${kind} is ready: Linux (amd64), from Archil. It's a new ${kind}: the one before is gone, with what was on it. ${kept}`);
+    assert.equal(computerReadyTells(said), "computer_replaced_folder_kept");
+  }
+  assert.equal(computerReplacedNote({ kind: "sandbox", folder: "archil", unsaved: true }), `AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. ${kept} Anything outside it is gone. Check its files again before relying on them.`);
+  assert.equal(computerReplacedNote({ kind: "desktop", folder: "archil", unsaved: true }), `AgentRun server note: your computer was replaced. The earlier one is gone, with its screen and refs. Look at the screen again before acting. ${kept}`);
+});
+
 test("the model's note on a sandbox whose folder was bound from this machine and found here: it says the folder is kept and to check its files, and the owner's row stays as it was", () => {
   const replaced = { kind: "sandbox", folder: "bind", found: true };
   assert.equal(computerReplacedNote(replaced), "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone. Check its files again before relying on them.");

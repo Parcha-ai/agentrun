@@ -269,12 +269,33 @@ describe("the page of a run that leads a team", () => {
     expect((await tile("cart-totals")).textContent).toContain("57 min");
     expect((await tile("cart-totals")).textContent).not.toContain("ran ");
   });
+  it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
+    const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;
+    await page(t.lead, [stopped, t.asleep]);
+    const about = (await tile("cart-totals")).lastElementChild!;
+    await says("cart-totals", "Stopped by its lead");
+    expect(about.textContent).toBe("coder · $1.84 reported");
+    expect((await tile("currency-switch")).lastElementChild!.textContent).toContain("48 min");
+  });
   it("asks for an approval with its buttons before the field for a reason", async () => {
     const pending = { kind: "approval", id: "ap1", tool: "bash", args_preview: '{"command":"npm test"}', requested_at: new Date().toISOString() };
     await page(t.lead, [{ ...t.asks, pending } as unknown as Run]);
     const asks = await tile("refund-copy");
     const field = asks.querySelector("textarea")!;
     for (const words of ["Allow once", "Deny"]) expect(button(words, asks)!.compareDocumentPosition(field) & Node.DOCUMENT_POSITION_FOLLOWING, words).toBeTruthy();
+  });
+  it("gives an asking tile no more columns on a phone than the wall has there, whatever the tiles' size", async () => {
+    // Without a width before them, as on a phone: a wider span would add a column of no width, and the next tile would stand in it.
+    const count = (el: Element, name: RegExp) => Number([...el.classList].map((c) => name.exec(c)?.[1]).find(Boolean) ?? 1);
+    const seen: unknown[] = [];
+    for (const n of [3, 5, 13]) {
+      await page(t.lead, [t.asks, ...Array.from({ length: n - 1 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run)]);
+      const asks = await tile("refund-copy"), wall = asks.parentElement!;
+      const columns = count(wall, /^grid-cols-(\d+)$/);
+      seen.push([wall.dataset.size, columns, asks.classList.contains("col-span-full") ? columns : count(asks, /^col-span-(\d+)$/), asks.classList.contains("md:col-span-2") || asks.classList.contains("col-span-2")]);
+      await act(async () => root!.unmount()); document.body.replaceChildren();
+    }
+    expect(seen).toEqual([["large", 1, 1, true], ["middle", 2, 2, true], ["small", 4, 4, true]]);
   });
   it("asks once before it stops the whole team, also while the lead itself sleeps", async () => {
     const stop = vi.fn(async (_id: string) => ({}));

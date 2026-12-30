@@ -119,7 +119,7 @@ for (const mode of [1, 2]) {
     assert.deepEqual(given.asked, []);
     assert.deepEqual([tree(given.server), readFileSync(join(given.server, "note.txt"), "utf8")], [["note.txt"], "the server's note\n"]);
     assert.deepEqual(tree(given.repo), ["by-bash.txt", "made", "made/new.txt", "note.txt"], "the owner's folder holds the agent's work and nothing of the run's own");
-    assert.deepEqual(tree(given.files), [".agentrun", "background", "background/1", "background/1/output.log"], "the run's own files hold its log, its scratch swept");
+    assert.deepEqual(tree(given.files), [".agentrun", ".agentrun/tmp", "background", "background/1", "background/1/output.log"], "the run's own files hold its log and its scratch");
   });
 }
 
@@ -254,7 +254,7 @@ test("the owner's .agents/ is theirs to change; the run's own is shut, and its s
   assert.equal(readFileSync(join(given.files, skill), "utf8"), "changed on the machine\n");
 });
 
-test("bash's TMPDIR and long outputs are among the run's own files, a long output opened by the path it is told by; the end sweeps them there and only while the claim holds", async () => {
+test("bash's TMPDIR and long outputs are among the run's own files, a long output opened by the path it is told by; they stay at the end, for what still runs there", async () => {
   const given = setUp();
   const run = await runHands(given.workspace, given.claimed, { mode: 2, context: ctx });
   assert.equal(answerText(await run.executors.bash({ command: "echo \"$TMPDIR\"" }, {})), `${FILES}/.agentrun/tmp\n`);
@@ -263,12 +263,8 @@ test("bash's TMPDIR and long outputs are among the run's own files, a long outpu
   assert.ok(full?.startsWith(`${FILES}/.agentrun/output/`), long.slice(-200));
   assert.match(answerText(await run.executors.read({ path: full, offset: 5000 }, {})), /^5000\n/);
   assert.deepEqual(tree(given.repo), ["note.txt"]);
-  mkdirSync(join(given.repo, ".agentrun/tmp"), { recursive: true });
-  await run.sweep(async () => false);
-  assert.deepEqual(readdirSync(join(given.files, ".agentrun")).sort(), ["output", "tmp"], "a lost claim sweeps nothing");
   await run.sweep(async () => true);
-  assert.deepEqual(readdirSync(join(given.files, ".agentrun")), []);
-  assert.ok(existsSync(join(given.repo, ".agentrun/tmp")), "a folder of the owner's by the same name stays");
+  assert.deepEqual(readdirSync(join(given.files, ".agentrun")).sort(), ["output", "tmp"]);
   assert.deepEqual(given.asked, []);
 });
 

@@ -137,7 +137,7 @@ export class Children<T> {
 
   /** What the call `callId` runs through: undefined for the main conversation's. Rejects for one no hook named. */
   async caller(callId: string): Promise<T | undefined> {
-    if (!this.callers.has(callId)) throw new Error('The harness did not say which conversation the call is from');
+    if (!this.callers.has(callId)) throw new Error('The harness did not say which agent the call is from. The main agent may call it again');
     const id = this.callers.get(callId)?.id;
     return id === undefined ? undefined : this.talk(id);
   }
