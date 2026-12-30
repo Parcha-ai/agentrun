@@ -113,18 +113,20 @@ test("after a mint, a mount and the release, the credential is removed and no fi
   noFileHolds(places);
 });
 
-test("a lost claim removes the credential at once, and no file holds it", async (t) => {
-  const { controller, control, places } = await mountedRun(t);
+test("a lost claim removes the credential with its computer, and no file holds it", async (t) => {
+  const { answer, controller, control, places } = await mountedRun(t);
   controller.abort(new Error("the claim was fenced"));
-  assert.equal(await usersAt(control, 0), 0, "removed when the claim was lost, not left for its ttl");
+  await answer.release();
+  assert.equal(await usersAt(control, 0), 0, "removed at the lost claim's release, not left for its ttl");
   noFileHolds(places);
 });
 
-test("a reclaim removes an earlier claim's credential before it mints its own, and no file holds either", async (t) => {
+test("a reclaim removes an earlier claim's credential once its own is mounted, and no file holds either", async (t) => {
   const { answer, control, places } = await mountedRun(t, { existing: [{ identifier: "tok-epoch-2", nickname: "agentrun:run-1:2" }] });
-  assert.ok(!control.users.has("tok-epoch-2"), "epoch 2's credential removed before epoch 3's was minted");
+  assert.equal(await usersAt(control, 1), 1);
+  assert.ok(!control.users.has("tok-epoch-2"), "epoch 2's credential removed once epoch 3's was mounted");
   const order = control.requests.map((one) => one.method);
-  assert.ok(order.indexOf("DELETE") < order.indexOf("POST"), `removed before the mint: ${order.join(", ")}`);
+  assert.ok(order.indexOf("POST") < order.indexOf("DELETE"), `minted, then removed: ${order.join(", ")}`);
   await answer.release();
   assert.equal(control.users.size, 0);
   noFileHolds(places);
