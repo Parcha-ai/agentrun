@@ -100,3 +100,19 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
   open too: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
   rejoins once the session is back. A single line typed while reconnecting waits and goes in once the run is back (or
   goes back to the editor if the run is waiting on a question or an approval).
+
+## Coming back to a question
+
+A terminal that opens on a run with a pending question draws the conversation first and the question below it. With a
+session, the conversation is the run's `history` frame. With none, `agentrun pi` reads the run's timeline
+(`GET /v2/runs/{run_id}/timeline`, which wakes nothing and starts no turn): the person's messages, the model's answers
+and one line per tool call, from its newest 500 rows, with a line when older ones are left out. It is cut of control
+characters as a frame is, and the history that comes once the question is answered replaces it. The question waits for
+either one read's limit (5 s) at most; a timeline that can't be read by then leaves the question with a line saying so.
+A terminal already open when the question comes keeps its screen.
+
+## The up arrow
+
+After a conversation is drawn, the up arrow gives the person's messages of it, newest first, as in pi's own terminal.
+What was typed in this terminal and is not among them stays newer. None stands twice. From a timeline, a message long
+enough for the timeline to cut it is left out until the history gives it whole.
