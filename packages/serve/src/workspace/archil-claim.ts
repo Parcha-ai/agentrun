@@ -22,7 +22,7 @@
 import { ARCHIL_API_KEY_ROW, ArchilClaimRefused, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, DEFAULT_ARCHIL_EXEC_IMAGE, runDiskRegion } from "../archil-settings.js";
 import type { KeyEnv } from "../key-meta.js";
 import type { SealedKeys } from "../store/store.js";
-import { type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
+import { folderHeld, type FolderTakeover, takeOverFolder } from "./folder-takeover.js";
 import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { stderrLog } from "./computer-intervals.js";
 import { archilAccount } from "./archil-key.js";
@@ -104,6 +104,8 @@ export interface ArchilClaim {
    *  when its holder is live or its box is not confirmed gone, and nothing is revoked. Optional: a claim of another
    *  making has none. */
   takeOverFolder?(folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal): Promise<FolderTakeover>;
+  /** Whether a client holds a folder on this disk now, read for the log alone (ForcedMount.held). Optional, as above. */
+  folderHeld?(folder: string, signal?: AbortSignal): Promise<boolean>;
   /** Removes the run's mount credential at Archil by its identifier (the computer's release, the run's end). Idempotent:
    *  none minted, or removed already, is nothing to do. */
   revoke(): Promise<void>;
@@ -124,7 +126,7 @@ export interface ArchilClaim {
 /** What the computer composer needs for an Archil mount. The account key stays in the runner,
  *  behind the claim's lifetime check. Only the separately minted mount tokens reach a computer. */
 export function archilMount(claim: ArchilClaim) {
-  return { mountDisk: () => claim.disk.id, ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
+  return { mountDisk: () => claim.disk.id, ...(claim.folderHeld ? { mountHeld: claim.folderHeld } : {}), ...(claim.providerKey ? { mountRegion: claim.region, archilKey: claim.providerKey } : {}) };
 }
 
 /** The reason a runner's own close aborts a claim's signal with: the run goes on at a later claim, so a computer it keeps
@@ -338,6 +340,10 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     takeOverFolder: async (folder: string, boxGone: () => Promise<boolean>, signal?: AbortSignal) => {
       if (options.signal.aborted) throw new Error(RELEASED);
       return takeOverFolder({ control: takeOverControl, diskId: chosen.diskId, folder, boxGone, ...(signal ? { signal } : {}) });
+    },
+    folderHeld: async (folder: string, signal?: AbortSignal) => {
+      if (options.signal.aborted) throw new Error(RELEASED);
+      return folderHeld(takeOverControl, chosen.diskId, folder, signal ? { signal } : {});
     },
     disk,
     diskKind: chosen.kind,

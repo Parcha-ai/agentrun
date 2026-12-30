@@ -446,6 +446,37 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
   assert.deepEqual([told.code, capped.seen.cancels], [1, 0], told.err);
 });
 
+test("a terminal that has no folder to write to starts no run, and a run whose program ends before it opened it is cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-never-opened");
+  const { seen, base } = await standIn(t);
+  const start = (given, more = {}, which = ["--agent", "coder"]) => cli({ ...env, ...more }, ["claude", ...which, "--base-url", base, "--claude", given], { cwd: dir });
+  // Under a file: no user can make a folder there.
+  const nowhere = await start(claude, { TMPDIR: join(claude, "tmp") });
+  assert.deepEqual([nowhere.code, seen.requests], [1, []], nowhere.err);
+  assert.match(nowhere.err, /^agentrun claude: the terminal needs a folder it can write to, and \S+tmp is none \(ENOTDIR\): make room there, or name another with TMPDIR\n$/);
+  const quits = join(dir, "quits");
+  writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "2.1.358 (Claude Code)" && exit\nexit 3\n');
+  chmodSync(quits, 0o755);
+  const own = await start(quits);
+  assert.deepEqual([own.code, seen.creates.length, seen.cancels], [1, 1, 1], own.err);
+  assert.match(own.err, /Claude Code ended before it opened the run \(exit code 3\): it draws on a terminal, so run this command in one\n.*run run-7: cancellation requested, as its terminal never started/);
+  const joined = await start(quits, {}, ["--run", "run-7"]);
+  assert.deepEqual([joined.code, seen.cancels], [1, 1], "a run named with --run is left as it is");
+  assert.match(joined.err, /exit code 3.*\n {2}To attach again: agentrun claude --run run-7/);
+  assert.deepEqual(readdirSync(join(dir, "tmp")), [], "no folder left");
+});
+
+test("a program that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
+  const { dir, env } = setUp("claude-interrupted");
+  const { seen, base } = await standIn(t);
+  const quits = join(dir, "quits");
+  writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "2.1.358 (Claude Code)" && exit\nexit 130\n');
+  chmodSync(quits, 0o755);
+  const out = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", quits], { cwd: dir });
+  assert.deepEqual([out.code, seen.creates.length, seen.cancels], [1, 1, 0], out.err);
+  assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
+});
+
 /** `env` with a clock of the command's own, which `on(ms)` moves forward: its ten minutes pass in a row. */
 function clock(dir, env) {
   const ahead = join(dir, "ahead");

@@ -195,6 +195,22 @@ test("out: each block of an answer is a text of its own, one's end sent once the
   assert.deepEqual(plain.sent, []);
 });
 
+test("out: a turn's start goes to the client as that alone, in its place, also with no word of the held values", async () => {
+  let cut;
+  const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))));
+  const frames = () => sent.map((one) => JSON.parse(one));
+  hub.send({ live: { starts: true, id: "m-1", at: 0, text: "hold-me" } });
+  for (const starts of [false, 1, "true"]) hub.send({ live: { starts } });
+  assert.deepEqual(frames(), [{ live: { starts: true } }]);
+  hub.send({ message: line("x ".repeat(20_000)) });
+  hub.send({ live: { starts: true } });
+  await until(() => cut, "the long one's cut");
+  assert.equal(sent.length, 1);
+  cut();
+  await until(() => sent.length === 3, "both");
+  assert.deepEqual(frames().slice(1).map((one) => Object.keys(one)[0]), ["message", "live"]);
+});
+
 test("out: a piece that comes while a long frame before it is cut waits its turn", async () => {
   let cut;
   const { sent, hub } = screened(redact, (make) => new Promise((resolve) => (cut = () => resolve(make(redact)))), ["hold-me"]);

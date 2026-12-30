@@ -94,14 +94,14 @@ export async function opensAt(tx: Pick<Tx, "get" | "all"> & { readonly dialect: 
     return !waits && !(await askedToStop(tx, runId)) && (await tx.get(`SELECT 1 AS opens FROM runs WHERE id = ? AND ${pauseOpens(tx.dialect, "runs.id")}`, runId)) ? end.epoch : undefined;
   }
   if (end.state !== "stopped" || end.outcome !== "stopped" || (await askedToStop(tx, runId))) return undefined;
-  return (await brokeOff(tx, runId)) ? end.epoch : undefined;
+  return (await endMarks(tx, runId)).brokeOff === true ? end.epoch : undefined;
 }
 
-/** Whether run `runId`'s newest end says that its turn broke off by itself (EndData.brokeOff). */
-export async function brokeOff(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<boolean> {
+/** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */
+export async function endMarks(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<{ readonly brokeOff?: unknown; readonly byItself?: unknown }> {
   const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
   const last = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
-  return last !== undefined && JSON.parse(last.record).data?.brokeOff === true;
+  return (last && JSON.parse(last.record).data) ?? {};
 }
 
 /** Whether the newest idle pause of the run whose id is `run`, a column, says that its own wakes may open it (`takesWakes`). */

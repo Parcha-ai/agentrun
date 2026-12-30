@@ -452,8 +452,9 @@ export interface AdapterRunSpec {
     /** The run's background commands alive now, for its terminal's list. */
     tasks?(tasks: readonly { task_id: string; description: string }[]): boolean | void;
   };
-  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal): the runner looks at the run's
-   *  background processes through them while one may run, and tells the model when one ends (loop/background-ended.ts). Absent: it looks at none. */
+  /** The run's hands (a CLI's, record "loop", and pi's on a run that takes a terminal or works on a machine's own disk):
+   *  the runner looks at the run's background processes through them while one may run, and tells the model when one ends
+   *  (loop/background-ended.ts). Absent: it looks at none. */
   readonly hands?: Hands;
   /** For tests: how often that look is made (default BACKGROUND_LOOK_MS). */
   readonly backgroundLookMs?: number;
@@ -1101,7 +1102,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The claim's first delivery is done (deps.delivered), or a stop was told: a stop never waits behind a row the loop
    *  still has. */
   const deliveredOrStopped = (): Promise<void> => Promise.race([deps.delivered ?? Promise.resolve(), stopping]);
-  const { approvedOf, askStands, standingAsk, waitsFor, inboxAnswer } = createApprovalReads({
+  const { approvedOf, askStands, standingAsk, stoppedCall, waitsFor, inboxAnswer } = createApprovalReads({
     inbox, readyOrOver,
     get gate() { return gate; },
     get harness() { return harness; },
@@ -1400,7 +1401,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let phaseNow: AdapterRun["phase"];
   const sandbox = sandboxReporter((summary, event) => phaseNow?.(summary, event), now);
   let leftForNextTurn = false;
-  const { askedCalls, answerOf, allowedBySetting, deniedBySetting } = createApprovalAnswers({
+  const { askedCalls, answerOf, allowedBySetting, deniedBySetting, withdrawnByStop } = createApprovalAnswers({
     inbox, inboxAnswer, isoNow, closeParkAdmission, claimPhase,
     get harness() { return harness; },
     get gate() { return gate; },
@@ -1975,8 +1976,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
     // clients (holding): no turn is in flight to steer. And so is one sent while messages a client's stop held back wait
     // their turn (takeWithdrawn): it runs after them, in the order they were sent. And so is a client's message its stop
-    // came before: that stop is its own turn's, stopped as it begins (sendAfterTurn).
-    if (!session.steer || holding || (given !== undefined && !askedLast && specNow?.attached?.stopped?.(given)) || afterTurn.some((one) => one.heldBack) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
+    // came before: that stop is its own turn's, stopped as it begins (sendAfterTurn). And so is one that comes when the
+    // clients have the turn's end already: for them no turn runs, and a stop after it is its own. Not behind one the
+    // session still holds unread, which goes first.
+    if (!session.steer || holding || (session.ending && unreadSteers().length === 0) || (given !== undefined && !askedLast && specNow?.attached?.stopped?.(given)) || afterTurn.some((one) => one.heldBack) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
       afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}) });
       return { taken: true };
@@ -3673,9 +3676,20 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!gate?.sealed) throw error;
         };
         const nestedAsking = preIntentGate(spec, hooks, wrapUpRefusal, async (call) => (await nestedRecord()).park(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool)).catch(unlessSealed));
+        // A call whose turn a stop of the run ended is answered as not run, whether a person was asked about it or not. Pi asks
+        // here before a call's intent alone: a call that had begun keeps its own end. No stop comes between this answer and
+        // the intent: a stop's end seals the journal, and a sealed journal takes no intent.
+        const ofStoppedTurn = async (call: PreIntentCall): Promise<Exclude<PreIntentAnswer, "allow"> | undefined> => {
+          if (!(await stoppedCall(call))) return undefined;
+          const asked = (await standingAsk(call.callId))?.tool;
+          if (asked === undefined) return { deny: STOPPED_WHILE_WAITING };
+          const answer = await withdrawnByStop(call, asked);
+          if (answer === "park") return { park: true };
+          return { deny: answer.decision === "deny" ? deniedText(asked, answer.note) : STOPPED_WHILE_WAITING };
+        };
         const nestedGate: typeof gateOf = async (call, hookContext) => {
-          if (call.nested !== true) return gateOf(call, hookContext);
-          const answer = await nestedAsking(call, hookContext);
+          if (call.nested !== true) return (await ofStoppedTurn(call)) ?? gateOf(call, hookContext);
+          const answer = (await ofStoppedTurn(call)) ?? (await nestedAsking(call, hookContext));
           const nests = await nestedRecord();
           if (answer === "allow") await nests.start(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool)).catch(unlessSealed);
           else if ("deny" in answer) await nests.refused(call.callId, call.tool, call.args ?? {}, replaySafe(call.tool), answer.deny).catch(unlessSealed);
@@ -4799,7 +4813,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // By itself, but for a stop (above), a client's (goOn) or its cap.
             if (record && !windDownOf(settledEntries, capNow()).woundDown) {
               outage = { cause: "broke_off", words: cliRecord?.cutError() ?? "" };
-              if (turn !== firstTurn && goesOnAfter(outage)) data = leftToWakes(data, settledEntries);
+              if (turn !== firstTurn) data = { ...(goesOnAfter(outage) ? leftToWakes(data, settledEntries) : data), byItself: true };
             }
           } else if (outcome.status !== "completed" && spec.record === "loop" && modelLoginStop(outcome.error?.trim())) {
             // Its host's model login reached a limit of its plan, or needs its person to sign in again: the turn is over, the
@@ -6001,7 +6015,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const cutOpen = ends.openCalls();
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
-    if (data.brokeOff && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined };
+    if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(endWake && late?.kind !== "command" && !pressedNow() ? { wake: endWake } : {}), ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);

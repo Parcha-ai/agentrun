@@ -221,6 +221,7 @@ const MARKED = { ...BROKE_OFF, brokeOff: true };
 for (const [what, patch, opens] of [
   ["a turn that broke off, marked", MARKED, true],
   ["one that says nothing of it", BROKE_OFF, false],
+  ["one that broke off by itself and is not left to its wakes", { ...BROKE_OFF, byItself: true }, false],
   ["one whose mark is no mark", { ...BROKE_OFF, brokeOff: "yes" }, false],
   ["a cancel", { ...CANCELLED, brokeOff: true }, false],
   ["a failed turn", { ...FAILED, brokeOff: true }, false],
@@ -294,6 +295,9 @@ test("a person's stop of a run at rest is kept where its turn broke off by itsel
   const plain = await turnOver(t);
   await plain.end(BROKE_OFF, { carries: null });
   assert.equal(await plain.store.runs.stopKeyWait(RUN, {}, 0), false);
+  const itself = await turnOver(t);
+  await itself.end({ ...BROKE_OFF, byItself: true }, { carries: null });
+  assert.equal(await itself.store.runs.stopKeyWait(RUN, {}, 0), true, "kept though no wake may open it");
 });
 
 /** A run paused idle, its pause saying `takesWakes`. `sends`: whether the wake `id`, due now, is written as its next turn:

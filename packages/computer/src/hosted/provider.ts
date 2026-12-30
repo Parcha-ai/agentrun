@@ -33,6 +33,7 @@ import {
 	type ArchilEgress,
 	type ArchilMount,
 	type ArchilRoot,
+	type ArchilForce,
 	type ArchilTakeOver,
 	FOLDER_GONE_WAIT_MS,
 	type FolderHolder,
@@ -999,12 +1000,14 @@ export class HostedProvider implements ComputerProvider {
 			make: async (name) => {
 				// A pane folder's takeover, the request's, read by the mount step by the computer's name (#mountArchil).
 				if (context.archilTakeOver !== undefined) this.#takeOvers.set(name, context.archilTakeOver);
+				if (context.archilForce !== undefined) this.#forces.set(name, context.archilForce);
 				if (context.attachAhead === true) this.#asksAhead.add(name);
 				if (context.startWithinMs !== undefined) this.#startsWithin.set(name, context.startWithinMs);
 				try {
 					return await (dialed === undefined ? this.#createOnce(spec, name, context.signal, undefined, context.mark, context.choice, context.onProgress) : this.#inTurn(dialed.dial.hub, name, context.signal, () => this.#createOnce(spec, name, context.signal, undefined, context.mark)));
 				} finally {
 					this.#takeOvers.delete(name);
+					this.#forces.delete(name);
 					this.#asksAhead.delete(name);
 					this.#startsWithin.delete(name);
 				}
@@ -1014,6 +1017,8 @@ export class HostedProvider implements ComputerProvider {
 
 	/** The takeover each create in flight was given (CreateContext.archilTakeOver), by its computer's name. */
 	readonly #takeOvers = new Map<string, ArchilTakeOver>();
+	/** What hears of a forced mount of each create in flight (CreateContext.archilForce), by its computer's name. */
+	readonly #forces = new Map<string, ArchilForce>();
 
 	/** The names of the computers whose create in flight was asked to begin attach's read (CreateContext.attachAhead). */
 	readonly #asksAhead = new Set<string>();
@@ -2299,6 +2304,7 @@ export class HostedProvider implements ComputerProvider {
 			releaseOlder: () => releaseOlder(this, run, epoch, { serverId, leaveStarting: true, leaveParking: mount.view !== true, ...(startedAt === undefined ? {} : { labels: { [RUN_START_LABEL]: startedAt } }), ...(signal ? { signal } : {}) }),
 			timeoutMs: this.#timeouts.mountMs,
 			...(this.#takeOvers.has(computer.name) ? { takeOver: this.#takeOvers.get(computer.name)! } : {}),
+			...(this.#forces.has(computer.name) ? { forced: this.#forces.get(computer.name)! } : {}),
 			holders: () => this.#boxesOf(mount, computer.id, signal),
 			deleteHolder: (ref, bound) => this.release(ref, "delete", { signal: bound }),
 			goneWaitMs: Math.min(this.#timeouts.goneMs, FOLDER_GONE_WAIT_MS),
@@ -2842,13 +2848,13 @@ export class HostedProvider implements ComputerProvider {
 		return stood(this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`), "other");
 	}
 
-	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim, onParking, daemonVersion }: AttachContext = {}): Promise<Result<AttachedComputer>> {
+	async attach(ref: { id: string } | { labels: Record<string, string> }, { signal, claim, onParking, onWake, daemonVersion }: AttachContext = {}): Promise<Result<AttachedComputer>> {
 		const given = (typeof ref === "object" && ref !== null ? ref : {}) as { id?: unknown; labels?: unknown };
 		if ((given.id === undefined) === (given.labels === undefined)) return this.#fail("invalid", "attach takes { id } or { labels }, one of them");
 		if (given.id !== undefined) {
 			const id = given.id;
 			if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
-			return this.#attachedById(id, { ...(signal ? { signal } : {}), ...(claim ? { claim } : {}), ...(onParking ? { onParking } : {}), ...(daemonVersion === undefined ? {} : { daemonVersion }) });
+			return this.#attachedById(id, { ...(signal ? { signal } : {}), ...(claim ? { claim } : {}), ...(onParking ? { onParking } : {}), ...(onWake ? { onWake } : {}), ...(daemonVersion === undefined ? {} : { daemonVersion }) });
 		}
 		const problem = filterProblem(given.labels);
 		if (problem) return this.#fail("invalid", problem);
@@ -2861,7 +2867,7 @@ export class HostedProvider implements ComputerProvider {
 		if (listed.value.length > 1) return this.#fail("invalid", `${listed.value.length} computers match the labels ${text}: ${listed.value.map((info) => info.ref.name).join(", ")}`);
 		const found = await this.#own((listed.value[0] as ComputerInfo).ref, signal);
 		if (!found.ok) return found;
-		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion);
+		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion, undefined, onWake);
 	}
 
 	/**
@@ -2906,18 +2912,18 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** attach by id. checks: a create's own of the computer it just made (#start), which the reads from inside wait for. */
-	async #attachedById(id: string, { signal, claim, onParking, daemonVersion }: AttachContext, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
+	async #attachedById(id: string, { signal, claim, onParking, onWake, daemonVersion }: AttachContext, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
 		const found = await this.#get(id, signal);
 		if (!found.ok) return found;
 		if (found.value === undefined) return this.#fail("not_found", `no ${this.#label} computer has the id ${id}`);
 		if (!ours(found.value.labels)) return stood(this.#fail("not_found", `no ${this.#label} computer has the id ${id}`), "other");
-		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion, checks);
+		return this.#attached(found.value, signal, claim, false, onParking, daemonVersion, checks, onWake);
 	}
 
-	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
+	async #attached(read: Machine, signal?: AbortSignal, claim?: ComputerClaim, retry = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>, onWake?: AttachContext["onWake"]): Promise<Result<AttachedComputer>> {
 		if (!this.#ledger || read.labels[OWNER_LABEL] === undefined) {
 			if (this.#ledger && claim) return stood(this.#fail("refused", `${read.labels[NAME_LABEL]} is a run's computer: no other run takes it under a claim`), "other");
-			return this.#checked(read, signal, undefined, false, onParking, daemonVersion, checks);
+			return this.#checked(read, signal, undefined, false, onParking, daemonVersion, checks, onWake);
 		}
 		const ref = { id: read.id, name: read.labels[NAME_LABEL] as string };
 		return this.#holding(read, "attach", claim, async (lease) => {
@@ -2931,7 +2937,7 @@ export class HostedProvider implements ComputerProvider {
 			}
 			const woke = machine.state === "stopped" && machine.parked;
 			if (!woke && machine.state !== "running") return notRunning(this.#fail("gone", `${ref.name} is ${machine.state}: its processes are gone, so attach does not start it again`), machine);
-			const attached = await this.#checked(machine, signal, lease, !retry, onParking, daemonVersion);
+			const attached = await this.#checked(machine, signal, lease, !retry, onParking, daemonVersion, undefined, onWake);
 			if (attached.ok || !woke) return attached;
 			// A failed attach that woke it leaves it paused again, even on abort, while this attach still holds it.
 			const renewed = await renewEntry(this.#ledger!, ref, lease, "being paused after a failed attach");
@@ -2945,7 +2951,7 @@ export class HostedProvider implements ComputerProvider {
 	 * The read-back of a computer attach did not make: its spec read back from the vendor and held to what check()
 	 * allows, and, when it runs, its daemon, as at create. One that drifted is refused and left as it is.
 	 */
-	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>): Promise<Result<AttachedComputer>> {
+	async #checked(read: Machine, signal?: AbortSignal, lease?: EntryLease, refresh = false, onParking?: () => void, daemonVersion?: string, checks?: Promise<boolean>, onWake?: AttachContext["onWake"]): Promise<Result<AttachedComputer>> {
 		// One a run's park paused (release's stop) runs again first, its processes and mount as they were; never one past
 		// its deadline, which is the janitor's to end.
 		let machine = read;
@@ -2957,6 +2963,7 @@ export class HostedProvider implements ComputerProvider {
 				const ended = await this.#pauseEnded(machine, signal);
 				if (!ended.ok) return ended;
 				machine = ended.value;
+				if (onWake && !(await onWake())) return this.#fail("aborted", `another claim took the computer ${machine.labels[NAME_LABEL]} while this one waited for its pause to end`);
 			}
 			// A pause the vendor gave up on leaves it running: nothing to resume.
 			if (machine.state !== "running") {

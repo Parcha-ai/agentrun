@@ -2469,6 +2469,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3295,6 +3296,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -4850,6 +4852,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -8910,6 +8913,7 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    broke_off: Literal[True]
 
 
 class _RunPending6PlanLimitRequired(TypedDict):

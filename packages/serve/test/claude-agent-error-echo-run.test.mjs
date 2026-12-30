@@ -634,9 +634,9 @@ for (const [what, press, marked] of [
       attached: { held: () => false },
       ...(press ? {} : { closing: async ({ escape }) => escape() }),
       drive: async (at) => { await hung; await press?.(at); await at.interrupt(); },
-      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end" || kind === "agentrun.going_on").map(({ kind, data }) => [kind, data.state, data.brokeOff]); },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end" || kind === "agentrun.going_on").map(({ kind, data }) => [kind, data.state, data.brokeOff, data.byItself]); },
     });
-    assert.deepEqual([out.state, ends], ["stopped", [["agentrun.end", "stopped", marked ? true : undefined]]]);
+    assert.deepEqual([out.state, ends], ["stopped", [["agentrun.end", "stopped", marked ? true : undefined, marked ? true : undefined]]]);
   });
 }
 
@@ -659,20 +659,20 @@ for (const [what, holds] of [["opens the run again", false], ["comes while its t
         for (const end = Date.now() + 30_000; (await server.runs.get("run-1")).endedAt === null; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "its first turn's end");
         await server.runs.reopen("run-1", message);
       },
-      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.state, data.brokeOff]); },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.state, data.brokeOff, data.byItself]); },
     });
-    assert.deepEqual([out.state, kept, ends], ["stopped", 1, [...(holds ? [] : [["stopped", true]]), ["stopped", undefined]]]);
+    assert.deepEqual([out.state, kept, ends], ["stopped", 1, [...(holds ? [] : [["stopped", true, true]]), ["stopped", undefined, undefined]]]);
   });
 }
 
-test("a turn that broke off in a run that never set a wake ends as it always did", { timeout: 120_000 }, async (t) => {
+test("a run's very first turn that broke off, no wake ever set, says that it ended by itself, and that no wake opens it", { timeout: 120_000 }, async (t) => {
   let hang;
   const hung = new Promise((resolve) => (hang = resolve));
   let ends;
   await run(t, [{ hang: () => hang() }], {
     attached: { held: () => false },
     drive: async ({ interrupt }) => { await hung; await interrupt(); },
-    read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => ["brokeOff" in data, data.summary]); },
+    read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ data }) => [data.brokeOff, data.byItself, data.summary]); },
   });
-  assert.deepEqual(ends, [[false, "the turn was interrupted"]]);
+  assert.deepEqual(ends, [[undefined, true, "the turn was interrupted"]]);
 });

@@ -57,7 +57,7 @@ import { withholdsPart } from "./key-refusal.js";
 import { capped, mcpClient, scrub } from "./mcp-wire.js";
 import { resourceResult, resourceToolOperation, resourceToolProblem } from "./mcp-resources.js";
 import { formatToolName, MCP_TOOL_NAME, mcpToolName, parseToolName } from "./tool-names.js";
-import { type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
+import { toldPath, type Workspace, workspaceAt, workspaceErrorWords } from "./workspace/index.js";
 
 /** The longest start of `text` within `bytes` of UTF-8, never ending between the halves of a surrogate pair. */
 function startWithin(text: string, bytes: number): string {
@@ -732,9 +732,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     if (text.length <= MCP_CLIP && other === 0 && (most === undefined || Buffer.byteLength(text) <= most)) return text;
     const name = `${tool}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
     if (other === 0) return filedAnswer(async () => workspaceAt(await options.work()), `evidence/mcp/${server}`, name, text, MCP_CLIP, most);
-    let where = `the whole answer is in the run's files at evidence/mcp/${server}/${name}.json]`;
+    let where: string;
     try {
-      await workspaceAt(await options.work()).write(`evidence/mcp/${server}/${name}.json`, filedAs(result));
+      const [work, path] = [workspaceAt(await options.work()), `evidence/mcp/${server}/${name}.json`];
+      await work.write(path, filedAs(result));
+      where = `the whole answer is in the run's files at ${toldPath(work, path)}]`;
     } catch (error) {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
       where = `the whole answer could not be saved (${workspaceErrorWords(error) ?? (error as { code?: string })?.code ?? "write failed"})]`;
@@ -755,9 +757,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  none of the answer shown. `of`: `text` is only the first part of an answer of that many characters, the part result
    *  moderation read, and the file and the summary say it is a part. `suffix` follows the summary. */
   const filedOf = async (setting: FileSetting, tool: string, text: string, error?: ErrorFacts, of?: number, suffix = ""): Promise<McpCallResult> => {
-    const path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}${of === undefined ? ".json" : "-first-part.txt"}`;
+    let path = `${setting.folder}/${tool.replace(/[^A-Za-z0-9_.-]/g, "_")}-${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}${of === undefined ? ".json" : "-first-part.txt"}`;
     try {
-      await workspaceAt(await options.work()).write(path, text);
+      const work = workspaceAt(await options.work());
+      await work.write(path, text);
+      path = toldPath(work, path);
     } catch (error) {
       // The Workspace's code and the port's line for it, never the error's message, which names paths.
       return said(unfiledSummary(tool, text, setting.folder, workspaceErrorWords(error) ?? (typeof (error as { code?: unknown })?.code === "string" ? (error as { code: string }).code : "write failed"), of) + suffix, true);
