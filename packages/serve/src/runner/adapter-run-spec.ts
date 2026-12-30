@@ -20,7 +20,7 @@ import { stopRunWith } from "../paid-calls.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { defineExtension, type Extension, ROOT_CONVERSATION_ID, type ToolExecutionApi, type ToolRegistration } from "@earendil-works/pi-durable";
-import { raisedWords } from "../host-cap.js";
+import { raisedWords, refusalMoney } from "../host-cap.js";
 import { type CapModel, type CapRefused, checkRaise, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { inspectWorkflow, type Workflow } from "@parcha/agentrun-dsl";
 import type { AdapterFacts, BeforeRequest, HostTool, JsonValue, NestedCalls, Refusal, SessionSpec, Wire } from "@parcha/agentrun-kernel";
@@ -35,7 +35,7 @@ import { liveForRun, type RunnerLive, runnerLiveOf } from "../live-reach.js";
 import { gatewayBaseCeiling, llmTiers, type ModelRef, nodeTiers, type PinnedModel, type Tier, thinkingLevel, TIERS, tierModelOf, workflowNodes } from "../model.js";
 import { heldRefusedProvider } from "../provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { withPersonDay } from "../person-day.js";
+import { dayToSay, withPersonDay } from "../person-day.js";
 import { conversationOf, learningStartOf, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
@@ -60,7 +60,7 @@ import type { WebFake } from "../web-fake.js";
 import { type HostToolCtx, hostToolOf, RUNS_ONCE } from "../host-tools.js";
 import { WEB_FETCH_TOOL } from "../web-fetch.js";
 import { WEB_SEARCH_TOOL } from "../web-search.js";
-import { environmentLine, runZone } from "../environment.js";
+import { dayIn, environmentLine, runZone } from "../environment.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { systemPrompt } from "./system-prompt.js";
 import { laidOf, layLearningSeed } from "./learning-seed.js";
@@ -1351,6 +1351,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // priced as that route books it: one id the run's model and a tier share is priced apart, never at the other's price.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    refusalMoney: refusalMoney(launch, deps.store, claim.runId),
     ...(tickets && { pendingTickets: tickets }),
     ...hostDecisionCharger(deps.env),
     drainReports: drainReportsFor(launch.features),
@@ -1530,6 +1531,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
   const seam = deps.sealKey ? undefined : runnerSeam();
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
+  // What the agent takes for today: the day it is told as the claim opens, and the one a harness tells it since.
+  const opened = dayIn(now ?? new Date(), zone);
+  const runDays = (): readonly string[] => [opened, dayIn(now ?? new Date(), zone)];
   // The folder is named by its absolute name in a computer (/workspace), whose shell's home is the computer's own: a local
   // folder's shell has the folder as its home, and its path, one per run, would split the prompt's cache across runs.
   const folder = tools.cwd === COMPUTER_ROOT ? COMPUTER_ROOT : undefined;
@@ -1585,7 +1589,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // A typed input's other fields follow its content as one json block (inputMessage).
   // An agent with no tool that reads files is told its files are out of its reach (opensFiles).
   const readable = opensFiles(revision.kind, granted, undefined, (tool) => gate.permissions.policy(tool) === "deny");
-  const input = withPersonDay(await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, readable, tools.machine && { at: tools.machine.files }), launch.personDay);
+  const input = withPersonDay(await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, readable, tools.machine && { at: tools.machine.files }), dayToSay(launch.personDay, runDays()));
 
   // The run's end-of-run step, when it learns (learningEndOfRun from the launch's learning start; none otherwise): the
   // compile turn and the owner's correction over the run's store, asked in the end turn while the claim is held
@@ -1670,6 +1674,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     ...(granted.includes(ASK_TOOL) ? { asksPerson: true as const } : {}),
     // A replay or a shadow is learning's own child: its cap is already its share of its run's learning bound.
     ...(launch.replay || launch.audit ? { learningChild: true as const } : {}),
+    runDays,
     // The run's computer as the claim made it, with the person's hold on a desktop or phone: the loop shows the hold up,
     // applies a take-over and a hand-back to it, and answers the computer call channel's rows on it.
     messageFiles: (command, stopped) => tools.machine

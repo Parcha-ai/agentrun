@@ -29,7 +29,7 @@ export async function fiveStatusesState() {
 }
 
 export const EXPECTED_SYSTEM_NOTE = `The harness, not the user, adds this about the turn before this one:
-[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.
+[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log. This takes the place of any earlier note about that turn.
 
 What the log records about the tool calls since that turn began (none was run again):
 - read_page, call c1: completed.
@@ -44,7 +44,7 @@ Check the actual state before repeating anything that may have taken effect, the
 
 /** The note for a turn with no call: a string, not `undefined` (`undefined` is for a session with no open turn). */
 export const EXPECTED_NO_CALLS_NOTE = `The harness, not the user, adds this about the turn before this one:
-[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.
+[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log. This takes the place of any earlier note about that turn.
 
 No tool call had started in that turn.
 

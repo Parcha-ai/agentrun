@@ -706,4 +706,19 @@ describe("Settings → Computers: Running now", () => {
     expect(rowsOf(host).map((li) => li.dataset.running)).toEqual(["run_AAAA1111"]);
     expect(host.querySelector('section[aria-label="Sandbox"]')).toBeTruthy();
   });
+
+  it("a row says in words why its run stands so, in two lines at most", async () => {
+    const { v2 } = server([view(true)], undefined, undefined, [[going("run_AAAA1111", { status: "input_required", state: "idle", pending: { kind: "stopped" } as RunningRun["pending"] })]]);
+    const p = await open(v2);
+    const why = rowsOf(p.host)[0]!.querySelector("[data-run-why]");
+    expect(why?.textContent).toBe("It was stopped. Write to it to go on.");
+    expect(why?.className).toContain("line-clamp-2");
+  });
+
+  it("a row of a run at work, or completed with no wake, writes no sentence", async () => {
+    const { v2 } = server([view(true)], undefined, undefined, [[going("run_AAAA1111"), going("run_BBBB2222", { status: "completed", state: "idle" })]]);
+    const p = await open(v2);
+    expect(rowsOf(p.host)).toHaveLength(2);
+    expect(p.section("Running now").querySelector("[data-run-why]")).toBeNull();
+  });
 });

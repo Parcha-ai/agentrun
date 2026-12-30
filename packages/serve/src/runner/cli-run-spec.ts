@@ -23,7 +23,7 @@ import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { raisedWords } from "../host-cap.js";
+import { raisedWords, refusalMoney } from "../host-cap.js";
 import { type CapModel, type CapRefused, checkRaise, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
 import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
@@ -46,7 +46,7 @@ import { stepMarks, stepNow } from "../step-marks.js";
 import { HarnessUnavailable, providerFor } from "../provider.js";
 import type { Approvals } from "../approvals.js";
 import { wireName } from "../catalog.js";
-import { environmentLine, runZone, subagentFolderNote } from "../environment.js";
+import { dayIn, environmentLine, runZone, subagentFolderNote } from "../environment.js";
 import { factsOf, type HarnessEntry, harnessOf, planRecipeOf } from "../harness-table.js";
 import { layHarnessKeys, openHarnessKeys, RECIPE_SIGN_IN_PERSON_ONLY, RECIPE_TURN_PERSON_ONLY } from "../harness-keys.js";
 import { secretsShown } from "../learning.js";
@@ -57,7 +57,7 @@ import { catalogPrices, gatewayBaseCeiling, MODEL_PROVIDER, type ModelRef, type 
 import { primaryModelProvider, routeChargedBy } from "../model-charger.js";
 import { OLLAMA_PROVIDER } from "../ollama-provider.js";
 import { firstMessage, inputMessage, messageText, opensFiles } from "../run-manifest.js";
-import { withPersonDay } from "../person-day.js";
+import { dayToSay, withPersonDay } from "../person-day.js";
 import { conversationOf, learningStartOf, personStarted, seedFailed, type RunLaunch } from "../run-launch.js";
 import { launchAllowancesOf } from "../run-limits.js";
 import { offKeyProviders } from "../prices.js";
@@ -1083,6 +1083,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A run's own process reads no trigger's row: its runner answers the zone (held.ts runZone).
   const seam = deps.sealKey ? undefined : runnerSeam();
   const zone = seam ? await seam.runZone() : await runZone(deps.store, launch.inputOrigin);
+  // What the agent takes for today: the day it is told as the claim opens, and the one a harness tells it since.
+  const opened = dayIn(now ?? new Date(), zone);
+  const runDays = (): readonly string[] => [opened, dayIn(now ?? new Date(), zone)];
   const adapterAt = stepNow();
   // In a run's own process, the seed of Codex's state databases its runner holds is asked for over its channel (codexOf
   // asks; the runner answers a Codex claim alone). The harness's own log lines are cut by the run's redactor and the
@@ -1239,6 +1242,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // kernel runCap from these over the run's own sessions; the spec carries no beforeRequest of its own.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    refusalMoney: refusalMoney(launch, deps.store, claim.runId),
     drainReports: drainReportsFor(launch.features),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
@@ -1488,7 +1492,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // A typed input's other fields follow its content as one json block (inputMessage).
   // An agent with no tool that reads files is told its files are out of its reach (opensFiles).
   const readable = opensFiles(revision.kind, granted, entry.promises?.tool_gate, (tool) => gate.permissions.policy(tool) === "deny");
-  const input = withPersonDay(await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, readable), launch.personDay);
+  const input = withPersonDay(await firstMessage(inputMessage(launch.input, launch.inputOrigin), ws.workspace, undefined, readable), dayToSay(launch.personDay, runDays()));
 
   // The run's end-of-run step, when it learns, the same as the pi spec's: the compile turn and the owner's correction over
   // the run's store, its draft checked against the seed in the agent's learning rows.
@@ -1559,6 +1563,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A plan-billed recipe's session its claim laid no key on: a trigger's message is refused in it (adapter-loop.ts).
     ...(personOnly ? { personOnly } : {}),
     ...(askTool ? { asksPerson: true as const } : {}),
+    runDays,
     // The run's computer and the person's hold on a desktop or phone, as the claim made them (as the pi spec gives them).
     messageFiles: (command, stopped) => placeMessageFiles(messageFilesWhereHeld(deps, claim.runId, log), tools.filed, command, readable, log, stopped),
     ...(loopComputer ? { computer: loopComputer } : {}),

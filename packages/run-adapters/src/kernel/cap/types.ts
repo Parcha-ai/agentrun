@@ -141,7 +141,7 @@ export interface TurnFigure {
 }
 
 /** A refusal for room's figures, beside its words: what the run had spent (never a hold), what its steps in flight held,
- *  the least the step needs, and the least cap that sends it (the figure its words name). */
+ *  the least the step needs, and the least cap that sends it, in the same units as admission even when the words are converted. */
 export interface RefusalFigures {
   readonly spentUsd: number;
   /** `spentUsd` counts a request booked at the most it can have cost: the words say "at most". */

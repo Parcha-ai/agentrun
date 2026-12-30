@@ -70,11 +70,19 @@ async function play(t, steps) {
     if (step.stop) named.set(step.stop, await store.command(RUN, { kind: "stop", body: {} }));
     if (step.cancel) named.set(step.cancel, await store.command(RUN, { kind: "cancel", body: {} }));
     if (step.reopen) named.set(step.reopen, await store.runs.reopen(RUN, { kind: "steer", body: { text: step.reopen, message_id: step.reopen } }));
+    // What the read before a stop's end counted (opensAfterStop) is what that end then leaves to run.
+    const patch = step.update ?? step.end;
+    const untaken = patch?.outcome === "stopped" ? (await store.commands(RUN, 0)).filter((row) => row.takenAt === null && row.refused === null) : [];
+    const foretold = untaken.some((row) => row.kind === "stop") && !untaken.some((row) => row.kind === "cancel") ? await store.opensAfterStop(RUN) : undefined;
     if (step.update) await store.runs.update(claim, step.update);
     if (step.end) {
       const taken = (step.take ?? []).map((name) => named.get(name).id);
       held.gate.expect(writesEntry(KINDS.end), { run: step.end, take: taken });
       await held.harness.commit((tx) => tx.appendEntry(held.root.id, { kind: KINDS.end, data: step.end }), ctx);
+    }
+    if (foretold) {
+      const left = (await store.runs.get(RUN)).state === "running" ? (await store.commands(RUN, 0)).filter((row) => row.kind === "steer" && row.takenAt === null && row.refused === null && row.body.reopens !== false).map((row) => row.id) : [];
+      assert.deepEqual([...foretold], left, "the read foretells what the stop's end does");
     }
   }
   const rows = async () => Object.fromEntries((await store.commands(RUN, 0)).flatMap((row) => [...named].filter(([, made]) => made.id === row.id).map(([name]) => [name, row])));

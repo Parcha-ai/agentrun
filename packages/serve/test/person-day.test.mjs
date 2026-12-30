@@ -1,13 +1,16 @@
-// The zone of the person who writes (`time_zone`, person-zone.ts): the agent is told their day where it is another one
-// than the run's, and from then on with each of their messages; nobody else reads of it, and the zone is kept nowhere.
+// The zone of the person who writes (`time_zone`, person-zone.ts): the agent is told the day they wrote on where it would
+// take another one for it, as the words are handed over; nobody else reads of it, and the zone is kept nowhere.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { dayIn } = await import("../dist/environment.js");
-const { withoutPersonDay, withPersonDay } = await import("../dist/person-day.js");
+const { dayToSay, withoutPersonDay, withPersonDay } = await import("../dist/person-day.js");
 const { dayAtStart, dayWithMessage, takeZone } = await import("../dist/person-zone.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { sayPersonDay } = await import("../dist/runner/message-files.js");
@@ -80,15 +83,15 @@ test("the same day is told to nobody, and a zone nobody knows is passed over", {
   const { api, store } = await serve(t, { faux: GOES_ON });
   assert.equal((await api("GET", "/capabilities")).body.features.messages.time_zone, true);
   assert.equal((await api("POST", "/agents", agent("same"))).status, 201);
-  const launches = [];
   for (const more of [{}, { time_zone: FIRST }, { time_zone: "Mars/Base" }, { time_zone: 7 }]) {
     const { run_id: id } = await sent(api, undefined, () => api("POST", "/agents/same/runs", { input: { content: "Am I free?" }, ...more }));
     const answer = await write(api, id, { content: "Tomorrow?", ...more }, 2);
     assert.ok(!JSON.stringify(answer).includes("Mars"));
     assert.deepEqual(await read(store, id), ["Am I free?", "Tomorrow?"]);
-    launches.push([(await store.runs.launch(id)).body, (await store.commands(id, 0)).map(({ body: { message_id: _, ...body } }) => body)]);
+    // A zone nobody knows leaves nothing behind either.
+    const kept = JSON.stringify([(await store.runs.launch(id)).body, await store.commands(id, 0)]);
+    assert.equal(kept.includes("person_day"), more.time_zone === FIRST);
   }
-  for (const one of launches) assert.deepEqual(one, launches[0]);
 });
 
 test("an answer to the agent's question has the day read with it, in words and with a choice", { timeout: 120_000 }, async (t) => {
@@ -141,25 +144,87 @@ test("a repeat under its key is the same start and the same message, whatever zo
   assert.equal((await store.commands(id, 0)).length, 1);
 });
 
-test("from the evening to the next morning the day goes on with the person", async () => {
-  const commands = [];
-  const store = { runs: { launch: async () => ({ body: { input: {} } }) }, commands: async () => commands, triggers: { get: async () => undefined } };
-  const was = process.env.TZ;
-  process.env.TZ = "UTC";
-  try {
-    const at = (iso) => dayWithMessage(store, "run", "America/New_York", new Date(iso));
-    assert.equal(await at("2027-01-02T15:00:00Z"), undefined);
-    const evening = await at("2027-01-03T04:30:00Z");
-    assert.equal(evening, "Saturday 2 January 2027");
-    commands.push({ body: { text: "And tomorrow?", person_day: evening } });
-    assert.equal(await at("2027-01-03T13:00:00Z"), "Sunday 3 January 2027");
-    const person = { zone: "America/New_York", at: new Date("2027-01-03T04:30:00Z") };
-    assert.deepEqual(dayAtStart({}, "agentic", person), { personDay: evening });
-    for (const [launch, kind] of [[{}, "workflow"], [{ trigger: {} }, "agentic"], [{ pane: "codex" }, "agentic"]]) assert.deepEqual(dayAtStart(launch, kind, person), {});
-  } finally {
-    if (was === undefined) delete process.env.TZ;
-    else process.env.TZ = was;
-  }
+/** The machine's clock goes on from `at`. */
+function clock(t) {
+  const { Date: Real } = globalThis;
+  let ahead = 0;
+  globalThis.Date = class extends Real {
+    constructor(...of) { super(...(of.length ? of : [Real.now() + ahead])); }
+    static now() { return Real.now() + ahead; }
+  };
+  t.after(() => void (globalThis.Date = Real));
+  return (at) => void (ahead = at - Real.now());
+}
+const NIGHT = Math.ceil(Date.now() / 86_400_000) * 86_400_000;
+
+for (const harness of ["pi", "codex"]) test(`${harness}: words written before midnight and read after it have the day they were written on`, { timeout: 120_000 }, async (t) => {
+  withEnv(t, { TZ: "UTC" });
+  const set = clock(t), folder = mkdtempSync(join(tmpdir(), "person-day-")), wait = join(folder, "over");
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const { api, store } = await serve(t, { faux: GOES_ON, harnessTable: fauxTable(GOES_ON) });
+  // For codex, which takes no message while its turn runs, the turn itself waits.
+  const long = `Wait for ${wait}`;
+  assert.equal((await api("POST", "/agents", agent("late", { harness, instructions: long }))).status, 201);
+  set(NIGHT - 8_000);
+  const day = today("UTC");
+  const { body: { run_id: id } } = await api("POST", "/agents/late/runs", { input: { content: `Go.\n${long}` }, time_zone: "UTC" });
+  await follow(api, id, ["working"]);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "And tomorrow?", time_zone: "UTC" })).status, 202);
+  assert.equal((await store.commands(id, 0)).length, 1);
+  set(NIGHT + 1_000);
+  writeFileSync(wait, "");
+  await follow(api, id, ["completed"], { done: (rows) => rows.filter((row) => row.kind === "user_message").length >= 2 });
+  const texts = await read(store, id);
+  // pi is told the day as the claim opens and took the words then: its "today" is the day they were written on.
+  assert.deepEqual(texts, [`Go.\n${long}`, harness === "pi" ? "And tomorrow?" : `And tomorrow?${line(day)}`]);
+  // The next morning the same person says when it is, once: the day before would be the last the agent knows.
+  await write(api, id, { content: "And now?", time_zone: "UTC" }, 3);
+  await write(api, id, { content: "And then?", time_zone: "UTC" }, 4);
+  assert.deepEqual((await read(store, id)).slice(2), [`And now?${line(today("UTC"))}`, "And then?"]);
+});
+
+test("a day is said where the agent would take another one for it", async (t) => {
+  withEnv(t, { TZ: "UTC" });
+  const saturday = "Saturday 2 January 2027", sunday = "Sunday 3 January 2027";
+  assert.equal(dayToSay(undefined, undefined), undefined);
+  assert.equal(dayToSay(saturday, undefined), saturday);
+  assert.equal(dayToSay(saturday, [saturday, saturday]), undefined);
+  // Told as the claim opened, or since; and after words of another day.
+  for (const runs of [[sunday, sunday], [saturday, sunday], [sunday, saturday]]) assert.equal(dayToSay(saturday, runs), saturday);
+  assert.equal(dayToSay(saturday, [saturday], true), saturday);
+
+  const commands = [], launch = { input: { content: "Go on" }, place: { mode: "runner" } };
+  let began = new Date("2027-01-02T20:00:00Z");
+  const store = {
+    runs: { launch: async () => ({ body: launch }), get: async () => ({ startedAt: began.getTime() }) }, commands: async () => commands,
+    triggers: { get: async () => ({ source: { kind: "schedule", cron: "0 20 * * *", timezone: "America/New_York" } }) },
+  };
+  const at = (iso) => dayWithMessage(store, "run", "America/New_York", new Date(iso));
+  const evening = await at("2027-01-03T04:30:00Z");
+  assert.deepEqual(evening, { day: saturday, changed: false });
+  // The first to name a zone in a run that began the day before: its agent may still go by that day.
+  assert.deepEqual(await at("2027-01-03T13:00:00Z"), { day: sunday, changed: true });
+  // It is the day the agent was told, not the one it was for the person then: begun on Sunday by the server's clock.
+  began = new Date("2027-01-03T01:00:00Z");
+  assert.deepEqual(await at("2027-01-03T15:00:00Z"), { day: sunday, changed: false });
+  assert.deepEqual(await at("2027-01-03T04:30:00Z"), { day: saturday, changed: true });
+  // Nor the other way round: told Saturday while it was Sunday already in Berlin, its agent may still go by Saturday.
+  began = new Date("2027-01-02T23:30:00Z");
+  assert.deepEqual(await dayWithMessage(store, "run", "Europe/Berlin", new Date("2027-01-03T10:00:00Z")), { day: sunday, changed: true });
+  began = new Date("2027-01-03T01:00:00Z");
+  // A schedule's run was told the day of the schedule's zone.
+  Object.assign(launch, { trigger: { id: "tr-1", firing_key: "one" }, input_origin: { kind: "trigger", trigger_id: "tr-1", source: "schedule", owner: true } });
+  assert.deepEqual(await at("2027-01-03T15:00:00Z"), { day: sunday, changed: true });
+  assert.deepEqual(await at("2027-01-03T04:30:00Z"), { day: saturday, changed: false });
+  delete launch.trigger;
+  delete launch.input_origin;
+  began = new Date("2027-01-02T20:00:00Z");
+  commands.push({ body: { text: "And tomorrow?", person_day: evening.day } }, { body: { text: "Said without a zone" } });
+  assert.deepEqual(await at("2027-01-03T04:50:00Z"), { day: saturday, changed: false });
+  assert.deepEqual(await at("2027-01-03T13:00:00Z"), { day: sunday, changed: true });
+  const person = { zone: "America/New_York", at: new Date("2027-01-03T04:30:00Z") };
+  assert.deepEqual(dayAtStart({}, "agentic", person), { personDay: saturday });
+  for (const [launch, kind] of [[{}, "workflow"], [{ trigger: {} }, "agentic"], [{ pane: "codex" }, "agentic"]]) assert.deepEqual(dayAtStart(launch, kind, person), {});
 });
 
 test("the sentence is put after the words once, and comes off alone", () => {
@@ -174,8 +239,9 @@ test("the sentence is put after the words once, and comes off alone", () => {
   assert.equal(withoutPersonDay(`<reply>${withPersonDay("Hi", day)}</reply>`), "<reply>Hi</reply>");
   // A message that declines a call: the day goes with the words its agent is told, and no reader has it.
   const command = { id: 1, kind: "deny", body: { approval: "c", note: "No, tomorrow.", person_day: day } };
-  const once = sayPersonDay(command);
+  assert.deepEqual(sayPersonDay(command, [day]).body, { approval: "c", note: "No, tomorrow." });
+  const once = sayPersonDay(command, ["another"]);
   assert.deepEqual(once.body, { approval: "c", note: `No, tomorrow.${line(day)}` });
-  assert.equal(sayPersonDay(once), once);
+  assert.equal(sayPersonDay(once, ["another"]), once);
   assert.equal(answersOf([{ kind: "agentrun.answer", data: { callId: "c", approved: false, note: once.body.note } }]).c?.note, "No, tomorrow.");
 });

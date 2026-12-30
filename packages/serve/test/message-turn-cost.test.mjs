@@ -303,7 +303,7 @@ test("a server that takes the field says so", { timeout: 300_000 }, async (t) =>
 // A host delivers the run's wakes: the delivery may carry the figure.
 const hosted = hostedOn(serverStoreOnTarget);
 async function asleep(t, { cap = 5, ...options } = {}) {
-  const gateway = await gatewayFor(t);
+  const gateway = await gatewayFor(t, { harness: options.definition?.harness });
   const at = await hosted(t, { cap, faux: undefined, ...options });
   const runId = at.run;
   let n = 0;
@@ -318,6 +318,79 @@ async function asleep(t, { cap = 5, ...options } = {}) {
   const bring = (sent, more = {}) => at.api("POST", `/runs/${sent.run_id}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id }, ...more });
   const deliver = async (more) => bring(await hand(), more);
   return { ...at, ...gateway, ...acts(at.api, at.store, { key: null }), runId, hand, bring, deliver };
+}
+
+// Hold the claim after the pause is visible, while it can still read commands. Holding release alone misses
+// this window because the runner has already stopped delivery by then.
+function holdTurnPause() {
+  const handed = Promise.withResolvers(), letGo = Promise.withResolvers();
+  let parking = false, releasing = false;
+  return {
+    releasing: () => releasing,
+    watchRunnerLoop(loop) {
+      const command = loop.command.bind(loop);
+      loop.command = (row) => {
+        const outcome = command(row);
+        if (parking && row.kind === "steer") handed.resolve();
+        return outcome;
+      };
+    },
+    watchRunnerStore(store) {
+      const journal = store.journal.bind(store);
+      store.journal = (...args) => {
+        const opened = journal(...args);
+        const commit = opened.commit.bind(opened);
+        opened.commit = async (batches, ...rest) => {
+          const pause = batches.flat().some((write) => write.type === "entry" && write.value.kind === KINDS.budget);
+          if (pause) parking = true;
+          const result = await commit(batches, ...rest);
+          if (pause) await handed.promise;
+          return result;
+        };
+        return opened;
+      };
+      const release = store.release.bind(store);
+      store.release = async (claim, options) => {
+        if (options?.messagesWait) {
+          releasing = true;
+          await letGo.promise;
+        }
+        return release(claim, options);
+      };
+    },
+    resume() { handed.resolve(); letGo.resolve(); },
+  };
+}
+
+for (const [name, delivery, figure] of [["a message without a figure", false, undefined], ["a message with a figure", false, TURN], ["a delivery that answers nothing", true, TURN]]) {
+  test(`before the parking claim releases a turn pause, ${name} opens the next turn`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+    const hold = holdTurnPause();
+    const at = await asleep(t, { watchRunnerStore: hold.watchRunnerStore, watchRunnerLoop: hold.watchRunnerLoop, definition: { harness: "claude-agent" } });
+    const wake = delivery ? await at.hand() : undefined;
+    const words = wake ? wake.input.content : "Count the blue plates.";
+    const before = at.posts();
+    try {
+      assert.equal((await at.send(at.runId, { max_turn_cost_usd: NONE })).status, 202);
+      waitsAtTurn(await at.settle(at.runId), NONE);
+      const sent = wake ? await at.bring(wake, { max_turn_cost_usd: figure }) : await at.send(at.runId, { content: words, max_turn_cost_usd: figure });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+      await until(hold.releasing, 60_000, "the parking claim reached release");
+      const row = (await at.store().commands(at.runId, 0)).at(-1);
+      assert.equal(row.body.max_turn_cost_usd, figure ?? null);
+      if (delivery) assert.equal(row.body.answers, false);
+      assert.equal(at.posts(), before);
+      assert.equal(row.takenAt, null, "the parking claim left the message for its successor");
+      assert.equal((await at.read(at.runId)).status, "working", "the accepted message is already shown as going on");
+    } finally {
+      hold.resume();
+    }
+    const done = await at.settle(at.runId, () => at.posts() > before);
+    assert.equal(done.status, "completed");
+    const posts = at.gw.requests.filter((r) => r.method === "POST").slice(before);
+    assert.equal(posts.length, 1);
+    const messages = posts[0].body.messages.flatMap((message) => message.content);
+    assert.ok(messages.some((part) => (part.text ?? part).includes?.(words)));
+  });
 }
 
 test("a wake delivered with a figure is held to it; at a wait at the figure one without it still waits, one with it goes on", { timeout: 300_000 }, async (t) => {
@@ -411,7 +484,28 @@ test("a turn the run opens by itself counts to the last figure, with everything 
   assert.equal(at.posts(), 3);
 });
 
-test("the figure bounds the output a request may ask for, and an answer cut there waits", { timeout: 300_000 }, async (t) => {
+test("end-of-turn learning counts against the same figure when the run wakes itself", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t, { learning: "on", definition: { learning: { draft_after: 1 } } });
+  const before = await at.read(at.runId);
+  const start = at.posts();
+  const figure = ONE + TURN;
+  assert.equal((await at.send(at.runId, { max_turn_cost_usd: figure })).status, 202);
+  const done = await at.settle(at.runId, () => at.posts() > start);
+  assert.equal(done.status, "completed", "learning did not pause the turn");
+  const job = done.cost.usd - before.cost.usd;
+  const learning = done.cost.compile_usd - before.cost.compile_usd;
+  assert.ok(job >= ONE && job < TURN, "the job alone leaves room for another request");
+  assert.ok(learning > 0 && job + learning > figure, "the paid compile takes that room");
+
+  const posts = at.posts();
+  assert.equal((await at.deliver()).status, 202);
+  const wake = await at.settle(at.runId, async () => at.posts() > posts || (await at.read(at.runId)).pending?.kind === "budget");
+  waitsAtTurn(wake, figure);
+  assert.ok(Math.abs(wake.pending.spent_usd - (job + learning)) < 1e-6, "only the job and learning since the message count");
+  assert.equal(at.posts(), posts, "the wake sent no request");
+});
+
+for (const host_cap of [undefined, { usd: "none", rate: 2 }]) test("the figure bounds the output a request may ask for, and an answer cut there waits" + (host_cap ? " in host dollars" : ""), { timeout: 300_000 }, async (t) => {
   await serverStoreOnTarget();
   // The first answer is whole, every later one stops at its length. Input costs nothing, output $1 a million tokens.
   const endpoint = await responsesEndpoint(t, "The report so far: revenue rose 12%, and", 10, { incomplete: true, replies: [{ incomplete: false }] });
@@ -419,7 +513,7 @@ test("the figure bounds the output a request may ask for, and an answer cut ther
   const server = await serve(t, { faux: undefined });
   assert.equal((await server.api("POST", "/agents", agent("spender", { max_cost_usd: 5 }))).status, 201);
   const at = acts(server.api, () => server.store, { key: null });
-  const started = await server.api("POST", "/agents/spender/runs", { input: { content: "Say hi." } });
+  const started = await server.api("POST", "/agents/spender/runs", { input: { content: "Say hi." }, host_cap });
   const runId = started.body.run_id;
   assert.equal((await at.settle(runId)).status, "completed");
   const sent = endpoint.bodies.length;
@@ -429,6 +523,7 @@ test("the figure bounds the output a request may ask for, and an answer cut ther
   const asked = endpoint.bodies[sent].max_output_tokens;
   assert.ok(asked <= 50_000 && asked > 40_000, `$0.05 buys 50,000 output tokens, and the request asked ${asked}`);
   assert.match(waiting.pending.said, /this turn may cost stopped the model/);
+  assert.ok(waiting.pending.said.startsWith(host_cap ? "The $0.10 " : "The $0.05 "));
 });
 
 async function withTeam(t, triggerClock) {

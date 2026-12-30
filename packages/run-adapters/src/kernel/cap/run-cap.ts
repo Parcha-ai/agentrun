@@ -10,7 +10,7 @@ import { type AmendCharge, type AwaitingCharge, PendingCharges } from "../../rep
 import { modelMeter, paidMeter, type BeforeRequest, type ModelPortOptions, modelPortFor, RUNNER_RECORDS, type ServedBy, sessionSpendOf, countsAtMost } from "../../runner.js";
 import type { ModelRequest, ModelTicket, SessionRecord, SessionWriter } from "../../types.js";
 import type { Refusal } from "../../runner.js";
-import { aloneRefusal, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
+import { aloneRefusal, hostRefusal, type RefusalMoney, overCapEnd, SPEND_CAP_REACHED } from "./words.js";
 import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
@@ -18,7 +18,7 @@ import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRe
 import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled, TurnFigure } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
-type Verdict = { reservation?: { id: string }; refuse?: string; forGood?: boolean; figures?: RefusalFigures; holdUsd?: number };
+type Verdict = { unraised?: string; reservation?: { id: string }; refuse?: string; forGood?: boolean; figures?: RefusalFigures; holdUsd?: number };
 
 /** The session a run's workflow decisions book under. */
 export const DECISION_SESSION = "decisions";
@@ -33,6 +33,8 @@ export interface RunCapOptions {
   capUsd(): number | undefined;
   /** What the run's turn may cost beside its cap (BeforeRequestOptions.turnFigure), read before every check. */
   turnFigure?(): TurnFigure | undefined;
+  /** Read only for a refusal, after admission and any comparison with outstanding holds. */
+  refusalMoney?(): Promise<RefusalMoney>;
   /** The admission ceiling during host-funded learning, otherwise the run cap. */
   learningCeilingUsd?(capUsd: number): number;
   /** Host scope, checked again by the reservation owner under its lock. */
@@ -248,8 +250,16 @@ export function runCap(options: RunCapOptions): RunCap {
     const rule = turn ? makeRule(turn) : ordinary;
     const answer = await rule(request);
     if (answer && "refuse" in answer) {
-      const refusal = await roomOf(request, answer, rule, turn);
+      const { alone, hostWords, ...refusal } = await roomOf(request, answer, rule, turn);
       if (turn?.raiseUnavailable && refusal.figures && !refusal.waits) throw turn.raiseUnavailable();
+      if ((refusal.figures || hostWords) && options.refusalMoney) {
+        const view = await options.refusalMoney();
+        if (view.host && hostWords) return { ...refusal, refuse: hostWords, limit: "usd" };
+        if (view.host && refusal.figures) {
+          const { text, unraised } = hostRefusal(refusal.figures, view, alone);
+          return { ...refusal, refuse: text, hostAmounts: true, ...(unraised && { unraised }), limit: "usd" };
+        }
+      }
       return { ...refusal, limit: "usd" };
     }
     if (!request.paid && pricing.modelOf(request.model, request.route)?.plan) return { ...answer, plan: true };
@@ -283,7 +293,7 @@ export function runCap(options: RunCapOptions): RunCap {
   // refusal's (the least cap that sends it once they settle), its words saying what is spent and what is held apart
   // (aloneRefusal), never holds as spent. A step in flight that holds $0 (a free model's request) frees no room when it
   // settles, so with only such steps beside the ones that stay, the refusal is the rule's own.
-  const roomOf = async (request: Parameters<BeforeRequest>[0], refused: Refusal, rule: BeforeRequest, turn?: TurnBudget): Promise<Refusal> => {
+  const roomOf = async (request: Parameters<BeforeRequest>[0], refused: Refusal, rule: BeforeRequest, turn?: TurnBudget): Promise<Refusal & { alone?: true; hostWords?: string }> => {
     if (refused.forGood !== false || !refused.figures || !request.inFlight.some((flight) => !flight.stays && flight.holdUsd !== 0)) return refused;
     // Remove the same requests from both views for this hypothetical check
     // only. A subsequent admission reads a fresh cut after settlement.
@@ -308,7 +318,7 @@ export function runCap(options: RunCapOptions): RunCap {
     // Refused under the run's allowances: in their words, which say what its provider's allowance and the pool leave it
     // once the steps still running settle.
     if (figures.allowance) return { ...alone, figures };
-    return { ...alone, refuse: aloneRefusal(capUsd, figures), figures };
+    return { ...alone, refuse: aloneRefusal(capUsd, figures), figures, alone: true };
   };
   // On a run with rates, the run's records as its cap reads them: each charge at its provider's rate.
   // Even with one rate card, a lost routed answer can count at a different rate against the key.
@@ -523,7 +533,11 @@ async function stepsOn(writer: SessionWriter, before: BeforeRequest, flush: (() 
         } catch (error) {
           forget(key);
           const refused = takeVerdict();
-          if (refused?.refuse !== undefined) throw new CapRefused(refused.refuse, { forGood: refused.forGood ?? true, spentUsd: refused.figures?.spentUsd ?? null, ...(refused.figures ? { figures: refused.figures } : {}) });
+          if (refused?.refuse !== undefined) {
+            const error = new CapRefused(refused.refuse, { forGood: refused.forGood ?? true, spentUsd: refused.figures?.spentUsd ?? null, ...(refused.figures ? { figures: refused.figures } : {}) });
+            if (refused.unraised) Object.assign(error, { unraised: refused.unraised });
+            throw error;
+          }
           throw error;
         }
         if (!ticket) throw new Error(`${what} ${id}: its booking gave it no ticket`);

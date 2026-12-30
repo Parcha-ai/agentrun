@@ -94,8 +94,9 @@ async function nativeRun(t, harness, setting, { toolQuotas } = {}) {
   const requests = [];
   const state = {
     opened: [],
-    // Claude Code's "model" searches at the run's input and at a resume's nudge, and says it is done at anything else.
-    claude: { provider, sdk: fakeSdk({ mirrorLagMs: 10, script: (text) => (/Search for agentrun|^Continue\.$/.test(text) ? 'builtin WebSearch {"query":"agentrun"}' : "Done."), onDecision: (d) => decided.push(d) }) },
+    // Claude Code's "model" searches at the run's input and at a resume's nudge (after the harness's note, in the same
+    // message), and says it is done at anything else.
+    claude: { provider, sdk: fakeSdk({ mirrorLagMs: 10, script: (text) => (/Search for agentrun|(^|\n)Continue\.$/.test(text) ? 'builtin WebSearch {"query":"agentrun"}' : "Done."), onDecision: (d) => decided.push(d) }) },
     codex: {
       sessionsDir: join(dir, "codex-sessions"),
       fetch: async (_url, init) => {

@@ -729,6 +729,8 @@ function read({ status, headers, text }) {
 }
 
 export function client(baseUrl, token, { owner = false } = {}) {
+  // Host amounts are write-only. Remember what this client sent so the pause check can compare like units.
+  const hostCaps = new Map();
   return api;
   /** `raiseCheck: false`: no raise guard read after this request (raisedReadsQueued), for a test whose server goes away
    *  once the raise is answered. */
@@ -742,7 +744,16 @@ export function client(baseUrl, token, { owner = false } = {}) {
         : { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }));
-    budgetSaysItsLeast(answer.body, `${method} ${path}`);
+    const id = answer.body?.run_id ?? /^\/runs\/([^/]+)/.exec(path)?.[1];
+    if (id && answer.status < 300 && (method === "POST" || method === "PATCH")) {
+      const previous = hostCaps.get(id);
+      if (body?.host_cap) {
+        hostCaps.set(id, { usd: body.host_cap.usd, rate: Math.max(previous?.rate ?? 1, body.host_cap.rate) });
+      } else if (previous && previous.usd !== "none" && typeof body?.max_cost_usd === "number") {
+        previous.lowered = path.endsWith("/messages") ? body.max_cost_usd * previous.rate : undefined;
+      }
+    }
+    budgetSaysItsLeast(answer.body, `${method} ${path}`, hostCaps);
     if (raiseCheck && method === "PATCH" && answer.status === 200 && answer.body?.resumed === true) await raisedReadsQueued(baseUrl, token, path);
     return answer;
   };
@@ -795,17 +806,24 @@ async function ownerSessionOf(baseUrl, token) {
   return session;
 }
 
-/** A guard on every pause a test reads: a run paused at its cap that serves its figures serves `least_cap_usd` with them,
- *  the very cap its words name ("Raise the cap to at least $X", runs.ts budgetPending), so the figure and the sentence are
- *  never apart. A pause serves its figures whole or not at all (no refusal mark: none). */
-function budgetSaysItsLeast(body, where) {
-  const pendings = [body?.pending, ...(Array.isArray(body?.runs) ? body.runs.map((run) => run?.pending) : [])];
-  for (const pending of pendings) {
+/** Every pause with figures carries the server minimum. Check the sentence against that figure in its own units. */
+function budgetSaysItsLeast(body, where, hostCaps) {
+  for (const run of [body, ...(Array.isArray(body?.runs) ? body.runs : [])]) {
+    const pending = run?.pending;
     if (pending?.kind !== "budget" || pending.spent_usd === undefined) continue;
+    const host = hostCaps.get(run.run_id ?? run.id);
+    const least = pending.least_cap_usd;
+    const turn = pending.limit === "turn";
+    assert.ok(Number.isFinite(least) && least > (turn ? 0 : pending.cap_usd), `${where}: missing or insufficient minimum`);
+    const expected = host ? Math.ceil(least * host.rate * 100 - 1e-10) / 100 : least;
+    if (!turn && host && (host.usd === "none" || expected <= Math.min(host.usd, host.lowered ?? Infinity))) {
+      assert.equal(pending.said, "Not sent: the next step doesn't fit what this run may still spend.");
+      continue;
+    }
     // A pause at a turn's figure names the least figure for a turn, which a message carries: no raise lifts that one.
-    const words = pending.limit === "turn" ? /a figure for its turn of at least \$(\d+\.\d\d)\b/ : /Raise the cap to at least \$(\d+\.\d\d)\b/;
+    const words = turn ? /a figure for its turn of at least \$(\d+\.\d\d)\b/ : /Raise the cap to at least \$(\d+\.\d\d)\b/;
     const named = Number(words.exec(pending.said ?? "")?.[1]);
-    assert.equal(pending.least_cap_usd, named, `${where}: least_cap_usd is the cap its words name: ${JSON.stringify(pending)}`);
+    assert.equal(named, expected, `${where}: least_cap_usd and the quoted minimum disagree: ${JSON.stringify(pending)}`);
   }
 }
 
