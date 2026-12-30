@@ -351,6 +351,26 @@ test("a copy after a turn is on the runner's log with how long it took and how m
   ]);
 });
 
+test("a stop taken while the copy before the job's end hangs ends its wait within seconds, unsaid; the release's copy brings the file", async (t) => {
+  t.after(stayAlive());
+  const { computer, server, whole } = setUp({ made: { "outputs/report.md": "the report" } });
+  const real = computer.client.call;
+  let hangs = true;
+  computer.client.call = (method, params) => (method === "files.read" && hangs ? new Promise(() => {}) : real(method, params));
+  const [ends, releases, notes, lines] = [[], [], [], []];
+  registerMachineOutputs({ beforeJobEnd: (hook) => ends.push(hook), beforeRelease: (hook) => releases.push(hook) }, whole({ ms: 8_000 }), { provider: "archil", redact: (text) => text, log: (line) => lines.push(line), mark: () => {} });
+  const harness = { commit: async (write) => write({ appendEntry: async (_root, entry) => void notes.push(entry) }) };
+  let stopped = false;
+  setTimeout(() => (stopped = true), 50);
+  const began = performance.now();
+  await ends[0](harness, { extend: () => {}, leaving: () => stopped });
+  assert.ok(performance.now() - began < 5_000);
+  assert.deepEqual([notes, lines, held(server)], [[], [], {}]);
+  hangs = false;
+  await releases[0](harness, { extend: () => {}, ending: true });
+  assert.deepEqual([notes, lines, held(server)], [[], [], { "outputs/report.md": "the report" }]);
+});
+
 test("the smallest files are copied first, so one that takes all the time leaves out none that is smaller, whatever its name", async (t) => {
   const { computer, machine, outputs, server } = setUp({ made: { "outputs/a.bin": "x".repeat(2 * 1024 * 1024), "outputs/report.md": "the report", "outputs/data/rows.csv": "1,2", "outputs/b.csv": "3,4" } });
   t.after(stayAlive());

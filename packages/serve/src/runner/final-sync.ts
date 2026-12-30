@@ -194,17 +194,24 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
  *  last copy: before its job's end is kept for a look-back, and before each end and park. One still under way past
  *  FINAL_SYNC_MS moves the release's bound along with it: it ends by itself, by its own limit. The turn waits for it, so
  *  each says on the runner's log how long it took and how much it brought (`mark`). What it left out is said on the run's
- *  root as a copy that did not land is, once for the same files, as one that took too long where its time was up. A lost
- *  claim's copies nothing (`signal`): the next claim's does. */
+ *  root as a copy that did not land is, once for the same files, as one that took too long where its time was up. One the
+ *  release takes over (ReleaseRoom.leaving) ends there and says nothing. A lost claim's copies nothing (`signal`): the
+ *  next claim's does. */
 export function registerMachineOutputs(register: { beforeRelease(hook: ReleaseHook): void; beforeJobEnd(hook: ReleaseHook): void }, copy: ReturnType<typeof outputsOf>, told: { readonly provider: string; readonly redact: (text: string) => string; readonly log: (line: string) => void; readonly mark: StepMarks; readonly signal?: AbortSignal }): void {
   let said: string | undefined;
   const hook: ReleaseHook = async (harness, room) => {
     if (told.signal?.aborted) return;
     const began = stepNow();
+    const taken = new AbortController();
     const moving = setInterval(() => {
-      if (stepNow() - began > FINAL_SYNC_MS) room?.extend(MOVED_EVERY_MS);
+      if (room?.leaving?.()) taken.abort();
+      else if (stepNow() - began > FINAL_SYNC_MS) room?.extend(MOVED_EVERY_MS);
     }, MOVED_EVERY_MS);
-    const { copied, bytes, left, late } = await copy(told.signal).finally(() => clearInterval(moving));
+    const done = await copy(AbortSignal.any([taken.signal, ...(told.signal ? [told.signal] : [])])).catch((error: unknown) => {
+      if (!taken.signal.aborted) throw error;
+    }).finally(() => clearInterval(moving));
+    if (!done) return;
+    const { copied, bytes, left, late } = done;
     told.mark("computer.copy_out", began, { files: copied.length, bytes, left: left.length });
     const line = leftOutLine(left);
     if (line === undefined || line === said) return;
