@@ -85,7 +85,7 @@ test("3. ask_person takes either form, ignores answers and keeps the first four 
   assert.equal(result.control.terminate, true);
   assert.deepEqual(result.details.questions, [
     { question: "First?", multiSelect: false }, ...[one, one].map(q => ({ ...q, multiSelect: false })),
-    { ...one, question: "Where?\nWhere?", multiSelect: false },
+    { question: "Where?\nWhere?", multiSelect: false },
   ]);
   assert.deepEqual(await bad({ options: [...options, { label: "Other" }] }), { ...one, multiSelect: false });
 });
@@ -140,4 +140,16 @@ test("11. dropped fields and a shared limit, last preview first", async () => {
   const big = { ...one, options: options.map(o => ({ ...o, preview: "x".repeat(8000) })) };
   const all = await ask(big, big, big, big);
   assert.deepEqual(all.flatMap(q => q.options.map(o => o.preview?.length ?? o.left_out)), [8000,8000,8000,8000,8000,["preview"],["preview"],["preview"]]);
+});
+
+test("a fourth question that a fifth was added to offers no choices: one press would answer two", () => {
+  const ask = (question, more) => ({ question, multiSelect: false, options: [{ label: "Green" }, { label: "Blue" }], ...more });
+  const four = ["Lid?", "Box?", "Label?", "Ribbon?"].map((question) => ask(question));
+  assert.deepEqual(questionsOf({ questions: four }).map((q) => q.options?.length), [2, 2, 2, 2]);
+  for (const more of [[ask("Bag?")], [{ question: "Bag?" }], [ask("Bag?", { multiSelect: true }), ask("Card?")]]) for (const args of [{ questions: [...four, ...more] }, prepareAsk({ questions: [...four, ...more] })]) {
+    const read = questionsOf(args);
+    assert.deepEqual(read.map((q) => q.options?.length), [2, 2, 2, undefined]);
+    // Both are read, and answered in words.
+    assert.equal(read[3].question, ["Ribbon?", ...more.map((q) => q.question)].join("\n"));
+  }
 });

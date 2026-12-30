@@ -364,12 +364,13 @@ test("a proposed entry's title and place are covered as a question's words are",
 });
 
 test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {
-  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm"];
+  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm", "live_location"];
   const read = (...questions) => questionsOf({ questions }, undefined, kinds);
   const where = { question: "Where are you?", wants: "location", exact: true }, who = { question: "Who?", wants: "contact", fields: ["phone"] };
-  for (const one of [where, who, free, entry, pay]) {
+  const moving = { ...where, live: true };
+  for (const one of [where, moving, who, free, entry, pay]) {
     const alone = read(pay, pay, pay, one)[3];
-    assert.equal(alone.wants, one.wants);
+    assert.deepEqual([alone.wants, alone.live], [one.wants, one.live]);
     for (const fifth of [{ question: "And the invoice?" }, one]) {
       const last = read(pay, pay, pay, one, fifth)[3];
       assert.deepEqual(Object.keys(last).sort(), ["multiSelect", "question"], JSON.stringify(last));

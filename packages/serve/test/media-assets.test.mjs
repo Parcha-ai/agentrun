@@ -267,3 +267,20 @@ for (const [what, clip, declared, extension] of [["FLAC", AUDIO.flac, "audio/fla
     assert.equal((await media.save({ file, path: `clip.${extension}` })).path, `media/clip.${extension}`);
   });
 }
+
+test("a media program can collect and save a model download only under its own extension", async (t) => {
+  const { deps, calls } = await fixture(t);
+  const media = mediaAssets(deps);
+  const path = "media/fal-job-1.obj";
+  const body = Buffer.from("v 0 0 0\n");
+  const mime = "application/octet-stream";
+  await deps.work.write(path, body);
+  const answer = { ok: true, files: [{ path, bytes: body.length, content_type: mime }], result: {} };
+  const { files: [file] } = await media.collect(answer);
+  assert.equal(file.mime, mime);
+  assert.deepEqual(await media.save({ file, path: "mesh.obj" }), { run_id: "example", path: "media/mesh.obj", bytes: body.length, mime });
+  assert.deepEqual(Buffer.from(await deps.work.read("media/mesh.obj")), body);
+  await assert.rejects(media.save({ file, path: "mesh.mtl" }));
+  await assert.rejects(media.stage({ image_url: file }, schema), fault("type", "image_url"));
+  assert.deepEqual(calls, []);
+});

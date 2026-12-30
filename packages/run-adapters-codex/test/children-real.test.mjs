@@ -423,6 +423,8 @@ for (const model of [CLASSIC, CODE]) test(`${model}: a turn whose main thread re
   await a.steer('hurry');
   await says('told it');
   await until(() => ends.length === 2);
+  // It is told once its record is in the log; that it works is known from its start.
+  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.deepEqual([a.turning, a.ending], [true, false], 'a stop is this turn\'s, and so is a message');
   finish();
