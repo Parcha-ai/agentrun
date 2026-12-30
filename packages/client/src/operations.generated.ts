@@ -1478,6 +1478,10 @@ export type RunCreateInline = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1678,6 +1682,10 @@ export type RunCreate = {
     version: string;
   };
   turn_rates?: Record<string, number>;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   operator_system?: string;
   media_program?: {
     version: 1;
@@ -1996,6 +2004,7 @@ export type Capabilities = {
     ceiling?: boolean;
     pane_ceiling?: boolean;
     rates?: boolean;
+    host_cap?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
@@ -7549,6 +7558,10 @@ export type PauseRunResponse = {
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
   ceiling_usd?: number;
+  host_cap?: {
+    usd: number | "none";
+    rate: number;
+  };
   max_cost_usd?: number;
   limits?: {
     time_usd?: number;

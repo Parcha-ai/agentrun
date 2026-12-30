@@ -364,6 +364,7 @@
         "Cost.plan",
         "RunCreate.host_scope",
         "RunCreate.turn_rates",
+        "RunCreate.host_cap",
         "RunCreate.operator_system",
         "RunCreate.media_program",
         "RunCreate.revision",
@@ -657,6 +658,7 @@
         "Features.messages.expect_mode",
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
+        "Capabilities.budgets.host_cap",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -1803,6 +1805,35 @@
                     "exclusiveMinimum": 0,
                     "description": "Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.",
                     "x-agentrun-serve": "ceiling/1"
+                  },
+                  "host_cap": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "usd",
+                      "rate"
+                    ],
+                    "properties": {
+                      "usd": {
+                        "oneOf": [
+                          {
+                            "type": "number",
+                            "exclusiveMinimum": 0
+                          },
+                          {
+                            "const": "none"
+                          }
+                        ],
+                        "description": "The run's cap in the host's own dollars; `none` when none was named."
+                      },
+                      "rate": {
+                        "type": "number",
+                        "minimum": 1,
+                        "description": "The host's own dollars for one of this server's."
+                      }
+                    },
+                    "description": "As RunCreate `host_cap`, for the raised cap. Left out, the last one sent stands. `rate` never falls within a run: the highest one sent counts.",
+                    "x-agentrun-serve": "hostcap/1"
                   },
                   "max_cost_usd": {
                     "type": "number",
@@ -65591,6 +65622,11 @@
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
                 "x-agentrun-serve": "rates/1"
               },
+              "host_cap": {
+                "type": "boolean",
+                "description": "Whether a run's start and PATCH /runs/{run_id} take `host_cap` (RunCreate `host_cap`). Absent on an earlier server, which refuses the field (422).",
+                "x-agentrun-serve": "hostcap/1"
+              },
               "cap_pricing": {
                 "type": "boolean",
                 "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `cap_pricing: \"expected\"` (RunCreate `cap_pricing`): a run whose model requests are priced at what their cache is expected to make them cost, whose booked spend can pass its cap by what a cache miss cost. Absent on an earlier server, which refuses the field (422)."
@@ -71093,6 +71129,35 @@
             },
             "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
             "x-agentrun-serve": "turnrates/1"
+          },
+          "host_cap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "usd",
+              "rate"
+            ],
+            "properties": {
+              "usd": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "const": "none"
+                  }
+                ],
+                "description": "The run's cap in the host's own dollars; `none` when none was named."
+              },
+              "rate": {
+                "type": "number",
+                "minimum": 1,
+                "description": "The host's own dollars for one of this server's."
+              }
+            },
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
             "type": "string",
@@ -80199,6 +80264,35 @@
             },
             "description": "Fixed multipliers required only for a protected turn budget. Only a server token without AgentRun-Caller may supply them. Keys are provider names, provider/meter (tokens, tools, compute or browser), or * for the default.",
             "x-agentrun-serve": "turnrates/1"
+          },
+          "host_cap": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "usd",
+              "rate"
+            ],
+            "properties": {
+              "usd": {
+                "oneOf": [
+                  {
+                    "type": "number",
+                    "exclusiveMinimum": 0
+                  },
+                  {
+                    "const": "none"
+                  }
+                ],
+                "description": "The run's cap in the host's own dollars; `none` when none was named."
+              },
+              "rate": {
+                "type": "number",
+                "minimum": 1,
+                "description": "The host's own dollars for one of this server's."
+              }
+            },
+            "description": "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token without AgentRun-Caller may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first.",
+            "x-agentrun-serve": "hostcap/1"
           },
           "operator_system": {
             "type": "string",
