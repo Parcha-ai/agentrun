@@ -11,15 +11,18 @@ const LONG = 50_000;
 /** `count` paths as a package folder's are, each with a mode, then `more`. */
 const modesOf = (count, more = {}) => ({ ...Object.fromEntries(Array.from({ length: count }, (_, n) => [`node_modules/package-${n % 900}/dist/esm/internal/module-${n}.js`, 0o755])), ...more });
 
+/** `asked`: how often the redactor was asked for its values, which each path that is read does. */
 function folder() {
   const wrote = [];
   const redact = heldRedactorOf([FIRST], []);
-  return { wrote, redact, store: heldFolderStore({ meta: async (meta) => (wrote.push(meta), { ok: true, value: undefined }) }, redact) };
+  let asked = 0;
+  const counted = Object.assign((text) => redact(text), { heldValues: () => (asked++, redact.heldValues()) });
+  return { wrote, redact, asked: () => asked, store: heldFolderStore({ meta: async (meta) => (wrote.push(meta), { ok: true, value: undefined }) }, counted) };
 }
 const refused = (got) => assert.deepEqual([got.ok, got.error?.code, got.error?.message], [false, "refused", HELD_PATH_WORDS]);
 
 test("a list of 50,000 paths: a timer beside its check keeps its turns, and the list is written whole", { timeout: 120_000 }, async (t) => {
-  const { store, wrote } = folder();
+  const { store, wrote, asked } = folder();
   let [last, longest, turns] = [performance.now(), 0, 0];
   const timer = setInterval(() => {
     const now = performance.now();
@@ -38,11 +41,12 @@ test("a list of 50,000 paths: a timer beside its check keeps its turns, and the 
   assert.deepEqual(wrote, [meta]);
   assert.ok(turns > tookMs / 200, `${turns} turns in ${tookMs} ms`);
   assert.ok(longest < 500 && longest < tookMs / 2, `the longest wait ${longest} ms of ${tookMs}`);
-  const again = performance.now();
+  const first = asked();
+  assert.ok(first >= LONG, `each path is read: ${first} asks`);
   assert.equal((await store.meta({ modes: { ...meta.modes, "one-more.txt": 0o644 }, links: {} })).ok, true);
-  const nextMs = performance.now() - again;
-  t.diagnostic(`the next list ${Math.round(nextMs)} ms`);
-  assert.ok(nextMs < tookMs / 3, `paths read before are not read again: ${nextMs} ms after ${tookMs}`);
+  const next = asked() - first;
+  t.diagnostic(`${first} asks for the first list, ${next} for the next`);
+  assert.ok(next > 0 && next < 100, `paths read before are not read again: ${next} asks after ${first}`);
 });
 
 test("a held value in the last path, a link's path or a link's target of a long list is refused, and nothing is written", { timeout: 120_000 }, async () => {

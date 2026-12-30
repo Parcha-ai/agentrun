@@ -1,7 +1,5 @@
-// Going on (AGENTRUN_RUN_GOES_ON): a turn that ends with no wake set gets one from the server, unless a reader that did
-// not do the work says that the goal is reached or that only the person can go on. What code decides of it is here, read
-// from the run's journal alone: the goal, the two counts, the gaps, and the failures a run goes on after. The reader, which
-// alone says whether a turn came nearer to the goal, is runner/goal-reader.ts; the wake's row is written as the run closes (Store.closeToMessages).
+// When a turn that broke off by itself may be opened again, read from the run's journal alone; and the goal of a run, the
+// people's own words in it, as a wake of the server's (goal-told.ts) and a reader (runner/goal-reader.ts) are given it.
 import { refusalOf } from "./key-refusals.js";
 import { stoppedByPerson } from "./runner/loop-contract.js";
 import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
@@ -13,39 +11,11 @@ import { isObject } from "./validate.js";
 
 type Row = { readonly id?: unknown; readonly kind: string; readonly data?: unknown; readonly model?: unknown };
 
-/** What stands in the journal of a turn's end (KINDS.goingOn).
- *  - `done`, `not_yet`, `person`: the reader's answers;
- *  - `unread`: no reader could be asked, or none answered: counts as a "not yet";
- *  - `unanswered`: the turn failed on an outage or gave no answer (goesOnAfter): no reader was asked;
- *  - `esc`: a client of the run's session stopped the turn, written as it was pressed: no reader is asked, and no wake set. */
-export const GOING_ON_ANSWERS = ["done", "not_yet", "person", "unread", "unanswered", "esc"] as const;
-export type GoingOnAnswer = (typeof GOING_ON_ANSWERS)[number];
-/** `nearer`: the reader's word that the turn came nearer to the goal. `asks`: the wake it leads to tells the run to ask its person. `told`: the server told the person itself that the run waits
- *  for them, and sets no more wakes until they write. `at`: ms. `model`: the one that read the end. */
-export type GoingOnData = { readonly answer: GoingOnAnswer; readonly at: number; readonly reason?: string; readonly nearer?: boolean; readonly model?: string; readonly asks?: true; readonly told?: true };
-
 /** The most characters of a reader's reason. */
 export const GOAL_REASON_MAX = 300;
-/** The most characters of the goal as a wake and the reader are given it, and of what stood before a stop. */
+/** The most characters of the goal as the reader is given it, and of what stood before a stop. */
 export const GOAL_MAX = 10_000;
 export const GOAL_BEFORE_MAX = 2_000;
-/** The wait before each server-set wake, by how many in a row before it came no nearer to the goal: at once (the engine looks
- *  in at most LOOK_MS), then longer. Past the last, none. */
-export const GOAL_GAPS_MS = [0, 300_000, 1_800_000] as const;
-/** The most server-set wakes since the person's last word or the run's own last wake, nearer or not. */
-export const GOAL_WAKES_MAX = 30;
-
-/** The kind of the review a run's end carries when the server has woken it in vain (EndReview). */
-export const GOAL_OPEN = "goal_open";
-/** What the server says there, to the person. */
-export const GOAL_WAITS = "The goal is still open, and the run waits for you: write to it to go on.";
-/** What it says there of a run that needs a model key brought (run-wakes.ts needsOwnKey). */
-export const GOAL_NEEDS_KEY = "The goal is still open. This run was started with its own model key: write to it with a key to go on.";
-/** What it says where nobody could read the run's ends. */
-export const GOAL_UNCHECKED = "I couldn't check whether this is finished, and the run waits for you: write to it to go on.";
-/** The reason a wake carries where no reader gave one. */
-export const GOAL_UNREAD = "Your turn ended with no wake set, and nobody could check whether the goal is reached.";
-export const GOAL_UNANSWERED = "Your last turn broke off or gave no answer.";
 
 /** One message a person wrote in the run, and when. `entry`: its journal entry. `sentAs`: the request it came under, or its
  *  command row, where the record says (none for the run's first input). */
@@ -138,68 +108,9 @@ export function goalText(said: readonly GoalWords[], max: number = GOAL_MAX): st
   return [...lines.slice(0, 1), ...(left > 0 ? [`- (${left} ${left === 1 ? "message" : "messages"} left out here: too long)`] : []), ...lines.slice(Math.max(from, 1))].join("\n");
 }
 
-const answerOf = (entry: Row): GoingOnData | undefined => {
-  const data = entry.kind === KINDS.goingOn && isObject(entry.data) ? (entry.data as unknown as GoingOnData) : undefined;
-  return data && (GOING_ON_ANSWERS as readonly unknown[]).includes(data.answer) && Number.isFinite(data.at) ? data : undefined;
-};
 /** A user-role message, whoever wrote it: what a turn starts on. */
 export const startsTurn = (entry: Row): boolean =>
   entry.kind === "pi.user" || entry.kind === KINDS.input || (entry.kind === KINDS.message && ["person", "steer"].includes(String((entry.data as { role?: unknown } | undefined)?.role)));
-
-/** The reader's answers since the person's newest word, oldest first. */
-export const answersSince = (entries: readonly Row[], aside: Aside = NOTHING): GoingOnData[] =>
-  entries.slice((personsWords(entries, aside).since.at(-1)?.place ?? -1) + 1).flatMap((entry) => answerOf(entry) ?? []).filter(({ model }) => model !== undefined);
-
-/** Whether a client stopped the turn that ends now: nobody but the server wrote since it was pressed. */
-export function escaped(entries: readonly Row[]): boolean {
-  const at = entries.findLastIndex((entry) => answerOf(entry)?.answer === "esc");
-  const originAt = originMatcher();
-  const origins = entries.map((entry) => originAt(entry as unknown as EntryLike));
-  return at >= 0 && !entries.some((entry, place) => place > at && startsTurn(entry) && origins[place]?.kind !== "server");
-}
-
-/** How far the server has kept the run going since the person's newest word or, later, the last turn a wake the run set
- *  itself opened. `row`: the turns its own wake opened. `idle`: the last of them in a row that came no nearer to the goal, by
- *  the reader's word: one that nobody read did not. `told`: the server told the person that the run waits for them. */
-export type Kept = { readonly row: number; readonly idle: number; readonly told: boolean };
-
-/** `server`: the id of the one trigger that is the server's wake of the run. A trigger's turn is by a wake of the run's own
- *  where the wake tool told the run that id. */
-export function keptOf(entries: readonly Row[], aside: Aside, server: string): Kept {
-  const person = personsWords(entries, aside).since.at(-1)?.place ?? -1;
-  const { ran } = toolCalls(entries, WAKE_TOOL);
-  const callOf = (entry: Row): unknown => (entry.kind === KINDS.callEnd ? (entry.data as { callId?: unknown }).callId : entry.kind === "pi.tool-result" ? (entry.model as { toolCallId?: unknown }[] | undefined)?.[0]?.toolCallId : undefined);
-  const own = entries.filter((entry) => ran.has(String(callOf(entry)))).map(({ data, model }) => JSON.stringify([data, model])).join("\n");
-  const originAt = originMatcher();
-  let [row, idle, told] = [0, 0, false];
-  entries.forEach((entry, at) => {
-    const origin = originAt(entry as unknown as EntryLike);
-    if (at <= person) return;
-    const answer = answerOf(entry);
-    if (answer?.told) told = true;
-    if (answer?.nearer) idle = 0;
-    if (origin?.kind !== "trigger") return;
-    if (origin.trigger_id === server) [row, idle] = [row + 1, idle + 1];
-    else if (own.includes(origin.trigger_id)) [row, idle] = [0, 0];
-  });
-  return { row, idle, told };
-}
-
-/** What a turn's end that is no end leads to: a wake in `afterMs`, which tells the run to ask its person with `asks`; the
- *  server's own word to the person (`tell`), once; or nothing more, until they write. */
-export type Next = { readonly afterMs: number; readonly asks: boolean } | "tell" | "none";
-export function nextOf({ row, idle, told }: Kept): Next {
-  if (told) return "none";
-  if (idle >= GOAL_GAPS_MS.length || row >= GOAL_WAKES_MAX) return "tell";
-  return { afterMs: GOAL_GAPS_MS[idle]!, asks: idle === GOAL_GAPS_MS.length - 1 };
-}
-
-/** The answer an earlier claim kept of the turn that ended last, when its runner was lost before the run closed: nothing
- *  was asked of the run since. */
-export function answerHad(entries: readonly Row[]): GoingOnData | undefined {
-  const at = entries.findLastIndex((entry) => answerOf(entry) !== undefined);
-  return at < 0 || entries.slice(at + 1).some((entry) => startsTurn(entry) || entry.kind === KINDS.end || entry.kind === KINDS.turnStart) ? undefined : answerOf(entries[at]!);
-}
 
 /** Whether the run ever set a wake on itself. */
 export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entries, WAKE_TOOL).args.values()].some((args) => isObject(args) && args.action === "set");

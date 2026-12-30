@@ -1189,6 +1189,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         ...(options.parentWatch ? { parentWatch: options.parentWatch } : {}),
         keys: Object.values(keyEnv),
         ...(hushed ? { stderr: "none" as const } : {}),
+        ...(recipe.holdStops ? { holdStops: true } : {}),
         signal,
         beforeKill: () => rt.ownEnd?.(),
         onUpdate: (notification) => onUpdate(rt, notification),
@@ -1689,7 +1690,17 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         if (nothing !== undefined) outcome = { status: "failed", error: nothing };
         else if (reason === "end_turn") outcome = { status: "completed" };
         else if (reason === "max_tokens") outcome = { status: "completed", stopReason: "length" };
-        else if (reason === "cancelled") outcome = { status: "interrupted" };
+        else if (reason === "cancelled") {
+          // Nobody here cancelled it (the session's interrupt and the plan's limit are told apart above): the agent's own
+          // end on a stop signal, said before its helper's end made it a failure. As its host closes, the turn is left open.
+          if (await options.hostCloses?.()) {
+            log("acp: the agent cancelled its turn as its host closes; the turn is left open", { ended: agent.agent.ended() ?? "it still runs" });
+            leftOpen = true;
+            await journal.flush();
+            return { status: "interrupted" };
+          }
+          outcome = { status: "interrupted" };
+        }
         else if (reason === "refusal") outcome = { status: "failed", error: `${ACP_CODES.refusal}: the agent refused to go on` };
         else if (reason === "max_turn_requests") outcome = { status: "failed", error: `${ACP_CODES.agentTurnRequests}: the agent stopped the turn at its own limit of requests` };
         else outcome = { status: "failed", error: `acp: the agent ended the turn with an unknown stop reason ${JSON.stringify(reason)}` };

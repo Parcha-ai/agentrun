@@ -13,7 +13,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { WebSocket, WebSocketServer } from "ws";
-import { dueWake, goingOn, hasWoken, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { dueWake, hasWoken, wakeAtPause } from "./goes-on-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { hookServer } from "./trigger-support.mjs";
 import { agent, call, client, cookieOf, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -1986,17 +1986,6 @@ async function pausedAfterEsc(t, server, extra, agentId, before) {
   return id;
 }
 
-// AGENTRUN_RUN_GOES_ON: a turn its person's Esc ended is theirs to go on with.
-test("a codex run the server keeps going, paused after an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000 }, async (t) => {
-  goingOn(t);
-  const server = await codexServe(t, {}, { attachIdleMs: IDLE });
-  assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
-  let standing;
-  const id = await pausedAfterEsc(t, server, {}, "goer", async (_, run) => { standing = await wakesStanding(server, "goer", run); });
-  await standing.gone();
-  assert.equal(server.gw.seen.length, 1, "nothing was asked of a model after it");
-});
-
 /** Until the claim that woke `id` (after `epoch`) is over, the run paused again, and nothing has woken it since: a turn
  *  sent twice goes out on a later claim. */
 const pausedAgain = async (server, id, epoch) => {
@@ -2413,7 +2402,7 @@ for (const [name, client, drainMs] of [
 const WAKES = { name: "wake", arguments: JSON.stringify({ action: "set", reason: "Look again.", in_s: 36_000 }) };
 /** Runs whose model sets a wake when told to, and does as `then` says at any other request; `idle`: the bound they pause at. */
 async function wakingServe(t, more = {}, then = () => "Codex answered.", idle = IDLE) {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const sets = (body) => JSON.stringify(body.input?.findLast((item) => item.role === "user") ?? "").includes("set a wake") && body.input.at(-1).type !== "function_call_output";
   const server = await codexServe(t, { childRuns: {}, ...more }, { attachIdleMs: idle }, (body) => (sets(body) ? WAKES : then(body)), { FAKE_CODEX_MODEL: "responses" });
   assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);

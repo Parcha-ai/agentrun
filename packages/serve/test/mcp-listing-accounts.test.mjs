@@ -125,11 +125,9 @@ for (const within of [true, false]) {
 test("the cap stays each workspace's: one of an account's workspaces at LISTING_CHECKS_PER_WORKSPACE has one more refused (429), and another workspace of the account is taken", async () => {
   const done = [];
   const held = Array.from({ length: LISTING_CHECKS_PER_WORKSPACE }, (_, at) => checkIn(done, "ws-cap-1", "acct-cap", light, `c${at}`));
-  await sleep(0);
+  // A check takes its place as it is called, so in this same turn none of the eight can have been answered yet.
   const more = [];
-  await checkIn(more, "ws-cap-1", "acct-cap", light, "ninth");
-  assert.deepEqual(more, ["ninth!rate_limited"]);
-  await checkIn(more, "ws-cap-2", "acct-cap", light, "sibling");
+  await Promise.all(["ws-cap-1", "ws-cap-2"].map((workspace, at) => checkIn(more, workspace, "acct-cap", light, ["ninth", "sibling"][at])));
   assert.deepEqual(more, ["ninth!rate_limited", "sibling"]);
   await Promise.all(held);
   assert.equal(done.filter((name) => name.includes("!")).length, 0, done.join(" "));

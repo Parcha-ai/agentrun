@@ -119,7 +119,7 @@ export async function endRead(read, over) {
 export const PAUSED_POLL_MS = 10_000;
 
 /** Waits, with no TUI on the terminal, on a paused run: `{ wake: true }` at Enter or once a read (`read()`, its answer)
- *  finds it woken, `{ over }` with its end's status, `{ left }` at a signal. */
+ *  finds it woken, `{ over, run }` with its end's status and read, `{ left }` at a signal. */
 export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_MS }) {
   return new Promise((resolve) => {
     let done = false;
@@ -141,13 +141,21 @@ export function pausedWait({ read, stdin = process.stdin, pollMs = PAUSED_POLL_M
     const look = async () => {
       const answer = await read();
       const over = endOf(answer);
-      if (over) return finish({ over });
+      if (over) return finish({ over, run: answer });
       if (wokenOf(answer)) return finish({ wake: true });
       if (!done) timer = setTimeout(look, pollMs);
     };
     timer = setTimeout(look, pollMs);
   });
 }
+/** Why the run ended, inline when there is no session to join, on its own line when a terminal closes. */
+export function endReason(run, { inline = false } = {}) {
+  const message = run?.error?.message;
+  const why = typeof message === "string" && message ? spoken(message) : undefined;
+  if (inline) return why !== undefined ? `: ${why}` : ".";
+  return run?.status === "failed" && why ? `\n  Why: ${why}` : "";
+}
+
 /** The ends a message goes on from, with the conversation as it was. */
 export const GOES_ON = new Set(["completed", "stopped"]);
 /** How to go on with a run ended as `over` (endOf): a line, empty for an end no message goes on from. `back` opens its
@@ -1394,7 +1402,7 @@ export function waitProgress(draw, clear = () => {}) {
  *  first, the token is refused, or READY_MS passes (not counted while the run waits for a person); a server still starting
  *  (503) is waited for, said as "starting".
  *  `label` names the session in what it says ("Codex session"). `patient`: a server it cannot reach (one restarting), or
- *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended`: the run's end handed to it (it
+ *  whose gateway answers 502 or 504 for it (one being redeployed), is waited for too, until READY_MS. `signal`: the wait called off (it returns). `ended(status, run)`: the end and its read handed to it (it
  *  returns), as an attached TUI ends with the run, instead of a failure. The record is read beside the probe, never in its
  *  way: at once, then every SAME_READ_MS while its answer stays the same, READ_MS after one that changed or a server not
  *  reached. A read cut at WATCH_MS is no answer, and a 429 only puts the next one off, as long as it asks. `pace`: the
@@ -1502,7 +1510,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
           continue;
         }
         progress?.stop();
-        if (ended) return GOES_ON.has(over) && kept(), ended(over);
+        if (ended) return GOES_ON.has(over) && kept(), ended(over, run);
         const back = `agentrun ${name} --run ${runId}${flags}`;
         const prompt = joined && GOES_ON.has(over) && io.stdin?.isTTY && io.stderr?.isTTY;
         if (prompt && typeof run.result?.final_answer === "string") {
@@ -1523,9 +1531,7 @@ export async function paneUp({ cli, target, io, env, joined = false, sent, runId
             continue;
           }
         }
-        // Why it ended, where its read says (a failed run's error), so the person sees the reason, not only the end.
-        const why = typeof run.error?.message === "string" && run.error.message ? `: ${spoken(run.error.message)}` : ".";
-        throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${why}${goOn(over, `${back} --task TEXT`)}`);
+        throw cli.fail(1, `Run ${runId} has ended (${over}): it has no ${label} to attach to${endReason(run, { inline: true })}${goOn(over, `${back} --task TEXT`)}`);
       }
       const waits = atCap(run, runId, flags);
       if (waits) throw cli.fail(1, `Run ${runId} ${waits}.`);

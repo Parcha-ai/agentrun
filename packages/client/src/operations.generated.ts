@@ -544,7 +544,6 @@ export type RunSummary = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1132,7 +1131,6 @@ export type Run = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -9203,6 +9201,15 @@ export type CreateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9487,6 +9494,15 @@ export type GetTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;
@@ -9714,6 +9730,15 @@ export type ListTriggersResponse = {
       at: string;
       reason: "sign_in_refused";
       detail: string;
+    } | {
+      at: string;
+      reason: "team_stopped";
+      detail: string;
+      before?: {
+        at: string;
+        reason: string;
+        detail?: string;
+      };
     } | null;
     next_at: string | null;
     last_run_id: string | null;
@@ -10129,6 +10154,15 @@ export type UpdateTriggerResponse = {
     at: string;
     reason: "sign_in_refused";
     detail: string;
+  } | {
+    at: string;
+    reason: "team_stopped";
+    detail: string;
+    before?: {
+      at: string;
+      reason: string;
+      detail?: string;
+    };
   } | null;
   next_at: string | null;
   last_run_id: string | null;

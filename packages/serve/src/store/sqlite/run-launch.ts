@@ -37,17 +37,19 @@ export function launchDiskOf(launch: RunLaunchInput | undefined): string | null 
   return kind === "launch" && typeof id === "string" && id !== "" ? id : null;
 }
 
-/** The sealed bytes run `runId`'s launch holds now, read inside `tx`. */
-async function sealedOf(tx: Pick<SqliteExecutor, "get">, runId: string): Promise<Uint8Array | null> {
-  const row = await tx.get<{ sealed: Uint8Array | null }>("SELECT sealed FROM run_launch WHERE run_id = ?", runId);
+/** The sealed bytes run `runId`'s launch holds now, read inside `tx` and its row held (`rowLock`, Dialect.claimOneLock)
+ *  until it ends: what is written over them is made of them, so two writers at once (a message's, a claim's keepSealed)
+ *  each read what the other wrote. */
+async function sealedOf(tx: Pick<SqliteExecutor, "get">, runId: string, rowLock: string): Promise<Uint8Array | null> {
+  const row = await tx.get<{ sealed: Uint8Array | null }>(`SELECT sealed FROM run_launch WHERE run_id = ?${rowLock}`, runId);
   return row?.sealed == null ? null : Uint8Array.from(row.sealed);
 }
 
 /** A message's launch secrets written over the run's (runs.command, runs.reopen), inside `tx`: the bytes as given, or a
  *  function's answer to the bytes the launch holds now, read in the same transaction. The census stays as the last end
  *  wrote it: that end's count of where its turn's secrets sat, which the next end merges with its own (censusAfter). */
-export async function writeLaunchSealed(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, launchSealed: LaunchSealed): Promise<void> {
-  const next = typeof launchSealed === "function" ? launchSealed(await sealedOf(tx, runId)) : launchSealed;
+export async function writeLaunchSealed(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, launchSealed: LaunchSealed, rowLock: string): Promise<void> {
+  const next = typeof launchSealed === "function" ? launchSealed(await sealedOf(tx, runId, rowLock)) : launchSealed;
   await tx.run("UPDATE run_launch SET sealed = ? WHERE run_id = ?", next, runId);
 }
 
@@ -65,6 +67,20 @@ export async function writeLaunchLearning(tx: Pick<SqliteExecutor, "run" | "get"
   const body = JSON.parse(row.body) as Record<string, unknown> | null;
   await tx.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...(body ?? {}), learning }), runId);
   return true;
+}
+
+/** Run `runId`'s sealed launch secrets replaced by `next`'s answer to the bytes it holds now, read and written inside `tx`
+ *  (Runs keepSealed), fenced by the claim as writeLaunchLearning is. False, nothing written, when the claim no longer
+ *  holds the run, or `next` answers undefined. */
+export async function writeKeptSealed(tx: Pick<SqliteExecutor, "run" | "get">, runId: string, next: (held: Uint8Array | null) => Uint8Array | null | undefined, epoch: number, locks: { readonly share: string; readonly row: string }, now: StoreNow): Promise<boolean> {
+  await tx.run(`SELECT 1 FROM runs WHERE id = ?${locks.share}`, runId);
+  const fence = claimFence({ runId, epoch }, now);
+  if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) return false;
+  const held = await sealedOf(tx, runId, locks.row);
+  const sealed = next(held);
+  if (sealed === undefined) return false;
+  // A run with no launch row has nowhere to keep it.
+  return sealed === held || (await tx.get("UPDATE run_launch SET sealed = ? WHERE run_id = ? RETURNING 1 AS kept", sealed, runId)) !== undefined;
 }
 
 /** Run `runId`'s launch body replaced by `next`'s answer to it, read and written inside `tx`, under the run's own lock
