@@ -246,6 +246,8 @@ final class StopTests: XCTestCase {
 	}
 
 	/// Pressed when a line has just opened and nothing works on it yet, so that there is nothing to end: it goes all the same.
+	func testMeasure() async throws { for _ in 0..<1 { try await testAStopPressedAsALineOpensLeavesNoneUp() } }
+
 	func testAStopPressedAsALineOpensLeavesNoneUp() async throws {
 		let server = FakeServer()
 		try server.start(first: hello)

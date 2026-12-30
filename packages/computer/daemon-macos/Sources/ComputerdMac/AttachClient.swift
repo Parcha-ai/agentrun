@@ -169,7 +169,6 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		lock.withLock {
 			work = input
 			// Pressed since this dial began: there was nothing to finish then.
-			if hurry { input.finish() }
 		}
 		let reader = Task {
 			reading: while true {
