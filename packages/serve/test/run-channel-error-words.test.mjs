@@ -6,11 +6,15 @@
 // next call on the channel answers. A function in an answer is a handle, never its source; an answer V8 cannot clone
 // (a detached buffer) is said in fixed words.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { Duplex } from "node:stream";
 import { test } from "node:test";
 import { inspect } from "node:util";
 
 const { Channel } = await import("../dist/runner/run-channel.js");
+const { registerRunErrors } = await import("../dist/runner/run-errors.js");
+const { StoreConstraint } = await import("../dist/store/store.js");
+const { WorkspaceError } = await import("../dist/workspace/workspace.js");
 
 /** Two sockets, each delivering what the other writes, a chunk at a time. */
 function pair() {
@@ -240,6 +244,77 @@ test("an answer V8 cannot clone (a detached buffer) fails that call in fixed wor
     const failed = await rejection(child.call("svc", "answer", []));
     assert.equal(failed.message, "an answer cannot cross to the other process: a value in it cannot be cloned");
     assert.equal(await child.call("svc", "ping", []), "pong");
+  } finally {
+    close();
+  }
+});
+
+// An error that carries a command's output (WorkspaceError.ran) is made again with that field as an accessor, so that no
+// print on the receiving side shows it. The output here is made up, and reaches the other process by its environment:
+// a crash report quotes the source line that threw.
+const MADE_UP = "made-up-secret-5d81be";
+const RAN = { stdout: Buffer.from(MADE_UP), stderr: MADE_UP, code: 3, signal: null, timedOut: false, truncated: false };
+/** `ran` as read, its stdout as text. */
+const read = (ran) => ({ ...ran, stdout: Buffer.from(ran.stdout).toString() });
+const unsaved = () => new WorkspaceError("UNAVAILABLE", "the folder was not saved", { path: "x", ran: RAN });
+
+test("a process ended by an uncaught WorkspaceError that crossed the channel writes its words and code to stderr, and none of the output it carries", () => {
+  const from = (path) => JSON.stringify(new URL(`../dist/${path}`, import.meta.url).href);
+  const script = `
+    import { duplexPair } from "node:stream";
+    import { Channel } from ${from("runner/run-channel.js")};
+    import { registerRunErrors } from ${from("runner/run-errors.js")};
+    import { WorkspaceError } from ${from("workspace/workspace.js")};
+    registerRunErrors();
+    const out = process.env.MADE_UP;
+    const [one, other] = duplexPair();
+    const runner = new Channel(one);
+    const child = new Channel(other);
+    runner.expose("files", () => {
+      throw new WorkspaceError("UNAVAILABLE", "the folder was not saved", { path: "x", ran: { stdout: Buffer.from(out), stderr: out, code: 3, signal: null, timedOut: false, truncated: false } });
+    });
+    child.call("files", "exec", []).catch((error) => setImmediate(() => {
+      if (!(error instanceof WorkspaceError) || error.ran.stderr !== out) process.exit(7);
+      throw error;
+    }));
+  `;
+  const ended = spawnSync(process.execPath, ["--input-type=module", "--eval", script], { env: { ...process.env, MADE_UP }, encoding: "utf8", timeout: 60_000 });
+  assert.equal(ended.status, 1, ended.stderr);
+  assert.match(ended.stderr, /WorkspaceError: the folder was not saved[^]*code: 'UNAVAILABLE'[^]*ran: \[Getter\]/);
+  // In no form: as text, as a Buffer's or a byte array's bytes, or as base64.
+  const bytes = [...Buffer.from(MADE_UP)];
+  const printed = (ended.stdout + ended.stderr).replace(/\s/g, "");
+  for (const form of [MADE_UP, bytes.map((byte) => byte.toString(16).padStart(2, "0")).join(""), bytes.join(","), Buffer.from(MADE_UP).toString("base64")]) {
+    assert.ok(!printed.includes(form), `the output is on stderr:\n${ended.stderr}`);
+  }
+});
+
+test("the same error, caught on the receiving side, has its ran whole, there and after it crosses back", async () => {
+  registerRunErrors();
+  const { child, heard, close } = channels({ exec: () => { throw unsaved(); } });
+  try {
+    const crossed = await rejection(child.call("svc", "exec", []));
+    assert.ok(crossed instanceof WorkspaceError, seen(crossed));
+    assert.deepEqual(read(crossed.ran), read(RAN));
+    await child.call("svc", "hear", [crossed]);
+    assert.ok(heard[0] instanceof WorkspaceError, seen(heard[0]));
+    assert.deepEqual(read(heard[0].ran), read(RAN));
+  } finally {
+    close();
+  }
+});
+
+test("another registered error's own fields cross as before: plain fields, read, printed and written", async () => {
+  registerRunErrors();
+  const details = { rule: "unique", unique: { table: "runs", columns: ["run_id"] }, index: "runs_pkey" };
+  const { child, close } = channels({ commit: () => { throw new StoreConstraint("the row is there", details); } });
+  try {
+    const crossed = await rejection(child.call("svc", "commit", []));
+    assert.ok(crossed instanceof StoreConstraint, seen(crossed));
+    for (const [key, value] of Object.entries(details)) {
+      assert.deepEqual(Object.getOwnPropertyDescriptor(crossed, key), { value, writable: true, enumerable: true, configurable: true }, key);
+    }
+    assert.match(inspect(crossed, { customInspect: false }), /runs_pkey/);
   } finally {
     close();
   }

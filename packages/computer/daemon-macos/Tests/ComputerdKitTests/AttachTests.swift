@@ -62,7 +62,7 @@ final class AttachTests: XCTestCase {
 		stop.keep()
 		stop = PersonStop(path: path)
 		XCTAssertTrue(stop.stopped && stop.untold)
-		XCTAssertEqual(stop.words, "Stopped by you: the server can't use this Mac")
+		XCTAssertEqual(stop.words, "Stopped by you: a.example can't use this Mac")
 		// Allowed again before the server heard: it is still to be told, over a restart too.
 		stop.allow()
 		stop.keep()
