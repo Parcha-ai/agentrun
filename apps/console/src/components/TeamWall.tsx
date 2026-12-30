@@ -146,9 +146,10 @@ function StartTile({ start, size, agent }: { start: Start; size: TileSize; agent
 
 function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, onAnswered }: { v2: Client; run: Run; task: string; size: TileSize; agent: string; open: boolean; wide: boolean; now: number; mayAnswer: boolean; onOpen: () => void; onAnswered: () => void }) {
   const state = teamState(run), name = workerName(run), needs = state === "needs_you";
-  // A used-up model login stands with the failed on the wall, in the warning colour its badge has (lib/runState).
-  const login = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending).cause === "login";
-  const tone = login ? "text-warning-text" : TONE[state];
+  // Not all that stands with the failed on the wall went wrong: a used-up model login, a run that escalated and one that
+  // couldn't be woken have the warning colour of their badge (lib/runState).
+  const amber = state === "failed" && runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run).tone === "warning";
+  const tone = amber ? "text-warning-text" : TONE[state];
   const box = useRef<HTMLLIElement>(null);
   const seen = useSeen(box);
   const rows = useSteps(v2, run, seen && size !== "small" && !needs);
@@ -157,7 +158,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   return (
     <li ref={box} data-worker={run.run_id} data-state={state} data-still={aim(run)}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",
-        needs ? "border-primary bg-primary text-primary-foreground" : cn("bg-card hover:border-border-strong", state === "failed" && (login ? "border-warning/60" : "border-destructive/60")),
+        needs ? "border-primary bg-primary text-primary-foreground" : cn("bg-card hover:border-border-strong", state === "failed" && (amber ? "border-warning/60" : "border-destructive/60")),
         wide && { small: "col-span-full md:col-span-2", middle: "col-span-2", large: "md:col-span-2" }[size], open && "border-foreground")}>
       <div className="flex items-start justify-between gap-2">
         <Face name={name} className={cn(FACE[size], state === "asleep" && "text-muted-foreground")} />
@@ -171,7 +172,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
         : size === "large" ? <Large run={run} task={task} state={state} tone={tone} rows={rows} files={files} />
-        : <p className={cn("break-words text-body", login ? tone : "text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, task, state, rows)}</p>}
+        : <p className={cn("break-words text-body", amber ? tone : "text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, task, state, rows)}</p>}
       {size !== "small" && <p className={cn("mt-auto truncate font-mono text-small", !needs && "text-muted-foreground")} title={`Started ${when(run.created_at)}`}>{about}</p>}
     </li>
   );
