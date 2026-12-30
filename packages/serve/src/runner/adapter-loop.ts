@@ -12,7 +12,7 @@
 // - the paid model requests: the runner's booking (modelPortFor), the one ledger, every request through it;
 // - the held state (pi.live) reported through deps.live; the commands (steer, approve, deny).
 import { held as heldSeam, setProcessHolds } from "./held.js";
-import { messageFileIds } from "./message-files.js";
+import { messageFileIds, sayPersonDay } from "./message-files.js";
 import { ProjectDrain } from "./project-drain.js";
 import type { ProjectCheckpoint } from "../source-sync/checkpoints.js";
 import type { Context } from "@earendil-works/chord/context";
@@ -21,7 +21,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type RecordedCache, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { heldSince } from "./run-front-open.js";
@@ -365,6 +365,9 @@ export interface AdapterRunSpec {
    *  words saying where they are (message-files.ts); throws, in words for the person, when one can't be put there. Absent
    *  (a harness module's own spec), a message with files is refused, never sent without them. */
   readonly messageFiles?: (command: Command, stopped: AbortSignal) => Promise<Command>;
+  /** What the agent takes for today (person-day.ts dayToSay): a message that was written on another day says so. Absent (a
+   *  harness module's own spec), each message that has a day says it. */
+  readonly runDays?: () => readonly string[];
   /** The run's computer when it speaks the protocol (a sandbox, a desktop or a phone): the loop answers the computer call
    *  channel's rows on it (runner/computer-channel.ts). On a desktop or a phone, with the person's hold on it
    *  (workspace/computer-hold.ts): the loop commits the hold's changes to the run's journal, which the server reads
@@ -603,6 +606,12 @@ export type AdapterRun = PiRun & {
    *  runner's close cuts the tool hosts' release (LoopDeps.releaseBy: its window less its reserve), or, with no close,
    *  at the release's own bound from then (releaseBoundMs). Absent where no loop gave one. */
   readonly endCut?: () => AbortSignal;
+  /** A cut for the step before a computer is let go (spec-holds.ts): aborted a little before the close's releaseBy
+   *  (loop/release.ts letGoCut), and never with no close. */
+  readonly letGoCut?: () => AbortSignal;
+  /** In a close, how long at most the computer's sign of life is waited for after that step (loop/release.ts
+   *  letGoAskMs); undefined with no close. */
+  readonly letGoAskMs?: () => number | undefined;
   /** The runner's fence on the claim (LoopDeps.stillHolds): the spec's holds sweep the run's scratch at its end only
    *  while it says held (spec-holds.ts). Absent where no loop gave one: nothing is swept. */
   readonly stillHolds?: () => boolean | Promise<boolean>;
@@ -1051,7 +1060,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     clearParked() { parkedNow = undefined; },
     get hostReleased() { return hostReleased; },
   });
-  const { endCut } = releaseWindow;
+  const { endCut, letGoCut, letGoAskMs } = releaseWindow;
   const stopControl = createStopControl({
     get heldNow() { return heldNow; },
     get gate() { return gate; },
@@ -1868,7 +1877,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // refuseLeftovers).
     if (claimPhase.reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
     if (handingBack) return { later: "the run has answered and waits for its computer to be handed back before it ends: the message opens it again as a new turn once its end is in" };
-    const text = typeof (command.body as { text?: unknown } | null)?.text === "string" ? (command.body as { text: string }).text : "";
+    // Its day is compared as it is handed over, for a message can wait here past midnight.
+    const textNow = (): string => {
+      const said = sayPersonDay(command, specNow?.runDays?.()).body as { text?: unknown } | null;
+      return typeof said?.text === "string" ? said.text : "";
+    };
+    const text = textNow();
     // A message that answers nothing (a trigger's, answers: false) waits for the turn's end and runs as a turn of its
     // own, never steering the turn in flight, and never as a waiting call's answer. A team's (mid_turn) is read at the
     // turn's next step instead, where no person's answer can be due: the run asks none, and no call waits for one.
@@ -2013,7 +2027,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // message's words, which one that joins the ending turn would not.
     if (!session.steer || holding || (session.ending && unreadSteers().length === 0) || (given !== undefined && !askedLast && stopKept(given)) || behindStopped(given) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast))) {
       if (turnsOver) return deferUntilRunEnd();
-      afterTurn.push({ commandId: command.id, text, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}) });
+      afterTurn.push({ commandId: command.id, text, textNow, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}) });
       return { taken: true };
     }
     if (cliRecord) return placed(steerCli(session, cliRecord, gate, command.id, text, requestId, origin, clientId, askOpen, placeInSession));
@@ -2417,7 +2431,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut };
+        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown, ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut, letGoCut, letGoAskMs };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2910,8 +2924,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         /** A main-model request as the run's cap prices it at admission (RunCap.asked: its model, its input as the cap
          *  prices it), for the wrap-up's note and what the run keeps back to answer. A request the note takes is measured as
          *  its client sent it (NoteRequest), by the input count its admission reads (a provider's or a local count, else its
-         *  bytes) and the cache it is expected to read. */
-        const pricedOf = (model: string, asked?: Omit<PricedRequest, "model"> & { inputTokensCounted?: number }) => theCap().asked({ ...asked, ...countedInput(asked?.inputTokensCounted, asked?.inputTokensMax, asked?.inputTokensCached), model });
+         *  bytes) and the cache it is expected to read: on a claim with no answer of its own yet, the one the records say
+         *  (cachedByRecord), so a run that another runner takes up is told nothing its last one would not have been. Its
+         *  admission never reads that one: it is held as if nothing were cached. */
+        const pricedOf = (model: string, asked?: Omit<PricedRequest, "model"> & { inputTokensCounted?: number; cachedByRecord?: RecordedCache }) => {
+          const { cachedByRecord: record, ...own } = asked ?? {};
+          const cache = own.inputTokensCached === undefined && record && own.inputTokensMax !== undefined ? { inputTokensCached: Math.min(record.tokens, own.inputTokensMax), inputTokensCachedUntil: record.until } : {};
+          const read = { ...own, ...cache };
+          return theCap().asked({ ...read, ...countedInput(read.inputTokensCounted, read.inputTokensMax, read.inputTokensCached), model });
+        };
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
           const config = specNow?.runCap;
@@ -6096,7 +6117,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           wakeInbox();
           return { refused: `no call of this run waits for approval ${JSON.stringify(approval ?? "")}` };
         }
-        inbox.push(command);
+        inbox.push(sayPersonDay(command, specNow?.runDays?.()));
         wakeInbox();
         return { taken: true };
       }

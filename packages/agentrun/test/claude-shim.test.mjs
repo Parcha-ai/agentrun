@@ -2938,6 +2938,34 @@ test("a connection lost and back within a turn leaves the turn's time as it was;
   assert.ok((await ends("res-4", 20)).duration_ms < 500, "the turn that began meanwhile has its own time");
 });
 
+test("a connection back in a turn a new message woke counts that turn, not the last one the history holds", async (t) => {
+  for (const [ended, timed_] of [["its result was shown", true], ["its result was shown", false], ["the run was at rest", true], ["the run was at rest", false]]) {
+    const { hub, id, answers, ends } = await timed(t);
+    const back = async (open, ...history) => {
+      const { attaches } = hub;
+      hub.history = { history, open };
+      hub.drop(1006);
+      await until(() => hub.attaches > attaches);
+      await sleep(50);
+    };
+    // Message 1 is a minute old by the time the run is woken.
+    const old = { type: "user", uuid: id(1), timestamp: new Date(Date.now() - 60_000).toISOString(), message: { role: "user", content: "message 1" } };
+    if (ended === "its result was shown") {
+      hub.send({ message: old });
+      answers(1);
+      await ends("res-1", 10);
+    } else await back(false, old);
+    await sleep(1_500); // the run is paused
+    await back(true, old);
+    hub.send({ message: { type: "user", uuid: id(2), ...(timed_ ? { timestamp: new Date().toISOString() } : {}), message: { role: "user", content: "message 2" } } });
+    await sleep(200);
+    answers(2);
+    const { duration_ms } = await ends("res-2", 20);
+    if (timed_) assert.ok(duration_ms >= 200 && duration_ms < 1_200, `${ended}: ${duration_ms}`);
+    else assert.equal(duration_ms, 20, ended);
+  }
+});
+
 test("a message from elsewhere counts from its own time where it has one; else the time stays as it came", async (t) => {
   const { hub, id, answers, ends } = await timed(t);
   const elsewhere = (n, more) => hub.send({ message: { type: "user", uuid: id(n), message: { role: "user", content: `from elsewhere ${n}` }, ...more } });

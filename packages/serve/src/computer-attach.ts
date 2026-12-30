@@ -1219,20 +1219,22 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** The runner paired computer `id`'s socket is relayed to now, or undefined (in this hub, or attached nowhere). */
   const relayedTo = (id: string): string | undefined => relayedPaired.get(id)?.runner;
 
-  /** Closes a paired computer's socket with 1001 for a move, saying why, and notes it as moving: its driver redials, and
+  /** Closes a paired computer's socket with ATTACH_CLOSE.moved for a move, naming no run and no computer, and notes it as moving: its driver redials, and
    *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
-   *  they can't be, the socket stays, and the next tick moves it. */
-  const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
+   *  they can't be, the socket stays, and the next tick moves it. A board's is closed with ATTACH_CLOSE.going, which its
+   *  firmware knows, and so is one whose kind can't be read. */
+  const move = async (id: string, ws: WebSocket): Promise<void> => {
+    const kind = await paired.get(id).then((row) => row?.hello.kind, () => "embedded");
     if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
-    closeAttach(ws, ATTACH_CLOSE.going, why);
+    closeAttach(ws, kind === "embedded" ? ATTACH_CLOSE.going : ATTACH_CLOSE.moved, "the server moved this connection: dial again");
   };
 
   /** The server's route tick (every PAIRED_ROUTE_MS, server.ts, its runner apart or beside it): one read of every route
    *  row, compared with where each box's socket is now (this hub, or the runner it is relayed to, in this process's
    *  memory). A route of the runner beside this server (besideRoute) says this hub. A socket in the wrong place (here
    *  with a runner apart's route, relayed to a runner its route no longer names, relayed with no route or with the
-   *  runner beside's) is closed with 1001, its redial routed; a box routed and attached nowhere, neither moving nor
+   *  runner beside's) is closed (move), its redial routed; a box routed and attached nowhere, neither moving nor
    *  mid-dial, gets its route noted "not attached now", which ends its claim's wait at once. An empty row, and a row of a
    *  computer that is no longer paired, goes. Nothing while no computer is paired; with this server's runner beside it
    *  (not runnerApart), nothing past that one read while no route row is there and no box is relayed. It judges no
@@ -1267,9 +1269,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const routes = new Map(rows.map((row) => [row.id, row.route]));
     for (const [id, relayed] of relayedPaired) {
       const route = routes.get(id);
-      if (route === undefined || route.runner === null) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
-      else if (besideRoute(route)) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
-      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
+      // No run holds it now, one beside this server does, or one on another runner.
+      if (route === undefined || route.runner === null || besideRoute(route) || route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws);
     }
     for (const { id, seen, route } of rows) {
       // A box paired on another server since `known` was read is no stranger.
@@ -1282,7 +1283,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const here = home.get(id);
       // A box in this hub under a run of the runner beside this server is where its route says: it stays.
       if (here !== undefined && besideRoute(route)) continue;
-      if (here !== undefined) await move(id, here, `${name} moved to the runner that holds run ${route.run}`);
+      if (here !== undefined) await move(id, here);
       else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && !others?.has(id) && route.refused === null) {
         await replaceRoute(settings, id, seen, { ...route, refused: notAttachedWords(name) }).catch(() => undefined);
       }

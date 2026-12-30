@@ -52,7 +52,7 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead, watchedRun } from "./wake-run.js";
+import { newsAttrs, newsOf, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead, watchedRun } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
@@ -990,7 +990,9 @@ export class Triggers {
     }
     // An end of a run its cap stopped says so, so it is not read as a new failure.
     const capped = waits === undefined && overCapMessage((await this.store.runs.get(news.run_id))?.summary ?? null) !== undefined;
-    await this.receive(wake.id, `${news.run_id} ${marker}`, runNewsLine(news.run_id, news.status, waits, capped), waits === undefined && !(await anyOpen(this.store, (wake.target as { run_id: string }).run_id, this.clock.now(), news.run_id)) ? { closed: "true" } : {});
+    const closed = waits === undefined && !(await anyOpen(this.store, (wake.target as { run_id: string }).run_id, this.clock.now(), news.run_id));
+    const said = newsAttrs(waits === undefined ? { run_id: news.run_id, ended: news.status, ...(capped ? { capped } : {}) } : { run_id: news.run_id, waits });
+    await this.receive(wake.id, `${news.run_id} ${marker}`, runNewsLine(news.run_id, news.status, waits, capped), { ...said, ...(closed ? { closed: "true" } : {}) });
   }
 
   /** Firing `key` of the team's trigger `trigger` came to nothing (a start refused, a message not taken): told to the lead
@@ -1001,7 +1003,7 @@ export class Triggers {
     // A start's row can fire twice (its own time, and by hand): while another of its firings made the run, or may still,
     // none failed.
     if (wake && trigger.target.kind === "start_run" && (await this.store.triggers.firings(trigger.id)).some((other) => other.key !== key && (other.runId !== null || other.status === "due"))) return;
-    if (wake) await this.receive(wake.id, key, trigger.target.kind === "start_run" ? NOT_STARTED : NOT_DELIVERED, (await anyOpen(this.store, team.lead, this.clock.now())) ? {} : { closed: "true" });
+    if (wake) await this.receive(wake.id, key, trigger.target.kind === "start_run" ? NOT_STARTED : NOT_DELIVERED, { ...newsAttrs({ team: trigger.target.kind === "start_run" ? "not_started" : "not_delivered" }), ...((await anyOpen(this.store, team.lead, this.clock.now())) ? {} : { closed: "true" }) });
   }
 
   /** Firing `key` of the team's message `trigger`, not taken by its run in the words of `reason`: skipped, and told. */
@@ -2046,9 +2048,10 @@ export class Triggers {
       if (!asked) await this.store.triggers.hooked(lead.triggerId, lead.key, { max_cost_usd: null });
       const histories = new Map(await Promise.all([...new Set([lead, ...others].map((f) => f.triggerId))].map(async (id) => [id, await this.store.triggers.firings(id)] as const)));
       const earlier = earlierFirings([...histories.values()]);
+      const news = newsOf([lead, ...others].filter((f) => rows.get(f.triggerId)!.source.kind === RUN).sort((a, b) => a.nominalAt - b.nominalAt).map((f) => f.attrs));
       const sent: HookMessage = {
         kind: "message", firing_id: lead.key, trigger_id: lead.triggerId, agent_id: trigger.agentId, run_id: runId, conversation: null,
-        input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}),
+        input, fired_at: second(lead.nominalAt), made_by_run: true, ...(earlier.length ? { earlier_firing_ids: earlier } : {}), ...(news ? { news } : {}),
       };
       const handed: Handed | HookFailed = await handToHost(this.deps.launchHook, sent, this.stopping.signal, () => this.clock.now()).catch((error: unknown) => (error instanceof HookFailed ? error : Promise.reject(error)));
       if (this.closed || "stopped" in handed) return;

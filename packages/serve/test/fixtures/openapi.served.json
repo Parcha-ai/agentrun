@@ -63,7 +63,6 @@
         "PATCH /runs/{run_id}",
         "POST /runs/{run_id}/pull-request-events",
         "POST /runs/{run_id}/wake-events",
-        "POST /runs/{run_id}/keys-ended",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -332,6 +331,7 @@
         "MessageResult.agent_version",
         "MessageResult.max_cost_usd",
         "MessageCreate.answers",
+        "MessageCreate.time_zone",
         "MessageCreate.file_ids",
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
@@ -372,6 +372,7 @@
         "Cost.share_usd",
         "Cost.learning_spend",
         "Cost.plan",
+        "RunCreate.time_zone",
         "RunCreate.host_scope",
         "RunCreate.turn_rates",
         "RunCreate.host_cap",
@@ -630,7 +631,6 @@
         "Features.operator_system",
         "Features.egress_open",
         "Features.files_from_run",
-        "Features.files_from_run_any_folder",
         "Features.existing_computer",
         "Features.run_files_incomplete",
         "Features.run_mcp_grants",
@@ -657,6 +657,7 @@
         "Features.slack",
         "Features.triggers",
         "Features.launch_hook",
+        "Features.launch_hook_news",
         "Features.email",
         "Features.sdk_runs",
         "Features.agents.revisions",
@@ -665,6 +666,7 @@
         "Features.runs.recordings",
         "Features.runs.list",
         "Features.runs.kinds",
+        "Features.messages.time_zone",
         "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
@@ -1631,7 +1633,7 @@
             "name": "scope",
             "in": "query",
             "required": false,
-            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
+            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
             "schema": {
               "enum": [
                 "active",
@@ -1639,6 +1641,17 @@
                 "needs_person"
               ]
             }
+          },
+          {
+            "name": "failed_since",
+            "in": "query",
+            "required": false,
+            "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "x-agentrun-serve": "runfailedsince/1"
           },
           {
             "name": "label",
@@ -1687,6 +1700,7 @@
         "description": "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.",
         "x-agentrun-serve-changed": {
           "scope": "factory/1",
+          "failed_since": "runfailedsince/1",
           "label": "runlabels/1",
           "description": "runorder/1",
           "responses": "purge/1"
@@ -3963,7 +3977,7 @@
             "name": "scope",
             "in": "query",
             "required": false,
-            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
+            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
             "schema": {
               "enum": [
                 "active",
@@ -3971,6 +3985,17 @@
                 "needs_person"
               ]
             }
+          },
+          {
+            "name": "failed_since",
+            "in": "query",
+            "required": false,
+            "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "x-agentrun-serve": "runfailedsince/1"
           },
           {
             "name": "archived",
@@ -10685,94 +10710,6 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
-          }
-        },
-        "x-agentrun-audience": "machine"
-      }
-    },
-    "/runs/{run_id}/keys-ended": {
-      "post": {
-        "x-agentrun-serve": "runkeysended/1",
-        "operationId": "endRunKeys",
-        "tags": [
-          "runs"
-        ],
-        "summary": "Say which keys handed to a run open nothing any more",
-        "description": "From a server token that names no person: the host that handed a run keys of its own (`model_key`, `keys`, `mcp_auth`) says which of them ended. Say it once a key is refused where it was used. A file a later turn wrote is read once every key the turns before were handed has ended or was handed again. It may come before, while or after the run works another turn, and more than once.",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/RunId"
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": [
-                  "sha256"
-                ],
-                "properties": {
-                  "sha256": {
-                    "type": "array",
-                    "minItems": 1,
-                    "maxItems": 64,
-                    "items": {
-                      "type": "string",
-                      "pattern": "^[0-9a-f]{64}$"
-                    },
-                    "description": "The SHA-256 of each key, in lowercase hex: of the token alone, without an authorization header's scheme."
-                  }
-                }
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Taken.",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "required": [
-                    "run_id"
-                  ],
-                  "properties": {
-                    "run_id": {
-                      "type": "string"
-                    }
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "$ref": "#/components/responses/BadRequest"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "403": {
-            "$ref": "#/components/responses/Forbidden"
-          },
-          "404": {
-            "$ref": "#/components/responses/NotFound"
-          },
-          "410": {
-            "$ref": "#/components/responses/Gone"
-          },
-          "413": {
-            "$ref": "#/components/responses/PayloadTooLarge"
-          },
-          "422": {
-            "$ref": "#/components/responses/Unprocessable"
-          },
-          "429": {
-            "$ref": "#/components/responses/RateLimited"
           }
         },
         "x-agentrun-audience": "machine"
@@ -68201,6 +68138,11 @@
                 "type": "boolean",
                 "description": "Whether a steer reaches a run of a definition with a `workflow`. Hosted false today."
               },
+              "time_zone": {
+                "type": "boolean",
+                "description": "Whether a start and a message take `time_zone`, the zone of the person who writes.",
+                "x-agentrun-serve": "timezone/1"
+              },
               "revision": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
@@ -68530,11 +68472,6 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `files_from_run` (RunCreate `files_from_run`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1700 or later. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "filesfromrun/1"
-          },
-          "files_from_run_any_folder": {
-            "type": "boolean",
-            "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1760 or later. Earlier servers omit this feature.",
-            "x-agentrun-serve": "filesfromrun/2"
           },
           "existing_computer": {
             "type": "boolean",
@@ -69108,6 +69045,11 @@
             "type": "boolean",
             "description": "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.",
             "x-agentrun-serve": "launchhookstate/1"
+          },
+          "launch_hook_news": {
+            "const": true,
+            "description": "A wake that tells a lead of its workers is handed to the launch hook's host with `news`: each thing that woke the lead, as fields. Absent on an earlier server, which sends the text alone.",
+            "x-agentrun-serve": "launchhooknews/1"
           },
           "email": {
             "type": "object",
@@ -72381,6 +72323,11 @@
             "minLength": 1,
             "maxLength": 2048,
             "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.",
+            "x-agentrun-serve": "timezone/1"
           },
           "host_scope": {
             "type": "object",
@@ -80372,6 +80319,11 @@
               }
             }
           },
+          "time_zone": {
+            "type": "string",
+            "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.",
+            "x-agentrun-serve": "timezone/1"
+          },
           "file_ids": {
             "type": "array",
             "maxItems": 100,
@@ -81676,6 +81628,11 @@
             "minLength": 1,
             "maxLength": 2048,
             "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+          },
+          "time_zone": {
+            "type": "string",
+            "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.",
+            "x-agentrun-serve": "timezone/1"
           },
           "host_scope": {
             "type": "object",

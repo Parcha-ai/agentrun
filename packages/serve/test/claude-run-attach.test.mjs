@@ -1234,6 +1234,35 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+// A runner of an earlier build beside the one that holds the run, as in a rolling update.
+test("a held question's pick with an older runner listed: this runner's own claim takes it once; a second sending of a pick that was never written is refused as any second sending is, and one of the pick taken writes nothing", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const { api, url, token, store, id } = await heldRun(t, {}, "Picked:");
+  const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer");
+  const tui = await attachClaude(t, url, token, id);
+  await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+  let sent = 0;
+  const send = async (frame) => {
+    const ack = `a${++sent}`;
+    tui.send({ ...frame, ack });
+    await until(() => tui.got.some((f) => f.ack === ack), `${ack} answered`, 60_000);
+    return tui.got.find((f) => f.ack === ack).error?.message;
+  };
+  const turn = (content) => ({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } } });
+  assert.equal(await send(turn("paint it")), undefined);
+  await until(() => questions(tui).length >= 1, "the terminal is told the question", 120_000);
+  const pick = () => ({ ...turn("Blue"), question_asked_at: questions(tui)[0].question.asked_at, answers: [{ question: 0, picked: ["Blue"] }] });
+  await store.runners.put({ runner: "runner-old", incarnation: "i-old", refused: null, slots: 4, version: "0.1.0-beta.100" });
+  const before = (await written()).length;
+  assert.match(await send({ ...pick(), again: true }), /^agentrun: A runner of an earlier build is there \(.*runner-old at 0\.1\.0-beta\.100\): its end could open the run again/);
+  assert.equal((await written()).length, before, "nothing written");
+  const taken = pick();
+  assert.equal(await send(taken), undefined);
+  assert.equal(await send({ ...taken, again: true }), undefined, "answered as the first was");
+  assert.equal((await written()).length, before + 1, "written once");
+  await until(() => said(tui, "assistant", "Painted."), "the answer's turn", 120_000);
+  await tui.close();
+});
+
 // A person's `!command` is a Codex run's alone (cli-run-spec.ts: the shell and its row are offered where the run has a
 // computer and bash, and never to Claude's screen, whose TUI refuses a `!command` itself). A claude-agent run with both
 // still gives its clients none: whatever a client sends for one runs nothing in the computer and writes no row, while the

@@ -53,5 +53,5 @@ export function script(spec) {
   if (each.length > 0) return each.flatMap(([call, args]) => [{ call, args, usd: 0.001 }, { say: "Turn over.", usd: 0.001 }, { end: true, usd: 0.001 }]);
   if (/^Cost all\.$/m.test(text)) return [{ say: "Turn over.", usd: 1, until: wait }];
   const over = /^Say nothing\.$/m.test(text) ? "" : "Turn over.";
-  return [...calls, { say: over, usd: 0.001 }, { say: over, usd: 0.001 }];
+  return [...calls, { say: over, usd: 0.001, until: wait }, { say: over, usd: 0.001 }];
 }

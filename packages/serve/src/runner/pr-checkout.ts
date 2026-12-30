@@ -274,11 +274,11 @@ function checkoutPlace(workspace: Workspace, claim: string, secrets: readonly st
   const write = localWriter(workspace);
   if (folder === undefined || write === undefined) {
     return {
-      run: (argv, options) => workspace.exec(argv, { ...options, serverOwn: true }),
+      run: (argv, options) => workspace.exec(argv, options),
       place: async () => {},
       confirm: () => workspace.write(`${CHECKOUT_DIR}/.git/${COMPLETE_FILE}`, `${claim}\n`),
       removal: async () => {
-        const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), serverOwn: true, timeoutMs: CHECKOUT_MS });
+        const result = await workspace.exec(["sh", "-c", REMOVAL_SCRIPT, "sh", CHECKOUT_DIR, claim], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
         if (result.code !== 0) throw new Error(`the run's ${CHECKOUT_DIR}/ checkout could not be removed (exit ${result.code ?? result.signal}): ${tail(result.stderr, secrets)}`);
       },
     };
@@ -975,7 +975,7 @@ async function copyStep(workspace: Workspace, warm: WarmCopy, at: { url: string;
   const local = "path" in warm;
   const argv = ["sh", "-c", COPY_SCRIPT, "sh", at.url, at.scope, local ? warm.path : `/mnt/archil/${WARM_MOUNT}`, at.how, String(bound), local ? posix.normalize(warm.path).split("/").slice(-3).join("/") : "", at.claim];
   // On Archil the copy's folder waits COPY_WAIT_MS at most for another run's hold on it (busy), inside half the time left.
-  const options: ExecOptions = { env: checkoutEnv(), serverOwn: true, stdin: Buffer.from(`${at.header}\n`, "utf8"), secretStdin: true, timeoutMs: (bound + 2) * 1000, ...(local ? {} : { mounts: { [WARM_MOUNT]: warm.key }, mountsQueueMs: COPY_WAIT_MS }), ...(at.signal ? { signal: at.signal } : {}) };
+  const options: ExecOptions = { env: checkoutEnv(), stdin: Buffer.from(`${at.header}\n`, "utf8"), secretStdin: true, timeoutMs: (bound + 2) * 1000, ...(local ? {} : { mounts: { [WARM_MOUNT]: warm.key }, mountsQueueMs: COPY_WAIT_MS }), ...(at.signal ? { signal: at.signal } : {}) };
   let folder: string | undefined;
   try {
     folder = local ? await mkdtemp(join(tmpdir(), "agentrun-warm-")) : undefined;
@@ -1044,7 +1044,7 @@ async function movedAside(workspace: Workspace, named?: () => string): Promise<{
         throw error;
       });
     } else {
-      const result = await workspace.exec(["sh", "-c", ASIDE_SCRIPT, "sh", CHECKOUT_DIR, target], { env: checkoutEnv(), serverOwn: true, timeoutMs: CHECKOUT_MS });
+      const result = await workspace.exec(["sh", "-c", ASIDE_SCRIPT, "sh", CHECKOUT_DIR, target], { env: checkoutEnv(), timeoutMs: CHECKOUT_MS });
       if (result.code !== 0) throw new Error(`exit ${result.code ?? result.signal}`);
     }
   } catch (error) {
