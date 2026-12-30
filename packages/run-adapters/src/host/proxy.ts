@@ -141,6 +141,10 @@ export interface ProviderPolicy {
    *  and not a side call its client makes beside the turn (a title, a summary): only an answer request's content-filter
    *  stop ends the turn; a side call's is logged and left to the client. Absent: every request is the turn's. */
   answers?(body: Record<string, unknown>): boolean;
+  /** Whether an answer request is the client's own for a summary of the conversation, sent with the session's tools as the
+   *  turn's are: it takes no note of the host's, which waits for the next answer request. Read once for each, where its
+   *  note would be placed. Absent: none is. */
+  summarises?(body: Record<string, unknown>): boolean;
   /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
@@ -2990,7 +2994,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     {
       // A note is for the harness's own paid answer, after measuring its request.
       const prepared = prepareNote({
-        policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering,
+        policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering && !policy.summarises?.(body),
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
         recorded: { ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
