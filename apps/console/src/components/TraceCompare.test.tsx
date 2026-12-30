@@ -85,6 +85,21 @@ describe("the compare page", () => {
     // A tool the part read has no call of is not said to be uncalled.
     expect(table(host, "By tool").flatMap((row) => row.slice(2)).filter((cell) => cell === "Not called")).toEqual([]);
   });
+  it("says under a column's chip why its run stands so, and nothing under one with nothing to say", async () => {
+    RUNS.run_off = { run: run("run_off", { status: "cancelled" }), trace: TRACE };
+    const { host } = await shown(["run_a", "run_off"]);
+    delete RUNS.run_off;
+    const heads = [...host.querySelectorAll("section[aria-label='The runs in figures'] thead th")];
+    expect(heads[1]!.querySelector("[data-run-why]")).toBeNull();
+    expect(heads[2]!.querySelector("[data-run-why]")?.textContent).toBe("It was cancelled.");
+    expect(heads[2]!.querySelector("[data-run-why]")?.className).toContain("line-clamp-2");
+    expect(host.textContent!.split("It was cancelled.")).toHaveLength(2);
+  });
+  it("writes no sentence for a run at work, or one that completed with no wake", async () => {
+    const { host } = await shown(["run_a", "run_c"]);
+    expect(host.querySelector("table")).not.toBeNull();
+    expect(host.querySelector("[data-run-why]")).toBeNull();
+  });
   it("says what a comparison takes where the address names fewer than two runs, and reads none", async () => {
     const { host, client } = await shown(["run_a"]);
     expect(host.querySelector("[role=status]")!.textContent).toMatch(/^This address names one run\. A comparison takes two to four/);
