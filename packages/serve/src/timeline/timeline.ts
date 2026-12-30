@@ -1248,18 +1248,13 @@ function createProjector(options: TimelineOptions) {
    *  result's summary and preview) comes from `shown`, its whole text as the host's `redact` makes it (shownOf, once per
    *  result), before any of it is taken or cut, so none keeps a piece of a key. Whether it failed, and why, is read from
    *  the output as it came (`view`), as its status is; only the words the summary shows of that are redacted. */
-<<<<<<< 7499d612f72
-  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
+  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false, preview = shown.text) => {
     // Where the person is now is the model's to read: no reader of the run is shown it (live-place-tool.ts).
     if (labelled(tool.name) === LIVE_TOOL && !view.isError) {
       shown = { text: "Shown to the agent alone." };
+      preview = shown.text;
       view = { isError: false, text: shown.text };
     }
-||||||| 39d0538fecf
-  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
-=======
-  const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false, preview = shown.text) => {
->>>>>>> 699d563f7ccfe75b5bcc64bd46fa0c39f22cf218
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
     // came: an outcome that takes the output apart (a learned workflow's lines, joined) could split a held value the
