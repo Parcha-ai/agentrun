@@ -33,7 +33,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   await serverStoreOnTarget();
   const token = randomBytes(24).toString("hex");
   const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
-  const host = { no: undefined, wakes: undefined, news: undefined, hold: false, taken: [] };
+  const host = { no: undefined, wakes: undefined, news: undefined, hold: false, taken: [], asks: [] };
   let up;
   const hook = await hookServer(t, (res, sent) => {
     if (!sent.made_by_run && host.no?.[sent.kind ?? "start"]) return host.no[sent.kind ?? "start"](res);
@@ -41,7 +41,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     const wakes = sent.made_by_run && (sent.trigger_id === teamWakeId(sent.run_id) ? host.news : host.wakes);
     if (wakes) return wakes(res);
     answers(202, {})(res);
-    if (!host.hold && !sent.made_by_run) void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message]));
+    if (!host.hold && !sent.made_by_run) host.asks.push(up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message])));
   });
   const take = (server, sent) => {
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
@@ -75,7 +75,10 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const sent = (kind) => hook.got.map((one) => one.sent).filter((one) => one.team && one.kind === kind);
   const worker = async (name, content = "Hello.", more = {}) => {
     assert.equal((await call({ action: "start", agent_id: "w1", name, content, ...more })).name, name);
-    return until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(host.taken)}`); });
+    const id = await until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(host.taken)}`); });
+    // The run is there before the host's request for it is answered: a test that ended now would cut that request.
+    await Promise.all(host.asks);
+    return id;
   };
   const told = async (of) => (await api("GET", `/runs/${of}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
   const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
