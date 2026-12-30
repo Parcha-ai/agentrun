@@ -276,12 +276,16 @@ export function keyNowOf(entries: readonly { readonly kind: string; readonly dat
   return grown ? (grown.data as RaiseData).keyUsd : undefined;
 }
 
-/** The allowances a run goes on under from its journal: its newest raise's (allowancesOf a KINDS.raise entry above 0),
- *  else none (its launch's hold, from its spec). Read beside capNowOf, from the same raise. */
+/** The allowances a run goes on under from its journal: those of its newest raise that names any (a KINDS.raise entry
+ *  above 0), else none (its launch's hold, from its spec). A raise that names none leaves the run's as they stand. Read
+ *  beside capNowOf, which reads the newest raise's cap. */
 export function allowancesNowOf(entries: readonly { readonly kind: string; readonly data?: unknown }[]): RaiseData["allowances"] {
-  const raised = entries.findLast((entry) => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0);
-  const given = (raised?.data as RaiseData | undefined)?.allowances;
-  return Array.isArray(given) && given.length > 0 ? given : undefined;
+  const named = (entry: { readonly data?: unknown }): RaiseData["allowances"] => {
+    const given = (entry.data as RaiseData).allowances;
+    return Array.isArray(given) && given.length > 0 ? given : undefined;
+  };
+  const raised = entries.findLast((entry) => raisedEntry(entry) && named(entry) !== undefined);
+  return raised && named(raised);
 }
 
 /** The cap a run is held to now, from its journal: its newest raise's (a KINDS.raise entry above 0), else its launch's;
