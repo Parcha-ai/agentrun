@@ -346,6 +346,10 @@ describe("MissionControl, the counts as links and the latest runs in full", () =
     const html = render({ ...view, recent: [cancelled, waits] }).replaceAll("&#x27;", "'");
     expect(html).toContain("It was cancelled.");
     expect(html).toContain("It hasn't begun yet.");
+    // On a phone too, which shows no hover: each sentence stands on a line of its own that no width hides.
+    const lines = [...new DOMParser().parseFromString(html, "text/html").querySelectorAll("li a span.line-clamp-2")];
+    expect(lines.map((e) => e.textContent)).toEqual(["It was cancelled.", "It hasn't begun yet."]);
+    for (const line of lines) expect(line.closest(".hidden")).toBeNull();
   });
   it("says the cost once, in the range's analytics, never again among the counts", () => {
     const html = render(view, scope);

@@ -2,7 +2,7 @@ import type { FactoryCard, FactoryView } from "@/components/AgentFactoryBoard";
 import { cliRunLabel } from "./cliLearning";
 import type { Client } from "./client";
 import { cost, runEnded, runLabel, runTitle } from "./format";
-import { isEscalated, NO_MESSAGES, runState, stateWords } from "./runState";
+import { isEscalated, listedWords, NO_MESSAGES, runState, stateWords } from "./runState";
 import { wakeOf } from "./wake";
 import type { FactoryRun, FactoryScope } from "./v2";
 
@@ -85,7 +85,9 @@ function attention(run: FactoryRun): string | null {
   if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
-  if (run.status === "paused" || run.status === "queued") return stateWords(run);
+  // Here the server says whether a runner holds the run: one that does starts it, and without one it waits for a place.
+  if (run.status === "queued" && run.factory?.observation.basis === "runner") return run.factory.observation.status === "current" ? "Starting." : "Waits for a free place.";
+  if (run.status === "paused" || run.status === "queued") return listedWords(run);
   if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
   return null;
 }

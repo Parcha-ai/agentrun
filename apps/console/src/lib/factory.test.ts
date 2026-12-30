@@ -74,8 +74,11 @@ describe("factory session projection", () => {
       run("asking", { status: "input_required", state: "waiting", pending: { kind: "question", question: "Which scope?", asked_at: "2026-11-21T10:00:00Z" }, factory: unheld }),
     ], name);
     expect(queued.reason).toBe("Waits for a free place.");
-    const starting = run("starting", { status: "queued", factory: unheld, computer: { kind: "desktop", provider: "daytona", state: "starting" } as never });
-    expect(factoryCards([starting], name)[0]!.reason).toBe("Starting.");
+    // The server calls a queued run's desktop starting while the run waits too: only a runner that holds it starts it.
+    const desktop = { kind: "desktop", provider: "daytona", state: "starting" } as never;
+    const held = { ...FACTORY, observation: { basis: "runner", status: "current", last_seen_at: "2026-11-21T10:00:00Z" } } satisfies NonNullable<Run["factory"]>;
+    const reasons = factoryCards([run("waits", { status: "queued", factory: unheld, computer: desktop }), run("starts", { status: "queued", factory: held, computer: desktop })], name).map((c) => c.reason);
+    expect(reasons).toEqual(["Waits for a free place.", "Starting."]);
     expect(asking.reason).toBe("Which scope?");
   });
 

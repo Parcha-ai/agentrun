@@ -6,7 +6,7 @@ import { ANALYTICS } from "@/components/AgentAnalytics.sample";
 
 // Mission Control's Needs input tile counts exactly what Needs you lists: the runs with a pending ask (any `pending`, a
 // question today), but a stop's. A run the person stopped (input_required, idle, pending kind stopped) asks nothing: it is not counted, and it
-// shows in Recent runs as Stopped, with "send a message to continue". The server's own needs_input counts both.
+// shows in Recent runs as Resting, with "It was stopped. Write to it to go on." The server's own needs_input counts both.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
 afterEach(() => { act(() => root?.unmount()); document.body.innerHTML = ""; vi.unstubAllGlobals(); location.hash = ""; });
@@ -62,7 +62,7 @@ describe("Mission Control's Needs input", () => {
     expect(host.querySelectorAll('input[aria-label^="Answer "]').length).toBe(1);
     const stopped = [...(section(host, "Recent runs")?.querySelectorAll("li") ?? [])].find((li) => li.textContent?.includes("Write five files"));
     expect(stopped?.textContent).toContain("Resting");
-    expect(stopped?.textContent).toContain("send a message to continue");
+    expect(stopped?.textContent).toContain("It was stopped. Write to it to go on.");
   });
 
   it("a workflow somebody paused is listed and counted beside the question", async () => {

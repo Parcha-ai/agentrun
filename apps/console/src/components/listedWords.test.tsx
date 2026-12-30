@@ -16,8 +16,8 @@ const queued = made({ status: "queued", state: "working" });
 describe("why a listed run stands as its word says", () => {
   it.each([
     ["a row that doesn't name its computer", {}, "It hasn't begun yet."],
-    ["one whose desktop starts", { computer: { kind: "desktop", provider: "daytona", state: "starting" } }, "Starting."],
-    ["one whose computer is up", { computer: { kind: "sandbox", provider: "docker", state: "ready" } }, "Waits for a free place."],
+    ["one with a desktop, which the server calls starting while it waits too", { computer: { kind: "desktop", provider: "daytona", state: "starting" } }, "It hasn't begun yet."],
+    ["one that is known to have no computer", { computer: null }, "Waits for a free place."],
   ])("queued, %s", (_, over, words) => expect(listedWords({ ...queued, ...over } as Run)).toBe(words));
   it("says of every other run what its own page says", () => {
     for (const over of [{ status: "cancelled", state: "idle" }, { status: "paused", state: "idle", kind: "workflow" }, { status: "completed", state: "idle" }, { status: "input_required", state: "idle", pending: { kind: "stopped" } }]) expect(listedWords(made(over))).toBe(stateWords(made(over)));

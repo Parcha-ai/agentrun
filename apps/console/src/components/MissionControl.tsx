@@ -15,7 +15,6 @@ import type { Problem } from "@/lib/problem";
 import { RANGES, type StatsRange } from "@/lib/mission";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { Brain, History, LayoutGrid } from "lucide-react";
-import { stoppedRun } from "@/lib/needs";
 import { listedWords } from "@/lib/runState";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 
@@ -119,10 +118,12 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
               <ul>{view.recent.map((r) => (
                 <li key={r.run_id} className="border-b last:border-b-0"><a href={`#/runs/${encodeURIComponent(r.run_id)}`} className="flex items-center gap-3 px-4 py-3 hover:bg-accent">
                   <StatusBadge run={r} />
-                  {/* The run's title, then its chips (what it learned and used) right after it. */}
-                  <span className="flex min-w-0 flex-1 items-center gap-2"><span className="min-w-0 truncate text-lead">{runTitle(r)}</span><LearningChips run={r} className="hidden sm:inline-flex" />
-                    {stoppedRun(r) && <span className="shrink-0 text-small text-muted-foreground">send a message to continue</span>}
-                    {!stoppedRun(r) && listedWords(r) && <span className="hidden min-w-0 truncate text-small text-muted-foreground sm:inline" title={listedWords(r)!}>{listedWords(r)}</span>}</span>
+                  {/* The run's title, then its chips (what it learned and used) right after it; under them why it stands so,
+                      on a phone too, where nothing shows a badge's hover. */}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2"><span className="min-w-0 truncate text-lead">{runTitle(r)}</span><LearningChips run={r} className="hidden sm:inline-flex" /></span>
+                    {listedWords(r) && <span className="line-clamp-2 text-small text-muted-foreground" title={listedWords(r)!}>{listedWords(r)}</span>}
+                  </span>
                   <span className="hidden shrink-0 text-body text-muted-foreground md:inline">{name(r.agent_id)}</span>
                   {r.ended_at && <span className="hidden font-mono text-small text-muted-foreground sm:inline" title="How long it ran">{elapsed(Date.parse(r.ended_at) - Date.parse(r.created_at))}</span>}
                   {r.cost && (r.cost.usd !== null || soFar(r.cost)) && <span className="hidden font-mono text-small text-muted-foreground sm:inline">{cost(r.cost, { ended: runEnded(r.status), queued: r.status === "queued" })}</span>}

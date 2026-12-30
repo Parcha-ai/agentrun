@@ -86,9 +86,6 @@ export type Needs = { asking: Run[]; failed: Run[]; live: Run[]; paused: Run[] }
  *  counts but a stop's, none is named here). A run the person stopped (input_required, idle, pending kind stopped) asks
  *  nothing. */
 export const asksPerson = (run: Pick<Run, "pending">) => run.pending != null && run.pending.kind !== "stopped";
-/** A run that waits for the person's message, never for an answer: input_required and idle, asking nothing (one they
- *  stopped, pending kind stopped, or one whose harness ended its turn on its own, nothing pending). */
-export const stoppedRun = (run: Pick<Run, "status" | "state" | "pending">) => run.status === "input_required" && run.state !== "waiting" && !asksPerson(run);
 /** Whether an open run needs somebody, as its word says (lib/runState): it asks, somebody paused it, or its turn broke off
  *  or its model login is used up and nothing wakes it. Mission Control lists exactly these, and its Needs input tile counts them. */
 export const needsPerson = (run: Run) =>

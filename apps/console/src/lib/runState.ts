@@ -1,3 +1,5 @@
+import { backendSdkOf } from "./backendSdk";
+import { cliLearningOf } from "./cliLearning";
 import { isPersonWaitStatus, isQueuedOrWorking, isTerminalStatus } from "./run-status";
 import type { Run, RunMachine, RunState, RunStatus } from "./v2";
 import { isPast, missedWakeOf, missedWords, sleepWords, stuckWakeOf, type Wakes, wakeOf } from "./wake";
@@ -69,8 +71,8 @@ export const isEscalated = (status: RunStatus, error?: { code: string } | null) 
 export const needsReview = (status: RunStatus, review?: unknown) => status === "completed" && !!review;
 
 /** How the console shows a run: serve's status and state, by its contract table and its guards (runs.ts message, stop,
- *  cancel), and the word for it (CAUSE_WORDS). A queued run whose desktop or phone is starting (the run read's `computer`:
- *  the run's claim makes it before the agent starts) says that it starts, never that it waits for a place. An agentic
+ *  cancel), and the word for it (CAUSE_WORDS). The run read calls the computer of every queued run starting, also while
+ *  the run waits for a place: `starting` says that a queued run has a desktop or a phone, no more. An agentic
  *  run working with no live turn (working, idle) rests: nothing runs until its next turn. */
 export function runState(status: RunStatus, state: RunState, kind: Run["kind"], messages: MessageFeatures, steers: boolean, error?: { code: string } | null, review?: unknown, computer?: Pick<RunMachine, "kind" | "state"> | null, pending?: Run["pending"], wakes: Wakes = {}): RunView {
   const final = isTerminalStatus(status);
@@ -115,13 +117,19 @@ export function setbackWords(run: Pick<Run, "status" | "state" | "kind" | "pendi
   return said ? `${words}: ${/[.!?]$/.test(said) ? said : `${said}.`}` : `${words}, and gave no reason.`;
 }
 
+/** Whether a message can set a run going again: none can where its runtime takes a task per run (a native session), or
+ *  runs in a person's own backend or CLI. */
+const takesMessages = (run: object) => !(run as { native?: unknown }).native && !backendSdkOf(run) && !cliLearningOf(run);
+const UNBEGUN = "It hasn't begun yet.";
+
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
 export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & Wakes & { error?: Run["error"]; review?: Run["review"]; computer?: Pick<RunMachine, "kind" | "state"> | null; idle_paused?: boolean; pane?: string }): string | null {
   const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, run.computer, run.pending, run);
-  // As the hosted console says them.
-  if (cause === "queued") return "Waits for a free place.";
-  if (cause === "starting") return "Starting.";
+  const write = takesMessages(run) ? "Write to it to go on." : "";
+  // As the hosted console says them. With a computer it may wait for a place or start that computer: the read can't tell.
+  if (cause === "queued") return run.computer ? UNBEGUN : "Waits for a free place.";
+  if (cause === "starting") return UNBEGUN;
   if (cause === "cancelled") return "It was cancelled.";
   if (cause === "paused") return "It was paused. No new step starts until somebody resumes it.";
   const wake = wakeOf(run), stop = run.pending?.kind === "stopped" ? run.pending : null;
@@ -132,20 +140,20 @@ export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending
   if (cause === "login") return stop?.message?.trim() || "Its model login could not go on.";
   // A pane takes its messages in its CLI alone; one of a CLI that is no longer supported takes none.
   if (cause === "stopped" && run.pane) return run.pane === "codex" ? "Its session goes on once somebody attaches to it in Codex." : "Its session rests.";
-  if (cause === "stopped" && run.wake_held) return "This run was interrupted, so it won't wake by itself. Write to it to go on.";
+  if (cause === "stopped" && run.wake_held) return `This run was interrupted, so it won't wake by itself. ${write}`.trim();
   // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
-  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. Write to it to go on.`;
+  if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. ${write || "It takes no more messages."}`;
   if (run.pending?.kind === "model_key_spent") return `${run.pending.said} The next message goes on, with a new model key.`;
   if (cause === "between" && run.idle_paused) return "A message wakes it.";
   if (cause === "team_waits") return run.team!.waiting === 1 ? "One of its workers waits for you." : `${run.team!.waiting} of its workers wait for you.`;
   const missed = missedWakeOf(run);
-  if (cause === "not_woken") return missedWords(missed!, "Write to it to go on.");
+  if (cause === "not_woken") return missedWords(missed!, write);
   // Beside one that was missed, a wake whose time is past as well says nothing more.
   if (missed) return wake && !isPast(wake) ? `${missedWords(missed)} ${sleepWords(wake)}` : missedWords(missed);
   return wake && sleepWords(wake);
 }
 
-/** stateWords for a run as a list holds it. A list's rows don't say how a run's computer stands, so of a run that hasn't
- *  begun they can't tell one that waits for a place from one whose computer starts: they say that it hasn't begun. */
+/** stateWords for a run as a list holds it: its rows don't name a run's computer, so of one that hasn't begun they say
+ *  that alone. */
 export const listedWords = (run: Parameters<typeof stateWords>[0]): string | null =>
-  run.status === "queued" && run.computer === undefined && stateWords(run) !== null ? "It hasn't begun yet." : stateWords(run);
+  run.status === "queued" && run.computer === undefined && stateWords(run) !== null ? UNBEGUN : stateWords(run);
