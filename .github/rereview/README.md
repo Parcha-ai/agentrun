@@ -5,6 +5,8 @@
 - A thread resolved by a person with write access counts as settled. The review says how many there were and which.
 - An answer in the thread goes to the reviewer at the next re-review, as a claim to check in the code. The reviewer may take
   the finding back, with its reason in the review. It never takes back a P0: that needs a mend or a person.
+- When the reviewer finds its own finding fixed, the review says so and it no longer counts. Its thread stays open on GitHub,
+  which doesn't let the bot close it with the few rights it has: a person may close it.
 - A thread resolved by an App settles nothing. An agent must not resolve one under a person's account.
 
 Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when nothing is open. "Not

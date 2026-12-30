@@ -621,7 +621,9 @@ def main_run():
         s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark, voices)
         for o in fixed:
             if not o["mine"] or o["resolved"] or o.get("where"): continue
-            try: gh("POST", "/graphql", {"query": "mutation($i:ID!){resolveReviewThread(input:{threadId:$i}){thread{id}}}", "variables": {"i": o["thread"]}})
+            try:  # GitHub says no to this with a 200 and the reason inside
+                e = (gh("POST", "/graphql", {"query": "mutation($i:ID!){resolveReviewThread(input:{threadId:$i}){thread{id}}}", "variables": {"i": o["thread"]}}) or {}).get("errors")
+                if e: raise RuntimeError(f"GitHub refused: {str(e[0].get('type'))[:40]}")
             except RuntimeError as x: print("::warning::a settled thread stayed open:", x)  # the review stands as it is
     except Stop as s: print(NOT + ":", s); close(gh, repo, k, "failure", NOT, f"{NOT}: {s}. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: {s}. Commit {head[:12]} has not been looked at.")
     except Exception as x: print("::error::", type(x).__name__, str(x)[:300]); close(gh, repo, k, "failure", NOT, f"{NOT}: the review failed. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: the review failed. Commit {head[:12]} has not been looked at."); raise

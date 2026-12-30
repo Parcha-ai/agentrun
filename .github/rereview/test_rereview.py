@@ -212,11 +212,14 @@ class T(unittest.TestCase):
         self.assertEqual([b["variables"]["i"] for m, p, b in w.log if b and "resolveReviewThread" in str(b)], ["T103"])
 
     def test_thread_stays_open(self):
-        w = self.world(); w.threads = [w.thread(103, ME, "src/a.py", 10, "ours")]; w.answer = A(earlier=[FIXED]); real = w.gh
-        def gh(m, p, body=None, **k):
-            if body and "resolveReviewThread" in str(body): raise RuntimeError("POST /graphql: 403")
-            return real(m, p, body)
-        w.gh = gh; w.go(); self.assertIsNone(w.error); self.assertEqual([c["conclusion"] for c in w.closed], ["success"])
+        """A refusal is said in the log, one inside a 200 too, and the review stands."""
+        def no(): raise RuntimeError("POST /graphql: 403")
+        for answer, said in ((no, "POST /graphql: 403"), (lambda: {"data": {"resolveReviewThread": None}, "errors": [{"type": "FORBIDDEN", "message": "no"}]}, "GitHub refused: FORBIDDEN"), (lambda: {"data": {}}, None)):
+            with self.subTest(said):
+                t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); w = World(t.name); w.threads = [w.thread(103, ME, "src/a.py", 10, "ours")]; w.answer = A(earlier=[FIXED]); real = w.gh; w.gh = lambda m, p, body=None, **k: answer() if body and "resolveReviewThread" in str(body) else real(m, p, body)
+                with mock.patch("builtins.print") as out: w.go()
+                self.assertIsNone(w.error); self.assertEqual([c["conclusion"] for c in w.closed], ["success"]); self.assertIn("settled:103", w.posted[0]["body"])
+                L = [str(c.args[-1]) for c in out.call_args_list if "a settled thread stayed open" in str(c.args)]; self.assertEqual(L, [said] if said else [])
 
     def test_left_out_and_large(self):
         w = self.world(); w.leave = "src/b.py"; w.go(); self.unread(w); self.assertEqual(w.runs, [])
