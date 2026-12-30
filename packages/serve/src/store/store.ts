@@ -1225,8 +1225,9 @@ export interface NewTrigger {
  *  `ifSource`: its source is still this one, as the store keeps it; two writes in one millisecond share an updatedAt, so a
  *  write that must never land over another source write (a seal, an edit) gives both. */
 /** `ifAgent`: it is still that agent's (a PATCH may move it to another meanwhile). `ifNextAt`: this is still its next
- *  time, so of the servers whose timers fired for one time, one takes it. */
-export type TriggerUpdateOptions = { readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
+ *  time, so of the servers whose timers fired for one time, one takes it. `ifDisabled`: it is off for this reason still, or
+ *  for none (null), so nobody who turned it off meanwhile is overruled. */
+export type TriggerUpdateOptions = { readonly ifDisabled?: unknown; readonly ifUpdatedAt?: number; readonly ifSource?: unknown; readonly ifAgent?: string; readonly ifNextAt?: number };
 export type TriggerPatch = Partial<Pick<TriggerRow, "agentId" | "name" | "enabled" | "source" | "target" | "nextAt" | "catchupWindowS" | "failuresInARow" | "disabled" | "maxActiveRuns" | "templateId">>;
 /** The receipt read by a host operation before it tried to act. */
 type HostFiringReceipt = Extract<FiringState, { kind: "awaiting_host_start" | "awaiting_host_delivery" }>;

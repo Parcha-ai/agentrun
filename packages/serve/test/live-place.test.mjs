@@ -1036,13 +1036,13 @@ test("a sharing begun under a runner told that its server offers it ends as one 
 });
 
 test("a runner beside its server that can't read that server's facts as it claims the run ends the sharing, and the person's client is told", { timeout: 300_000 }, async (t) => {
-  const { api, data, serverFacts, start } = await setup(t, { ...ON, runner: false });
+  const { api, beside, data, serverFacts, start } = await setup(t, { ...ON, runner: false });
   let gone = false;
   const facts = () => {
     if (gone) throw new Error("the facts are not there");
     return serverFacts();
   };
-  const runner = await runnerBeside(data, { env: besideRunEnv(withoutFaux(process.env), fauxEnvOf({ faux })), serverFacts: facts });
+  const runner = await runnerBeside(data, { env: besideRunEnv(withoutFaux(process.env), fauxEnvOf({ faux })), ownProcesses: true, beside, serverFacts: facts });
   t.after(() => runner.close());
   const run = await start(live);
   await run.share();
@@ -1052,14 +1052,14 @@ test("a runner beside its server that can't read that server's facts as it claim
   assert.ok(await run.kept(), "a claim with facts, and the question after it, end nothing");
   gone = true;
   await answered(run.post([{ question: 0, text: "Left." }]), 202);
-  // Its loop reads the facts too, and the run fails there: the sharing ends by the claim ("other") or by the run's end ("done"),
-  // whichever is first.
+  // Its loop reads the facts too, so no claim gets further till they are there again.
+  await until(async () => !(await run.kept()));
+  await over(run.put({ latitude: 52.51, at: at(60_000) }), "other");
+  gone = false;
+  await run.step("look");
+  await run.step("told");
   await follow(api, run.id, ["completed", "failed"]);
-  assert.equal((await run.view()).status, "failed");
-  assert.equal(await run.kept(), undefined);
-  const { status, body } = await run.put({ latitude: 52.51, at: at(60_000) });
-  assert.deepEqual([status, body.sharing], [200, "over"]);
-  assert.ok(["other", "done"].includes(body.ended_by), body.ended_by);
+  assert.equal((await run.view()).result?.final_answer, "Not shared.");
 });
 
 test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
