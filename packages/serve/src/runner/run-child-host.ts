@@ -91,6 +91,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
@@ -103,7 +104,7 @@ import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { attachSlot, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FD_ENV, attachCheck, attachMessage } from "./codex-run-front.js";
+import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -1797,6 +1798,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
     handOn: async (from, id, keyed) => {
@@ -1866,6 +1868,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       }));
       teamLine = call.then(() => undefined, () => undefined);
       return call;
+    },
+    personLocation: async () => {
+      if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal) => {

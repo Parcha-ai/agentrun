@@ -174,7 +174,9 @@ function ownRowsRead(own, outcome, at) {
 test("the gate's settings: ask offered where the kernel runs the approved call itself and for catalog tools; the owner's defaults; settings it takes, an MCP server's wildcard among them; web_search under ask and deny", () => {
   // ask_person is a host tool on the CLI harnesses too, and allow or deny there as on pi: approving a question to the person
   // would ask them twice.
-  for (const name of hostToolNames().filter((name) => name !== "ask_person")) assert.ok(permissionsOf(name).includes("ask"), `${name}: the kernel runs its approved call`);
+  // person_location comes with ask_person and is no setting: the person's own answer is what allows it.
+  assert.deepEqual(settingsIssues({ person_location: { permission: "allow" } }).map((i) => [i.field, i.reason]), [["person_location", "not_allowed"]]);
+  for (const name of hostToolNames().filter((name) => name !== "ask_person" && name !== "person_location")) assert.ok(permissionsOf(name).includes("ask"), `${name}: the kernel runs its approved call`);
   for (const name of ["browser", "ask_person", "pdf_pages", "llm"]) assert.deepEqual([...permissionsOf(name)], ["allow", "deny"], name);
   for (const name of [ENRICH, "mcp:srv/echo"]) assert.deepEqual([...permissionsOf(name)], ["allow", "ask", "deny"], name);
   for (const name of Object.keys(TOOLS).filter((name) => !isCatalog(name))) assert.ok(!isCatalog(name), name);

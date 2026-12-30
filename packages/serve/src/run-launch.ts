@@ -1,6 +1,6 @@
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
-import { deviceKindsOf } from "./device-answers.js";
-import type { DeviceKind } from "./questions.js";
+import { offersOf } from "./device-answers.js";
+import type { Offer } from "./questions.js";
 import { sdkBindingOf, type SdkBinding } from "./sdk/runtimes.js";
 import type { SdkWorkflowTool, SdkWorkflowAdapter } from "./sdk/workflows.js";
 import type { NativeBinding } from "./native/types.js";
@@ -72,7 +72,7 @@ const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
 
 export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;
   readonly heldUsageDigest?: string;
@@ -505,7 +505,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   if (stored.host_scope !== undefined && !hostScope) return undefined;
   const features = stored.features;
   if (features !== undefined && (!hostScope || !storedFeatures(features))) return undefined;
-  const deviceAnswers = deviceKindsOf(stored.device_answers);
+  const deviceAnswers = offersOf(stored.device_answers);
   const mediaProgram = mediaLaunch(stored.media_program);
   if (stored.media_program !== undefined && !mediaProgram) return undefined;
   const sourceProject = sourceProjectOf(stored.source_project);

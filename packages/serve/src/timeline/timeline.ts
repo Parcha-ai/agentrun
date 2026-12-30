@@ -1,4 +1,5 @@
-import { type Answer, type DeviceKind, type Question, questionsOf } from "../questions.js";
+import { LIVE_TOOL } from "../device-kinds/index.js";
+import { type Answer, type Offer, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -394,6 +395,7 @@ export const LOOP_TURN_END = "agentrun.turn.end";
  *  (`known` their own figures, `bounded`/`atMost` cut ones at their hold, `unpriced` those with none). */
 export type SideSpend = { readonly requests: number; readonly known: number; readonly bounded: number; readonly atMost: number; readonly unpriced: number };
 
+const UNSAID = { text: "", isError: false, details: undefined };
 export type TimelineOptions = {
   /** Requests booked beside the entries (SideSpend), joined to the usage row's count and cost by its one rule. */
   side?: SideSpend;
@@ -436,7 +438,9 @@ export type TimelineOptions = {
   /** A choice preview can be longer than a row's text. */
   questionRedact?: (text: string) => string;
   /** What a question may want from the person's device: any other `wants` a call names is left out. Default: none. */
-  deviceAnswers?: readonly DeviceKind[];
+  deviceAnswers?: readonly Offer[];
+  /** The run has the tool that reads a shared place: a result with no name and no call yet may be its, and shows no text. */
+  live?: boolean;
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1255,6 +1259,12 @@ function createProjector(options: TimelineOptions) {
    *  result), before any of it is taken or cut, so none keeps a piece of a key. Whether it failed, and why, is read from
    *  the output as it came (`view`), as its status is; only the words the summary shows of that are redacted. */
   const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false, preview = shown.text) => {
+    // Where the person is now is the model's to read: no reader of the run is shown it (live-place-tool.ts).
+    if (labelled(tool.name) === LIVE_TOOL && !view.isError) {
+      shown = { text: "Shown to the agent alone." };
+      preview = shown.text;
+      view = { isError: false, text: shown.text };
+    }
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
     // came: an outcome that takes the output apart (a learned workflow's lines, joined) could split a held value the
@@ -1485,6 +1495,9 @@ function createProjector(options: TimelineOptions) {
             const fresh = resultRow(conv, before.row.id, { name, callId: id, round }, named, before.view, before.shown);
             if (fresh.wake) before.row.wake = fresh.wake;
             else delete before.row.wake;
+            // One stored without a name was made as any tool's, or with no text (options.live): it is made whole again, so a
+            // place's shows none and any other's shows its own.
+            if ((options.live && !before.view.isError) || labelled(name) === LIVE_TOOL) Object.assign(before.row, fresh);
             Object.assign(before.row, { summary: fresh.summary, tool_name: fresh.tool_name, tool_status: fresh.tool_status, seq: (use.seq ?? 0) + 0.5, ...(round === undefined ? {} : { round }), ...(fresh.refused ? { refused: true as const } : {}) });
             rows.splice(rows.indexOf(before.row), 1);
             rows.splice(rows.indexOf(use) + 1, 0, before.row);
@@ -1517,8 +1530,10 @@ function createProjector(options: TimelineOptions) {
         touch(call.use);
       }
       const diagnostics = obj(entry.data)?.diagnostics;
-      const preview = view.isError && !refused(view) ? piResultPreview(shown.text, diagnostics) : shown.text;
-      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, named, view, shown, call?.use.parent_tool_use_id, cutBy(diagnostics), preview);
+      const nameless = options.live === true && !call && str(message.toolName) === undefined && !view.isError;
+      const [label, seen, told] = nameless ? [nameFor(name, args, UNSAID, UNSAID), UNSAID, UNSAID] : [named, view, shown];
+      const preview = view.isError && !refused(view) ? piResultPreview(shown.text, diagnostics) : told.text;
+      const row = resultRow(conv, base, { name, callId: id || null, round: call?.round }, label, seen, told, call?.use.parent_tool_use_id, cutBy(diagnostics), preview);
       if (!call && id) early.set(`${conv}:${id}`, { row, view, shown });
       add(row);
       if (!view.isError) {
