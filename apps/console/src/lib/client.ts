@@ -196,6 +196,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (cursor) q.set("cursor", cursor);
       return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal });
     },
+    /** The runs that need a person, newest start first, failures of any age among them (lib/needs `readNeeded`). */
+    listRunsNeedingPerson: (cursor?: string | null) => {
+      const q = new URLSearchParams({ scope: "needs_person", limit: "100" });
+      if (cursor) q.set("cursor", cursor);
+      return call<import("./needs").NeedsPage>("GET", `/runs?${q}`);
+    },
     /** `filter`: one status and the archived runs only, or (the agent page's) just `archived`: the archived runs only (an
      *  archived agent's runs are all archived with it). */
     listAgentRuns: (id: string, limit = 50, cursor?: string | null, filter: RunsFilter | boolean = {}) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `${agent(id)}/runs${runsQuery(limit, cursor, typeof filter === "boolean" ? { archived: filter } : filter)}`),

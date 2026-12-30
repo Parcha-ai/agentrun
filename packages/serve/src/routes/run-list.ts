@@ -9,10 +9,9 @@ import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { KeptListing, ListedFilter, RunRow, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
-import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
+import { archivedParam, failedSinceElsewhere, instantParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
-import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
@@ -30,15 +29,7 @@ function sourceParam(url: URL): string | undefined {
 /** GET /runs' `from` and `to`, each once: ISO instants with a zone (the server reads no time zone of its own), the window
  *  [from, to) of the runs' starts, in ms. Either one alone; a `from` after `to` is 400, one equal to it an empty window. */
 function windowParams(url: URL): { startedFrom?: number; startedBefore?: number } {
-  const instant = (name: "from" | "to"): number | undefined => {
-    const given = url.searchParams.getAll(name);
-    if (given.length === 0) return undefined;
-    // As the analytics' bounds read (stats.ts utcOf): an RFC 3339 date-time that exists, to the ms.
-    const iso = given.length === 1 ? utcOf(given[0]!) : undefined;
-    if (iso === undefined) throw new ApiError("bad_request", `${name} is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once`);
-    return Date.parse(iso);
-  };
-  const from = instant("from"), to = instant("to");
+  const from = instantParam(url, "from"), to = instantParam(url, "to");
   if (from !== undefined && to !== undefined && from > to) throw new ApiError("bad_request", "from is at or before to: the window [from, to) of the runs' starts");
   return { ...(from !== undefined ? { startedFrom: from } : {}), ...(to !== undefined ? { startedBefore: to } : {}) };
 }
@@ -144,6 +135,7 @@ export function runListRoutes({
       }
       return runs;
     }, Date.now, wakes && runCut);
+    if (url.searchParams.has("failed_since")) throw failedSinceElsewhere();
     const { limit, offset } = pageOf(url);
     const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
@@ -231,6 +223,7 @@ export function runListRoutes({
    *  (Runs.lastWorking), for a host that polls which of its runs still work. Where the full list builds every working run
    *  whose listing is behind, which is nearly all of them while they work, this builds none. */
   async function lightRunsPage(url: URL) {
+    if (url.searchParams.has("failed_since")) throw failedSinceElsewhere();
     const taken = new Set(["view", "status", "limit", "cursor", "spend"]);
     const keys = [...url.searchParams.keys()];
     if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || (url.searchParams.has("spend") && url.searchParams.get("spend") !== "true") || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {

@@ -84,6 +84,15 @@ async function fakeBrowser() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Waits until `holds()`, at most 20 s; `what` says what was waited for. */
+async function until(what, holds) {
+  for (const end = Date.now() + 20_000; !holds(); await sleep(10)) if (Date.now() > end) assert.fail(`waited 20 s for ${what}`);
+}
+/** Waits until the observer has the answer to a question it asked after it heard `announced` announcements: a later restart
+ *  loses only those (`confirmedSeq`). `asked()` is not enough: it counts a question before its answer is back, and an
+ *  earlier question covers nothing announced since. */
+const serviceKnown = (observer, announced) => until(`an answer about the service that covers announcement ${announced}`, () => observer.confirmedSeq >= announced);
+const continued = (browser, id) => browser.commands.some((c) => c.method === "Fetch.continueRequest" && c.params.requestId === id);
 async function rig(t, decide = effectDecider("deny")) {
   const browser = await fakeBrowser();
   const observer = await EffectObserver.open({ sdkCdpUrl: browser.url }, decide);
@@ -97,7 +106,7 @@ async function rig(t, decide = effectDecider("deny")) {
 test("a request the network service took with it before its pause is told to the call as lost, with the journal row's fields only, and is never journaled", async (t) => {
   const { browser, observer, rows, lost } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost, [{ requestId: "R1", method: "POST", origin: "http://fake.test", path: "/api/order" }], "the call heard of it once, with no query, body or header");
@@ -107,12 +116,12 @@ test("a request the network service took with it before its pause is told to the
 test("a lost request whose pause comes after all is refused and journaled denied, never sent: the call was told it was not sent", async (t) => {
   const { browser, observer, rows, lost } = await rig(t, effectDecider("allow"));
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
   assert.equal(lost.length, 1);
   browser.pause("F1", "R1");
-  await sleep(100);
+  await until("the late pause to be journaled", () => rows.length >= 2);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(rows, ["R1 POST /api/order pending", "R1 POST /api/order denied"], "allow does not send it");
   const answers = browser.commands.filter((c) => /^Fetch\.(failRequest|continueRequest)$/.test(c.method)).map((c) => `${c.method} ${c.params.requestId}`);
@@ -125,13 +134,14 @@ test("a restart with nothing in flight tells nothing, and nothing is asked while
   assert.equal(browser.asked(), 0, "an idle observer never asks for the network service");
   // A busy spell sets what the service was, then it restarts while nothing is in flight.
   browser.announce("R1");
+  await serviceKnown(observer, 1);
   browser.pause("F1", "R1");
   await observer.flush(undefined, 1_000);
   browser.restart(200);
   await sleep(600);
   // A request after the restart is the new service's, on its way: it is not lost, whatever the first answer about the service says.
   browser.announce("R2");
-  await sleep(400);
+  await until("the new service's answer", () => observer.servicePid === 200);
   browser.pause("F2", "R2");
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost, [], "nothing is told");
@@ -144,10 +154,10 @@ test("a restart with nothing in flight tells nothing, and nothing is asked while
 test("a request already paused is never lost: a restart after its pause tells nothing", async (t) => {
   const { browser, observer, lost } = await rig(t, effectDecider("allow"));
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.pause("F1", "R1");
   browser.announce("R2");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost.map((r) => r.requestId), ["R2"], "only the one still waiting for its pause");
@@ -156,12 +166,12 @@ test("a request already paused is never lost: a restart after its pause tells no
 test("a request that ended unpaused when the service died is lost; one that ended unpaused with the service alive (a refused preflight) is not", async (t) => {
   const { browser, observer, lost } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.failed("R1");
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost, [], "the service is the same: the page saw its own failure");
   browser.announce("R2", "/api/pay");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(200);
   browser.failed("R2");
   await observer.flush(undefined, 1_000);
@@ -171,15 +181,16 @@ test("a request that ended unpaused when the service died is lost; one that ende
 test("a call is told only while it records, and a service not yet started again is asked again until it answers", async (t) => {
   const { browser, observer, lost, stop } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
   setTimeout(() => browser.restart(300), 300);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost.map((r) => r.requestId), ["R1"], "the restart was found once the new service answered");
   stop();
   browser.announce("R2");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(400);
+  await until("the second loss to be found", () => observer.lost.has("R2"));
   await sleep(600);
   assert.equal(lost.length, 1, "a loss after the call stopped recording is not told to it");
 });
@@ -188,6 +199,7 @@ test("a browser that refuses the question is asked once, and a flush still ends 
   const { browser, observer, lost } = await rig(t);
   browser.refuseService();
   browser.announce("R1");
+  await until("the question", () => browser.asked() >= 1);
   await sleep(400);
   browser.announce("R2");
   const start = Date.now();
@@ -200,7 +212,7 @@ test("a browser that refuses the question is asked once, and a flush still ends 
 test("a request that ended unpaused while the new service had not started yet is told lost once it answers", async (t) => {
   const { browser, observer, lost } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
   browser.failed("R1");
   setTimeout(() => browser.restart(300), 600);
@@ -212,10 +224,10 @@ test("a browser that answers but names no network service (one in-process) stops
   const { browser, observer, lost } = await rig(t);
   browser.restart(null);
   browser.announce("R1");
-  await sleep(50);
+  await until("the first question", () => browser.asked() >= 1);
   browser.failed("R1");
   await observer.flush(undefined, 400);
-  await sleep(3_000);
+  await until("the observer to give up on a service", () => observer.noService);
   const asked = browser.asked();
   await sleep(1_000);
   assert.equal(browser.asked(), asked, `the asks stopped (${asked} asked)`);
@@ -226,13 +238,14 @@ test("a browser that answers but names no network service (one in-process) stops
 test("a form POST whose intent the network service took with it is told lost, and the Document pause that comes after all is refused and journaled denied, never sent under allow", async (t) => {
   const { browser, observer, rows, lost } = await rig(t, effectDecider("allow"));
   browser.formIntent("FR1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(200);
+  await until("the lost form to be told", () => lost.length >= 1);
   await sleep(400);
   assert.deepEqual(lost.map((r) => `${r.requestId} ${r.method} ${r.path}`), ["navigation:FR1 POST /submit"], "the call is told the form was not sent");
   browser.announceForm("D1");
   browser.pauseForm("F1", "D1", "FR1");
-  await sleep(200);
+  await until("the late pause to be journaled", () => rows.length >= 2);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(rows, ["D1 POST /submit pending", "D1 POST /submit denied"], "allow does not send it");
   const answers = browser.commands.filter((c) => /^Fetch\.(failRequest|continueRequest)$/.test(c.method)).map((c) => `${c.method} ${c.params.requestId}`);
@@ -241,7 +254,7 @@ test("a form POST whose intent the network service took with it is told lost, an
   browser.formIntent("FR1");
   browser.announceForm("D2");
   browser.pauseForm("F2", "D2", "FR1");
-  await sleep(200);
+  await until("the later form to be journaled", () => rows.length >= 4);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(rows.slice(2), ["D2 POST /submit pending", "D2 POST /submit allowed"]);
 });
@@ -249,10 +262,10 @@ test("a form POST whose intent the network service took with it is told lost, an
 test("a known service whose new pid shows only after a gap over 2 s still has its lost request told", async (t) => {
   const { browser, observer, lost } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
   setTimeout(() => browser.restart(300), 2_600);
-  await sleep(3_200);
+  await until("the lost request to be told", () => lost.length >= 1);
   await observer.flush(undefined, 500);
   assert.deepEqual(lost.map((r) => r.requestId), ["R1"]);
 });
@@ -260,16 +273,16 @@ test("a known service whose new pid shows only after a gap over 2 s still has it
 test("a known service that names no pid past the long bound has its waiting request told lost, stops being asked, and a later restart is still found", { timeout: 60_000 }, async (t) => {
   const { browser, observer, lost } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
-  await sleep(11_000);
+  await until("the gap to pass the long bound", () => lost.length >= 1);
   assert.deepEqual(lost.map((r) => r.requestId), ["R1"], "told once the gap passed the long bound");
   const asked = browser.asked();
   await sleep(800);
   assert.equal(browser.asked(), asked, "nothing is asked once nothing waits");
   browser.restart(300);
   browser.announce("R2");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(400);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost.map((r) => r.requestId), ["R1", "R2"], "detection still runs, from the pid it learned again");
@@ -279,15 +292,16 @@ test("a form lost both by its intent and by its Document's id is refused once; t
   const { browser, observer, rows, lost } = await rig(t, effectDecider("allow"));
   browser.formIntent("FR1");
   browser.announceForm("D1");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(200);
+  await until("the lost form to be told", () => lost.length >= 1);
   await sleep(400);
   assert.deepEqual(lost.map((r) => `${r.method} ${r.path}`), ["POST /submit"], "one form, told once");
   browser.pauseForm("F1", "D1", "FR1");
-  await sleep(200);
+  await until("the late pause to be journaled", () => rows.length >= 2);
   browser.announceForm("D2");
   browser.pauseForm("F2", "D2", "FR1");
-  await sleep(200);
+  await until("the next form to be journaled", () => rows.length >= 4);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(rows, ["D1 POST /submit pending", "D1 POST /submit denied", "D2 POST /submit pending", "D2 POST /submit allowed"]);
 });
@@ -295,7 +309,7 @@ test("a form lost both by its intent and by its Document's id is refused once; t
 test("through a call's own flush (1 s), a known service whose new pid shows only after 2.6 s still has its lost request told before the call stops recording", async (t) => {
   const { browser, observer, lost, stop } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
   setTimeout(() => browser.restart(300), 2_600);
   await observer.flush(undefined, 1_000);
@@ -306,7 +320,7 @@ test("through a call's own flush (1 s), a known service whose new pid shows only
 test("a call's abort ends a flush that waits for a missing service", async (t) => {
   const { browser, observer } = await rig(t);
   browser.announce("R1");
-  await sleep(100);
+  await serviceKnown(observer, 1);
   browser.restart(null);
   const start = Date.now();
   await observer.flush(AbortSignal.timeout(300), 1_000);
@@ -320,9 +334,10 @@ test("three requests lost together are all told before flush returns, however sl
   const lost = [];
   const stop = observer.record(() => {}, async (request) => { lost.push(request.requestId); await sleep(50); });
   for (const id of ["R1", "R2", "R3"]) browser.announce(id);
-  await sleep(100);
+  await serviceKnown(observer, 3);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
+  assert.deepEqual([...lost].sort(), ["R1", "R2", "R3"], "all three were told before the flush returned");
   stop();
   await sleep(300);
   assert.deepEqual(lost.sort(), ["R1", "R2", "R3"]);
@@ -332,7 +347,7 @@ test("a browser that never answers the question does not hold a flush past its b
   const { browser, observer } = await rig(t);
   browser.hangService();
   browser.announce("R1");
-  await sleep(100);
+  await until("the question", () => browser.asked() >= 1);
   const start = Date.now();
   await observer.flush(undefined, 500);
   assert.ok(Date.now() - start < 5_000, `the flush returned (${Date.now() - start} ms)`);
@@ -342,15 +357,16 @@ test("a browser that keeps its socket open and never answers leaves no question 
   const { browser, observer, lost } = await rig(t);
   // A known service first, then the browser stops answering while one request waits and another ended unpaused.
   browser.announce("R0");
+  await serviceKnown(observer, 1);
   browser.pause("F0", "R0");
   await observer.flush(undefined, 500);
   browser.hangService();
   browser.announce("R1");
   browser.announce("R2");
-  await sleep(50);
+  await until("a question left unanswered", () => observer.pending.size > 0);
   browser.failed("R2");
   await observer.flush(undefined, 500);
-  await sleep(4_000);
+  await until("the watch to stall", () => observer.stalled);
   const asked = browser.asked();
   await sleep(2_500);
   assert.equal(browser.asked(), asked, `the questions stopped (${asked} sent)`);
@@ -358,7 +374,7 @@ test("a browser that keeps its socket open and never answers leaves no question 
   assert.deepEqual(lost, [], "timeouts alone never make a request lost");
   // A new held request starts the watch again.
   browser.announce("R3");
-  await sleep(300);
+  await until("a question about the new request", () => browser.asked() > asked);
   assert.ok(browser.asked() > asked, "a new held request is asked about");
 });
 
@@ -372,9 +388,16 @@ test("a redirect hop is waited for and decided under its own call, journaled apa
   browser.pause("F1", "R1");
   // As in Chrome, the flush starts once hop 1 is paused; hop 1 goes out and its 307 to another origin comes back a moment
   // later, then hop 2 is paused, and its answer comes.
-  setTimeout(() => browser.redirected("R1", "/api/xorigin"), 200);
-  setTimeout(() => browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin"), 400);
-  setTimeout(() => browser.responded("R1"), 600);
+  void (async () => {
+    await until("hop 1 to go out", () => continued(browser, "F1"));
+    await sleep(200);
+    browser.redirected("R1", "/api/xorigin");
+    await sleep(200);
+    browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin");
+    await until("hop 2 to go out", () => continued(browser, "F2"));
+    await sleep(200);
+    browser.responded("R1");
+  })();
   const start = Date.now();
   await observer.flush(undefined, 3_000);
   const took = Date.now() - start;
@@ -393,9 +416,16 @@ test("a request whose decision comes after the flush started is waited for throu
   browser.announce("R1");
   browser.pause("F1", "R1");
   // The flush starts while hop 1's decision is still pending; hop 1 goes out once allowed, and its 307 comes back after.
-  setTimeout(() => browser.redirected("R1", "/api/xorigin"), 500);
-  setTimeout(() => browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin"), 600);
-  setTimeout(() => browser.responded("R1"), 1_200);
+  void (async () => {
+    await until("hop 1 to go out", () => continued(browser, "F1"));
+    await sleep(200);
+    browser.redirected("R1", "/api/xorigin");
+    await sleep(100);
+    browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin");
+    await until("hop 2 to go out", () => continued(browser, "F2"));
+    await sleep(300);
+    browser.responded("R1");
+  })();
   await observer.flush(undefined, 3_000);
   stop();
   assert.deepEqual(rows, ["R1 /api/order pending", "R1 /api/order allowed", "R1#2 /api/xorigin pending", "R1#2 /api/xorigin allowed"]);
@@ -410,9 +440,16 @@ test("a redirect's next hop paused before its announcement arrives is still wait
   const stop = observer.record((row) => { rows.push(`${row.requestId} ${row.path} ${row.held}`); });
   browser.announce("R1");
   browser.pause("F1", "R1");
-  setTimeout(() => browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin"), 500);
-  setTimeout(() => browser.redirected("R1", "/api/xorigin"), 520);
-  setTimeout(() => browser.responded("R1"), 1_200);
+  void (async () => {
+    await until("hop 1 to go out", () => continued(browser, "F1"));
+    await sleep(200);
+    browser.pauseAt("F2", "R1", "http://other.test", "/api/xorigin");
+    await sleep(20);
+    browser.redirected("R1", "/api/xorigin");
+    await until("hop 2 to go out", () => continued(browser, "F2"));
+    await sleep(300);
+    browser.responded("R1");
+  })();
   await observer.flush(undefined, 3_000);
   stop();
   assert.deepEqual(rows, ["R1 /api/order pending", "R1 /api/order allowed", "R1#2 /api/xorigin pending", "R1#2 /api/xorigin allowed"]);
@@ -431,9 +468,9 @@ test("a redirect hop lost with the network service is not told as not sent: its 
   const { browser, observer, lost } = await rig(t, effectDecider("allow"));
   browser.announce("R1");
   browser.pause("F1", "R1");
-  await sleep(100);
+  await until("hop 1 to go out", () => continued(browser, "F1"));
   browser.redirected("R1", "/api/xorigin");
-  await sleep(100);
+  await serviceKnown(observer, 2);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
   assert.deepEqual(lost, []);
@@ -446,10 +483,11 @@ test("a relay that answers the question with no result stalls the watch instead 
   observer.record(() => {});
   browser.bareService();
   browser.announce("R1");
+  await until("the question", () => browser.asked() >= 1);
   await sleep(1_000);
   assert.ok(browser.asked() <= 5, `the asking stalled (${browser.asked()} asked)`);
   await browser.close();
-  for (const end = Date.now() + 2_000; !observer.closed && Date.now() < end; await sleep(20));
+  await until("the socket's close to be heard", () => observer.closed);
   assert.equal(observer.closed, true, "the socket's close was heard");
 });
 
@@ -466,7 +504,7 @@ test("a cancelled call's flush stops waiting for an allowed request's response h
   const { browser, observer, rows } = await rig(t, effectDecider("allow"));
   browser.announce("R1");
   browser.pause("F1", "R1");
-  await sleep(100);
+  await until("both rows", () => rows.length >= 2);
   assert.deepEqual(rows, ["R1 POST /api/order pending", "R1 POST /api/order allowed"], "continued, and its response head never comes");
   const cancel = new AbortController();
   let abortedAt = 0;

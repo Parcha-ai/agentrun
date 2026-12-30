@@ -1489,8 +1489,9 @@ const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cancel:
 const isEnded = (run: RunRead): boolean => isTerminalStatus(run.status) || run.computer?.held?.state === "released";
 
 /** When computer `run` is let go if nothing else lets it go first: its hold's until (when no call comes for its minutes),
- *  or its cap's time (capAtOf) where that is sooner. Null once it was let go. */
-function untilOf(run: RunRead): string | null {
+ *  or its cap's time (capAtOf) where that is sooner. Null once it was let go. The held computer's answers and its run's
+ *  record (computer-held-routes.ts runComputerRead) both name it. */
+export function untilOf(run: RunRead): string | null {
   const held = run.computer?.held?.until;
   const cap = capAtOf(run.labels);
   if (isEnded(run) || held === undefined) return held ?? null;

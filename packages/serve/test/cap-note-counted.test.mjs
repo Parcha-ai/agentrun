@@ -12,6 +12,7 @@ import { claudeAgentAdapter, verifyClaudeAgent } from "@parcha/agentrun-harness-
 import { codexAdapter, verifyCodexBinary } from "@parcha/agentrun-harness-codex";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { cap, quiet, rootEntries, sleep, specCap, STEADY } from "./adapter-pi-cap-support.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -68,8 +69,10 @@ const ANSWERS = {
 /** A run of six steps, one command each, under `capUsd`. A second runner takes it up once, while step `lostAt`'s command is at work
  *  (`during` "command") or its request is at the model ("request"); undefined: never. The model does the next step not
  *  done yet, and answers at once when it is told to finish, as real models do. `resultBytes`, `output`: the size of a
- *  step's result, and the output tokens its answer is billed. */
-async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
+ *  step's result, and the output tokens its answer is billed. `laterMs`: how much later the second runner's clock is.
+ *  `cacheLost`: the provider reads nothing of the cache for the second runner's first request. `missesAt`: the request that finds nothing in the cache, and leaves itself there. `ignores`: the model goes on
+ *  with its steps though told to finish. */
+async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
   const { model, tool, adapter: adapterOf } = PROGRAMS[program];
   const price = priceOf(model);
   const dir = mkdtempSync(join(tmpdir(), "agentrun-cap-counted-"));
@@ -78,6 +81,7 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
   let reached;
   const atLoss = new Promise((resolve) => { reached = resolve; });
   let lost = false;
+  let missed = false;
   const origin = createServer(async (req, res) => {
     let text = "";
     for await (const piece of req) text += piece;
@@ -92,12 +96,13 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
     if (told) seen.noted += 1;
     // What the provider bills: its own count, a part of the bytes, what an earlier request had read from the cache.
     const whole = Math.ceil(Buffer.byteLength(text) / (model === MESSAGES ? 3.2 : 4.6));
-    const read = Math.min(cached, whole);
+    const read = (lost && cacheLost && !missed) || n === missesAt ? 0 : Math.min(cached, whole);
+    missed ||= lost;
     cached = whole;
     const billed = { read, fresh: whole - read, output: output(next) };
     seen.bodies.push({ body, billed: whole, claim: runners.length });
     seen.bills.push(price(model.id, model === MESSAGES ? { cacheRead: read, cacheWrite: billed.fresh, output: billed.output } : { cacheRead: read, input: billed.fresh, output: billed.output }));
-    const does = told ? { text: "STOPPED EARLY" } : next <= STEPS ? { command: `step ${next}` } : { text: "ALL SIX DONE" };
+    const does = told && !ignores ? { text: "STOPPED EARLY" } : next <= STEPS ? { command: `step ${next}` } : { text: "ALL SIX DONE" };
     res.writeHead(200, { "content-type": "text/event-stream" }).end(ANSWERS[model.api](n, { tool, ...does, ...billed }));
   });
   await new Promise((resolve) => origin.listen(0, "127.0.0.1", resolve));
@@ -107,14 +112,23 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
   const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
   const runners = [];
   const sessions = [];
+  const runs = runsOfLoops();
+  /** Lets go each command held at its runner's loss. */
+  const hung = [];
   t.after(async () => {
     for (const session of sessions) await session.close().catch(() => {});
     await Promise.all(runners.map((runner) => runner.close().catch(() => {})));
+    // A killed runner's run ends once the command or request it waits on is gone.
+    for (const letGo of hung) letGo();
     origin.closeAllConnections();
     origin.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Cap" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -125,7 +139,7 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
       const n = Number(command.split(" ")[1]);
       if (during === "command" && n === lostAt && !lost) {
         reached();
-        await new Promise(() => {});
+        await new Promise((resolve) => hung.push(resolve));
       }
       seen.ran.push(n);
       return { text: `STEP-${n}-IS-DONE\n${`line of step ${n}: 0123456789 abcdef\n`.repeat(Math.ceil(resultBytes(n) / 35))}` };
@@ -143,17 +157,22 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
       adapter: kept(adapterOf(own, run)), input: "Do the six steps, one command each.", hooks: quiet, gate: () => "allow",
       session: { key: "root", label: "root", system: ["Work through the steps."], tools: [bash], context: "fresh", contextWindow: 200_000 },
       ...(capUsd === undefined ? {} : { cap: specCap(capUsd) }),
-      runCap: { capUsd: () => capUsd, modelOf: () => model, judged: (request, answer) => void seen.asked.push({ claim, request, answer }) },
+      runCap: { ...(capPricing ? { capPricing } : {}), capUsd: () => capUsd, modelOf: () => model, judged: (request, answer) => void seen.asked.push({ claim, request, answer }) },
     }));
-    runners.push(startRunner({ store, createLoop, name: `runner-${claim}`, ...STEADY }));
+    runners.push(startRunner({ store, createLoop: runs.of(createLoop), name: `runner-${claim}`, ...STEADY }));
   };
   run();
-  const ends = Date.now() + 90_000;
+  const ends = Date.now() + (laterMs ?? 0) + 90_000;
   if (lostAt !== undefined) {
     await Promise.race([atLoss, sleep(60_000).then(() => assert.fail(`step ${lostAt} was never reached: ${JSON.stringify(seen.ran)}`))]);
     runners.at(-1).kill();
     lost = true;
     clock.skewMs += STEADY.leaseMs * 2;
+    if (laterMs) {
+      const wall = Date.now;
+      Date.now = () => wall() + laterMs;
+      t.after(() => { Date.now = wall; });
+    }
     run();
   }
   let row;
@@ -163,7 +182,8 @@ async function sixSteps(t, program, { capUsd, lostAt, during, resultBytes = SIZE
     if (Date.now() > ends) break;
   }
   const entries = await rootEntries(store);
-  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries) };
+  const said = JSON.stringify(await rootEntries(store, undefined, "root"));
+  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries), said };
 }
 
 /** What a row's figures were, for whoever reads a red. */
@@ -235,4 +255,57 @@ rows("a run that gave one long answer before a second runner took it up may be t
   assert.equal(got.noted, 1, "one request told the model to finish");
   assert.equal(got.told.length, 1, "and the run's record has it");
 }, ["Codex"]);
+});
+
+// A run whose cap counts what its provider reads from the cache (`capPricing` "expected"), with less left than twice its
+// conversation costs uncached: whether the second runner's first request counts as cached decides what it is told.
+const LONG = (n) => (n <= 5 ? 30_000 : 1_500);
+const TIGHT = { capUsd: 0.66, capPricing: "expected", resultBytes: LONG };
+const second = (got) => got.asked.find(({ claim }) => claim === 2);
+rows("a run a second runner takes up with its conversation still cached does all its steps, its first request held as if nothing were cached", { ...TIGHT, lostAt: 6, during: "command" }, (got, program) => {
+  wholeTask(got);
+  const { request, answer } = second(got);
+  assert.equal(request.inputTokensCached, undefined, "its admission is told of no cache");
+  assert.ok(answer.holdUsd >= (request.inputTokensMax * 5 + 1_024 * PROGRAMS[program].model.price.output) / 1e6, `held at $${answer.holdUsd}`);
+});
+// Its conversation is still short: a longer one, held as if nothing were cached, has no room for the request that would tell it.
+rows("a run near its cap that a second runner takes up is told to finish in the message that tells of the interruption, and has its last words", { capPricing: "expected", output: DEAR, lostAt: 3, during: "command" }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  const { body } = got.bodies.find(({ claim }) => claim === 2);
+  const lastSent = JSON.stringify(body.messages.findLast(({ role }) => role === "user"));
+  assert.match(lastSent, /\[Recovery\]/);
+  assert.match(lastSent, NOTE);
+  assert.equal(got.told.length, 1, "and the run's record has it");
+  assert.deepEqual(got.ran, [1, 2], "no step was begun after it");
+  assert.ok(got.said.includes("STOPPED EARLY"), "its last words are kept");
+  assert.ok(got.bills.reduce((sum, usd) => sum + usd, 0) <= PROGRAMS["Claude Code"].capUsd, "within the cap");
+}, ["Claude Code"]);
+// A Responses answer reports no write: what its request left in the cache is its whole input, though it read none itself.
+rows("a run a second runner takes up right after a request that missed the cache does all its steps", { ...TIGHT, capUsd: 0.8, lostAt: 6, during: "command", missesAt: 6 }, wholeTask, ["Codex"]);
+rows("a run far from its cap that a second runner takes up is held at its first request's whole price uncached", { ...TIGHT, capUsd: 3, lostAt: 6, during: "command" }, (got, program) => {
+  wholeTask(got);
+  const { request, answer } = second(got);
+  const { input, cacheWrite, output } = PROGRAMS[program].model.price;
+  assert.ok(Math.abs(answer.holdUsd - (request.inputTokensMax * Math.max(input, cacheWrite) + 32_000 * output) / 1e6) < 1e-9, `held at $${answer.holdUsd}, its bound ${request.inputTokensMax}`);
+}, ["Codex"]);
+rows("a run a second runner takes up whose cache the provider lost after all is told to finish by its next request, never past its cap", { ...TIGHT, output: () => 400, lostAt: 6, during: "command", cacheLost: true }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  assert.ok(got.asked.filter(({ claim }) => claim === 2).length === 2, "the second runner's second request, which had its last words");
+  assert.ok(got.bills.reduce((sum, usd) => sum + usd, 0) <= TIGHT.capUsd, "never past the cap");
+}, ["Codex"]);
+rows("a run told to finish before a second runner takes it up is not told again", { ...TIGHT, capUsd: 0.72, resultBytes: (n) => (n <= 4 ? 45_000 : 1_500), ignores: true, lostAt: 5, during: "command" }, (got) => {
+  assert.equal(got.told.length, 1, "told once, on the first runner");
+  assert.equal(got.noted, 1);
+}, ["Codex"]);
+rows("a run a second runner takes up with no room for its first request uncached waits at its cap and says so, though its cache is warm", { ...TIGHT, capUsd: 0.72, resultBytes: (n) => (n <= 5 ? 35_000 : 1_500), output: (n) => (n === 6 ? 2_200 : 150), lostAt: 6, during: "command" }, (got) => {
+  assert.equal(got.row.state, "parked", JSON.stringify(got.row));
+  assert.match(got.row.summary, /^Not sent: .*Raise the cap to at least \$[\d.]+ to continue\.$/);
+  assert.equal(got.sent, 6, "the second runner sent nothing");
+}, ["Codex"]);
+// Its clock is the whole process's, so nothing runs beside it.
+rows("a run a second runner takes up once that cache has gone cold is told to finish, once", { ...TIGHT, lostAt: 6, during: "command", laterMs: 5 * 60_000 }, (got) => {
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
 });

@@ -25,7 +25,6 @@ import { archilWorkspace } from "../workspace/archil.js";
 import { clearLocalCopy, copyFolder, FolderNotCopied, type FolderTarget, localFolderStore, makeMeta } from "../workspace/copy-folder.js";
 import { localWorkspace } from "../workspace/local.js";
 import { earlierFolderKey, folderFinished } from "../workspace/earlier-folder-row.js";
-import { folderMarks, runFolderMounted } from "../workspace/folder-mounted.js";
 import { runFolder, runKey } from "../workspace/paths.js";
 import { runFolderSource, serverRunWorkspace, type ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { claimHolds, fencedStore } from "../workspace/synced-folder.js";
@@ -45,7 +44,7 @@ const rowOf = (value: unknown): Row | undefined => {
 };
 
 export type EarlierFolderDeps = {
-  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands" | "computerIntervals">;
+  readonly store: Pick<Store, "runs" | "settings" | "sealedKeys" | "triggers" | "runOfOrigin" | "commands">;
   readonly data: string;
   readonly sealKey: Buffer | undefined;
   readonly env?: NodeJS.ProcessEnv | undefined;
@@ -104,9 +103,6 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
     if (row?.epoch !== claim.epoch) throw gone();
   } else if (!(await store.settings.replaceIf(key, before, begun, claim))) throw gone();
   if (!disk) await clearLocalCopy(folder, new Set(own));
-  // The earlier run's files are read here as they are read there: where its folder was mounted, this run is marked as one
-  // whose folder was, before any of them is in it.
-  if (await runFolderMounted(store, from.run)) await folderMarks(store.settings, claim.runId, claim.epoch).exec();
 
   const source = await runFolderSource(store, from.run, there);
   if (!source) {

@@ -94,19 +94,16 @@ export async function rewriteLaunch(tx: Pick<SqliteExecutor, "run" | "get">, run
 
 /** A census written in the place of a marker (Runs.recensus), inside `tx`: one UPDATE whose WHERE holds the whole check
  *  (the census still exactly `over.json`, no sealed secrets), so a message that seals secrets again, or an end or count
- *  that writes the census, before or after it, leaves it nothing to match. One that `follows` an end's census says more of
- *  the values that end erased, so what a message sealed since is nothing to it. */
-export async function writeRecensus(tx: Pick<SqliteExecutor, "get">, runId: string, census: string, over: Parameters<Runs["recensus"]>[2]): Promise<"written" | "waiting" | "moved"> {
-  const wrote = await tx.get<{ run_id: string }>(`UPDATE run_launch SET census = ? WHERE run_id = ? AND census = ?${over.follows ? "" : " AND sealed IS NULL"} RETURNING run_id`, census, runId, over.json);
+ *  that writes the census, before or after it, leaves it nothing to match. */
+export async function writeRecensus(tx: Pick<SqliteExecutor, "get">, runId: string, census: string, over: { readonly json: string; readonly sealed?: Uint8Array }): Promise<"written" | "waiting" | "moved"> {
+  const wrote = await tx.get<{ run_id: string }>("UPDATE run_launch SET census = ? WHERE run_id = ? AND census = ? AND sealed IS NULL RETURNING run_id", census, runId, over.json);
   if (wrote) return "written";
-  if (over.sealed === undefined) return "moved";
+  if (!over.sealed) return "moved";
   const now = await tx.get<{ sealed: Uint8Array | null; census: string | null }>("SELECT sealed, census FROM run_launch WHERE run_id = ?", runId);
   if (!now) return "moved";
   // On Postgres each statement reads the newest commits: the end that writes the marker can land after the UPDATE found
   // none. The launch then holds exactly what the UPDATE looks for, so the caller's next try writes.
-  // One made for a launch that held nothing: not written yet while the census before it is there.
-  if (over.sealed === null) return now.sealed === null && (now.census === over.json || now.census === over.before) ? "waiting" : "moved";
-  if (now.sealed === null || (over.follows && now.census === over.json)) return now.census === over.json ? "waiting" : "moved";
+  if (now.sealed === null) return now.census === over.json ? "waiting" : "moved";
   return Buffer.compare(Buffer.from(now.sealed), Buffer.from(over.sealed)) === 0 ? "waiting" : "moved";
 }
 

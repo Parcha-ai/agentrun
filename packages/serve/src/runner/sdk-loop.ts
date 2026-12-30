@@ -17,6 +17,7 @@ import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import type { AdapterSpecDeps } from "./adapter-run-spec.js";
 import { capSpendOf, learningEndOfRun } from "./learning-end.js";
 import { learningCeilingOf } from "../learning-work.js";
+import { refusalMoney } from "../host-cap.js";
 import { AskOverCap, type AskRoute, bookedAsk } from "./sdk-ask.js";
 import { reflectRequestId, reflectRoundId } from "./end-of-run.js";
 import { journalEntries } from "./journal-reader.js";
@@ -417,6 +418,7 @@ export function createSdkLoop(
                         // root, and its audit's shadow. The ask's own sessions are the cap's to sum (bookedAsk).
                         const capNow = capNowOf(launch.maxCostUsd, recorded);
                         const cap = {
+                          refusalMoney: refusalMoney(launch, host.store, claim.runId),
                           capUsd: capNow === undefined ? undefined : learningCeilingOf(capNow),
                           beside: async () => capSpendOf(host.store, claim.runId, (await journalEntries(journal, ctx)).filter((entry) => Number(entry.conversationId) === Number(ROOT)).map(({ kind, conversationId, data }) => ({ kind, conversationId, data }))),
                           freeRequests: freeRequestLimitOf(host.env ?? process.env, ((await host.store.agents.revision(source.revisionId))?.body as { maxRequests?: unknown } | undefined)?.maxRequests),

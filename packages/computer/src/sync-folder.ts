@@ -441,7 +441,7 @@ function leftWords(listed: number, bytes: number, left: readonly LeftOut[]): str
 			: bytes > SYNC_MAX_BYTES
 				? `the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}`
 				: `with the files deleted since, which the saved copy keeps for now, the run's folder holds more than ${SYNC_MAX_ENTRIES} entries or ${SYNC_MAX_BYTES} bytes`;
-	return `${over}, the most a synced folder holds, so this is not saved: ${shown.join(", ")}${all.length > shown.length ? ` and ${all.length - shown.length} more` : ""}. The rest is saved. Make it smaller, or keep it outside ${WORKSPACE}; until then files deleted since are kept in the saved copy`;
+	return `${over}, the most a synced folder holds, so this is not saved: ${shown.join(", ")}${all.length > shown.length ? ` and ${all.length - shown.length} more` : ""}. Make it smaller, or keep it outside ${WORKSPACE}; until then files deleted since are kept in the saved copy`;
 }
 
 /** The folder's modes and links, from a listing; built by fromEntries, so a path such as `__proto__` is a key like any. */
@@ -1203,14 +1203,17 @@ export class FolderSync {
 		if (failures.length === 0 && over !== undefined && (over.left.length > 0 || unkept !== undefined)) {
 			const overCap = over.left.length > 0;
 			const cant = unkept === undefined ? undefined : (options.unkept ?? unkeptCount)(unkept);
-			const words = overCap ? `${leftWords(listed.size, bytes, over.left)}${cant === undefined ? "" : `; not saved: ${cant}`}` : `not saved: ${cant}. The rest is saved; until then files deleted since are kept in the saved copy`;
+			// Said last, after everything that is not saved. Not where a file is still being written, a listed one went before it
+			// was read, or a folder listed empty holds something by now: the next sync saves those.
+			const end = moving.size === 0 && went.length === 0 && !this.#behind ? ". The rest is saved" : "";
+			const words = overCap ? `${leftWords(listed.size, bytes, over.left)}${cant === undefined ? "" : `; not saved: ${cant}`}` : `not saved: ${cant}; until then files deleted since are kept in the saved copy`;
 			const links = [...listing.values()].some((entry) => entry.type === "symlink");
 			const holding = (path: string) => lost.some((one) => one.path === path || under(path, one.path) || under(one.path, path));
 			return {
 				ok: false,
 				error: {
 					code: overCap ? "limit" : "refused",
-					message: paths.length === 0 ? words : `${words}; ${unsavedWords(paths)}`,
+					message: `${words}${paths.length === 0 ? "" : `; ${unsavedWords(paths)}`}${end}`,
 					unsaved: {
 						paths,
 						left: (path) => over.without.has(path) || over.cut.has(path) || holding(path),

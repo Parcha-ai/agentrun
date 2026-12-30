@@ -12,6 +12,7 @@ import { Picker } from "@/components/ui/picker";
 import { type Client, ClientError, problemOf } from "@/lib/client";
 import { BY_THE_MINUTE, DRIVES, KIND_ICONS, METERED, providerOf, wordsOf } from "@/lib/computers";
 import { clock, runLabel, runTitle, when } from "@/lib/format";
+import { stateWords } from "@/lib/runState";
 import { type SecretsWhyNot, WHY_NOT_WORDS } from "@/lib/secrets";
 import type { ApiError, ComputerChoices, ComputerKeyChoices, ComputerKindView, ComputerProvider, Computers, PairedComputer, Pairing, RunningRun } from "@/lib/v2";
 
@@ -183,12 +184,14 @@ function RunningSection({ v2, kinds }: { v2: Client; kinds: ComputerKindView[] }
             {runs.map((run) => {
               const { kind, provider, state, held } = run.computer;
               const Icon = KIND_ICONS[kind];
+              const why = stateWords(run);
               return (
                 <li key={run.run_id} data-running={run.run_id}>
                   <a href={`#/runs/${encodeURIComponent(run.run_id)}`} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 hover:bg-accent">
                     <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                     <span className="min-w-0 flex-1 basis-56">
                       <span className="block truncate text-body font-semibold">{runTitle(run)}</span>
+                      {why && <span data-run-why="" className="mt-0.5 line-clamp-2 break-words text-small text-muted-foreground">{why}</span>}
                       <span className="mt-0.5 block truncate font-mono text-small text-muted-foreground">{run.agent_id} · {wordsOf(kind).label} · {providerOf(kinds, kind, provider)?.name ?? provider} · started {when(run.created_at)}</span>
                       {held && held.state !== "released" && <span className="mt-0.5 block text-small text-muted-foreground">Held for you{held.until ? ` until ${clock(held.until)}` : ""}.</span>}
                     </span>

@@ -11,7 +11,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor, type Refusal, type Wire } from "@parcha/agentrun-kernel";
-import { runCap } from "@parcha/agentrun-kernel/kernel/cap";
+import { runCap, type RunCapOptions } from "@parcha/agentrun-kernel/kernel/cap";
 import { LOCAL_MODEL_STALL_MS, startModelProxy } from "@parcha/agentrun-kernel/host";
 import type { Journal } from "./loop-contract.js";
 import { FAUX_ENV } from "../model.js";
@@ -57,6 +57,7 @@ export interface AskRoute {
  *  limit of requests on free models holds), what the run spent outside its sessions (null: unknown, which a cap refuses
  *  on), and that limit (`freeRequests`). */
 export interface AskCap {
+  readonly refusalMoney?: RunCapOptions["refusalMoney"];
   readonly capUsd: number | undefined;
   beside(): Promise<number | null>;
   readonly freeRequests: number;
@@ -100,6 +101,7 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
       const writer = await sessions.open(SDK_ASK_SESSION);
       // The run's one rule, as every paid step takes it: asked with every session of the run summed and its spend beside them.
       const held = runCap({
+        refusalMoney: cap.refusalMoney,
         sessions: { keys: () => sessions.keys(), read: (key) => sessions.read(key), beside: () => cap.beside() },
         capUsd: () => cap.capUsd,
         modelOf: (id) => (id === model ? capModel : undefined),

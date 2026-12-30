@@ -1,5 +1,5 @@
 // What a refusal does to the run, and what a raise does. A refusal for room parks the run (the loop's LoopEnd parked)
-// with what it needs: its pending figures, as the run serves them to a millionth, and the raise its words name; a refusal
+// with what it needs: its pending figures, as the run serves them to a millionth, and the minimum in the same units; a refusal
 // no raise could fix fails it. A raise is checked here, the same rule wherever it comes from: a number above the run's
 // cap by more than a float's tail; the same raise again is a retry that changes nothing and answers as the first did,
 // unless the run has since parked anew under it. Raises taken together resume the run once, at the latest cap, with one
