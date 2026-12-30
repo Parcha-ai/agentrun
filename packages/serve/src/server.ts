@@ -21,7 +21,7 @@ import { ObservationLearning } from "./observation/learning.js";
 import { cliLearningOf, learningSettingForBody } from "./store/agent-body.js";
 import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
-import { ROUTES, takesBytes } from "./http-routes.js";
+import { LIVE_ROUTES, ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
 import { send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
@@ -132,7 +132,9 @@ import { Owner } from "./owner.js";
 import { ownerRoutes } from "./routes/owner.js";
 import { API_KEY_SETTING, API_KEYS_LIMIT, ApiKeys } from "./api-keys.js";
 import { acceptedTokens, type ApiToken, bearerCheck, tokenProblem } from "./api-token.js";
-import { DEVICE_ANSWERS_ENV, deviceAnswersFrom } from "./device-answers.js";
+import { LIVE } from "./device-kinds/index.js";
+import { endLive, putLive, startLiveSweep } from "./live-place.js";
+import { DEVICE_ANSWERS_ENV, deviceAnswersFrom, LIVE_LOCATION_ENV, liveLocationFrom } from "./device-answers.js";
 import { CALLER, CALLER_HEADER, callerProof, keyCaller, SESSION_CALLER, tokenCaller } from "./run-caller.js";
 import { answerPage, byConsoleSession, byOwnerSession, ConsoleSessions, ownerCookieName, ownOrigin, signedIn } from "./page.js";
 import { loopbackNames } from "./host-check.js";
@@ -787,6 +789,9 @@ export type ServeOptions = {
   /** What a question may ask for from the person's device, separated by commas (device-answers.ts): none by default, the
    *  CLI's AGENTRUN_DEVICE_ANSWERS. */
   deviceAnswers?: string;
+  /** Whether a person may share where they are while the agent works (live-place.ts): `1` or `0`, off by default, the
+   *  CLI's AGENTRUN_LIVE_LOCATION. Only with location in deviceAnswers. */
+  liveLocation?: string;
   /** Whether a message to a run may bring files (`file_ids`): off by default, the CLI's AGENTRUN_MESSAGE_FILES=1. */
   messageFiles?: boolean;
   /** A test's seam: the push service in place of Expo's (an http address on this machine), its retry waits and how long
@@ -2218,8 +2223,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         }).catch(() => undefined);
   const messageFilesOn = options.messageFiles ?? process.env[MESSAGE_FILES_ENV] === "1";
   const deviceAnswers = deviceAnswersFrom(options.deviceAnswers ?? process.env[DEVICE_ANSWERS_ENV]);
+  const liveOn = liveLocationFrom(options.liveLocation ?? process.env[LIVE_LOCATION_ENV], deviceAnswers);
+  /** What a run's questions may ask for here: the kinds, and live beside them. */
+  const deviceOffers = liveOn ? [...deviceAnswers, LIVE] as const : deviceAnswers;
+  const routes = liveOn ? [...ROUTES, ...LIVE_ROUTES] : ROUTES;
   const adapters = options.triggerAdapters ?? TRIGGER_ADAPTERS;
-  const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters, deviceAnswers);
+  const openapi = openapiDocument((operationId) => ROUTES.find((r) => r.name === operationId)?.capability, adapters, deviceOffers);
   const { bodies, editing, told, examplesOf, rethrow } = requestIssues(openapi, harnesses);
   // Each operation's template (`/runs/{run_id}`), a request span's route: never the path, which holds ids.
   const routeTemplates = templatesOf(openapi.paths as Record<string, unknown>);
@@ -2657,6 +2666,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     refusal.cancel();
     await refusal.current;
   });
+  stops.unshift(startLiveSweep(store, liveOn));
   const stopRerecord = startLedgerRerecord(store);
   stops.unshift(stopRerecord);
   stops.unshift(startNewRunnerWaits(store));
@@ -2716,7 +2726,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       return policy.managed_by === "vendor" ? "vendor" : policy.mode;
     },
     runFeatures: readyRunFeatures,
-    deviceAnswers,
+    deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
@@ -2842,7 +2852,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const keyEnv = () => withSavedGateway(own(withSecrets(process.env, "all", storedKeys)), savedGateway);
   // What a run's answers are read from beside the store: the server's own, or, for an answer that may be kept, the same
   // noted as they are read (kept-answers.ts).
-  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(deviceAnswers.length ? { deviceAnswers } : {}) });
+  const viewDepsFor = (origin: string, from: ReadSources = readSources): ViewDeps => ({ origin, serverSecrets: from.serverSecrets, passingSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(deviceAnswers.length ? { deviceAnswers: deviceOffers } : {}) });
   // A run's recordings folder on its Archil disk (Mode 2), read-only, where its runner puts each finished file
   // (recordings-disk.ts); null in Mode 1.
   const recordingsOnDisk = (runId: string) => serverRecordingsWorkspace(store, runId, { data, sealKey, env: withSecrets(process.env, "own"), ...(options.archilControl?.makeDisk ? { makeDisk: options.archilControl.makeDisk } : {}) });
@@ -2903,7 +2913,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
     ...(options.cutMs !== undefined ? { cutMs: options.cutMs } : {}),
   };
-  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}), ...(deviceAnswers.length ? { deviceAnswers } : {}) });
+  const timelineDepsFor = (from: ReadSources): ServedTimelineDeps => ({ serverSecrets: from.serverSecrets, madeAt, signIns: from.signIns, sealKey, keyEnv: from.keyEnv, statuses: from.statuses, ...(options.noCostWords ? { costWords: false } : {}), ...(deviceAnswers.length ? { deviceAnswers: deviceOffers } : {}) });
   const servedTimelineDeps = timelineDepsFor(readSources);
   const timeline = runTimelineRoute({
     store, servedTimelineDeps, keptAnswers,
@@ -4516,13 +4526,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     try {
       return await routeOf(req, res, url, path);
     } catch (error) {
-      const name = ROUTES.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
+      const name = routes.find((r) => r.pattern.test(path) && r.method === req.method)?.name;
       rethrow(req, name, error);
     }
   }
 
   async function routeOf(req: IncomingMessage, res: ServerResponse, url: URL, path: string): Promise<void> {
-    const matching = ROUTES.filter((r) => r.pattern.test(path));
+    const matching = routes.filter((r) => r.pattern.test(path));
     // `/v2` twice: a path an answer gives (upload.url, a Location) appended to the /v2 base, where it starts at the root.
     if (!matching.length) throw new ApiError("not_found", path.startsWith("/v2/") ? `no route /v2${path}: /v2 is in it twice. A path an answer gives (upload.url, a Location) starts at the server's root: send it to the server's address, not after the /v2 base.` : `no route ${path}`);
     const found = matching.find((r) => r.method === req.method || (req.method === "HEAD" && r.method === "GET"));
@@ -4604,7 +4614,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -4976,6 +4986,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
+      case "putRunLocation": {
+        const body = await bodyOf(req);
+        if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
+        return send(res, 200, await putLive(store, await needRun(id), callerOf(req), body, Date.now()), { "cache-control": "no-store" });
+      }
+      case "deleteRunLocation":
+        await endLive(store, await needRun(id), callerOf(req));
+        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
       case "cancelRun":
@@ -5670,6 +5688,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   });
 
   const { onRequest, onUpgrade } = httpListener({
+    routes,
     callerOf, observeRequest, markRoute, routeLabel, fixedOperations, moved, serverTokenOrLog, workspaceRequired,
     fileContent, route, shareRoute, mcp, liveRoute, upgrades, upgradeViewer,
     get names() { return names; },

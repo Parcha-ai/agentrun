@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { liveRegistration } from "../dist/live-place-tool.js";
 import { metaTools } from "../dist/runner/meta-tools.js";
 import { subagentTool } from "../dist/runner/subagent.js";
 import { onMachineOf, refusedOnMachine, TOOL_LIST } from "../dist/tool-list.js";
@@ -149,6 +150,11 @@ const APART = {
     const tool = subagentTool({ granted: ["read"], sessionNames: (name) => [name], tier: () => ({ why: "none" }) });
     const answer = await tool.execute({ prompt: "Say so.", tools: ["read"] }, api, ctx);
     assert.equal(answer.output[0].text, "the child's answer");
+  },
+  // Its answer comes from the runner's store (live-place.test.mjs), never from a file.
+  person_location: async () => {
+    const answer = await liveRegistration().execute({}, {}, ctx);
+    assert.match(answer.output[0].text, /^person_location: a place is read on the runner/);
   },
   llm: async (host) => {
     const run = hiding(host.asked, ["work", "workspace"], { signal, env: {}, redact: (text) => text, complete: async () => ({ text: "completed" }) });

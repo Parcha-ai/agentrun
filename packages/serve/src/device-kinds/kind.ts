@@ -12,6 +12,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
   /** The fields a question of this kind may carry beside `wants`, for the agent's tool and in the served document, and
    *  how they are read from the agent's call: what is no such field is left out. */
   readonly asks?: { readonly tool: Json; readonly served: Json; read(item: Json): Asks };
+  /** What a question may carry beside those where the server also takes this kind while the agent works (`live`): the
+   *  tool's field, and as the served document says it in a question and in an answer. */
+  readonly live?: { readonly tool: Json; readonly served: Json; readonly given: Json };
   /** What the answer gives, as the served document says it. */
   readonly given: Json;
   /** The field that says a `given` is of this kind. */

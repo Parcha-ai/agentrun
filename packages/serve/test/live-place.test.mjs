@@ -1,0 +1,763 @@
+// Where a person is while the agent works (livelocation/1): begun by their answer, the newest point alone kept, read by the
+// run that asked, over when the agent is done or somebody else writes. Off, none of it is there. Every place here is the Brandenburg Gate's or beside it.
+import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { servedApiOnly, servedScoped } from "../dist/api-only.js";
+import { liveLocationFrom } from "../dist/device-answers.js";
+import { holdsPlace } from "../dist/given-place.js";
+import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
+import { liveByKey, liveKey, liveOverKey } from "../dist/live-place-keys.js";
+import { endLive, liveRows, liveWords, putLive, sweepLive } from "../dist/live-place.js";
+import { openapiDocument } from "../dist/openapi.js";
+import { answerText } from "../dist/question-answers.js";
+import { callerProof } from "../dist/run-caller.js";
+import { attachCheck, attachMessage } from "../dist/runner/codex-run-front.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { askPersonWith } from "../dist/tools.js";
+import { momentOverStore } from "../dist/store-view.js";
+import { CommandRaced, openStore } from "../dist/store/index.js";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { PROGRAMS } from "./message-programs.mjs";
+import { agent, answered, asOwner, call, follow, serve, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
+
+const faux = new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname;
+const ON = { faux, deviceAnswers: "location", liveLocation: "1" };
+// The tool asks the runner, so its run is a process of its own, as a start's runs are.
+const READS = { ...ON, childRuns: true };
+const at = (ms = 0) => new Date(Date.now() - 60_000 + ms).toISOString();
+const gate = (more = {}) => ({ latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: at(), ...more });
+const live = { question: "Where are you?", wants: "location", live: true };
+// Not the seconds of a time of day, as in 21:40:13.314.
+const NUMBERS = /(?<![:\d])(?:52\.5|13\.3)/;
+
+/** The rows an answer begins it with, with no message. */
+const begin = async (store, ...answer) => {
+  for (const [key, value] of Object.entries(await liveRows(store, ...answer))) await (value === undefined ? store.settings.remove(key) : store.settings.put(key, value));
+};
+
+async function setup(t, options = ON) {
+  await serverStoreOnTarget();
+  const server = await serve(t, options);
+  await answered(server.api("POST", "/agents", agent("guide", { tools: ["ask_person", "web_fetch"], tool_settings: { web_fetch: { permission: "ask" } } })), 201);
+  const start = async (...questions) => {
+    const steps = await mkdtemp(join(tmpdir(), "live-place-"));
+    const id = (await answered(server.api("POST", "/agents/guide/runs", { input: { content: JSON.stringify({ steps, questions }) } }), 202)).body.run_id;
+    let count = 1;
+    const step = (what) => writeFile(`${steps}/${count++}`, what);
+    const rows = async () => (await server.api("GET", `/runs/${id}/timeline`)).body;
+    const post = async (answers, headers) => {
+      await follow(server.api, id, ["input_required", "failed"]);
+      const { pending } = (await server.api("GET", `/runs/${id}`)).body;
+      return server.api("POST", `/runs/${id}/messages`, { answers, question_asked_at: pending.asked_at }, headers);
+    };
+    const share = async (more = {}, headers) => answered(post([{ question: 0, given: { ...gate(more), live: true } }], headers), 202);
+    const put = (more, headers) => server.api("PUT", `/runs/${id}/location`, gate(more), headers);
+    const stop = (headers) => server.api("DELETE", `/runs/${id}/location`, undefined, headers);
+    const kept = () => server.store.settings.get(liveKey(id));
+    /** As if `ms` had passed since every time the row holds. */
+    const pass = async (ms) => {
+      const was = await kept();
+      const { since, heard, put: last, received } = was;
+      await server.store.settings.put(liveKey(id), { ...was, since: since - ms, heard: heard - ms, received: received - ms, ...(last === undefined ? {} : { put: last - ms }) });
+    };
+    const works = () => until(async () => (await server.api("GET", `/runs/${id}`)).body.status === "working");
+    return { id, step, rows, post, share, put, stop, kept, pass, works, view: async () => (await server.api("GET", `/runs/${id}`)).body };
+  };
+  return { ...server, start };
+}
+async function until(done, ms = 30_000) {
+  for (const end = Date.now() + ms; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
+    const value = await done();
+    if (value) return value;
+    assert.ok(Date.now() < end, "in time");
+  }
+}
+const over = async (answer, why) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "over", ended_by: why }]);
+/** What putLive told, in one word or two. */
+const said = async (telling) => Object.values(await telling).join(" ");
+const on = async (answer) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "on" }]);
+const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
+
+test("only the person's answer to a question that asked for it begins it", { timeout: 120_000 }, async (t) => {
+  const { api, start } = await setup(t);
+  assert.deepEqual((({ device_answers, live_location }) => [device_answers, live_location])((await api("GET", "/capabilities")).body.features), [["location"], true]);
+  // The question alone shares nothing, and one that did not ask for it takes no yes to it.
+  const once = await start({ question: "Where?", wants: "location" });
+  refused(await once.post([{ question: 0, given: { ...gate(), live: true } }]), "answers[0].given", "not_allowed");
+  assert.equal(await once.kept(), undefined);
+  assert.equal((await once.put()).status, 404);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  assert.deepEqual((await run.view()).pending.questions, [{ question: live.question, multiSelect: false, wants: "location", live: true }]);
+  assert.deepEqual([await run.kept(), (await run.put()).status], [undefined, 404]);
+  refused(await run.post([{ question: 0, given: { ...gate(), live: "yes" } }]), "answers[0].given.live", "wrong_type");
+  // One without `live` is one place.
+  await answered(run.post([{ question: 0, given: gate() }]), 202);
+  assert.deepEqual([await run.kept(), (await run.put()).status, (await run.stop()).status], [undefined, 404, 404]);
+});
+
+test("the newest point wins, and the agent reads it on its own call alone", { timeout: 120_000 }, async (t) => {
+  const { api, start, port, token } = await setup(t, READS);
+  const run = await start(live);
+  await run.share();
+  // The first point comes at once, whether or not a runner has taken the answer yet.
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  const early = await call(port, { method: "PUT", path: `/v2/runs/${run.id}/location`, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(gate({ latitude: 52.5, at: at(20) })) });
+  assert.deepEqual([early.status, early.json.error?.code], [429, "rate_limited"]);
+  assert.ok(Number(early.headers["retry-after"]) >= 1);
+  await run.pass(5_000);
+  const { heard } = await run.kept();
+  await on(run.put({ latitude: 52.5, at: at(-60_000) }));
+  assert.equal((await run.kept()).point.latitude, 52.51, "an older one changes nothing");
+  assert.equal((await run.put({ latitude: 52.5, at: at(-60_000) })).status, 429, "nor do older ones come faster");
+  assert.equal((await run.kept()).heard, heard, "nor do they keep it going");
+  await run.works();
+  await run.step("look");
+  await until(async () => (await run.rows()).rows.some((row) => row.kind === "tool_result" && row.tool_name === "person_location"));
+  await run.step("script");
+  await run.step("There.");
+  const { rows } = await follow(api, run.id, ["completed"]);
+  const results = rows.filter((row) => row.kind === "tool_result" && row.tool_name === "person_location");
+  assert.deepEqual(results.map((row) => [row.tool_status, row.tool_result_preview]), [["success", "Shown to the agent alone."]]);
+  // No row but the person's own answer has a number of a place, and no point is a row.
+  const whole = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
+  for (const page of [rows, whole.rows]) {
+    assert.equal(page.filter((row) => row.kind === "user_message").length, 2);
+    assert.doesNotMatch(JSON.stringify(page.filter((row) => row.kind !== "user_message")), NUMBERS);
+  }
+  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+});
+
+test("the tool's words: fresh, old and over, by the place's own time", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const moment = { id: "run-words", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+  const words = (ms) => liveWords(store, moment.id, now + ms);
+  const put = (point, ms) => said(putLive(store, moment, "token:a", gate(point), now + ms));
+  assert.match(await words(0), /^The person does not share where they are/);
+  await begin(store, moment.id, "token:a", { ...gate({ at: iso(0) }), live: true }, now);
+  assert.match(await words(4_000), /^The newest, from 4 s ago: where they were at .*: latitude 52\.52, longitude 13\.38, within about 1000 m$/);
+  assert.match(await words(120_000), /^The newest, from 2 min ago/);
+  assert.match(await words(121_000), /^This is old: it is from 2 min ago and nothing newer has come, so they may be elsewhere now\. where they were/);
+  // One that comes late is as old as it says, and one from a clock ahead is no younger than its arrival.
+  assert.equal(await put({ latitude: 52.51, at: iso(60_000) }, 600_000), "on");
+  assert.match(await words(604_000), /^This is old: it is from 9 min ago .*52\.51/);
+  assert.equal(await put({ latitude: 52.51, at: new Date(Date.now() + 100_000).toISOString() }, 610_000), "on");
+  assert.match(await words(614_000), /^This is old: it is from 8 min ago/);
+  await begin(store, moment.id, "token:a", { ...gate({ at: iso(100_000) }), live: true }, now);
+  assert.match(await words(4_000), /^The newest, from 4 s ago/);
+  assert.match(await words(15 * 60_000), /^The person no longer shares where they are/);
+  // The same place sent again keeps it going and makes it no younger, and after an hour it is over all the same.
+  for (let ms = 600_000; ms < 3_600_000; ms += 600_000) assert.equal(await put({ latitude: 52.5, at: iso(100_000) }, ms), "on");
+  assert.equal((await store.settings.get(liveKey(moment.id))).point.latitude, 52.52);
+  assert.match(await words(3_599_000), /^This is old: it is from 59 min ago/);
+  assert.match(await words(3_600_000), /^The person no longer shares/);
+  assert.equal(await put({}, 3_600_000), "over hour");
+  assert.equal(await store.settings.get(liveKey(moment.id)), undefined);
+  assert.equal(await put({}, 3_600_001), "over hour");
+  assert.equal(await store.settings.get(liveKey(moment.id)), undefined, "a point after the end is kept nowhere");
+});
+
+test("one begun from an older place is their last known place until a new one comes", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  const iso = (ms) => new Date(now + ms).toISOString();
+  const moment = { id: "run-older", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+  const words = (ms) => liveWords(store, moment.id, now + ms);
+  const older = { ...gate({ at: iso(-9 * 60_000) }), live: true };
+  // What ask_person's answer tells the agent: its own time, and that it is the last known one. A fresh one says no such thing.
+  const told = (given) => answerText([live], [{ question: 0, given }]);
+  assert.match(told(older), /where they were at .*Z: latitude .*\. It is their last known place, from 9 min ago, so they may be elsewhere now\. They share it while you work/);
+  assert.doesNotMatch(told({ ...older, at: iso(-60_000) }), /last known/);
+  await begin(store, moment.id, "token:a", older, now);
+  const last = /^Their last known place, from 9 min ago; no new one has come since they began to share, so they may be elsewhere now\. where they were at /;
+  assert.match(await words(4_000), last);
+  assert.equal(await said(putLive(store, moment, "token:a", gate({ at: older.at }), now + 10_000)), "on");
+  assert.match(await words(11_000), last, "the same one again is no new one");
+  assert.equal(await said(putLive(store, moment, "token:a", gate({ latitude: 52.51, at: iso(20_000) }), now + 20_000)), "on");
+  assert.match(await words(24_000), /^The newest, from 4 s ago: .*52\.51/);
+  assert.match(await words(20_000 + 180_000), /^This is old: it is from 3 min ago/);
+});
+
+test("a pause at the cap, a hold between turns and the run's end are ends too", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const now = Date.now();
+  for (const [state, why] of [[{ paused: true, waitsOnPerson: true }, "other"], [{ heldIdle: true }, "done"], [{ terminal: true }, "done"]]) {
+    const moment = { id: "run-ends", terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+    await begin(store, moment.id, "token:a", { ...gate(), live: true }, now);
+    assert.equal(await said(putLive(store, { ...moment, ...state }, "token:a", gate(), now + 1_000)), `over ${why}`);
+    assert.equal(await store.settings.get(liveKey(moment.id)), undefined);
+    assert.equal(await said(putLive(store, moment, "token:a", gate(), now + 2_000)), `over ${why}`, "for good");
+  }
+});
+
+/** Two servers on one store, by their stores: `asked` gives a run at its question with no runner on it, whose release moves
+ *  the mark the answers are written against; `reads` does what a server does before the one write of an answer that shares. */
+async function twoServers(t, body) {
+  const server = await setup(t);
+  const second = await openStore({ dataDir: server.data, role: "runner" });
+  const { api, store } = server;
+  const parked = async (run) => {
+    await follow(api, run.id, ["input_required"]);
+    await until(async () => (await store.runs.get(run.id)).runner === null);
+    return run;
+  };
+  const reads = async (on, run, by, latitude) => {
+    const given = { ...gate({ latitude }), live: true };
+    const questionMark = await on.runs.listMark(run.id);
+    const settings = await liveRows(on, run.id, by, given, Date.now());
+    const message = { kind: "steer", body: { text: "Here.", message_id: `m-${by}-${latitude}`, answers: [{ question: 0, given }] } };
+    return (more = {}) => on.command(run.id, message, { questionMark, settings: { ...settings, ...more } });
+  };
+  const point = async (on, run, by, more) => said(putLive(on, await momentOverStore(on, run.id), by, gate(more), Date.now()));
+  try {
+    await body({ ...server, second, parked, reads, point, asked: async () => parked(await server.start(live)) });
+  } finally {
+    await second.close();
+  }
+}
+const nothing = async (store, run) => {
+  assert.deepEqual([await run.kept(), await store.settings.get(liveByKey(run.id))], [undefined, undefined]);
+  assert.match(await liveWords(store, run.id, Date.now()), /^The person does not share/);
+};
+
+test("two servers, two answers at once: the one that is taken shares, and with neither taken nobody does", { timeout: 120_000 }, (t) => twoServers(t, async ({ store, second, asked, reads, point }) => {
+  const people = [["ada", 52.51], ["bob", 52.53]];
+  const both = (run) => Promise.all(people.map(([by, latitude], n) => reads([store, second][n], run, by, latitude)));
+  for (let round = 0; round < 5; round += 1) {
+    const run = await asked();
+    const writes = await both(run);
+    await nothing(second, run);
+    const done = await Promise.allSettled(writes.map((write) => write()));
+    assert.deepEqual(done.map((one) => one.status).sort(), ["fulfilled", "rejected"]);
+    assert.ok(done.find((one) => one.status === "rejected").reason instanceof CommandRaced);
+    const won = done.findIndex((one) => one.status === "fulfilled");
+    const [[by, latitude], [other, not]] = [people[won], people[1 - won]];
+    const row = await run.kept();
+    assert.deepEqual([row.by, row.point.latitude, await second.settings.get(liveByKey(run.id))], [by, latitude, [by]]);
+    const words = await liveWords([second, store][won], run.id, Date.now());
+    assert.ok(words.includes(`latitude ${latitude}`) && !words.includes(`latitude ${not}`), words);
+    await assert.rejects(point(second, run, other, { at: at(10) }), /no run/);
+    assert.deepEqual(await run.kept(), row);
+    await run.step("Bye.");
+  }
+  // Ada's begins, Bob's begins, Ada's is refused, Bob's is refused: the question was answered in words before both.
+  const run = await asked();
+  const [ada, bob] = await both(run);
+  await store.command(run.id, { kind: "steer", body: { text: "In the park.", message_id: "m-words" } });
+  await assert.rejects(ada(), CommandRaced);
+  await nothing(second, run);
+  await assert.rejects(bob(), CommandRaced);
+  await nothing(store, run);
+  await run.step("Bye.");
+}));
+
+test("two servers: a refused answer touches nothing, whatever the device or the person does meanwhile", { timeout: 120_000 }, (t) => twoServers(t, async ({ store, second, asked, parked, reads, point }) => {
+  const words = (run) => store.command(run.id, { kind: "steer", body: { text: "In the park.", message_id: "m-words" } }, { by: "ada" });
+  // The first answer, a point in between.
+  const first = await asked();
+  const refusedFirst = await reads(store, first, "ada", 52.51);
+  await assert.rejects(point(second, first, "ada", { latitude: 52.53, at: at(10) }), /no run/);
+  await words(first);
+  await assert.rejects(refusedFirst(), CommandRaced);
+  await nothing(second, first);
+  await assert.rejects(point(second, first, "ada", { latitude: 52.53, at: at(10) }), /no run/);
+  await nothing(second, first);
+  await first.step("Bye.");
+  // The second one while the first share runs: a point in between, and the person's end in between.
+  for (const end of [false, true]) {
+    const run = await asked();
+    await (await reads(store, run, "ada", 52.52))();
+    await run.pass(50 * 60_000);
+    await store.settings.put(liveKey(run.id), { ...(await run.kept()), heard: Date.now() });
+    assert.equal(await point(second, run, "ada", { latitude: 52.53, at: at(5) }), "on");
+    await run.pass(5_000);
+    const { since } = await run.kept();
+    await run.step("ask");
+    await until(async () => (await run.view()).pending?.question === "Which way?");
+    await parked(run);
+    const refused = await reads(store, run, "ada", 52.51);
+    if (end) await endLive(second, await momentOverStore(second, run.id), "ada");
+    else assert.equal(await point(second, run, "ada", { latitude: 52.54, at: at(10) }), "held");
+    const stands = await run.kept();
+    await words(run);
+    await assert.rejects(refused(), CommandRaced);
+    assert.deepEqual(await run.kept(), stands);
+    if (end) assert.equal(stands, undefined);
+    else assert.deepEqual([stands.by, stands.since, stands.point.latitude], ["ada", since, 52.53], "the hour stays the taken answer's, and so does the place");
+    assert.match(await liveWords(second, run.id, Date.now()), end ? /^The person no longer shares/ : /latitude 52\.53/);
+    await run.step("Bye.");
+  }
+}));
+
+test("the row and the message are one commit: a server that dies in it leaves neither", { timeout: 120_000 }, (t) => twoServers(t, async ({ store, second, asked, reads }) => {
+  const run = await asked();
+  const write = await reads(store, run, "ada", 52.51);
+  const before = await second.commands(run.id, 0);
+  // Its last row can't be written: by then the message and the place are, in the commit that now goes back.
+  await assert.rejects(write({ later: { toJSON() { throw new Error("gone"); } } }), /gone/);
+  assert.deepEqual(await second.commands(run.id, 0), before);
+  await nothing(second, run);
+  await write();
+  assert.equal((await second.commands(run.id, 0)).length, before.length + 1);
+  assert.equal((await run.kept()).point.latitude, 52.51);
+  await run.step("Bye.");
+}));
+
+test("two servers: a turn that ends while a point is on its way ends that too", { timeout: 120_000 }, (t) => twoServers(t, async ({ api, start, second }) => {
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  const { by } = await run.kept();
+  const moment = await momentOverStore(second, run.id);
+  assert.equal(moment.terminal, false);
+  let ended = false;
+  // The other server has read the run at work and the row, and the turn ends before it writes.
+  const get = async (key) => {
+    const value = await second.settings.get(key);
+    if (key === liveKey(run.id) && !ended) {
+      assert.ok(value);
+      ended = true;
+      await run.step("Done.");
+      await follow(api, run.id, ["completed"]);
+    }
+    return value;
+  };
+  assert.equal(await said(putLive({ settings: { ...second.settings, get } }, moment, by, gate({ latitude: 52.51, at: at(10) }), Date.now())), "over done");
+  assert.ok(ended);
+  assert.equal(await run.kept(), undefined);
+}));
+
+test("a refused answer begins nothing", { timeout: 120_000 }, async (t) => {
+  let door;
+  const { api, start, store } = await setup(t, { ...ON, beforeSubmit: () => door?.() });
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  // Once: a second try would be refused for the question that is gone, never for a race lost again.
+  door = () => (door = undefined, store.command(run.id, { kind: "cancel" }));
+  const answer = await run.post([{ question: 0, given: { ...gate(), live: true } }]);
+  assert.deepEqual([answer.status, answer.body.error?.details?.reason], [412, "question_not_pending"], JSON.stringify(answer.body));
+  assert.equal(door, undefined);
+  assert.deepEqual([await run.kept(), await store.settings.get(liveByKey(run.id))], [undefined, undefined]);
+});
+
+test("an answer that shares names the question it answers, or it is refused; sent again by its key it begins nothing", { timeout: 120_000 }, async (t) => {
+  const { api, start, store } = await setup(t);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  const { pending } = await run.view();
+  const answers = [{ question: 0, given: { ...gate(), live: true } }];
+  const send = (more, headers) => api("POST", `/runs/${run.id}/messages`, { answers, question_asked_at: pending.asked_at, ...more }, headers);
+  for (const [more, reason = "not_allowed"] of [[{ question_asked_at: undefined }, "missing"], [{ expect_mode: "steer" }], [{ expect_mode: "follow_up" }], [{ max_cost_usd: 1 }], [{ follow_up_after: "1.1" }]]) {
+    refused(await send(more), Object.keys(more)[0], reason);
+  }
+  await nothing(store, run);
+  const key = { "idempotency-key": "where-i-am" };
+  const { body } = await answered(send({}, key), 202);
+  await run.works();
+  assert.ok(await run.kept());
+  assert.equal((await run.stop()).status, 204);
+  assert.deepEqual((await answered(send({}, key), 202)).body, body);
+  assert.equal(await run.kept(), undefined);
+  await over(run.put({ at: at(10) }), "stop");
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+  // Nor does it open the run again.
+  const late = await send({});
+  assert.deepEqual([late.status, late.body.error?.details?.reason], [412, "question_not_pending"], JSON.stringify(late.body));
+  assert.equal(await run.kept(), undefined);
+});
+
+test("each end is for good: the answer done, failed, stopped, cancelled, silence, the person's own, and the run deleted", { timeout: 240_000 }, async (t) => {
+  const { api, start, store } = await setup(t);
+  const begun = async () => {
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    assert.ok(await run.kept());
+    return run;
+  };
+  const ended = async (run, why) => {
+    assert.equal(await run.kept(), undefined);
+    await over(run.put({ at: at(50) }), why);
+    assert.equal(await run.kept(), undefined);
+    assert.equal((await run.stop()).status, 204);
+    assert.match(await liveWords(store, run.id, Date.now()), /^The person no longer shares/);
+    // Its end opens nothing: export, learning, a check and a comparison ask this of a run.
+    assert.equal(await holdsPlace(store, run.id), true);
+  };
+  const [done, failed, stopped, cancelled, silent, own, gone] = await Promise.all(Array.from({ length: 7 }, begun));
+  await done.step("Done.");
+  await follow(api, done.id, ["completed"]);
+  await ended(done, "done");
+  await failed.step("fail");
+  await follow(api, failed.id, ["failed"]);
+  await ended(failed, "done");
+  // A turn opened after it has to ask again.
+  await answered(api("POST", `/runs/${done.id}/messages`, { content: "And now?" }), 202);
+  await done.works();
+  await ended(done, "done");
+  await done.step("Nothing.");
+  assert.equal((await api("POST", `/runs/${stopped.id}/stop`)).status, 200);
+  // At once, whatever its runner still does.
+  await ended(stopped, "stop");
+  assert.ok((await api("POST", `/runs/${cancelled.id}/cancel`)).status < 300);
+  await ended(cancelled, "stop");
+  // Swept by the server, no point and no tool asking.
+  await silent.pass(14 * 60_000);
+  await sweepLive(store, Date.now());
+  assert.ok(await silent.kept());
+  await silent.pass(60_000);
+  await sweepLive(store, Date.now());
+  await ended(silent, "other");
+  assert.equal((await own.stop()).status, 204);
+  await ended(own, "stop");
+  await gone.stop();
+  await gone.step("Bye.");
+  await follow(api, gone.id, ["completed"]);
+  assert.equal((await api("DELETE", `/runs/${gone.id}`)).status, 204);
+  for (const key of [liveKey, liveByKey, liveOverKey]) assert.equal(await store.settings.get(key(gone.id)), undefined);
+  assert.ok([404, 410].includes((await gone.put()).status));
+  for (const run of [silent, own]) await run.step("Bye.");
+});
+
+const [ADA, BOB] = ["ada", "bob"].map((name) => ({ "agentrun-caller": name }));
+/** A run at work with ada's place, sent anew: `says` writes to it, `reads` has the agent look once more and tells whether
+ *  it read a place of just now, at the end of the turn it is in (`turns`) or in the middle of it. */
+async function shared(server) {
+  const run = await server.start(live);
+  await run.share({}, ADA);
+  await run.works();
+  await on(run.put({ latitude: 52.51, at: at(60_000) }, ADA));
+  const says = (content, headers) => answered(server.api("POST", `/runs/${run.id}/messages`, { content }, headers), 202);
+  const reads = async (turns) => {
+    // A message waiting in the turn is read once the first look is done, so the second is the answer to it.
+    for (const what of [turns ? "First." : "look", "look", "told", "Bye.", "Bye."]) await run.step(what);
+    const { rows } = await follow(server.api, run.id, ["completed"]);
+    return /Just now\.|Not shared\.|Not known\./.exec(JSON.stringify(rows))?.[0];
+  };
+  return { ...run, says, reads };
+}
+
+for (const turns of [true, false]) {
+  const when = turns ? "waiting as the turn ends" : "in the middle of the turn";
+  test(`the person's own message, ${when}: the sharing goes on, and its hour is the same`, { timeout: 120_000 }, async (t) => {
+    const run = await shared(await setup(t, READS));
+    const { since } = await run.kept();
+    await run.says("Go on.", ADA);
+    assert.equal((await run.kept()).since, since);
+    assert.equal(await run.reads(turns), "Just now.");
+    await over(run.put({}, ADA), "done");
+  });
+  // One with the same key that names nobody is not known to be the person who shares.
+  for (const [who, senders] of [["another person's", [BOB]], ["the person's own and another's", [ADA, BOB]], ["another's and then the person's own", [BOB, ADA]], ["one that names nobody", [undefined]]]) {
+    test(`a message, ${when}, ${who}: the sharing is over before the agent reads it`, { timeout: 120_000 }, async (t) => {
+      const server = await setup(t, READS);
+      const run = await shared(server);
+      for (const sender of senders) await run.says("Where are they?", sender);
+      assert.equal(await run.kept(), undefined);
+      assert.match(await liveWords(server.store, run.id, Date.now()), /^The person no longer shares where they are.* Don't tell anybody else a place you read before\.$/);
+      await over(run.put({ latitude: 52.53, at: at(90_000) }, ADA), "message");
+      assert.equal(await run.kept(), undefined);
+      assert.equal(await run.reads(turns), "Not shared.");
+      await over(run.put({}, ADA), "message");
+      assert.equal((await run.put({}, BOB)).status, 404);
+    });
+  }
+}
+
+test("an answer to another question goes on with it; ended by somebody else's message, only a new answer begins one, with a new hour", { timeout: 120_000 }, async (t) => {
+  const server = await setup(t);
+  const run = await shared(server);
+  const { since } = await run.kept();
+  await run.step("ask");
+  await answered(run.post([{ question: 0, text: "Left." }], ADA), 202);
+  assert.equal((await run.kept()).since, since);
+  await run.works();
+  await run.says("Where are they?", BOB);
+  await over(run.put({ at: at(70_000) }, ADA), "message");
+  await run.step("First.");
+  await run.step("ask live");
+  await run.share({}, ADA);
+  assert.ok((await run.kept()).since > since);
+  assert.equal(await server.store.settings.get(liveOverKey(run.id)), undefined);
+  await on(run.put({ latitude: 52.51, at: at(80_000) }, ADA));
+  await run.works();
+  // Another person's own answer to a question that asks for a place is theirs alone.
+  await run.step("ask live");
+  await run.share({}, BOB);
+  assert.ok((await run.kept()).by.endsWith("/bob"));
+  await over(run.put({ at: at(90_000) }, ADA), "message");
+  await on(run.put({ at: at(90_000) }, BOB));
+  await run.step("Bye.");
+  await follow(server.api, run.id, ["completed"]);
+});
+
+test("a stop while messages wait ends it, and of two ends the first is told", { timeout: 120_000 }, async (t) => {
+  const server = await setup(t);
+  for (const [senders, why] of [[[ADA], "stop"], [[ADA, BOB], "message"]]) {
+    const run = await shared(server);
+    for (const sender of senders) await run.says("Go on.", sender);
+    assert.equal((await server.api("POST", `/runs/${run.id}/stop`, undefined, ADA)).status, 200);
+    assert.equal(await run.kept(), undefined);
+    await over(run.put({}, ADA), why);
+  }
+});
+
+test("a call declined with words is over with it unless they are the person's own; one declined without is no message", { timeout: 120_000 }, async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  await store.agents.create({ id: "one", name: "One" }, { id: "rev-one", kind: "agentic", body: {} });
+  for (const [n, [body, by, why]] of [[{}, "bob"], [{ note: "No." }, "ada"], [{ note: "No." }, "bob", "message"], [{ note: "No." }, undefined, "other"]].entries()) {
+    const id = `run-declined-${n}`;
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" });
+    await begin(store, id, "ada", { ...gate(), live: true }, Date.now());
+    await store.command(id, { kind: "deny", body: { approval: "a-1", ...body } }, { by });
+    assert.deepEqual([(await store.settings.get(liveKey(id))) === undefined, await store.settings.get(liveOverKey(id))], [why !== undefined, why]);
+  }
+});
+
+test("two servers: another person's message in the moment a point comes in, and no point is on or kept after it", { timeout: 120_000 }, (t) => twoServers(t, async ({ start, second, api }) => {
+  const run = await shared({ start, api });
+  const { by } = await run.kept();
+  let wrote = false;
+  const get = async (key) => {
+    const value = await second.settings.get(key);
+    if (key === liveKey(run.id) && !wrote) {
+      wrote = true;
+      await run.says("Where are they?", BOB);
+    }
+    return value;
+  };
+  await run.pass(5_000);
+  assert.equal(await said(putLive({ settings: { ...second.settings, get } }, await momentOverStore(second, run.id), by, gate({ latitude: 52.53, at: at(90_000) }), Date.now())), "over message");
+  assert.ok(wrote);
+  assert.equal(await run.kept(), undefined);
+  await run.step("Bye.");
+}));
+
+test("a terminal's turn and its command end it too, unless the server names the one who shares", { timeout: 120_000 }, async (t) => {
+  const { store, data } = await serve(t, { ...ON, runner: false });
+  const key = Buffer.alloc(32, 7);
+  await store.agents.create({ id: "one", name: "One" }, { id: "rev-one", kind: "agentic", body: { instructions: "Answer.", harness: "codex" } });
+  const roads = {
+    turn: (id, caller) => attachMessage(store, key, id, "Go on.", "tui-1", async () => {}, caller, data),
+    command: (id, caller) => attachCheck(store, key, id, "ls", async () => {}, caller, data),
+  };
+  for (const [road, go] of Object.entries(roads)) for (const [name, why] of [["token:t/ada"], ["token:t/bob", "message"], [undefined, "other"]]) {
+    const id = `run-${road}-${why}`;
+    await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: { input: { content: "" }, title: "t", place: { mode: "runner" }, harness: "codex" } });
+    await begin(store, id, "token:t/ada", { ...gate(), live: true }, Date.now());
+    await go(id, name && { caller: name, proof: callerProof(key, id, name) });
+    assert.deepEqual([(await store.settings.get(liveKey(id))) === undefined, await store.settings.get(liveOverKey(id))], [why !== undefined, why], id);
+  }
+});
+
+test("while the run waits for an answer a point is thrown away, and it goes on after", { timeout: 120_000 }, async (t) => {
+  const { api, start } = await setup(t);
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  await run.step("ask");
+  await follow(api, run.id, ["input_required"]);
+  const held = await run.put({ latitude: 52.51, at: at(10) });
+  assert.deepEqual([held.status, held.body], [200, { sharing: "held" }]);
+  assert.equal((await run.kept()).point.latitude, 52.52);
+  await answered(run.post([{ question: 0, text: "Left." }]), 202);
+  await run.pass(5_000);
+  await on(run.put({ latitude: 52.51, at: at(20) }));
+  assert.equal((await run.kept()).point.latitude, 52.51);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+});
+
+test("nor does an approval end it, and a run ended at its open question keeps none", { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: Buffer.alloc(32, 7).toString("base64") });
+  const { start, ...server } = await setup(t, { ...ON, accounts: true, openSetup: true });
+  const { api } = server;
+  const [asked, stopped, cancelled] = await Promise.all(Array.from({ length: 3 }, async () => {
+    const run = await start(live);
+    await run.share();
+    await run.works();
+    return run;
+  }));
+  await asked.step("fetch");
+  await follow(api, asked.id, ["input_required"]);
+  const { pending } = await asked.view();
+  assert.equal(pending.kind, "approval");
+  assert.deepEqual((await asked.put({ at: at(10) })).body, { sharing: "held" });
+  assert.equal((await asOwner(server)("POST", `/runs/${asked.id}/approvals/${encodeURIComponent(pending.id)}`, { decision: "deny" })).status, 204);
+  // Held until its runner has taken the decision, never over.
+  await until(async () => {
+    await asked.pass(5_000);
+    const { sharing } = (await asked.put({ latitude: 52.51, at: at(20) })).body;
+    assert.ok(["held", "on"].includes(sharing), sharing);
+    return sharing === "on";
+  });
+  await asked.step("Bye.");
+  await follow(api, asked.id, ["completed"]);
+  await over(asked.put(), "done");
+  for (const [run, how] of [[stopped, "stop"], [cancelled, "cancel"]]) {
+    await run.step("ask");
+    await follow(api, run.id, ["input_required"]);
+    assert.ok(await run.kept());
+    assert.ok((await api("POST", `/runs/${run.id}/${how}`)).status < 300);
+    assert.equal(await run.kept(), undefined);
+    await over(run.put(), "stop");
+  }
+});
+
+// A question ends the program's turn, not the agent's: shared, asked, held, answered, on, read, over.
+for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in between ends nothing, and the agent reads the place that came after it`, { timeout: 150_000 }, async (t) => {
+  const steps = [["ask_person", { questions: [live] }], ["person_location", {}], ["ask_person", { questions: [{ question: "Which way?" }] }], ["person_location", {}]];
+  const seen = [];
+  let letGo;
+  const wentOn = new Promise((resolve) => (letGo = resolve));
+  const toolOf = (body, name) => (body?.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((one) => one?.endsWith(name));
+  const gateway = await startFauxGateway({
+    text: "Done.",
+    wait: (request) => {
+      if (!toolOf(request.body, "ask_person")) return;
+      request.step = seen.push(JSON.stringify(request.body));
+      if (request.step === 4) return wentOn;
+    },
+    call: ({ body, step }) => {
+      const [name, input] = steps[step - 1] ?? [];
+      return name && { name: toolOf(body, name), input, id: `call_${step}` };
+    },
+  });
+  t.after(() => (letGo(), gateway.close()));
+  withEnv(t, {
+    AGENTRUN_SERVE_HARNESSES: Object.keys(PROGRAMS).join(), AGENT_MODEL_BASE_URL: gateway.url,
+    AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-5.4-mini", AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "fake-test-key",
+    ...(harness === "opencode" ? PROGRAMS.opencode.env(gateway.url) : {}),
+  }, ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL_STRONG", "AGENT_MODEL_FAST"]);
+  const { api, store } = await serve(t, { ...READS, faux: undefined });
+  await answered(api("POST", "/agents", agent("guide", { harness, tools: ["ask_person"] })), 201);
+  const { run_id: id } = (await answered(api("POST", "/agents/guide/runs", { input: { content: "Guide me." } }), 202)).body;
+  const kept = () => store.settings.get(liveKey(id));
+  const put = (more) => api("PUT", `/runs/${id}/location`, gate(more));
+  const answer = async (more) => {
+    const { pending } = (await api("GET", `/runs/${id}`)).body;
+    return answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...more }], question_asked_at: pending.asked_at }), 202);
+  };
+  await follow(api, id, ["input_required", "completed", "failed"], { deadlineMs: 60_000 });
+  await answer({ given: { ...gate(), live: true } });
+  await until(async () => (await api("GET", `/runs/${id}`)).body.pending?.question === "Which way?", 60_000);
+  assert.match(seen[2], /The newest, from \d+ s ago: [^"]*52\.52/);
+  assert.deepEqual((await put({ at: at(10) })).body, { sharing: "held" });
+  assert.equal((await kept()).point.latitude, 52.52);
+  await answer({ text: "Left." });
+  // From the answer until the agent is at work again, at every look.
+  for (let more = 0; more < 20 || seen.length < 4; more += 1) {
+    const { put: _, ...was } = await kept();
+    await store.settings.put(liveKey(id), was);
+    await on(put({ latitude: 52.51, at: at(20 + more) }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  letGo();
+  await follow(api, id, ["completed", "failed"], { deadlineMs: 60_000 });
+  assert.equal(seen.length, 5);
+  assert.match(seen[4], /The newest, from \d+ s ago: [^"]*52\.51/);
+  assert.equal(await kept(), undefined);
+  await over(put({ at: at(5_000) }), "done");
+  assert.equal(await kept(), undefined);
+});
+
+test("another caller is told what one is told of a run there is none of", { timeout: 120_000 }, async (t) => {
+  const { start, api } = await setup(t);
+  const run = await start(live);
+  const [mine, theirs] = [{ "agentrun-caller": "ada" }, { "agentrun-caller": "bob" }];
+  await run.share({}, mine);
+  const none = await api("PUT", "/runs/no-such-run/location", gate(), theirs);
+  const words = (answer, id) => [answer.status, answer.body.error.code, answer.body.error.message.replace(id, "ID")];
+  for (const answer of [await run.put({ at: at(10) }, theirs), await run.stop(theirs), await run.put({ latitude: "x" }, theirs)]) assert.deepEqual(words(answer, run.id), words(none, "no-such-run"));
+  assert.equal((await run.kept()).by.endsWith("/ada"), true);
+  await on(run.put({ at: at(10) }, mine));
+  // Nor by how often they ask, or how soon after the one who shares.
+  for (const answer of await Promise.all(Array.from({ length: 12 }, () => run.put({ at: at(20) }, theirs)))) assert.deepEqual(words(answer, run.id), words(none, "no-such-run"));
+  assert.equal((await run.put({ at: at(20) }, mine)).status, 429);
+  await run.step("Bye.");
+  await follow(api, run.id, ["completed"]);
+  assert.deepEqual(words(await run.put({}, theirs), run.id), words(none, "no-such-run"));
+  await over(run.put({}, mine), "done");
+});
+
+test("a point is as fine as the question asked and the person gave, and no refusal repeats it", { timeout: 120_000 }, async (t) => {
+  const { start, api } = await setup(t);
+  const fine = { latitude: 52.516272, longitude: 13.377722 };
+  const [rough, chose, exact] = await Promise.all([start(live), start({ ...live, exact: true }), start({ ...live, exact: true })]);
+  await rough.share();
+  await chose.share();
+  await exact.share({ ...fine, accuracy_m: 8 });
+  for (const run of [rough, chose]) {
+    const answer = await run.put({ ...fine, at: at(10) });
+    refused(answer, "latitude", "not_allowed");
+    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+  }
+  await on(exact.put({ ...fine, accuracy_m: 9, at: at(10) }));
+  for (const [body, field] of [[{ longitude: 200 }, "longitude"], [{ at: "now" }, "at"], [{ live: true }, "body"], [{ accuracy_m: undefined }, "accuracy_m"]]) {
+    const answer = await rough.put(body);
+    assert.deepEqual([answer.status, answer.body.error.fields[0].field], [422, field]);
+    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+  }
+  for (const run of [rough, chose, exact]) await run.step("Bye.");
+  await follow(api, exact.id, ["completed"]);
+});
+
+test("no point in the run, its lists, the export's refusal or the log", { timeout: 120_000 }, async (t) => {
+  const lines = [];
+  for (const stream of [process.stdout, process.stderr]) {
+    const write = stream.write.bind(stream);
+    t.mock.method(stream, "write", (chunk, ...rest) => { lines.push(String(chunk)); return write(chunk, ...rest); });
+  }
+  const { api, start, store } = await setup(t, READS);
+  const run = await start(live);
+  await run.share();
+  await on(run.put({ latitude: 52.51, at: at(10) }));
+  await run.works();
+  await run.step("look");
+  await run.step("told");
+  assert.equal((await follow(api, run.id, ["completed"])).rows.findLast((row) => row.kind === "final_answer" || row.kind === "assistant_text")?.text, "Just now.");
+  assert.equal((await run.view()).not_exportable, "location");
+  const refusal = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([refusal.status, refusal.body.error.code], [409, "not_exportable"]);
+  for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) assert.doesNotMatch(JSON.stringify(body), NUMBERS);
+  assert.doesNotMatch(lines.join(""), /52\.51|13\.38/);
+  assert.equal((await store.settings.all()).some(({ value }) => NUMBERS.test(JSON.stringify(value))), false, "nothing of it is left");
+});
+
+test("off, the tools, the routes, the capabilities and the document are as without it", { timeout: 120_000 }, async (t) => {
+  const { api, start } = await setup(t, { faux, deviceAnswers: "location" });
+  const features = (await api("GET", "/capabilities")).body.features;
+  assert.ok(!("live_location" in features) && !JSON.stringify(features).includes("RunLocation"));
+  const run = await start(live);
+  refused(await run.post([{ question: 0, given: { ...gate(), live: true } }]), "answers[0].given", "not_allowed");
+  assert.deepEqual((await run.view()).pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  for (const method of ["PUT", "DELETE"]) assert.equal((await api(method, `/runs/${run.id}/location`, method === "PUT" ? gate() : undefined)).body.error.message, `no route /runs/${run.id}/location`);
+  const all = [...ROUTES, ...LIVE_ROUTES];
+  const served = (routes) => [servedApiOnly(routes, "PUT", "/v2/runs/r1/location"), servedScoped(routes, "DELETE", "/v2/runs/r1/location")];
+  assert.deepEqual([served(ROUTES), served(all)], [[false, "none"], [true, "served"]]);
+  const document = (offers) => JSON.stringify(openapiDocument(() => undefined, undefined, offers));
+  const [none, before] = [document([]), document(["location"])];
+  const with_ = document(["location", "live_location"]);
+  assert.ok(["livelocation/1", "putRunLocation", "deleteRunLocation"].every((word) => with_.includes(word) && !before.includes(word)));
+  assert.ok(!JSON.parse(with_).components.schemas.Features.properties.device_answers.items.enum.includes("live_location"));
+  assert.deepEqual([document([]), document(["location"])], [none, before]);
+  const fields = (offers) => askPersonWith(offers).parameters.properties.questions.items.properties;
+  assert.ok(!("live" in fields(["location"])) && fields(["location", "live_location"]).live.type === "boolean");
+  assert.deepEqual(fields(["location", "live_location"]).wants, fields(["location"]).wants);
+});
+
+test("the setting is 1 or 0, and only with location; a launch keeps it beside location alone", () => {
+  assert.deepEqual([undefined, "", "0", " 1 "].map((text) => liveLocationFrom(text, ["location"])), [false, false, false, true]);
+  assert.throws(() => liveLocationFrom("1", []), /AGENTRUN_LIVE_LOCATION=1 needs location in AGENTRUN_DEVICE_ANSWERS/);
+  assert.throws(() => liveLocationFrom("yes", ["location"]), /AGENTRUN_LIVE_LOCATION is "yes": it is 1 \(on\) or 0 \(off\)/);
+  const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" } };
+  assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["live_location", "location"] })?.deviceAnswers, ["location", "live_location"]);
+  assert.ok(!("deviceAnswers" in readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] })));
+});

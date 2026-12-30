@@ -608,6 +608,10 @@ export interface CommandAfter { readonly kind: string; readonly id: number }
 export interface CommandWrite extends LaunchSealedWrite {
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
+  /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
+  readonly settings?: Readonly<Record<string, unknown>>;
+  /** Who wrote the message, as run-caller.ts names a caller; none for a trigger's, a wake's or one not known. */
+  readonly by?: string;
   readonly turnRaise?: TurnReopen & { readonly key: MutationKey; readonly epoch: number; readonly state: RunState };
   readonly receipt?: CommandReceipt;
   /** The receipt's command may wake a parked run, as one with no receipt does: its message is sent as whatever the run takes. */
@@ -2104,8 +2108,9 @@ export interface Settings {
   replaceManyIf(changes: readonly { key: string; was: unknown; value: unknown }[]): Promise<boolean>;
   /** Drop retained native polling receipts strictly before this UTC day. */
   pruneObservationMeasurements(beforeDay: string): Promise<void>;
-  /** The key's row goes only while it still holds `was`, in one statement: true when it went. */
-  removeIf(key: string, was: unknown): Promise<boolean>;
+  /** The key's row goes only while it still holds `was`, in one statement: true when it went. `left`: what it becomes, under
+   *  a key that has no row, in place of going. */
+  removeIf(key: string, was: unknown, left?: { readonly key: string; readonly value: unknown }): Promise<boolean>;
   /** The key's row goes; a key with no row is left as it is. */
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */

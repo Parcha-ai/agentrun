@@ -71,7 +71,7 @@ import type { Claim, Store } from "./store/store.js";
 import { type RunSignIn, runSignIn, verifyRunSignIn } from "./sign-ins-store.js";
 import { held } from "./runner/held.js";
 import { browserNoPerson, NO_PERSON_WORDS } from "./browser-no-person.js";
-import { askParametersWith, type DeviceKind, fitQuestions, prepareAsk, questionsOf, questionText } from "./questions.js";
+import { askParametersWith, fitQuestions, type Offer, prepareAsk, questionsOf, questionText } from "./questions.js";
 
 export const ASK_TOOL = "ask_person";
 /** Under `--faux` only: a module whose default export gives the browser's `{ computer, driver }` for the run's
@@ -86,7 +86,7 @@ export const FAUX_VENDOR_API_ENV = "AGENTRUN_SERVE_FAUX_VENDOR_API";
 /** What the result of `ask_person` says; the person's page shows the question as a waiting row. */
 export const asked = (question: string) => `Asked the person: ${question.slice(0, 500)}. Waiting for their answer.`;
 
-const askTool = (kinds: readonly DeviceKind[]) => defineTool({
+const askTool = (kinds: readonly Offer[]) => defineTool({
   name: ASK_TOOL,
   description: "Ask the person who started this run when you need a decision or information you cannot get yourself. Supply question or questions. Use short, distinct labels and explain each choice. Do not list Other, the person can always write their own words. Use previews only for things to compare in a single choice. Call it alone. It ends your turn and the reply comes as the next message.",
   parameters: askParametersWith(kinds) as unknown as TSchema,
@@ -110,7 +110,7 @@ const askTool = (kinds: readonly DeviceKind[]) => defineTool({
 });
 export const askPerson = askTool([]);
 /** ask_person, on a run whose questions may want `kinds` from the person's device: the one tool where there are none. */
-export const askPersonWith = (kinds: readonly DeviceKind[]) => (kinds.length ? askTool(kinds) : askPerson);
+export const askPersonWith = (kinds: readonly Offer[]) => (kinds.length ? askTool(kinds) : askPerson);
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
 // loop parks on it or waits on it in its claim (adapter-loop endedOnTurnEndingTool), whichever module loads — the loop
@@ -124,7 +124,7 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-const askExtension = (kinds: readonly DeviceKind[]): Extension => defineExtension({
+const askExtension = (kinds: readonly Offer[]): Extension => defineExtension({
   name: "ask_person",
   tools: [askPersonWith(kinds)],
   tasks: [EndAfterQuestion],
@@ -139,7 +139,7 @@ const askExtension = (kinds: readonly DeviceKind[]): Extension => defineExtensio
   })],
 });
 export const askPersonExtension = askExtension([]);
-export const askPersonExtensionWith = (kinds: readonly DeviceKind[]): Extension => (kinds.length ? askExtension(kinds) : askPersonExtension);
+export const askPersonExtensionWith = (kinds: readonly Offer[]): Extension => (kinds.length ? askExtension(kinds) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };

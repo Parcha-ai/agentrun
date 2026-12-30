@@ -184,6 +184,7 @@ import { bookedIn, type PaidBooking, type PaidCallRefused, pendingToolSteps, sto
 import { sideEffect } from "./side-effects.js";
 import { McpClaimRefused } from "./mcp-claim.js";
 import { AdmissionClosed, CODEMODE, CONTENT_FILTERED, defersCatalog, isCatalogWire, TOOLS_CALL, TOOLS_SEARCH } from "@parcha/agentrun-kernel";
+import { LIVE_TOOL } from "../device-kinds/index.js";
 import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
@@ -3357,7 +3358,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const offered = deferred && !facts?.ownToolSearch;
         const metas = metaTools({
           shared: options.shared,
-          tools: () => [...own, ...native],
+          // A place is read by the model's own call alone: a script's answer would show it on the timeline.
+          tools: () => [...own, ...native].filter((one) => one.name !== LIVE_TOOL),
           granted: async (name) => !settingOf || (await settingOf(mcp.current?.catalogOf(name) ?? name).catch(() => "deny" as const)) !== "deny",
           codemode: codemodeOffer,
           discovery: { search: offered, call: offered },

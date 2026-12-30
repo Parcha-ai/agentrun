@@ -49,6 +49,7 @@ import { approvalsOf } from "../approvals.js";
 import { loadSavedBy, ownerAnswers } from "../tool-settings-saved-by.js";
 import { DECISION_PROVIDER_KEYS, loadToolSettings, recheckPlane, TOOL_PLANE_ENV } from "../tool-plane.js";
 import { readApprovers } from "../server-approvers.js";
+import { liveRegistration, readsLive } from "../live-place-tool.js";
 import { ASK_TOOL, askPersonExtensionWith, cutAnswer, type EmailFake, type ToolEntry, type ToolHost, toolOf, webAnswerCut } from "../tools.js";
 import type { SaveSlots } from "../web-save.js";
 import type { ServesOthersFacts } from "../serves-others.js";
@@ -1206,6 +1207,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const native: Extension[] = granted.includes(ASK_TOOL) ? [askPersonExtensionWith(launch.deviceAnswers ?? [])] : [];
   // pi-native tools in the session's own extension (PiAdapterOptions.tools): the subagent tool, pushed below.
   const piTools: ToolRegistration[] = [];
+  if (readsLive(launch, granted)) piTools.push(liveRegistration());
   // A run granted subagent (runner/subagent.ts): the model of each of its tiers, the revision's own (modelTiers) else the
   // host's for the tier (AGENT_MODEL_FAST, AGENT_MODEL_STRONG), each on a route of its own (its proxy on the session's
   // booking, adapters/pi.ts tiers). A tier with neither is the agent's own model, as a learned workflow's node of it runs

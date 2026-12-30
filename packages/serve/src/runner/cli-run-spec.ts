@@ -88,6 +88,8 @@ import type { ModelRoute } from "./model-route.js";
 import { signInReads } from "../sign-ins-store.js";
 import { isWebHostTool } from "../tool-list.js";
 import { hostToolOf } from "../host-tools.js";
+import { LIVE_TOOL } from "../device-kinds/index.js";
+import { liveRegistration, readsLive } from "../live-place-tool.js";
 import { ASK_TOOL, askPersonWith, type ToolHost } from "../tools.js";
 import { fakedPlane } from "../web-fake.js";
 import { type ClaimModelKey, claimMcpGateway, claimModelEnv, claimModelKey, claimOnePasswordTokenAtStart, claimSecrets, claimSpendOff, holdRunKey, keyedAtClaim, onClaimKey, keyedNow, hostDecisionKeys, layGatewayRunKey, layJevRunKey, learnedDecisionKeys, sendsNoModelKey, tierModelKeys, underClaimed, withoutModelKeys } from "./claim-secrets.js";
@@ -1433,6 +1435,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // answers what pi's does; the loop then cuts the CLI's turn at the question (adapter-loop.ts, turn-ending host tools),
   // so the run parks on the person or waits for them in its claim exactly as a pi run does.
   const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? []) as never, ctx) : undefined;
+  const liveTool = askTool && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
    *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read
@@ -1440,7 +1443,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const given = start && !seedFailed(start) ? servedDigests({ section: seeded(served)?.section, workflows: learnedTool ? workflows : [] }) : undefined;
   // The web tools and the learned workflow's call nodes run on the claim's keys: their answers pass the runner's one
   // redactor, as pi's do. Listed in the order the agent grants them, as main lists a CLI run's tools.
-  const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
+  const sessionTools = inGrantOrder([...tools.hostTools(withKindTools(granted, tools), { results, writes: gate.writes(), opsRefused: gate.opsRefused() }),...[...webTools, ...browserTools, ...(askTool ? [askTool] : []), ...(liveTool ? [liveTool] : []), ...(learnedTool ? [learnedTool] : [])].map((tool) => answersCut(tool, held))], granted);
   // A bash policy hands its commands no token (workspace/run-tools.ts), so its agent is told nothing of one.
   // Nor does a bash at the disk get the 1Password token: its agent is told that 1Password needs a computer.
   const instructions = withDiskTokenNote(

@@ -1092,7 +1092,7 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
     if (hostSent !== undefined && !furtherCut(written, hostSent)) enveloped(messageRefusal(UNCHECKED_TEXT));
     // `anyMode`: the client names no mode. `steerOnly`, a second sending's: its write never opens a run that has ended. A
     // first sending under an id that has a receipt is written as any is, with none of its own.
-    const write = (keyed: boolean) => message(store, now, written, { requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
+    const write = (keyed: boolean) => message(store, now, written, { by: caller, requestId: id, env, anyMode: true, steerOnly: again, ...(keyed ? { receipt: (_mode, messageId) => ({ ...slot, answer: { status: 202, body: { messageId, ...(again ? { again } : {}) } } }) } : {}) });
     // Two first sendings under one id at once are two messages: the one the receipt refuses is written with none.
     return write(!first).catch((error: unknown) => {
       if (!again && error instanceof AlreadyCommitted) return overtaken(error.result) ? answered(error.result) : write(false);
@@ -1115,7 +1115,8 @@ async function turnOf(store: Store, sealKey: Buffer, runId: string, text: unknow
  *  (refuseCancelled), its harness offered, and the message check's host asked about its
  *  text as an attach turn's is (message-check.ts). Resolves with the text to run and record: the text cut once of what
  *  the run holds, the text the host read, never cut afresh after. Refused, unanswered, or naming a person the server did
- *  not name, it rejects in words, and the command never runs. Nothing is written: the command is no message. */
+ *  not name, it rejects in words, and the command never runs. Nothing is written but the end of a place another person
+ *  shares: the command is no message. */
 export async function attachCheck(store: Store, sealKey: Buffer, runId: string, text: unknown, refuseHarness: (harness: string) => Promise<void>, said?: unknown, data?: string): Promise<string> {
   try {
     return await checkOf(store, sealKey, runId, text, refuseHarness, said, data);
@@ -1139,5 +1140,7 @@ async function checkOf(store: Store, sealKey: Buffer, runId: string, text: unkno
   await guards.refuseHarness(moment.harness ?? DEFAULT_HARNESS);
   const checked = await guards.cutHeld(runId, text);
   await refuseUnlessAllowed(messageCheckOf(store.settings, sealKey, data), async () => ({ agent_id: moment.agentId, run_id: runId, workspace: (await store.runs.workspace(runId)) ?? null, caller: caller ?? null, labels: { ...(await store.runs.get(runId))?.labels }, source: "attach", text: checked }));
+  // Its record is read by the run's model as a message is (live-place.ts).
+  await (await import("../live-place.js")).otherWrote(store, runId, caller);
   return checked;
 }

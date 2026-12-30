@@ -4,7 +4,7 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
-import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { DEVICE_KINDS, kindSpec, type Offer } from "./device-kinds/index.js";
 import { showsPlace } from "./given-place.js";
 import { ASK_TOOL } from "./tools.js";
 import { idlePaused } from "./idle-pause.js";
@@ -129,7 +129,7 @@ export interface ViewDeps {
   readonly factory?: boolean | "kept";
   readonly origin: string;
   /** TimelineOptions.deviceAnswers. */
-  readonly deviceAnswers?: readonly DeviceKind[];
+  readonly deviceAnswers?: readonly Offer[];
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
@@ -1498,7 +1498,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
-    ...((await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true)) ? { not_exportable: "location" as const } : {}),
+    ...((await showsPlace(store, runId, runRow.labels, DEVICE_KINDS.some((kind) => launch?.deviceAnswers?.includes(kind) && kindSpec(kind).stays))) ? { not_exportable: "location" as const } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a

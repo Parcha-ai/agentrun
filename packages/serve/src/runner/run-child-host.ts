@@ -90,6 +90,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
 import { claimRunToken, hostsWorkspaces } from "../onepassword/lease.js";
@@ -1861,6 +1862,10 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       }));
       teamLine = call.then(() => undefined, () => undefined);
       return call;
+    },
+    personLocation: async () => {
+      if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now());
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),

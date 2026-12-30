@@ -1,0 +1,124 @@
+// Where a person is while the agent works: begun by their own answer to a question that asked for it (device-kinds `live`),
+// sent by their device, read by the one run that asked. One row in the store's settings holds the newest point alone, so
+// every server on the store reads the same. It goes when the agent is done, in that commit (TURN_OVER, store/), an hour
+// after the answer, a quarter of an hour after the last point, when the person ends it, and with words from anybody else,
+// in the write that keeps them for the run (endLiveOfOther, store/): nobody can ask an agent where another person is.
+// Nothing brings it back but another answer. No number of a place is in any word made here but the tool's.
+import { type Given, kindSpec } from "./device-kinds/index.js";
+import { ago, isExact, OLD_MS } from "./device-kinds/location.js";
+import { ApiError, invalid, type InputIssue } from "./errors.js";
+import { type Ended, liveByKey, liveKey, liveOverKey } from "./live-place-keys.js";
+import type { RunMoment } from "./run-view.js";
+import type { Store } from "./store/index.js";
+import { FINAL_STATES } from "./store/index.js";
+
+const LONGEST_MS = 60 * 60_000;
+const SILENT_MS = 15 * 60_000;
+/** The least between two points: a device sends one every fifteen seconds at most. */
+const APART_MS = 5_000;
+/** How often each server looks for rows whose time is over, or whose run ended with no commit of a turn. */
+const SWEEP_MS = 60_000;
+
+/** `by`: the caller who gave the answer. `since`: when. `heard`: the last point's arrival, `put` the last one sent after
+ *  the answer, `received` the kept one's: `since` as long as that is the answer's own. All by this server's clock but the
+ *  point's own `at`. */
+type Live = { by: string; exact: boolean; since: number; heard: number; put?: number; point: Given; received: number };
+type Settings = Pick<Store, "settings">;
+/** `ended_by`: why it is over, told to whoever shared one. */
+export type Sharing = { readonly sharing: "on" | "held" } | { readonly sharing: "over"; readonly ended_by: Ended };
+
+const timeOver = (live: Live, now: number): Ended | undefined => (now >= live.since + LONGEST_MS ? "hour" : now >= live.heard + SILENT_MS ? "other" : undefined);
+const end = ({ settings }: Settings, runId: string, was: unknown, why: Ended): Promise<boolean> => settings.removeIf(liveKey(runId), was, { key: liveOverKey(runId), value: why });
+const read = async ({ settings }: Settings, runId: string): Promise<Live | undefined> => (await settings.get(liveKey(runId))) as Live | undefined;
+const sharers = async ({ settings }: Settings, runId: string): Promise<string[]> => ((await settings.get(liveByKey(runId))) as string[] | undefined) ?? [];
+
+/** The rows with which the answer that gave `given` begins it for run `runId`, written by the message's own commit
+ *  (CommandWrite.settings): no answer that is refused leaves one. That write is refused too once another message came since
+ *  the question was read, so of two answers at once one begins it and the sharers read here are all there are. */
+export async function liveRows(store: Settings, runId: string, by: string, given: Given, now: number): Promise<Record<string, unknown>> {
+  const { live: _, ...point } = given;
+  const known = await sharers(store, runId);
+  const live: Live = { by, exact: isExact(point), since: now, heard: now, point, received: now };
+  return { [liveKey(runId)]: live, [liveByKey(runId)]: known.includes(by) ? known : [...known, by], [liveOverKey(runId)]: undefined };
+}
+
+/** What anybody gets who shares nothing with the run now and never did: the answer for a run there is none of. */
+async function requireSharer(store: Settings, run: RunMoment, by: string | undefined): Promise<string> {
+  if (by === undefined || !(await sharers(store, run.id)).includes(by)) throw new ApiError("not_found", `no run ${run.id}`);
+  return by;
+}
+
+/** The newest point of `by`'s device for `run`, and whether it is still wanted. */
+export async function putLive(store: Settings, run: RunMoment, by: string | undefined, body: Given, now: number): Promise<Sharing> {
+  const caller = await requireSharer(store, run, by);
+  for (;;) {
+    const was = await read(store, run.id);
+    // Another person's answer began one of theirs, or did since: why that ended is not told to this one.
+    if (was && was.by !== caller) return { sharing: "over", ended_by: "message" };
+    if (!was) return { sharing: "over", ended_by: (await sharers(store, run.id)).length > 1 ? "other" : (((await store.settings.get(liveOverKey(run.id))) as Ended | undefined) ?? "other") };
+    const why = run.terminal || run.heldIdle ? "done" : run.paused ? "other" : timeOver(was, now);
+    if (why) {
+      if (await end(store, run.id, was, why)) return { sharing: "over", ended_by: why };
+      continue;
+    }
+    const wrong = kindSpec("location").check(body, was.exact ? { exact: true } : {});
+    if (wrong) throw invalid([{ field: wrong.field || "body", reason: wrong.reason, message: "Send latitude, longitude, accuracy_m and at, as fine as the person's answer was." } as InputIssue]);
+    const wait = (was.put ?? -Infinity) + APART_MS - now;
+    if (wait > 0) {
+      const seconds = Math.ceil(wait / 1000);
+      throw new ApiError("rate_limited", `Points come too fast: send the next in ${seconds} s.`, { retry_after_ms: wait }, { "retry-after": String(seconds) });
+    }
+    const held = run.waitsOnPerson || run.awaitingAnswer || run.waitingApprovalId !== undefined;
+    const newer = Date.parse(body.at as string) - Date.parse(was.point.at as string);
+    // One older than the kept one says nothing of now. The kept one sent again is no new place, but the device is still there.
+    const next = { ...was, put: now, ...(held || newer >= 0 ? { heard: now } : {}), ...(!held && newer > 0 ? { point: body, received: now } : {}) };
+    if (await store.settings.replaceIf(liveKey(run.id), was, next)) return { sharing: held ? "held" : "on" };
+  }
+}
+
+/** The person ends it. */
+export async function endLive(store: Settings, run: RunMoment, by: string | undefined): Promise<void> {
+  const caller = await requireSharer(store, run, by);
+  for (let was = await read(store, run.id); was?.by === caller; was = await read(store, run.id)) if (await end(store, run.id, was, "stop")) return;
+}
+
+/** Words of `by` that the run's model reads and no command keeps (a terminal's `!command`): anybody's but the sharer's end it. */
+export async function otherWrote(store: Settings, runId: string, by: string | undefined): Promise<void> {
+  for (let was = await read(store, runId); was && was.by !== by; was = await read(store, runId)) if (await end(store, runId, was, by === undefined ? "other" : "message")) return;
+}
+
+/** What the agent of run `runId` reads. A place is as old as its own time says, never younger than its arrival does. One
+ *  that was old when the answer gave it is their last known place, until a new one has come. */
+export async function liveWords(store: Settings, runId: string, now: number): Promise<string> {
+  const live = await read(store, runId);
+  if (!live || timeOver(live, now)) {
+    return `${(await sharers(store, runId)).length ? "The person no longer shares where they are" : "The person does not share where they are"}, so their place now is not known. Go on without it, or ask for it again with ask_person if your answer needs it. Don't tell anybody else a place you read before.`;
+  }
+  const at = Date.parse(live.point.at as string);
+  const age = now - Math.min(at, live.received);
+  const place = kindSpec("location").line(live.point, {});
+  if (live.received === live.since && live.since - at > OLD_MS) return `Their last known place, from ${ago(age)}; no new one has come since they began to share, so they may be elsewhere now. ${place}`;
+  return age > OLD_MS ? `This is old: it is from ${ago(age)} and nothing newer has come, so they may be elsewhere now. ${place}` : `The newest, from ${ago(age)}: ${place}`;
+}
+
+/** Removes every row whose time is over or whose run is; all of them where the server does not offer this (`off`). */
+export async function sweepLive(store: Settings & Pick<Store, "runs">, now: number, off = false): Promise<void> {
+  for (const { key, value } of await store.settings.all({ prefix: liveKey("") })) {
+    const runId = key.slice(liveKey("").length);
+    const why = off ? "other" : timeOver(value as Live, now);
+    const state = why ? undefined : (await store.runs.get(runId))?.state;
+    if (state === undefined || (FINAL_STATES as readonly string[]).includes(state)) await end(store, runId, value, why ?? "other");
+  }
+}
+
+/** sweepLive now and every minute, until the answer is called. */
+export function startLiveSweep(store: Parameters<typeof sweepLive>[0], on: boolean): () => Promise<void> {
+  let at: Promise<void> = Promise.resolve();
+  const sweep = () => void (at = at.then(() => sweepLive(store, Date.now(), !on)).catch(() => undefined));
+  sweep();
+  const timer = on ? setInterval(sweep, SWEEP_MS).unref() : undefined;
+  return async () => {
+    clearInterval(timer);
+    await at;
+  };
+}

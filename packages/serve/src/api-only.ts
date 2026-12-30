@@ -11,7 +11,7 @@ import { TOKEN_SAVED_MCP_AUTHS } from "./mcp-api-only-origins.js";
 import type { InputIssue } from "./errors.js";
 import { FILE_CONTENT } from "./file-content.js";
 import { NOT_SET_UP } from "./runnable.js";
-import type { Route } from "./http-routes.js";
+import { isLiveRoute, type Route } from "./http-routes.js";
 import { LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV } from "./trigger-launch-hook.js";
 import { WORKSPACE_NAME } from "./workspace-scope.js";
 
@@ -299,7 +299,7 @@ export function servedApiOnly(routes: readonly Route[], method: string | undefin
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && (COMPUTER_LIVE.test(raw) || FILE_CONTENT.test(raw))) return true;
   if (hooks && asked === "POST" && TRIGGER_HOOK.test(raw)) return true;
-  const served = (name: string) => API_ONLY_ROUTES.has(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
+  const served = (name: string) => API_ONLY_ROUTES.has(name) || isLiveRoute(name) || (mcpSave && API_ONLY_MCP_ORIGIN_ROUTES.has(name));
   return routes.some((route) => served(route.name) && route.method === asked && route.pattern.test(path));
 }
 
@@ -390,6 +390,6 @@ export function servedScoped(routes: readonly Route[], method: string | undefine
   const asked = method === "HEAD" ? "GET" : method;
   if (asked === "GET" && FILE_CONTENT.test(raw)) return "served";
   const matched = routes.filter((route) => route.method === asked && route.pattern.test(path));
-  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name))) return "served";
+  if (matched.some((route) => WORKSPACE_ROUTES.has(route.name) || isLiveRoute(route.name))) return "served";
   return matched.length || COMPUTER_LIVE.test(raw) ? "not_scoped" : "none";
 }

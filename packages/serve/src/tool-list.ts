@@ -49,6 +49,8 @@ export const TOOL_LIST: Readonly<Record<string, ToolRow>> = Object.freeze({
   bash_signal: { machine: "acts", replay: "never", blurb: "Stop a background command" },
   bash_list: { machine: "acts", replay: "safe", blurb: "List the background commands" },
   learned_workflow: { machine: "refused", askable: true, replay: "never", blurb: "Run a workflow this agent learned" },
+  // Given with ask_person where a place may be shared while the agent works (live-place-tool.ts), never granted by name.
+  person_location: { machine: "apart", replay: "safe" },
   // The host tools over a run's own tools (runner/meta-tools.ts): no table entry and never granted, a settings key each.
   tools_search: { machine: "apart", blurb: "Find a tool by what it does, in a long list" },
   tools_call: { machine: "apart", blurb: "Call a tool the run does not list" },

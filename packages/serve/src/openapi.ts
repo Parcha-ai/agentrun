@@ -1,6 +1,6 @@
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { DEVICE_KINDS, kindSpec, LIVE as LIVE_OFFER, LIVE_TOOL, type Offer } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -5684,14 +5684,41 @@ const ANSWERS = {
   }),
 };
 
+const LIVE_MARK = { "x-agentrun-serve": "livelocation/1" };
+/** The routes of a place shared while the agent works (live-place.ts), on a server that has it on. */
+const LIVE_PATHS = (): Record<string, Record<string, Json>> => {
+  const mark = { tags: ["runs"], parameters: [ref("parameters/RunId")], "x-agentrun-audience": "customer", ...LIVE_MARK };
+  const point = kindSpec("location").given;
+  return {
+    "/runs/{run_id}/location": {
+      put: {
+        operationId: "putRunLocation", summary: "Send where you are now to the run you share it with", ...mark,
+        description: `After an answer whose \`given\` has \`live: true\`: the newest point, which the run's agent reads with its ${LIVE_TOOL} tool. Only the newest is kept, by \`at\`; an older one changes nothing. A point wakes nothing and is in no read of the run. It ends for good when the agent is done or stopped, when anybody but the person who shares writes to the run (another person, a trigger, a wake), an hour after the answer, after 15 minutes without a point, and with DELETE. Send one every 15 seconds at most, with the credential that gave the answer (behind a backend, with the same AgentRun-Caller): to any other caller the run is 404. A point finer than two decimals is 422 unless the question asked for the exact place and the answer gave it.`,
+        requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: point.required, properties: point.properties } } } },
+        responses: { "200": json({ ...closed({ sharing: { enum: ["on", "held", "over"], description: "`on`: the agent works and can read it. `held`: the run waits for a person's answer, and this point was thrown away; keep sending. `over`: ended for good, nothing was kept; stop sending." }, ended_by: { enum: ["message", "stop", "hour", "done", "other"], description: "Beside `over`, why: `message`, another person wrote to the run; `stop`, the run was stopped or the person ended it; `hour`, the hour is over; `done`, the agent is done; `other`, anything else." } }), required: ["sharing"] }, "What becomes of it."), ...errors(400, 401, 403, 404, 422, 429, 500) },
+      },
+      delete: {
+        operationId: "deleteRunLocation", summary: "Stop sharing where you are with a run", ...mark,
+        description: "The point is removed and the agent reads that you no longer share it. 204 too once it is over. 404 for a caller who never shared one with the run.",
+        responses: { "204": { description: "Nothing is shared." }, ...errors(401, 403, 404, 429, 500) },
+      },
+    },
+  };
+};
+
 /** `schemas` with what a question may want from the person's device and what an answer gives (device-answers.ts), and the
  *  fields that says. */
-function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly DeviceKind[]): string[] {
+function withDeviceAnswers(schemas: Record<string, Json>, offers: readonly Offer[]): string[] {
+  const kinds = DEVICE_KINDS.filter((kind) => offers.includes(kind));
+  const live = offers.includes(LIVE_OFFER);
   const wants = { type: "string", enum: [...kinds], description: "What the person can hand over from their device as the answer; never beside options. A client shows a control for it only for a kind features.device_answers lists, and any other question of this kind as a question in words: words always answer it.", "x-agentrun-serve": "deviceanswers/1" };
   const mark = { "x-agentrun-serve": "deviceanswers/1" };
   const marked = (fields: object) => Object.fromEntries(Object.entries(fields).map(([name, schema]) => [name, { ...(schema as object), ...mark }]));
-  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})));
-  const shapes = kinds.map((kind) => kindSpec(kind).given) as Json[];
+  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})), ...kinds.map((kind) => (live && kindSpec(kind).live ? { live: { ...kindSpec(kind).live!.served, ...LIVE_MARK } } : {})));
+  const shapes = kinds.map((kind) => {
+    const { given, live: more } = kindSpec(kind);
+    return live && more ? { ...given, properties: { ...(given.properties as Json), live: { ...more.given, ...LIVE_MARK } } } : given;
+  }) as Json[];
   const given = shapes.length === 1 ? { ...shapes[0]!, ...mark } : { oneOf: shapes, description: "What the person gives from their device, for a question that `wants` it and never beside `picked`; `text` may stand beside it.", ...mark };
   const add = (list: unknown, more: Record<string, Json>): Json => {
     const copy = structuredClone(list) as { items: { properties: Json } };
@@ -5711,6 +5738,10 @@ function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly Device
   put("Run.pending", pending.oneOf[0]!.properties, "questions");
   run.pending = pending as unknown as Json;
   (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
+  if (live) {
+    (schemas.Features as { properties: Record<string, Json> }).properties.live_location = { const: true, description: "A question that wants `location` may also carry `live`, and a person who says yes shares their place while the agent works (PUT /runs/{run_id}/location).", ...LIVE_MARK };
+    fields.push("Features.live_location");
+  }
   if (kinds.some((kind) => kindSpec(kind).stays)) {
     run.not_exportable = { const: "location", description: "Somebody gave the run, or a run of its team, where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
     fields.push("Run.not_exportable");
@@ -7337,7 +7368,7 @@ function editableField(properties: Record<string, Json>, key: string) {
   return copy;
 }
 
-export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly DeviceKind[] = []): Json {
+export function openapiDocument(capabilityOf: (operationId: string) => string | undefined, adapters: readonly TriggerAdapter[] = TRIGGER_ADAPTERS, deviceAnswers: readonly Offer[] = []): Json {
   const doc = structuredClone(contract()) as Json & { info: Json; paths: Record<string, Record<string, Json>> };
   const notServed: string[] = [];
   for (const [path, item] of Object.entries(doc.paths)) {
@@ -7974,6 +8005,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   Object.assign(doc.paths, hooks, NATIVE_PATHS, SDK_PATHS, CLI_LEARNING_PATHS, OBSERVATION_PATHS);
   ((doc.info["x-agentrun-serve"] as Json).extensions as string[]).push(...Object.entries({...NATIVE_PATHS,...SDK_PATHS,...CLI_LEARNING_PATHS,...OBSERVATION_PATHS}).flatMap(([path,item])=>Object.keys(item).map(method=>`${method.toUpperCase()} ${path}`)));
   ((doc.info["x-agentrun-serve"] as Json).extensions as string[]).push(...Object.keys(hooks).map((path) => `POST ${path}`));
+  if (deviceAnswers.includes(LIVE_OFFER)) {
+    Object.assign(doc.paths, LIVE_PATHS());
+    extensions.push(...Object.entries(LIVE_PATHS()).flatMap(([path, item]) => Object.keys(item).map((method) => `${method.toUpperCase()} ${path}`)));
+  }
   // purge/1, on every operation there is by now (each rewritten, never a shared constant's own object changed); `changed`
   // is info's own list. Every route of a purged run or agent, and each that writes to an agent its body names (a trigger
   // made for it or moved to it, a template applied onto it), which a purged one refuses.

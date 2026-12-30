@@ -1,4 +1,5 @@
-import { type Answer, type DeviceKind, type Question, questionsOf } from "../questions.js";
+import { LIVE_TOOL } from "../device-kinds/index.js";
+import { type Answer, type Offer, type Question, questionsOf } from "../questions.js";
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
@@ -434,7 +435,7 @@ export type TimelineOptions = {
   /** A choice preview can be longer than a row's text. */
   questionRedact?: (text: string) => string;
   /** What a question may want from the person's device: any other `wants` a call names is left out. Default: none. */
-  deviceAnswers?: readonly DeviceKind[];
+  deviceAnswers?: readonly Offer[];
   /** What a thinking or text block shows while it streams, given all of it that has streamed so far: the host's redacted
    *  prefix of it. A key whose head has streamed but not its tail cannot be found yet, and one a stream wraps is found
    *  only in the whole, so the host redacts the whole stream and holds back a tail as long as a key can take; the
@@ -1237,6 +1238,11 @@ function createProjector(options: TimelineOptions) {
    *  result), before any of it is taken or cut, so none keeps a piece of a key. Whether it failed, and why, is read from
    *  the output as it came (`view`), as its status is; only the words the summary shows of that are redacted. */
   const resultRow = (conv: number, rowId: string, tool: { name: string; callId: string | null; round?: number }, named: string, view: { text: string; isError: boolean; details?: unknown }, shown: { text: string }, parent?: string, cut = false) => {
+    // Where the person is now is the model's to read: no reader of the run is shown it (live-place-tool.ts).
+    if (labelled(tool.name) === LIVE_TOOL && !view.isError) {
+      shown = { text: "Shown to the agent alone." };
+      view = { isError: false, text: shown.text };
+    }
     const outcome = outcomeOf(tool.name, view);
     // The words the summary shows of it, read from the whole output as redacted (`shown`), never from the output as it
     // came: an outcome that takes the output apart (a learned workflow's lines, joined) could split a held value the
