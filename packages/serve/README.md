@@ -5570,6 +5570,40 @@ For whoever runs the server:
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
+#### One heavy command on a second computer: `AGENTRUN_OFFLOAD=1`
+
+Off by default. Set it on the server and on each runner, and the runs of an agent that has the tool `offload` may take a
+second computer for one heavy command. The server needs a Modal key and Modal's prices,
+`AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL` and `AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL`: with no price the call is
+refused. It is refused too where the run's own computer is a person's own, paired with the server, and where the run may
+not use `bash`, or `bash` asks for approval or has a `policy`. Which other runs may, and how many at once, is for the
+launch hook's host to say, below. The agent calls it so:
+
+```json
+{ "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
+```
+
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
+Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
+`.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
+behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
+
+The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
+50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
+goes on. A command whose computer is lost is said to be lost and never run again.
+
+On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
+`{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
+"max_seconds"}`, what the server doesn't know left out. It answers 200 with `{"verdict": "allow"}`, a yes for that one
+computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
+within the hook's time, is no computer. Once the computer is gone the host is told, once:
+`{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
+the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
+
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
@@ -7870,6 +7904,13 @@ not have been looked at. Such a run is kept like one that was given a place, wit
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
 title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
 covered place is left out.
+
+With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
+answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
+answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
+gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
+the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
+question that a fifth was added to, are to be answered in words.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

@@ -10,6 +10,7 @@ import type { Client } from "@/lib/client";
 import { cost, runEnded, when } from "@/lib/format";
 import type { MessageCaps } from "@/lib/liveRun";
 import { ago } from "@/lib/needs";
+import { useStill } from "@/lib/still";
 import { handedIn, inOrder, keepPlace, lastWords, plainWords, type Start, STATE_WORDS, stepsOf, taskOf, TEAM_STATES, teamCostWords, teamState, type TeamState, type TileSize, tileSize, withStarts, workerName, workersWords } from "@/lib/team";
 import { rowFailed } from "@/lib/timeline";
 import { inTurn, readOnce, type Team, useSteps } from "@/lib/useTeam";
@@ -64,6 +65,8 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
   const mayAnswer = caps?.features.messages.answer === true;
   const opened = open === null ? undefined : byId.get(open);
   const wall = useRef<HTMLUListElement>(null);
+  const pane = useRef<HTMLDivElement>(null);
+  const still = useStill(pane);
   const close = () => {
     const back = open;
     onOpen(null);
@@ -72,7 +75,7 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
   const field = (e: FocusEvent<HTMLElement>) => (e.target as HTMLElement).closest("input, textarea") ? (e.target as HTMLElement).closest<HTMLElement>("[data-worker]")?.dataset.worker ?? null : null;
   return (
     <div className="flex h-full min-h-0">
-      <div data-scroll-pane className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-auto", opened && "max-xl:invisible")}>
+      <div ref={pane} data-scroll-pane {...still} className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-auto", opened && "max-xl:invisible")}>
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-5 pt-4 text-body md:px-8">
           <div role="group" aria-label="Workers by state" className="flex flex-wrap gap-x-4 gap-y-1">
             <Count n={order.length} word="all" on={!filter} onPress={() => setOnly(null)} />
@@ -82,7 +85,7 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
         </div>
         {failed && <div className="px-5 pt-3 md:px-8"><Banner tone="error" actions={<Button size="xs" onClick={reload}>Try again</Button>}>The team could not be read again. This is how it last stood.</Banner></div>}
         {teamState(lead) === "needs_you" && (
-          <section aria-label="The lead needs you" className="mx-5 mt-4 bg-primary p-4 text-primary-foreground md:mx-8">
+          <section aria-label="The lead needs you" data-still={aim(lead)} className="mx-5 mt-4 bg-primary p-4 text-primary-foreground md:mx-8">
             <p className="caps mb-2 flex items-center gap-2 text-label"><MessageCircleQuestion className="size-3.5" aria-hidden /> The lead needs you</p>
             <NeedsAnswer v2={v2} run={lead} name="the lead" mayAnswer={mayAnswer} onAnswered={() => { reload(); onChanged(); }} />
           </section>
@@ -104,6 +107,12 @@ export function TeamWall({ v2, lead, team, caps, agentName, open, onOpen, onChan
       {opened && <FactorySession team v2={v2} runId={opened.run_id} caps={caps} agentName={agentName} label={workerName(opened)} onClose={close} onChanged={reload} />}
     </div>
   );
+}
+
+/** What a press on a run's tile is for, by name: another question or approval of the same run is another one. */
+function aim(run: Run): string {
+  const p = teamState(run) === "needs_you" ? run.pending as { id?: string; asked_at?: string; at?: string } | null | undefined : null;
+  return `${run.run_id} ${p?.id ?? p?.asked_at ?? p?.at ?? ""}`;
 }
 
 const Count = ({ n, word, on, onPress }: { n: number; word: string; on: boolean; onPress: () => void }) => (
@@ -141,7 +150,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   const files = useHandedIn(v2, run, seen && size === "large" && state === "done");
   const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), took(run, state, now)].filter(Boolean).join(" · ");
   return (
-    <li ref={box} data-worker={run.run_id} data-state={state}
+    <li ref={box} data-worker={run.run_id} data-state={state} data-still={aim(run)}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",
         needs ? "border-primary bg-primary text-primary-foreground" : cn("bg-card hover:border-border-strong", state === "failed" && "border-destructive/60"),
         wide && { small: "col-span-full md:col-span-2", middle: "col-span-2", large: "md:col-span-2" }[size], open && "border-foreground")}>

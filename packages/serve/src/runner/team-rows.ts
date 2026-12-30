@@ -49,7 +49,7 @@ const NO_LIST = "your agent lists no agent you may start (its definition's tool_
 const UNREAD = "not started: your own rights can't be read just now.";
 /** Said of a file the run's cut withholds (file-under-cut.ts). It promises nothing: a later end of the worker
  *  counts no file written or changed since an earlier one (run-census.ts censusAfter). */
-const FILE_WITHHELD = "that file can't be shown or saved: this server can't tell what has to be cut from it. Reading it again won't change that.";
+const FILE_WITHHELD = "This file can't be read here. Reading it again won't change that. Ask the worker for its branch or pull request, or for the change in words.";
 /** The most of a worker's extra rights a refusal names. */
 const MORE_SHOWN = 10;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };

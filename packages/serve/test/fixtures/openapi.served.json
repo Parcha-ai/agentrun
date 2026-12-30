@@ -7993,7 +7993,7 @@
                               "estimate",
                               "unpriced"
                             ],
-                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
+                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, or it is a second computer's time the run never booked, all in `unheld_quantity`: at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
                           },
                           "provider_micros": {
                             "type": [
@@ -8309,7 +8309,7 @@
                               "estimate",
                               "unpriced"
                             ],
-                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
+                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, or it is a second computer's time the run never booked, all in `unheld_quantity`: at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
                           },
                           "attempt": {
                             "type": [
@@ -8665,7 +8665,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "`sandbox`, `desktop` or `phone`. Null when not known."
+                            "description": "`sandbox`, `desktop` or `phone`; `offload` for a second computer the run took for one heavy command, whose `provider_id` starts with `making:` until its provider named it. Null when not known."
                           },
                           "gpu": {
                             "type": [
@@ -33621,6 +33621,7 @@
                           "calendar_events",
                           "wake",
                           "team",
+                          "offload",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -33869,6 +33870,7 @@
                         "calendar_events",
                         "wake",
                         "team",
+                        "offload",
                         "browser",
                         "subagent",
                         "pdf_pages",
@@ -34134,6 +34136,20 @@
                     }
                   },
                   "team": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "ask",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
+                  "offload": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -34417,6 +34433,7 @@
                           "calendar_events",
                           "wake",
                           "team",
+                          "offload",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -69566,6 +69583,7 @@
                     "calendar_events",
                     "wake",
                     "team",
+                    "offload",
                     "browser",
                     "subagent",
                     "pdf_pages",
@@ -69935,6 +69953,20 @@
                     },
                     "description": "An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.",
                     "x-agentrun-serve": "runteams/1"
+                  }
+                }
+              },
+              "offload": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "ask",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
                   }
                 }
               },

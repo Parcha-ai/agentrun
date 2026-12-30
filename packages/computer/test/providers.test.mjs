@@ -208,6 +208,10 @@ test("every provider's descriptor declares network beside mounts: the network fo
 	assert.deepEqual(index.descriptorOf("orgo").network, ["none"]);
 });
 
+test("one provider's descriptor sets secondComputer, where a run's second computer is made, and only as true", () => {
+	assert.deepEqual(index.DESCRIPTORS.filter((descriptor) => "secondComputer" in descriptor).map((descriptor) => [descriptor.id, descriptor.secondComputer]), [["modal", true]]);
+});
+
 test("at most one provider's descriptor sets defaultBox, the box a new agent that names no place is given, and only as true: a second would leave which box that is to the registry's order", () => {
 	const defaults = index.DESCRIPTORS.filter((descriptor) => "defaultBox" in descriptor);
 	assert.ok(defaults.length <= 1, `one default box at most: ${defaults.map((descriptor) => descriptor.id).join(", ")}`);

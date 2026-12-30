@@ -1,6 +1,6 @@
 // The janitor: ends computers whose deadline has passed, for a provider whose vendor does not end them itself; and, on a
 // takeover, the run's computers of an older claim.
-import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
+import { epochOf, epochProblem, ownerOf, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, runProblem } from "./labels.js";
 import type { CallContext, ComputerCapabilities, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef } from "./provider.js";
 import { type ComputerError, fail, failAs, ok, type Result } from "./result.js";
 
@@ -226,6 +226,8 @@ export async function releaseOlder(provider: ComputerProvider, run: string, epoc
 	for (const info of listed.value) {
 		const { ref, labels } = info;
 		if (labels?.[RUN_LABEL] !== run || !matchesScope(labels)) continue;
+		// One with a role of its own beside the run's computer holds no folder of the run's: whoever made it lets it go.
+		if (labels[RUN_ROLE_LABEL] !== undefined) continue;
 		const read = epochOf(labels);
 		const owned = tenureOf(info, persistence).agent;
 		const starting = info.state === "starting";

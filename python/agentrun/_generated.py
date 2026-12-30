@@ -305,6 +305,7 @@ __all__ = [
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
+    "DefinitionInputToolSettingsOffload",
     "DefinitionInputToolSettingsOpenrouter",
     "DefinitionInputToolSettingsParallel",
     "DefinitionInputToolSettingsPdfPages",
@@ -345,6 +346,7 @@ __all__ = [
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
+    "DefinitionToolSettingsOffload",
     "DefinitionToolSettingsOpenrouter",
     "DefinitionToolSettingsParallel",
     "DefinitionToolSettingsPdfPages",
@@ -1229,6 +1231,7 @@ __all__ = [
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
+    "PutToolSettingsBodyOffload",
     "PutToolSettingsBodyOpenrouter",
     "PutToolSettingsBodyParallel",
     "PutToolSettingsBodyPdfPages",
@@ -2158,6 +2161,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
     team: DefinitionToolSettingsTeam
+    offload: DefinitionToolSettingsOffload
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2247,6 +2251,10 @@ class DefinitionToolSettingsWake(TypedDict, total=False):
 class DefinitionToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2857,6 +2865,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
     team: DefinitionInputToolSettingsTeam
+    offload: DefinitionInputToolSettingsOffload
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2946,6 +2955,10 @@ class DefinitionInputToolSettingsWake(TypedDict, total=False):
 class DefinitionInputToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionInputToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -14168,6 +14181,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
     team: PutToolSettingsBodyTeam
+    offload: PutToolSettingsBodyOffload
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14247,6 +14261,10 @@ class PutToolSettingsBodyWake(TypedDict, total=False):
 
 
 class PutToolSettingsBodyTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyOffload(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
