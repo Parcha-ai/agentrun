@@ -446,7 +446,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           ...(key && before ? { anyMode: true, receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, mode === "follow_up" ? { status: "queued", state: "working" } : before) }) } : {}),
           ...(kept !== undefined ? { questionAnswers: kept, answers: "question" as const } : {}),
           ...(said !== undefined ? { said } : {}), ...(forget ? { learn: false as const } : {}), ...(seal ? { launchSealed: seal } : {}), ...(beforeSubmit() ? { beforeSubmit: beforeSubmit() } : {}), ...(!structured && (expected === "steer" || expected === "answer") ? { steerOnly: true } : {}) });
-        return givesWhatStays(kept) ? givePlace(store, run.id, sent) : sent();
+        const stays = givesWhatStays(kept);
+        return stays ? givePlace(store, run.id, stays, sent) : sent();
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
         const current = await needRun(run.id);

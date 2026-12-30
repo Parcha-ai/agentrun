@@ -14,6 +14,7 @@ import { LAUNCH_HOOK_LATE_START_MS } from "../dist/trigger-launch-hook.js";
 import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { teamGoals } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -22,8 +23,9 @@ import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const answers = (status, body) => (res) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
 
-/** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers. */
-async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"] } = {}) {
+/** A server whose starts and messages go to a host that takes them, each through the API, unless `host.no` answers.
+ *  `starts`: what the host says with every start it makes. `faux` null: the real models' way, over the env's gateway. */
+async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person"], starts = {} } = {}) {
   const dir = await scratch(t);
   const log = join(dir, "log.ndjson");
   const sealKey = randomBytes(32);
@@ -45,17 +47,17 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
     return sent.kind === "message"
       ? server.api("POST", `/runs/${sent.run_id}/messages`, { content: `HOST SAYS ANOTHER AGENT WROTE: ${sent.input.content}`, trigger_firing }, headers)
-      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing }, headers);
+      : server.api("POST", `/agents/${sent.agent_id}/runs`, { input: sent.input, trigger_firing, ...starts }, headers);
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, triggerClock: clock, faux, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
+  const server = await (up = serve(t, { data, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] }));
   const api = (method, path, body) => server.api(method, path, body, headers);
   for (const [id, tools, agents] of [["w1", its], ["lead", ["team", "wake", "ask_person"], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
   }
-  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" } });
+  const run = await api("POST", "/agents/lead/runs", { input: { content: "Calls []" }, ...starts });
   const lead = run.body.run_id;
   await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
   const store = server.store;
@@ -71,8 +73,8 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     clock.to(new Date(at).toISOString());
   };
   const sent = (kind) => hook.got.map((one) => one.sent).filter((one) => one.team && one.kind === kind);
-  const worker = async (name, content = "Hello.") => {
-    assert.equal((await call({ action: "start", agent_id: "w1", name, content })).name, name);
+  const worker = async (name, content = "Hello.", more = {}) => {
+    assert.equal((await call({ action: "start", agent_id: "w1", name, content, ...more })).name, name);
     return until(async () => (await tick(), (await store.runs.list({ labels: { started_by: lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(host.taken)}`); });
   };
   const told = async (of) => (await api("GET", `/runs/${of}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary);
@@ -100,6 +102,29 @@ test("the host is handed whose worker a start makes and who wrote a message, the
   await until(async () => (await at.told(a)).filter((text) => text.startsWith("HOST SAYS")).length === 2, 60_000, "read").catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(at.host.taken)}`); });
   // Nothing else says a team: not the lead's own wake.
   assert.ok(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run).every((one) => one.team === undefined));
+});
+
+test("a team's only worker whose key is spent wakes no lead, though its run is over; once it went on with a new key, its end does, once", { timeout: 300_000 }, async (t) => {
+  let refusal;
+  const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
+  t.after(() => gateway.close());
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
+  const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+  const worker = await at.worker("a");
+  const kind = async () => (await at.api("GET", `/runs/${worker}`)).body.pending?.kind;
+  await until(async () => (await kind()) === "model_key_spent", 60_000, "it waits for a key");
+  assert.notEqual((await at.store.runs.get(worker)).endedAt, null, "its run is over");
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.deepEqual(told(), [], "no turn of the lead's");
+  assert.equal((await at.listed("a")).state, "waits", "list says it");
+  refusal = undefined;
+  const sent = await at.api("POST", `/runs/${worker}/messages`, { content: "Go on.", model_key: "not-a-secret-new" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await at.tick(), told().length > 0), 60_000, "the lead hears of its end");
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.equal(told().length, 1, "once");
+  assert.ok(told()[0].input.content.includes(`Run ${worker} ended: completed.`) && !told()[0].input.content.includes("waits for its person"), told()[0].input.content);
 });
 
 test("a host's final no is told to the lead with its words, tried once, and a busy one is tried again", { timeout: 200_000 }, async (t) => {
@@ -300,6 +325,11 @@ test("a person's message leaves a team's wake off that a person turned off, and 
   await at.store.triggers.update((await at.wake()).id, { enabled: false, disabled: off });
   assert.equal(await at.write(), 202);
   assert.deepEqual(await at.stands(), [false, OFF_BY_PERSON]);
+  // Turned off as it rests, too.
+  await at.store.triggers.update((await at.wake()).id, { enabled: false, disabled: { ...off, reason: WAKE_RESTS } });
+  assert.equal((await at.api("PATCH", `/triggers/${(await at.wake()).id}`, { enabled: false })).status, 200);
+  assert.equal(await at.write(), 202);
+  assert.deepEqual(await at.stands(), [false, OFF_BY_PERSON]);
   await at.store.triggers.update((await at.wake()).id, { enabled: true, disabled: null });
   at.host.news = REST;
   await at.end("a");
@@ -353,4 +383,49 @@ test("a stopped lead's wake rests until its person writes, and brings the news o
   const b = await at.worker("b");
   await follow(at.api, b, ["completed"], { deadlineMs: 60_000 });
   await until(async () => (await at.tick(), at.news().includes(b)), 60_000, "told");
+});
+
+/** A lead's wake put to rest by its host as another worker ends, while worker `a` waits for its person; then the lead's
+ *  person writes to it, `more` beside the words. The wake stands as `stands`, the wait is no news, and what `goesOn`
+ *  brings `a` to is told once. */
+async function writesWhileOneWaits(at, a, stands, goesOn, more = {}) {
+  const told = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  const wake = () => at.store.triggers.get(teamWakeId(at.lead));
+  at.host.news = REST;
+  await follow(at.api, await at.worker("other"), ["completed"], { deadlineMs: 60_000 });
+  await until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS), 60_000, "the lead's wake rests");
+  at.host.news = undefined;
+  const before = told().length;
+  const wrote = await at.api("POST", `/runs/${at.lead}/messages`, { content: "Calls []", ...more });
+  assert.equal(wrote.status, 202, JSON.stringify(wrote.body));
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  const { enabled, disabled } = await wake();
+  assert.deepEqual([enabled, disabled], [stands, null]);
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.equal(told().length, before, "the wait is no news");
+  await goesOn();
+  await until(async () => (await at.tick(), told().length > before), 60_000, "the lead hears of its end");
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+  assert.deepEqual(told().slice(before).map((one) => one.input.content.includes(`Run ${a} ended: completed.`)), [true], "once");
+}
+
+test("a lead whose person writes while a worker waits at its cap hears nothing of the wait, and of the worker's end once", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t, { faux: new URL("./fixtures/faux-wake-priced.mjs", import.meta.url).pathname });
+  const a = await at.worker("a", "Calls []", { max_cost_usd: 0.05 });
+  await until(async () => (await at.api("GET", `/runs/${a}`)).body.pending?.kind === "budget", 60_000, "it waits at its cap");
+  await writesWhileOneWaits(at, a, true, async () => assert.equal((await at.api("PATCH", `/runs/${a}`, { max_cost_usd: 5 })).status, 200));
+});
+
+test("a lead whose person writes while its only open worker's key is spent hears of that worker's end once, when it went on with a new key", { timeout: 300_000 }, async (t) => {
+  let refusal;
+  const gateway = await startFauxGateway({ text: "Answered.", refuse: () => refusal });
+  t.after(() => gateway.close());
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1,2" }, starts: { model_key: "not-a-secret-spent", on_model_key_spent: "wait" } });
+  refusal = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
+  const a = await at.worker("a");
+  await until(async () => (await at.api("GET", `/runs/${a}`)).body.pending?.kind === "model_key_spent", 60_000, "it waits for a key");
+  refusal = undefined;
+  assert.equal((await at.listed("a")).state, "waits", "list says it");
+  // Its lead, too, spends only its caller's keys: a message brings one.
+  await writesWhileOneWaits(at, a, false, async () => assert.equal((await at.api("POST", `/runs/${a}/messages`, { content: "Go on.", model_key: "not-a-secret-new" })).status, 202), { model_key: "not-a-secret-lead" });
 });
