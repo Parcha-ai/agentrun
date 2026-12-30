@@ -37,7 +37,7 @@ import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { hostKeyNow } from "../goal-says.js";
 import { goalWakeOf, needsOwnKey, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
-import { OFFLOAD_NOT_HERE, OFFLOAD_TOOL, offloadFor } from "../offload-names.js";
+import { OFFLOAD_NOT_HERE, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
 import { offloadCheckOf } from "../offload-check.js";
 import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
@@ -1866,7 +1866,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
-    offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadFor(deps.env, await store.runs.workspace(claim.runId)),
+    offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal) => {
       if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
       const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);

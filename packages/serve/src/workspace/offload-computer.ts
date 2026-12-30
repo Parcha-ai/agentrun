@@ -11,7 +11,7 @@
 import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
-import { FINAL_STATES, type Claim, type ComputerIntervalRow, type Store } from "../store/index.js";
+import type { Claim, ComputerIntervalRow, Store } from "../store/index.js";
 import { serverIdOf } from "./agent-computer.js";
 import { type ClaimComputer, type ClaimLaunch, claimRequestId, type ComputerForClaimDeps } from "./computer-for-claim.js";
 import { figuresOf, intervalWrites, stderrLog } from "./computer-intervals.js";
@@ -30,16 +30,15 @@ export type OffloadSize = (typeof OFFLOAD_SIZES)[number];
 const memoryMb = (size: OffloadSize): number => size * 4096;
 /** The longest it lives: its provider ends it then, whatever became of this server. */
 export const OFFLOAD_LIFE_MS = 60 * 60_000;
-/** The longest its create may take. */
-export const OFFLOAD_CREATE_MS = 10 * 60_000;
+/** The longest its create is waited for; and, from its row's opening, until when one never answered may still land. */
+const OFFLOAD_CREATE_MS = 5 * 60_000;
+export const OFFLOAD_LAND_MS = 10 * 60_000;
 /** How long a row may stand open with no sign of its computer: past it none can be alive, so the row is closed, the run's
  *  bill waits for it no longer, and what no claim held of its time is nobody's to pay. */
-export const OFFLOAD_LEFT_MS = OFFLOAD_LIFE_MS + OFFLOAD_CREATE_MS;
-/** The most of them the runs of one workspace have at once. */
-export const OFFLOAD_PER_WORKSPACE = 5;
+export const OFFLOAD_LEFT_MS = OFFLOAD_LIFE_MS + OFFLOAD_LAND_MS;
 /** How long letting one go may take: its own bound, never the last save's. */
 export const OFFLOAD_LET_GO_MS = 15_000;
-/** How often a claim looks again for one an earlier claim left. */
+/** How often a claim looks again for one it or an earlier claim left. */
 const LOOK_AGAIN_MS = 60_000;
 
 /** The name a row is opened under before its computer has an id. */
@@ -93,7 +92,7 @@ export type LeftOf = {
   readonly may: () => Promise<boolean>;
 };
 /**
- * The second computers earlier claims of a run left, let go by the provider's own list of the run's computers with the
+ * The second computers a run's claims left, let go by the provider's own list of the run's computers with the
  * label. Asks nothing where the run has no open row of one. Answers how many rows still stand open: one whose create may
  * yet land, one whose delete failed, all of them where the provider did not answer; past OFFLOAD_LEFT_MS a row is closed
  * all the same. Never throws.
@@ -147,27 +146,22 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       await writes.ended(row.provider, one.ref.id);
       open = open.filter((left) => left !== row);
     }
-    // Not in the list: one that had its id is gone at its provider; one being made may still land until its create's bound.
-    for (const row of open) if (over(row) || (!kept.has(row.providerId) && (!waiting(row) || now() - row.startedAt >= OFFLOAD_CREATE_MS))) await close(row);
+    // Not in the list: one that had its id is gone at its provider; one being made may still land until OFFLOAD_LAND_MS.
+    for (const row of open) if (over(row) || (!kept.has(row.providerId) && (!waiting(row) || now() - row.startedAt >= OFFLOAD_LAND_MS))) await close(row);
   } catch (error) {
     log(`run ${runId}'s second computer could not be let go: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
   }
   return open.length;
 }
 
-/** The janitor's pass: every open row whose run is over (its end's own step did not get to it), or that stands longer
- *  than any of them lives. */
+/** The janitor's pass: every run with an open row that no claim holds now, over or at rest: a rest's own let-go may have
+ *  failed, or its runner died. A claim that starts meanwhile moves the run's epoch on, and what is its own is left to it. */
 export async function sweepOffload(deps: LeftDeps & { readonly store: LeftDeps["store"] & Pick<Store, "runs"> }): Promise<void> {
-  const rows = (await deps.store.computerIntervals?.openOf?.(OFFLOAD)) ?? [];
-  const now = deps.now ?? Date.now;
-  for (const [runId, row] of new Map(rows.map((one) => [one.runId, one]))) {
-    const over = async (): Promise<boolean> => {
-      const run = await deps.store.runs.get(runId);
-      return !run || now() - row.startedAt >= OFFLOAD_LEFT_MS || (FINAL_STATES.includes(run.state) && (await deps.store.runs.heldAt(runId)) === undefined);
-    };
-    if (!(await over())) continue;
-    const run = await deps.store.runs.get(runId);
-    await letGoLeft(deps, { runId, ...(run ? { startedAt: run.startedAt } : {}), below: Number.MAX_SAFE_INTEGER, may: over });
+  const { runs, computerIntervals } = deps.store;
+  for (const runId of new Set(((await computerIntervals?.openOf?.(OFFLOAD)) ?? []).map((row) => row.runId))) {
+    const run = await runs.get(runId);
+    const may = async (): Promise<boolean> => (await runs.heldAt(runId)) === undefined && (await runs.get(runId))?.epoch === run?.epoch;
+    if (await may()) await letGoLeft(deps, { runId, ...(run ? { startedAt: run.startedAt } : {}), below: run ? run.epoch + 1 : Number.MAX_SAFE_INTEGER, may });
   }
 }
 
@@ -193,20 +187,32 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
   const { runId, epoch, startedAt } = launch;
   const holds = async (): Promise<boolean> => claimHolds((id) => store.runs.get(id), launch)().catch(() => false);
   const own: LeftDeps = { store, computers: deps, ...(deps.compute ? { env: deps.compute.env } : {}), sealKey: deps.sealKey, log, now };
-  const look = (): Promise<number> => letGoLeft(own, { runId, startedAt, below: epoch, may: holds });
-  // Beside the claim's start, never in its way: again each minute while a create an earlier claim sent may still land.
-  const first = epoch > 1 ? look() : Promise.resolve(0);
-  const again = (left: number): void => {
-    if (left > 0) setTimeout(() => void holds().then((mine) => (mine ? look().then(again) : undefined)), LOOK_AGAIN_MS).unref();
+  // One that isn't known to be gone, an earlier claim's or (once `below` takes it in) this one's own: looked for beside
+  // the claim's start, and each minute until it is; none is made meanwhile. Never while this claim has one standing.
+  let below = epoch;
+  let left: Promise<number> = Promise.resolve(0);
+  let owed: OffloadCheck | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const later = (): void => {
+    clearTimeout(timer);
+    timer = setTimeout(() => void holds().then((mine) => (!mine ? undefined : standing ? later() : again())), LOOK_AGAIN_MS).unref();
   };
-  void first.then(again);
+  const again = (): void => {
+    left = letGoLeft(own, { runId, startedAt, below, may: holds });
+    void left.then((count) => (count === 0 ? owed?.ended(OFFLOAD_PROVIDER) : later()));
+  };
 
-  /** `over`: its making's end, whatever came of it; `end`: lets go of what was made. */
-  type Standing = { readonly stop: AbortController; end: (() => Promise<void>) | undefined; over: Promise<unknown>; ending?: Promise<void> };
+  /** `over`: its making's end, whatever came of it; `end`: lets go of what was made; `lost`: not known to be gone. */
+  type Standing = { readonly stop: AbortController; readonly check: OffloadCheck | undefined; lost?: true; end: (() => Promise<void>) | undefined; over: Promise<unknown>; ending?: Promise<void> };
   let standing: Standing | undefined;
   let taken = 0;
+  if (epoch > 1) again();
   const finish = (one: Standing): Promise<void> => (one.ending ??= one.over.then(() => one.end?.()).catch(() => undefined).then(() => {
-    if (standing === one) standing = undefined;
+    standing = undefined;
+    if (!one.lost) return;
+    owed = one.check;
+    below = epoch + 1;
+    again();
   }));
   const letGo = async (why: string): Promise<boolean> => {
     const one = standing;
@@ -217,10 +223,11 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     return true;
   };
 
-  const make = async (size: OffloadSize, one: Standing, signal: AbortSignal, check: OffloadCheck | undefined): Promise<OffloadComputer | string> => {
+  const make = async (size: OffloadSize, one: Standing, signal: AbortSignal): Promise<OffloadComputer | string> => {
     const { compute, spec: specOf } = deps;
     const intervals = store.computerIntervals;
-    if ((await first) > 0 && (await look()) > 0) return "The run's earlier second computer is not known to be gone yet. Try again in a few minutes.";
+    if ((await left) > 0) again();
+    if ((await left) > 0) return "The run's earlier second computer is not known to be gone yet. Try again in a few minutes.";
     if (!compute?.ledger.paid || !intervals?.made || !intervals.openOf) return "This run's second computer could not be billed here, so none was made.";
     const secrets: string[] = [];
     const found = await offloadProvider(own, secrets, { claim: { runId, epoch }, boxAllow: launch.boxAllow ?? "none" });
@@ -245,38 +252,33 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     const beside = (ledger: ComputeLedger) => ledgerWith(ledger, {
       pause: async () => void letGo("the run's spend cap has no room for more of its time"),
     });
+    const request = `${claimRequestId(launch)}#${OFFLOAD}-${(taken += 1)}`;
     const meterOn = (ledger: ComputeLedger, records: boolean) => computeMeter({ env: compute.env, ledger: beside(ledger), runId, now, log, ...(records ? { booked: written.booked, owed: written.owed, custody: written.custody } : {}), ...(compute.every ? { every: compute.every } : {}) });
     const meter = compute.runner ? teeMeter(meterOn(compute.runner, false), meterOn(compute.ledger, true)) : meterOn(compute.ledger, true);
-    const ahead = await meter.before(entry.id, figuresOf(asked), signal);
-    const costs = priced.some((resource) => resource.usdPerSecond > 0);
-    if (!ahead && costs) return "The run's spend cap can't judge a second computer yet, so none was made. Try again.";
-
-    const request = `${claimRequestId(launch)}#${OFFLOAD}-${(taken += 1)}`;
+    // The host's yes is for this one alone, and an old one is no yes.
+    const refused = await one.check?.ask({ provider: entry.id, cpus: size, memory_mb: memoryMb(size), max_seconds: OFFLOAD_LIFE_MS / 1000 });
+    if (refused !== undefined) return refused;
+    const allowedAt = now();
     const placeholder = `${MAKING}${request}`;
-    /** Nothing was made, or it is not known: the row goes, or stays for whoever looks next. */
-    const none = async (words: string, sure: boolean): Promise<string> => {
+    let ahead: Awaited<ReturnType<typeof meter.before>>;
+    /** Nothing was made (`sure`), or it is not known: the row goes, or stays for `look`. */
+    const none = async (words: string, sure = true): Promise<string> => {
       await ahead?.drop();
-      if (sure) {
-        await intervals.made!(entry.id, placeholder, null).catch(() => undefined);
-        check?.ended(entry.id);
-      }
+      if (sure && (await intervals.made!(entry.id, placeholder, null).then(() => true, () => false))) one.check?.ended(entry.id);
+      else one.lost = true;
       return words;
     };
-    const openedAt = now();
-    await intervals.opened({ runId, provider: entry.id, providerId: placeholder, kind: OFFLOAD, ...figuresOf(asked), startedAt: openedAt });
-    const workspace = await store.runs.workspace?.(runId);
-    if (workspace) {
-      // Counted once its own row stands, so of two at the same moment each sees the other: the earlier row goes first.
-      const before = (await intervals.openOf(OFFLOAD)).filter((row) => row.providerId !== placeholder && (row.startedAt < openedAt || (row.startedAt === openedAt && (!waiting(row) || row.providerId < placeholder))));
-      const mine = (await Promise.all(before.map((row) => store.runs.workspace!(row.runId)))).filter((one) => one === workspace);
-      if (mine.length >= OFFLOAD_PER_WORKSPACE) return none(`This workspace has ${OFFLOAD_PER_WORKSPACE} second computers already, the most it may. Try again once one is done.`, true);
+    if (signal.aborted) return none("The run was stopped before its second computer was made.");
+    try {
+      await intervals.opened({ runId, provider: entry.id, providerId: placeholder, kind: OFFLOAD, ...figuresOf(asked), startedAt: now() });
+      ahead = await meter.before(entry.id, figuresOf(asked), signal);
+    } catch (error) {
+      await none("");
+      throw error;
     }
-    // The host's yes last, so it is fresh at the create: it is for this one alone, and an old one is no yes.
-    const refused = await check?.ask({ provider: entry.id, cpus: size, memory_mb: memoryMb(size), max_seconds: OFFLOAD_LIFE_MS / 1000 });
-    if (refused !== undefined) return none(refused, true);
-    const allowedAt = now();
-    if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.", true);
-    if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.", true);
+    if (!ahead && priced.some((resource) => resource.usdPerSecond > 0)) return none("The run's spend cap can't judge a second computer yet, so none was made. Try again.");
+    if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
+    if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.");
     const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
@@ -286,18 +288,20 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     const ref = { id: created.value.id, name: created.value.name };
     const figures = figuresOf(asked, created.value.resources);
     let connection: ComputerConnection | undefined;
+    // Its row by its own id before anything else: with none, no one could find what it costs.
+    const named = await intervals.made(entry.id, placeholder, ref.id, figures).catch(() => false);
     one.end = async () => {
       await within(1_000, Promise.resolve(connection?.close()).then(() => ok(undefined)));
       // A claim the run moved past sends nothing more, not even this: the claim that has it lets it go.
       const released = (await holds()) ? await within(OFFLOAD_LET_GO_MS, provider.release(ref, "delete")) : undefined;
       await within(OFFLOAD_LET_GO_MS, meter.stop(entry.id, ref.id).then(() => ok(undefined)));
-      if (released && goneBy(released)) {
+      if (named && released && goneBy(released)) {
         await written.ended(entry.id, ref.id);
-        check?.ended(entry.id);
-      } else log(`run ${runId}'s second computer ${ref.name} is not known to be gone (${released && !released.ok ? redactedProviderText(released.error, secrets) : "a later claim holds the run"}): the run's next claim, its end or the janitor lets it go`);
+        return one.check?.ended(entry.id);
+      }
+      one.lost = true;
+      log(`run ${runId}'s second computer ${ref.name} is not known to be gone (${released && !released.ok ? redactedProviderText(released.error, secrets) : released ? "its row was not written" : "a later claim holds the run"}): asked for again by the claim that holds the run, its end or the janitor`);
     };
-    // Its row by its own id before anything else: with none, no one could find what it costs.
-    const named = await intervals.made(entry.id, placeholder, ref.id, figures).catch(() => false);
     await meter.start(entry.id, ref.id, figures, ahead);
     if (!named || signal.aborted) return "The second computer was let go before its command ran.";
     const connected = await provider.connect(ref).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
@@ -314,10 +318,11 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     letGo,
     async take(size, signal, check) {
       if (standing) return { ok: false, words: "The run has a second computer already: one at a time." };
-      const one: Standing = { stop: new AbortController(), end: undefined, over: Promise.resolve() };
+      const one: Standing = { stop: new AbortController(), check, end: undefined, over: Promise.resolve() };
       standing = one;
-      const making = make(size, one, signal ? AbortSignal.any([signal, one.stop.signal]) : one.stop.signal, check).catch((error: unknown) => {
-        if (error instanceof ComputeRefused) return `No second computer was made: ${error.message}`;
+      const making = make(size, one, signal ? AbortSignal.any([signal, one.stop.signal]) : one.stop.signal).catch((error: unknown) => {
+        const needs = error instanceof ComputeRefused ? error.figures : undefined;
+        if (error instanceof ComputeRefused) return `No second computer was made: ${error.message}${needs ? `\nneeds_usd=${needs.needsUsd} spent_usd=${needs.spentUsd} least_cap_usd=${needs.leastCapUsd}` : ""}`;
         log(`run ${runId}'s second computer was not made: ${redactedProviderText(error instanceof Error ? error : String(error), [])}`);
         return "No second computer could be made.";
       });

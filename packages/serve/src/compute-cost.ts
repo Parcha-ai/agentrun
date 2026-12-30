@@ -238,6 +238,10 @@ type Hold = { drop(): Promise<void> };
 /** A computer the claim refused to create: the cap had no room for its first stretch. Its words are the cap's. */
 export class ComputeRefused extends Error {
   readonly code = "spend_cap_reached";
+  /** What was missing, for a refusal for room. */
+  constructor(message: string, readonly figures?: Refusal["figures"]) {
+    super(message);
+  }
 }
 
 export interface ComputeMeter {
@@ -424,7 +428,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       // the computer's first stretch is held, owed, once it can (start), before the run's first request is judged.
       if (!ledger.paid || usd === 0 || ledger.judges?.() === false || ledger.holdsAhead?.() === false) return undefined;
       const held = await holdOf(provider, usd, basisOf(provider, priced));
-      if ("refused" in held) throw new ComputeRefused(held.refused);
+      if ("refused" in held) throw new ComputeRefused(held.refused, held.refusal?.figures);
       return held.hold;
     },
     start(provider, providerId, figures, ahead) {

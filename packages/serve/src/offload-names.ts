@@ -3,13 +3,9 @@
 import type { OffloadSize } from "./workspace/offload-computer.js";
 
 export const OFFLOAD_TOOL = "offload";
-/** The workspaces whose runs may take a second computer, by id, separated by commas. Unset or empty: none. */
-export const OFFLOAD_WORKSPACES_ENV = "AGENTRUN_OFFLOAD_WORKSPACES";
-const listed = (env: NodeJS.ProcessEnv | undefined): string[] => (env?.[OFFLOAD_WORKSPACES_ENV] ?? "").split(",").map((one) => one.trim()).filter(Boolean);
-/** Whether any workspace of this server has it. */
-export const offloadAnywhere = (env: NodeJS.ProcessEnv | undefined): boolean => listed(env).length > 0;
-/** Whether runs of `workspace` have it. */
-export const offloadFor = (env: NodeJS.ProcessEnv | undefined, workspace: string | null | undefined): boolean => typeof workspace === "string" && listed(env).includes(workspace);
+/** The operator's switch: `1` on, anything else off. Who may have one is the launch hook's host's to say (offload-check.ts). */
+export const OFFLOAD_ENV = "AGENTRUN_OFFLOAD";
+export const offloadOn = (env: NodeJS.ProcessEnv | undefined): boolean => env?.[OFFLOAD_ENV] === "1";
 export const OFFLOAD_NOT_HERE = "A second computer isn't available to this run.";
 
 /** The folder of the run's own what comes back is written to. */

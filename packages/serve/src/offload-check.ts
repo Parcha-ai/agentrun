@@ -3,7 +3,7 @@
 // `{"verdict": "allow"}` or `{"verdict": "refuse", "message": "..."}`; any other answer, or none in time, is no computer. A
 // yes is for the one computer it was asked about: used once, within OFFLOAD_YES_MS. The host is told once that computer is
 // gone (`computer_ended`), with nothing waited for. Neither says the command or a file's name. A server with no launch hook
-// asks nobody: its operator's list of workspaces is the whole say.
+// asks nobody: its operator's switch is the whole say.
 import { randomUUID } from "node:crypto";
 import { type AskStore, asked, type ComputerCheckQuestion, hostWordsOf, openVerdict, readLearningJudge } from "./learning-judge.js";
 import { LAUNCH_HOOK_TIMEOUT_MS } from "./trigger-launch-hook.js";

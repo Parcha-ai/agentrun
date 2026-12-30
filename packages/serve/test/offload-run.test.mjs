@@ -186,8 +186,8 @@ test("a command past the computer's life is stopped with its log kept; no comput
   const slow = await one.run({ command: "echo begun; sleep 30" }, { limits: { runMs: 1500 } });
   assert.match(slow.text, /^Stopped after \d+ s: a second computer lives 60 minutes at most/);
   assert.match(slow.text, /begun$/);
-  one.state.refuse = "This workspace has 5 second computers already, the most it may.";
-  assert.match((await one.run({ command: "true" })).text, /^This workspace has 5/);
+  one.state.refuse = "This server's host says no.";
+  assert.match((await one.run({ command: "true" })).text, /^This server's host says no/);
   one.state.refuse = undefined;
   const stopped = await one.run({ command: "true" }, { signal: AbortSignal.abort() });
   assert.match(stopped.text, /^Not run: the call was stopped/);
@@ -206,12 +206,11 @@ test("the call's arguments: a size of the three, paths inside alone; the names t
   for (const name of ["env.ts", "src/keys.ts", "README.md", "idea.txt"]) assert.equal(secretName(name), false, name);
 });
 
-/** A runner's held side for a run of workspace `workspace` granted the tool, its process's deps over a channel. */
-async function served(t, one, { env = {}, workspace = "ws-1", tools = ["offload"], computer } = {}) {
+/** A runner's held side for a run granted the tool, its process's deps over a channel. */
+async function served(t, one, { env = {}, tools = ["offload"], computer } = {}) {
   const { store } = await storeOn(t);
-  const over = new Proxy(store, { get: (target, key) => key !== "runs" ? Reflect.get(target, key, target) : new Proxy(target.runs, { get: (runs, name) => name === "workspace" ? async () => workspace : typeof runs[name] === "function" ? runs[name].bind(runs) : runs[name] }) });
   const own = computer === null ? undefined : computer ?? { kind: "sandbox", computer: { id: "own", client: one.own.client }, machine: { folder: one.root, files: `${one.root}-files` } };
-  const deps = { store: over, sealKey: Buffer.alloc(32, 1), env, data: one.base, computerForClaim: async () => ({ computer: own, offload: one.computers, release: async () => {} }) };
+  const deps = { store, sealKey: Buffer.alloc(32, 1), env, data: one.base, computerForClaim: async () => ({ computer: own, offload: one.computers, release: async () => {} }) };
   const reads = { claim: { runId: "run-own", epoch: 1 }, run: { agentId: "agent-own", revisionId: "rev-own", signInHanded: null }, launch: { input: { content: "Hello." } }, revision: { kind: "agentic", body: { tools } }, claimed: {} };
   const { held } = heldFor(deps, reads, heldRedactor(secretRedactor([HELD])), () => {});
   const [a, b] = duplexPair();
@@ -222,25 +221,25 @@ async function served(t, one, { env = {}, workspace = "ws-1", tools = ["offload"
   const ours = childDeps({ claim: reads.claim, data: one.base, signal: new AbortController().signal }, {}, {}, child.remote("held"), child);
   return { held, claim: () => ours.computerForClaim({}, {}, { hadComputer: async () => false }) };
 }
-const LISTED = { AGENTRUN_OFFLOAD_WORKSPACES: "ws-0, ws-1" };
+const ON = { AGENTRUN_OFFLOAD: "1" };
 
-test("off by default: with no setting, another workspace, or no grant, the tool is not offered and a call by name is refused", async (t) => {
+test("off by default: with no switch or no grant, the tool is not offered and a call by name is refused", async (t) => {
   const one = world(t);
   assert.equal(toolsView({}).find((tool) => tool.name === "offload").available, false);
-  assert.equal(toolsView(LISTED).find((tool) => tool.name === "offload").available, true);
-  for (const more of [{}, { env: LISTED, workspace: "ws-2" }, { env: LISTED, workspace: undefined }, { env: LISTED, tools: ["bash"] }]) {
-    const { held, claim } = await served(t, one, { ...more, ...("workspace" in more && more.workspace === undefined ? { workspace: null } : {}) });
+  assert.equal(toolsView(ON).find((tool) => tool.name === "offload").available, true);
+  for (const more of [{}, { env: { AGENTRUN_OFFLOAD: "ws-1" } }, { env: ON, tools: ["bash"] }]) {
+    const { held, claim } = await served(t, one, more);
     await claim();
     assert.equal(await held.offloadOffered(), false);
     await assert.rejects(held.offloadCall({ command: "true", size: 4 }, "call-1"), /isn't available to this run/);
   }
   assert.deepEqual(one.state.sizes, []);
-  assert.deepEqual(await bindOffload({ env: LISTED, install: () => assert.fail("nothing to install") }), { tools: [], extensions: [] }, "off a runner nothing is offered");
+  assert.deepEqual(await bindOffload({ env: ON, install: () => assert.fail("nothing to install") }), { tools: [], extensions: [] }, "off a runner nothing is offered");
 });
 
-test("a listed workspace's run: the runner does the whole call, its answer cut of held values, and the run's process never holds the second computers", async (t) => {
+test("switched on: the runner does the whole call, its answer cut of held values, and the run's process never holds the second computers", async (t) => {
   const one = world(t);
-  const { held, claim } = await served(t, one, { env: LISTED });
+  const { held, claim } = await served(t, one, { env: ON });
   const handed = await claim();
   assert.equal("offload" in handed, false, "the run's process is handed its own computer alone");
   assert.equal(await held.offloadOffered(), true);
@@ -259,7 +258,7 @@ test("a listed workspace's run: the runner does the whole call, its answer cut o
   const { tools } = await bindOffload({ env: {}, install: (extension) => installed.push(extension) });
   assert.deepEqual([tools.map((tool) => tool.name), tools[0].replay, installed.length], [["offload"], "unsafe", 1]);
   assert.match(text(await tools[0].execute({ command: "echo by the tool", size: 4 }, { callId: "call-3" })), /by the tool$/);
-  const none = await served(t, one, { env: LISTED, computer: null });
+  const none = await served(t, one, { env: ON, computer: null });
   await none.claim();
   assert.match(text(await none.held.offloadCall({ command: "true", size: 4 }, "call-1")), /no computer with a folder/);
 });

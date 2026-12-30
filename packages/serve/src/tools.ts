@@ -16,7 +16,7 @@ import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
 import "./offload-label.js";
-import { OFFLOAD_SUMMARY, OFFLOAD_TOOL, OFFLOAD_WORKSPACES_ENV, offloadAnywhere } from "./offload-names.js";
+import { OFFLOAD_ENV, OFFLOAD_SUMMARY, OFFLOAD_TOOL, offloadOn } from "./offload-names.js";
 import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL } from "./team.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
@@ -1136,11 +1136,11 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     nodes: false,
     bind: async (host) => (await import("./team-tool.js")).bindTeam(host),
   },
-  // One heavy command on a second computer (offload-tool.ts), for runs of the workspaces the setting lists.
+  // One heavy command on a second computer (offload-tool.ts).
   [OFFLOAD_TOOL]: {
     summary: OFFLOAD_SUMMARY,
     needs: [],
-    off: (env) => (offloadAnywhere(env) ? undefined : `Needs ${OFFLOAD_WORKSPACES_ENV} on the server to list the workspace`),
+    off: (env) => (offloadOn(env) ? undefined : `Needs ${OFFLOAD_ENV}=1 on the server`),
     nodes: false,
     bind: async (host) => (await import("./offload-tool.js")).bindOffload(host),
   },

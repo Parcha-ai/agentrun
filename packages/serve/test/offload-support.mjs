@@ -66,7 +66,7 @@ export function ledgerOf(cap = 1000) {
   const ledger = {
     paid: {
       admit: async (request) => {
-        if (request.owed !== true && spent() + held() + request.holdUsd > state.cap + 1e-9) throw Object.assign(new Error("the run's cap has no room for this"), { code: "spend_cap_reached", forGood: true });
+        if (request.owed !== true && spent() + held() + request.holdUsd > state.cap + 1e-9) throw Object.assign(new Error("the run's cap has no room for this"), { code: "spend_cap_reached", forGood: false, figures: { spentUsd: spent(), needsUsd: request.holdUsd, leastCapUsd: spent() + held() + request.holdUsd } });
         steps.set(request.id, request);
         holds.set(request.id, request.holdUsd);
       },
@@ -105,7 +105,7 @@ export function heldBy(store, state) {
         get(runs, name) {
           const value = Reflect.get(runs, name, runs);
           if (name === "get") return async (id) => over(await runs.get(id));
-          if (name === "heldAt") return async () => undefined;
+          if (name === "heldAt") return async (id) => state[id]?.runner ? state[id].epoch : undefined;
           return typeof value === "function" ? value.bind(runs) : value;
         },
       });

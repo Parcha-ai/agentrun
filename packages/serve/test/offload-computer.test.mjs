@@ -8,7 +8,7 @@ import { claimOf, computersOf, heldBy, ledgerOf, PRICES, ROLE, started, stretche
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
-const { apartFromOffload, letGoLeft, OFFLOAD_LEFT_MS, OFFLOAD_LIFE_MS, OFFLOAD_PER_WORKSPACE, sweepOffload } = await import("../dist/workspace/offload-computer.js");
+const { apartFromOffload, letGoLeft, OFFLOAD_LAND_MS, OFFLOAD_LEFT_MS, OFFLOAD_LIFE_MS, sweepOffload } = await import("../dist/workspace/offload-computer.js");
 const { startJanitor } = await import("../dist/workspace/computer-janitor.js");
 const { computeMeter } = await import("../dist/compute-cost.js");
 const { intervalWrites } = await import("../dist/workspace/computer-intervals.js");
@@ -34,6 +34,12 @@ async function setUp(t, { cap, on, epoch = 1 } = {}) {
   const left = (more = {}) => ({ store, computers: computersOf(account), env: {}, sealKey: randomBytes(32), now: () => clock.at, log: (line) => lines.push(line), ...more });
   return { store, real, holds, clock, account, run, lines, time, claim, rows, left };
 }
+/** Once `check` holds, with setTimeout stopped. */
+const turns = async (check) => {
+  for (let n = 0; n < 5_000 && !(await check()); n++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(await check());
+};
+const gone = (one) => turns(async () => one.account.machines.size === 0 && (await one.rows()).every((row) => row.endedAt !== null));
 const taken = async (claim, size = 4) => {
   const got = await claim.offload.take(size);
   assert.equal(got.ok, true, got.words);
@@ -158,7 +164,7 @@ test("the run's own next stretch goes before the second computer's: with room fo
 test("no room under the cap, no price here, or no ledger: refused in words, and nothing is asked of the provider", async (t) => {
   const one = await setUp(t, { cap: 0.0001 });
   const poor = await (await one.claim()).offload.take(16);
-  assert.match(poor.words, /No second computer was made: the run's cap has no room/);
+  assert.match(poor.words, /No second computer was made: the run's cap has no room.*\nneeds_usd=0.0864 spent_usd=0 least_cap_usd=0.0864$/, "with what was missing");
   one.run.state.cap = 100;
   const unpriced = await (await one.claim({ env: { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_MODAL: "" } })).offload.take(16);
   assert.equal(unpriced.words, "This server has no price for a second computer of 16 processors, so none was made.");
@@ -319,14 +325,78 @@ test("the run's own computer on the same provider is never taken for the second 
   assert.deepEqual(await ids(account.provider, { ...labels, [ROLE]: "offload" }), ["sb-2"]);
 });
 
-test(`a workspace has at most ${OFFLOAD_PER_WORKSPACE} at once`, async (t) => {
+test("two on the same provider at once stay two intervals, each with its own size, time and end", async (t) => {
   const one = await setUp(t);
-  for (let n = 2; n <= OFFLOAD_PER_WORKSPACE + 1; n++) {
-    await started(one.real, `run-${n}`);
-    one.holds[`run-${n}`] = { epoch: 1, runner: "runner-1" };
-    await taken(await one.claim({ runId: `run-${n}` }));
-  }
-  const more = await (await one.claim()).offload.take(4);
-  assert.match(more.words, /has 5 second computers already/);
-  assert.deepEqual([await one.rows(), one.account.machines.size], [[], 5]);
+  const written = intervalWrites(one.store, () => {}, () => one.clock.at);
+  const own = computeMeter({ env: PRICES, ledger: one.run.ledger, booked: written.booked, owed: written.owed, now: () => one.clock.at, every: one.time.every, log: () => {} });
+  const small = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+  await written.opened("modal", "own-1", "run-1", "sandbox", small);
+  own.start("modal", "own-1", small);
+  const claim = await one.claim();
+  await taken(claim, 8);
+  one.clock.at += MINUTE;
+  await claim.offload.letGo("done");
+  one.clock.at += MINUTE;
+  await own.stop("modal", "own-1");
+  await written.ended("modal", "own-1");
+  assert.deepEqual((await one.rows()).map((row) => [row.providerId, row.kind, row.cpus, row.bookedMs, row.endedAt - T0]).sort(), [["own-1", "sandbox", 2, 2 * MINUTE, 2 * MINUTE], ["sb-1", "offload", 8, MINUTE, MINUTE]]);
+  assert.ok(Math.abs(one.run.spent() - usd(2, 4, 120) - usd(8, 32, 60)) < 1e-9);
+});
+
+const creates = (one) => one.account.names().filter((name) => name === "create").length;
+
+test("a create that timed out and then lands is let go by the same claim, and no second one is made until it is gone", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let land;
+  const one = await setUp(t, { on: { create: async (make) => ((land ??= make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const claim = await one.claim();
+  assert.equal((await claim.offload.take(4)).ok, false);
+  for (let n = 0; n < 2; n++) assert.match((await claim.offload.take(4)).words, /not known to be gone yet/);
+  assert.equal(creates(one), 1, "no second create is sent");
+  assert.deepEqual((await one.rows()).map((row) => row.endedAt), [null], "one row alone waits");
+  land();
+  one.clock.at += MINUTE;
+  t.mock.timers.tick(MINUTE);
+  await gone(one);
+  assert.deepEqual((await one.rows()).map((row) => [row.providerId, row.endedAt, row.bookedMs]), [["sb-1", T0 + MINUTE, 0]], "its time is closed; the run never had it, so none is billed");
+  assert.equal(one.run.held() + one.run.spent(), 0);
+  assert.equal((await claim.offload.take(4)).ok, false);
+  assert.equal(creates(one), 2, "the next one is asked for again");
+  // This one never lands: its row stands until it no longer can.
+  one.clock.at += OFFLOAD_LAND_MS;
+  await claim.offload.take(4);
+  assert.equal(creates(one), 3);
+});
+
+test("a delete that fails once is asked again by the same claim: gone, closed and billed once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let fails = 2;
+  const one = await setUp(t, { on: { release: async (ref, machines) => (fails-- > 0 ? { ok: false, error: { code: "unreachable", message: "down" } } : (machines.delete(ref.id), { ok: true, value: undefined })) } });
+  const claim = await one.claim();
+  await taken(claim);
+  one.clock.at += MINUTE;
+  await claim.offload.letGo("done");
+  await turns(() => fails === 0);
+  assert.equal((await one.rows())[0].endedAt, null);
+  t.mock.timers.tick(MINUTE);
+  await gone(one);
+  assert.deepEqual((await one.rows()).map((row) => row.bookedMs), [MINUTE]);
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9);
+});
+
+test("a run at rest with one left: gone at the janitor's next pass; one a claim holds, or takes up meanwhile, keeps its own", async (t) => {
+  const one = await cutInCreate(t);
+  one.holds["run-1"] = { epoch: 2, runner: null };
+  const get = one.real.runs.get;
+  let reads = 0;
+  // A claim starts between the pass's look at the run and its delete.
+  one.real.runs.get = async (id) => ((reads += 1) === 3 && (one.holds["run-1"] = { epoch: 3, runner: "runner-3" }), get.call(one.real.runs, id));
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 1);
+  assert.equal(one.account.names().includes("release"), false);
+  one.real.runs.get = get;
+  one.holds["run-1"] = { epoch: 4, runner: null };
+  await sweepOffload(one.left());
+  assert.equal(one.account.machines.size, 0);
+  assert.notEqual((await one.rows())[0].endedAt, null);
 });

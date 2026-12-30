@@ -77,6 +77,19 @@ test("a refusal is given in the host's words, and any answer that is no yes make
   assert.deepEqual(one.asks("computer_ended"), [], "nothing was allowed, so nothing ended");
 });
 
+test("a host that never answers makes none within the hook's time, nor does one asked when the run is stopped", { timeout: 60_000 }, async (t) => {
+  const one = await setUp(t);
+  let asked = 0;
+  one.host.say = () => void (asked += 1);
+  assert.match((await one.claim.offload.take(4, undefined, one.check())).words, /did not answer within \d+ s\), so none was made/);
+  const stop = new AbortController();
+  one.host.say = (res) => (stop.abort(), answers(200, { verdict: "allow" })(res));
+  assert.equal((await one.claim.offload.take(4, stop.signal, one.check())).ok, false);
+  assert.equal(asked, 1);
+  assert.deepEqual([one.account.names(), await one.rows()], [[], []]);
+  await until(() => one.asks("computer_ended").length === 1, "the host hears that none came of its yes");
+});
+
 test("a yes is taken only as this server sealed it, only within a minute, and what it allowed is given back where nothing was made", async (t) => {
   const forged = await setUp(t, { relay: true, relayKey: randomBytes(32) });
   const got = await forged.claim.offload.take(4, undefined, forged.check());
