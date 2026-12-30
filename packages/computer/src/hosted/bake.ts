@@ -113,16 +113,59 @@ export const refused = (key: string, { image, build }: BakedImage): boolean => R
 export const BAKE_KEEP_MS = 7 * 86_400_000;
 
 /**
+ * Whether a bake's sweep reaches other groups' images of its prefix (HostedOptions.bake sweepOtherGroups): "off" (the
+ * default) sweeps the bake's own group alone and reads no use; "dry-run" reads what it would delete in the others and
+ * says each on onNote, deleting none of them; "on" deletes them. Other groups may be another deployment's (two servers
+ * on one vendor account), so it is switched on by its own config change, never by a release.
+ */
+export type SweepOtherGroups = "off" | "dry-run" | "on";
+export const SWEEP_OTHER_GROUPS: readonly SweepOtherGroups[] = ["off", "dry-run", "on"];
+
+/** The most images of other groups one sweep takes (otherGroupsStale): the longest unused first, the rest left to the next bake's. */
+export const OTHER_GROUPS_PER_SWEEP = 20;
+
+/**
+ * How long another group's image is kept past its last use (or its making, where the vendor reports no use), whatever
+ * sweepAfterMs says. Any of a group's builds may be a deployment's current one (two deployments may share a group and
+ * run different builds, and a vendor's last use need not follow the build order), so each is held as long: a
+ * deployment that made no computer from its build for that long pays one bake again, and none loses its current image
+ * in a quiet week.
+ */
+export const OTHER_GROUP_KEEP_MS = 30 * 86_400_000;
+
+const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const groupOf = (name: string) => name.slice(0, name.lastIndexOf("-"));
+
+/**
  * The images of a listing (MachineBake.images) the adapter deletes: those of this bake's group alone (its prefix and
  * its account, host and image's 8 hex, then another daemon build's 12 hex, nothing else), never the current name or
  * image, and last used more than keepMs before now. One with no last use is kept. Answers their listed ids.
  */
 export function staleBakes(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now(), keepMs = BAKE_KEEP_MS): string[] {
-	const group = current.name.slice(0, current.name.lastIndexOf("-"));
-	const ours = new RegExp(`^${group.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}-[0-9a-f]{12}$`);
+	const ours = new RegExp(`^${escape(groupOf(current.name))}-[0-9a-f]{12}$`);
 	return listed
 		.filter(({ image, name, lastUsedAt }) => ours.test(name) && name !== current.name && image !== current.image && lastUsedAt !== undefined && now - lastUsedAt.getTime() > keepMs)
 		.map(({ image }) => image);
+}
+
+/**
+ * The images of other groups of the bake's prefix (`<prefix>-<8 hex>-<12 hex>`, the 8 hex not its own) a sweep with
+ * sweepOtherGroups takes: only one the listing read no machine or pool runs from (inUse false), with a last use more
+ * than OTHER_GROUP_KEEP_MS (or keepMs, if longer) before now; never the current name or image; at most
+ * OTHER_GROUPS_PER_SWEEP, the longest unused first. A listing that read no use (inUse absent) gives none.
+ */
+export function otherGroupsStale(listed: readonly ListedBake[], current: { name: string; image: string }, now = Date.now(), keepMs = BAKE_KEEP_MS): ListedBake[] {
+	const group = groupOf(current.name);
+	const seed = new RegExp(`^${escape(groupOf(group))}-([0-9a-f]{8})-[0-9a-f]{12}$`);
+	const own = group.slice(group.lastIndexOf("-") + 1);
+	const floor = Math.max(OTHER_GROUP_KEEP_MS, keepMs);
+	return listed
+		.filter(({ image, name, lastUsedAt, inUse }) => {
+			const of = seed.exec(name)?.[1];
+			return of !== undefined && of !== own && name !== current.name && image !== current.image && inUse === false && lastUsedAt !== undefined && now - lastUsedAt.getTime() > floor;
+		})
+		.sort((a, b) => (a.lastUsedAt as Date).getTime() - (b.lastUsedAt as Date).getTime())
+		.slice(0, OTHER_GROUPS_PER_SWEEP);
 }
 
 /** A step of a bake that failed with a Result's error: thrown by make, kept as it is. */

@@ -559,6 +559,105 @@ test("staleBakes: the group's other builds alone, past 7 days of no use, never t
 	assert.deepEqual(staleBakes(minutes, current, now), [], "none given: 7 days");
 });
 
+/** Other groups' images of prefix, as another deployment on the same vendor account left them, for the sweepOtherGroups rows. */
+function othersOf(prefix, group, now) {
+	return [
+		["own-old", { name: `${group}-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 9 * DAY), inUse: false }],
+		["a-old", { name: `${prefix}-0000000a-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 9 * DAY), lastUseOf: "use", inUse: false }],
+		["a-new", { name: `${prefix}-0000000a-bbbbbbbbbbbb`, lastUsedAt: new Date(now - 8 * DAY), lastUseOf: "use", inUse: false }],
+		["b-new", { name: `${prefix}-0000000b-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 31 * DAY), lastUseOf: "making", inUse: false }],
+		["g-old", { name: `${prefix}-0000000f-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 35 * DAY), lastUseOf: "use", inUse: false }],
+		["c-sandbox", { name: `${prefix}-0000000c-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 40 * DAY), inUse: true, sandboxes: 1 }],
+		["c-pool", { name: `${prefix}-0000000c-bbbbbbbbbbbb`, lastUsedAt: new Date(now - 41 * DAY), inUse: true, pools: 1 }],
+		["d-unread", { name: `${prefix}-0000000d-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 40 * DAY) }],
+		["e-no-use", { name: `${prefix}-0000000e-aaaaaaaaaaaa`, inUse: false }],
+		["f-not-a-seed", { name: `${prefix}-box-aaaaaaaaaaaa`, lastUsedAt: new Date(now - 40 * DAY), inUse: false }],
+	];
+}
+
+test("bake.sweepOtherGroups off (the default): the sweep lists its group's prefix alone with no use read, and deletes its group's old build only, as before", async () => {
+	const prefix = "agentrun-probe-so1";
+	const group = await groupOf("sweep-so1", prefix);
+	const fake = fakeHost({ bake: "ok", bakeScope: "sweep-so1", find: true, listImages: true, images: othersOf(prefix, group, Date.now()) });
+	made(await new HostedProvider(fake.host, { daemonPath: DAEMON_2, timeouts: TIMEOUTS, bake: { prefix } }).bakeImage("img"));
+	assert.deepEqual(fake.listings, [`${group}-`]);
+	assert.deepEqual(fake.listingReads, [undefined], "no use asked for: no sandbox or pool read");
+	assert.deepEqual(fake.forgotten, ["own-old"]);
+});
+
+test("bake.sweepOtherGroups dry-run: the whole prefix is listed with its use read, each other group's image it would delete is said on onNote (group, last use and its source, days, sandboxes, pools), and only its own group's old build is deleted", async () => {
+	const prefix = "agentrun-probe-so2";
+	const group = await groupOf("sweep-so2", prefix);
+	const { fake, provider, notes } = setup({ bakeScope: "sweep-so2", find: true, listImages: true, images: othersOf(prefix, group, Date.now()) }, { bake: { prefix, sweepOtherGroups: "dry-run" }, daemonPath: DAEMON_2 });
+	made(await provider.bakeImage("img"));
+	assert.deepEqual(fake.listings, [`${prefix}-`]);
+	assert.deepEqual(fake.listingReads, [{ use: true }]);
+	assert.deepEqual(fake.forgotten, ["own-old"], "nothing of another group's deleted");
+	const said = notes.map(({ note }) => note).filter((note) => note.startsWith("would delete "));
+	assert.equal(said.length, 2, "one line for each candidate, not only the first");
+	assert.match(said[0], new RegExp(`^would delete ${prefix}-0000000f-aaaaaaaaaaaa \\(dry-run, nothing deleted\\): group 0000000f, last use \\S+ \\(35\\.0 days\\), sandboxes 0, pools 0$`));
+	assert.match(said[1], new RegExp(`^would delete ${prefix}-0000000b-aaaaaaaaaaaa \\(dry-run, nothing deleted\\): group 0000000b, last making \\S+ \\(31\\.0 days\\), sandboxes 0, pools 0$`));
+});
+
+test("bake.sweepOtherGroups on: another group's image unused past 30 days is deleted, the longest unused first, after its own group's; kept: any of its builds unused 8 or 9 days, one a sandbox or a pool runs from, one whose use was not read, one with no last use, a name not shaped as a seed", async () => {
+	const prefix = "agentrun-probe-so3";
+	const group = await groupOf("sweep-so3", prefix);
+	const { fake, provider, notes } = setup({ bakeScope: "sweep-so3", find: true, listImages: true, images: othersOf(prefix, group, Date.now()) }, { bake: { prefix, sweepOtherGroups: "on" }, daemonPath: DAEMON_2 });
+	made(await provider.bakeImage("img"));
+	assert.deepEqual(fake.forgotten, ["own-old", "g-old", "b-new"]);
+	const said = notes.map(({ note }) => note).filter((note) => note.startsWith("deleted another group's"));
+	assert.deepEqual(
+		said.map((note) => note.replace(/ \d{4}-\S+Z/, " <at>")),
+		[`deleted another group's baked image ${prefix}-0000000f-aaaaaaaaaaaa: last use <at>, sandboxes 0, pools 0`, `deleted another group's baked image ${prefix}-0000000b-aaaaaaaaaaaa: last making <at>, sandboxes 0, pools 0`],
+		"each other group's delete said, and no own-group one",
+	);
+	for (const sweepOtherGroups of ["yes", true, 1, null, "ON"]) {
+		assert.throws(() => new HostedProvider(fakeHost({ bake: "ok" }).host, { daemonPath: DAEMON_PATH, timeouts: TIMEOUTS, bake: { sweepOtherGroups } }), /bake\.sweepOtherGroups/, String(sweepOtherGroups));
+	}
+});
+
+test("otherGroupsStale: inUse false and a last use required, never its own group or the current image, every build kept to 30 days unused (or sweepAfterMs, if longer), at most 20 a sweep, the longest unused first", async () => {
+	const { otherGroupsStale, OTHER_GROUPS_PER_SWEEP, OTHER_GROUP_KEEP_MS } = await import("../dist/hosted/bake.js");
+	assert.equal(OTHER_GROUPS_PER_SWEEP, 20);
+	assert.equal(OTHER_GROUP_KEEP_MS, 30 * DAY);
+	const now = Date.parse("2026-12-20T06:00:00Z");
+	const at = (days) => new Date(now - days * DAY);
+	const current = { name: "agentrun-seed-0123abcd-111111111111", image: "snap-current" };
+	const ids = (listed, keepMs) => otherGroupsStale(listed, current, now, keepMs).map(({ image }) => image);
+	assert.deepEqual(ids([{ image: "own", name: "agentrun-seed-0123abcd-222222222222", lastUsedAt: at(40), inUse: false }]), [], "its own group is staleBakes'");
+	assert.deepEqual(ids([{ image: "cur", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(40), inUse: false }].map((one) => ({ ...one, image: current.image }))), [], "never the current image");
+	assert.deepEqual(ids([{ image: "n29", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(29.9), inUse: false }]), [], "under 30 days");
+	assert.deepEqual(ids([{ image: "n31", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(30.1), inUse: false }]), ["n31"]);
+	assert.deepEqual(ids([{ image: "n31", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(30.1), inUse: false }], 40 * DAY), [], "a longer sweepAfterMs holds it longer");
+	assert.deepEqual(ids([{ image: "u", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(40) }]), [], "use not read");
+	assert.deepEqual(ids([{ image: "n", name: "agentrun-seed-9999abcd-222222222222", inUse: false }]), [], "no last use");
+	// Near misses of <prefix>-<8 hex>-<12 hex>, each held to the whole name.
+	for (const name of [
+		"xagentrun-seed-9999abcd-222222222222",
+		"agentrun-seed-9999abcd-222222222222-1",
+		"agentrun-seed-9999abcd-2222222222222",
+		"agentrun-seed-9999abcd-22222222222",
+		"agentrun-seed-9999abc-222222222222",
+		"agentrun-seed-9999abcde-222222222222",
+		"agentrun-seed-9999ABCD-222222222222",
+		"agentrun-seed-9999abcd-22222222222G",
+		"agentrun-seedx9999abcd-222222222222",
+		"agentrun-seed-x-9999abcd-222222222222",
+		"agentrun-box-9999abcd-222222222222",
+	]) {
+		assert.deepEqual(ids([{ image: "near", name, lastUsedAt: at(40), inUse: false }]), [], name);
+	}
+	assert.deepEqual(otherGroupsStale([{ image: "dot", name: "agentrun-probeYx-9999abcd-222222222222", lastUsedAt: at(40), inUse: false }], { name: "agentrun-probe.x-0123abcd-111111111111", image: "z" }, now).length, 0, "a prefix's dot is a dot");
+	// Any build of a group may be a deployment's current one, whatever the use order: each is held 30 days.
+	assert.deepEqual(ids([{ image: "run", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(1), inUse: true }, { image: "other-build", name: "agentrun-seed-9999abcd-333333333333", lastUsedAt: at(15), inUse: false }]), [], "a build used 15 days ago beside one used yesterday is kept");
+	assert.deepEqual(ids([{ image: "run", name: "agentrun-seed-9999abcd-222222222222", lastUsedAt: at(1), inUse: true }, { image: "other-build", name: "agentrun-seed-9999abcd-333333333333", lastUsedAt: at(30.1), inUse: false }]), ["other-build"]);
+	const many = Array.from({ length: 25 }, (_, i) => ({ image: `m${i}`, name: `agentrun-seed-${String(i).padStart(8, "0")}-aaaaaaaaaaaa`, lastUsedAt: at(31 + i), inUse: false }));
+	const swept = ids(many);
+	assert.equal(swept.length, OTHER_GROUPS_PER_SWEEP);
+	assert.deepEqual(swept.slice(0, 2), ["m24", "m23"], "the longest unused first");
+	assert.equal(swept.includes("m0"), false, "past the cap: the next sweep's");
+});
+
 test("bake.sweepAfterMs: the age past which the sweep deletes a group's old build, 7 days when none is given; a whole number of ms above 0 or the provider refuses it", async () => {
 	const now = Date.now();
 	const held = (group) => [
