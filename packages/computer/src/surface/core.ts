@@ -319,6 +319,7 @@ export function actText(names: readonly string[], result: ActResult): string {
 		lines.push([result.changed === undefined ? "" : result.changed ? "changed" : "unchanged", result.state ? `state ${result.state}` : ""].filter(Boolean).join(" · "));
 	}
 	if (names.length === 0 && !result.expect) lines.push("no steps");
+	if (result.note) lines.push(`note: ${result.note}`);
 	if (result.after) lines.push("", result.after.outline);
 	return lines.join("\n");
 }
@@ -486,7 +487,7 @@ export function createSurface(client: ComputerClient, hello: HelloResult, { cwd,
 		for (let index = 0; index < Math.min(result.done, actions.length); index += 1) steps.push({ route: "input", verified: false });
 		// A batch the computer refused whole (a full batch, past the limit) says so: its reason is the one step's error.
 		if (result.failed) steps.push({ error: { kind: result.failed.kind, message: result.failed.message } });
-		const done: ActResult = { steps };
+		const done: ActResult = { steps, ...(result.note ? { note: result.note } : {}) };
 		if (observeAfter && !result.failed) {
 			// The settling wait is a batch of its own, so a full batch of actions still fits the computer's limit.
 			await call("input.actions", { actions: [{ type: "wait", ms: INPUT_SETTLE_MS } as InputAction] }, signal);

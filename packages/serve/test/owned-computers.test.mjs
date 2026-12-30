@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { WebSocket } from "ws";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -26,6 +27,8 @@ const GRANTS = ["AGENTRUN_EMBEDDED_GRANT", "AGENTRUN_EMBEDDED_GRANTS"];
 const [ONE, TWO] = ["team:one", "team:two"];
 const as = (person, workspace = ONE) => ({ "agentrun-workspace": workspace, ...(person && { "agentrun-caller": person }) });
 const ADA = as("user:ada");
+/** The backend's own request, naming whose words it sends on. */
+const FOR_ADA = { ...as(undefined), "agentrun-owner": "user:ada" };
 /** Everybody a computer of Ada's in team:one is not for. */
 const OTHERS = { "another person": as("user:bo"), "the same person in another workspace": as("user:ada", TWO) };
 const SHOWN = { account: "ada@example.com", place: "Team One" };
@@ -48,8 +51,8 @@ async function fixture(t, { on = true, env = {}, ...options } = {}) {
     assert.equal(made.status, 201, JSON.stringify(made.body));
     return made.body;
   }
-  function dial(credential) {
-    const driver = attachDriver({ address: server.url, token: credential, scale: 0.02 });
+  function dial(credential, more = {}) {
+    const driver = attachDriver({ address: server.url, token: credential, scale: 0.02, ...more });
     t.after(() => driver.stop());
     driver.start();
     return driver;
@@ -410,6 +413,100 @@ test("only its owner sends a run on a person's computer on, answers it, drives i
   assert.equal((await grade(bo)).status, 200, "a grade alone asks for nothing");
 });
 
+test("a backend sends its owner's words on as itself where it names them, which says whose they are and nothing else", async (t) => {
+  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9" });
+  const { server, api, token, plain, paired, dial } = await fixture(t);
+  const pc = await paired();
+  dial(pc.token);
+  assert.ok(await until(() => server.attachHub.online(pc.computer)));
+  const start = async (made) => {
+    const saved = await api("POST", "/agents", { ...made, definition: { ...made.definition, harness: "codex" } }, ADA);
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const run = await api("POST", `/agents/${made.id ?? made.definition.name}/runs`, { input: { content: "Go." }, max_cost_usd: 1 }, ADA);
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const [run, other] = [await start(definition("hers", pc.computer)), await start(agent("plain"))];
+  const drive = (id, [method, path, body], scope) => api(method, `/runs/${id}${path}`, body, scope);
+  const words = /belongs to a person, and only that person/;
+  const said = [DRIVES["a message"], DRIVES["a raise of its cap"], ["POST", "/resume", {}]];
+
+  // Another name than the computer's owner, and the owner's in another workspace, are refused as no name is.
+  for (const call of said) {
+    for (const scope of [as(undefined), { ...FOR_ADA, "agentrun-owner": "user:bo" }]) {
+      const answer = await drive(run, call, scope);
+      assert.deepEqual([answer.status, answer.body.error?.code], [403, "forbidden"], `${call[1]}: ${JSON.stringify(answer.body)}`);
+      assert.match(answer.body.error.message, words);
+    }
+    assert.equal((await drive(run, call, { ...FOR_ADA, "agentrun-workspace": TWO })).status, 404);
+    assert.doesNotMatch(JSON.stringify((await drive(run, call, FOR_ADA)).body), words, `${call[1]} for the owner`);
+  }
+  // It counts as the backend, which alone says how a run goes on by itself, and no person is written beside the message.
+  const sent = await drive(run, ["POST", "/messages", { content: "And on.", goal: { by_host: true } }], FOR_ADA);
+  assert.ok(sent.status < 300, JSON.stringify(sent.body));
+  const db = await raw(join(server.data, "store.sqlite"), { timeout: 15_000 });
+  const kept = JSON.stringify((await db.all("SELECT * FROM commands WHERE run_id = ?", run)));
+  await db.close();
+  assert.match(kept, /And on\./);
+  assert.doesNotMatch(kept, /user:ada/, "nothing keeps the name");
+
+  // Anywhere it does not belong it is refused, not passed over: beside a caller, twice, in another form, from another
+  // token, on another route, at a socket.
+  const headers = { ...FOR_ADA, authorization: `Bearer ${token}` };
+  const refused = [
+    [run, DRIVES["a message"], { ...ADA, "agentrun-owner": "user:ada" }],
+    [run, DRIVES["a message"], { ...FOR_ADA, authorization: `Bearer ${plain}` }],
+    ...["", "ada", "user:", "key:k1", "trigger:t1", "user:ada, user:bo"].map((name) => [run, DRIVES["a message"], { ...FOR_ADA, "agentrun-owner": name }]),
+    [run, DRIVES["a start of its held turn"], FOR_ADA],
+    [run, ["POST", "/computer/take-over", {}], FOR_ADA],
+    [run, ["PUT", "/grade", { correct: false, label: "Again." }], FOR_ADA],
+    [run, ["POST", "/stop", {}], FOR_ADA],
+    [run, ["GET", ""], FOR_ADA],
+    [other, ["POST", "/pause", {}], FOR_ADA],
+  ];
+  for (const [id, call, scope] of refused) {
+    const answer = await drive(id, call, scope);
+    assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], `${call[1]} ${JSON.stringify(scope)}: ${JSON.stringify(answer.body)}`);
+  }
+  assert.equal((await api("POST", "/agents/hers/runs", { input: { content: "Go." } }, FOR_ADA)).status, 400, "it starts nothing");
+  assert.equal((await api("GET", "/owned-computers", undefined, FOR_ADA)).status, 400, "and lists no computer");
+  const socket = new WebSocket(`${server.url.replace(/^http/, "ws")}/v2/runs/${run}/attach/codex`, { headers });
+  socket.on("error", () => undefined);
+  const [, denied] = await once(socket, "unexpected-response");
+  assert.equal(denied.statusCode, 400, "a terminal names who types as its caller");
+  denied.destroy();
+
+  // A trigger's message is nobody's words, whatever name comes beside it.
+  const firing = await drive(run, ["POST", "/messages", { content: "Go on.", trigger_firing: { trigger_id: "trg_1", firing_id: "fir_1" } }], FOR_ADA);
+  assert.ok(firing.status >= 400, JSON.stringify(firing.body));
+  // On a run with no person's computer it changes nothing.
+  assert.ok((await drive(other, DRIVES["a message"], FOR_ADA)).status < 300);
+});
+
+test("a backend that moves its owner's run to another version is told that a new run is the way", { timeout: 180_000 }, async (t) => {
+  const { api, hers, over, computer, stopRunner } = await withComputer(t);
+  assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
+  const run = (await hers("POST", "/agents/hers/runs", { input: { content: "Type." }, max_cost_usd: 1 })).body.run_id;
+  assert.equal((await over(run)).status, "completed");
+  const { version: _version, place: _place, ...was } = (await hers("GET", "/agents/hers")).body.definition;
+  assert.equal((await hers("PUT", "/agents/hers/definition", { definition: { ...was, instructions: "Version two." } })).status, 200);
+  const { revision } = (await hers("GET", "/agents/hers")).body;
+  // A runner of this unreleased build is refused a version before anything else is asked.
+  await stopRunner();
+  const moved = await until(async () => {
+    const answer = await api("POST", `/runs/${run}/messages`, { content: "Type again.", revision }, FOR_ADA);
+    return answer.status === 503 ? undefined : answer;
+  }, 60_000);
+  assert.deepEqual([moved?.status, moved?.body.error?.code, moved?.body.error?.details?.reason], [409, "not_continuable", "revision_computer"], JSON.stringify(moved?.body));
+  assert.equal((await hers("GET", `/runs/${run}`)).body.agent_version, 1);
+});
+
+test("where no person's computers are served, a request that names an owner is refused", async (t) => {
+  const { api } = await fixture(t, { on: false });
+  const answer = await api("POST", "/runs/run_1/messages", { content: "Go on." }, FOR_ADA);
+  assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"]);
+});
+
 test("a run started from another run has a person's computer only where the owner is named on its own start", async (t) => {
   const { server, api, paired, dial } = await fixture(t);
   const pc = await paired();
@@ -449,9 +546,9 @@ test("switched off, no code is made or taken, a paired computer waits outside, n
 const FAUX = fileURLToPath(new URL("./fixtures/faux-attach.mjs", import.meta.url));
 
 /** An API-only server with its runner in a process of its own, and Ada's computer paired and online. */
-async function withComputer(t, options = {}) {
-  const at = await fixture(t, { runnerApart: true, faux: FAUX, ...options });
-  const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", at.server.data, "--faux", FAUX], {
+async function withComputer(t, { faux = FAUX, onActions, ...options } = {}) {
+  const at = await fixture(t, { runnerApart: true, faux, ...options });
+  const runner = spawn(process.execPath, [fileURLToPath(new URL("../dist/cli.js", import.meta.url)), "runner", "--data", at.server.data, "--faux", faux], {
     env: { ...process.env, AGENTRUN_SCRIPT_JAIL_PATH: await scriptJailPath(t), AGENTRUN_TELEMETRY: "0", AGENTRUN_PUBLIC_URL: at.server.url, [SWITCH]: "1" }, stdio: ["ignore", "pipe", "pipe"],
   });
   let stopped;
@@ -459,7 +556,7 @@ async function withComputer(t, options = {}) {
   t.after(stopRunner);
   await printed(runner, /^Runner .* ready: /m);
   const { computer, token } = await at.paired();
-  const driver = at.dial(token);
+  const driver = at.dial(token, onActions && { onActions });
   const hers = (method, path, body) => at.api(method, path, body, ADA);
   const online = async () => (await hers("GET", `/owned-computers/${computer}`)).body.online;
   assert.ok(await until(online, 10_000));
@@ -478,6 +575,34 @@ test("a person's run works on their own computer through a separate runner, on a
   const methods = driver.calls.map(({ method }) => method);
   assert.ok(methods.includes("screen.shot") && methods.includes("input.actions"), String(methods));
   assert.ok(await until(online, 30_000), "it comes back to the server");
+});
+
+test("a computer its person removes while a run types on it hears nothing more, dials no more, and the run ends without it", { timeout: 180_000 }, async (t) => {
+  const asked = join(await scratch(t), "asked");
+  writeFileSync(asked, "");
+  withEnv(t, { AGENTRUN_TEST_ASKED: asked });
+  let began;
+  const typing = new Promise((resolve) => (began = resolve));
+  // The typing is under way and never answered, so the removal comes in the middle of a step.
+  const { hers, over, computer, driver, list } = await withComputer(t, {
+    faux: fileURLToPath(new URL("./fixtures/faux-attach-stop.mjs", import.meta.url)), onActions: () => (began(), new Promise(() => undefined)),
+  });
+  assert.equal((await hers("POST", "/agents", definition("hers", computer))).status, 201);
+  const run = await hers("POST", "/agents/hers/runs", { input: { content: "Type." } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  await Promise.race([typing, sleep(60_000, undefined, { ref: false }).then(() => assert.fail("the run never typed"))]);
+  const heard = driver.calls.length;
+
+  assert.equal((await hers("DELETE", `/owned-computers/${computer}`)).status, 204);
+  assert.ok(await until(() => driver.stopped !== undefined, 5_000), "its line is closed at once");
+  assert.deepEqual([driver.stopped, driver.closes.at(-1)], [{ code: 4401 }, 4401]);
+  assert.deepEqual((await list()).body.computers, []);
+
+  // The run asks for its computer again after the step that broke off, and has none.
+  await over(run.body.run_id);
+  assert.equal(driver.calls.length, heard, "no step reached it after the removal");
+  assert.equal((await hers("GET", `/owned-computers/${computer}`)).status, 404);
+  assert.equal((await hers("POST", "/agents/hers/runs", { input: { content: "Type." } })).status, 409, "nor does a new run have it");
 });
 
 test("a run on a person's computer is moved to no other version of its agent, no version brings a run onto one, and each turn asks again whose it is", { timeout: 300_000 }, async (t) => {

@@ -52,7 +52,7 @@ export function stoppedByTeam(commands: readonly StopRow[]): boolean {
  *  any request (triggers.ts targetOf builds a target without it). `name`: the worker it starts or writes to. `revision_id`:
  *  on a start, the worker's revision whose rights were compared with the lead's (team-rights.ts): its run starts on that
  *  one and stays on it. `from`: on a message, who wrote it, "lead" or the worker's name. */
-export type Team = { readonly lead: string; readonly name: string; readonly revision_id?: string; /** On a start: the lead's run is never raised past its cap (RunCreate `raises`), so neither is this one. */ readonly raises?: "never"; readonly from?: string };
+export type Team = { readonly lead: string; readonly name: string; readonly revision_id?: string; /** On a start: the lead's run is never raised past its cap (RunCreate `raises`), so neither is this one. */ readonly raises?: "never"; /** On a start: the lead's own start gave its run no sub-agents (RunCreate `subagents`), so this one has none either. */ readonly subagents?: "off"; readonly from?: string };
 export function teamOf(target: unknown): Team | undefined {
   const team = isObject(target) ? target.team : undefined;
   return isObject(team) && typeof team.lead === "string" && typeof team.name === "string" ? (team as Team) : undefined;

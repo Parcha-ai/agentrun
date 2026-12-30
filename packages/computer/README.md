@@ -849,7 +849,9 @@ by its rectangle), so a longer one ends the connection before anything is alloca
   xdotool does: the character is bound to a keycode with no keysym (`ChangeKeyboardMapping`), then typed with it.
   Unlike xdotool the binding is not undone, which would race a client still reading the map; it stays, so the
   character has a key from then on. When no keycode is free, the binding used longest ago is moved once it has
-  settled (250 ms after its last key, so clients have read the events bound to it). A `type` needing more keycodes at
+  settled (1 s after its last key, so clients have read the events bound to it). A program that hangs longer reads the
+  new character in place of the old: when a key pressed in the last 10 s was moved, the answer's `note` says to check
+  the text. A `type` needing more keycodes at
   once than the map can give is refused as `limit`, before any key, saying to type it in parts.
 
 ## Settings

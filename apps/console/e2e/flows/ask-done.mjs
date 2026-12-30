@@ -3,7 +3,7 @@
 // run reads input_required with the ask as pending (kind "browser"). The page moves to the Screen tab, and the card above
 // it says what to do and how it will know; Done posts the one hand-back (POST …/computer/hand-back, every kind's) once,
 // and the run goes on to its question with the hand-off's result "done".
-import { check } from "../harness.mjs";
+import { check, stood } from "../harness.mjs";
 
 const AGENT = "asker";
 
@@ -42,6 +42,7 @@ export default {
     const route = `${runPath}/computer/hand-back`;
     page.on("request", (r) => { if (r.method() === "POST" && new URL(r.url()).pathname === route) posts += 1; });
     const moved = runRead("question");
+    await stood(card);
     await card.getByRole("button", { name: "Done" }).click();
     const question = (await (await moved).json()).pending.question ?? "";
     const result = JSON.parse(question.replace(/^Hand-off: /, ""));

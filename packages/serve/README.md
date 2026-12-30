@@ -3711,8 +3711,9 @@ over the definition, and the definition over the server's default, whose `enable
 `AGENTRUN_SUBAGENTS_DEFAULT=off`. How deep Codex's sub-agents nest in a headless run is Codex's to say.
 
 A headless run also needs its harness named in the server's `AGENTRUN_SUBAGENTS_HARNESSES` (such as
-`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. The Codex and Claude Code
-terminals follow `subagents` without it. A run on its host's model login has none.
+`codex,claude-agent`). Left out, no headless run has sub-agents, whatever `subagents` says. A run keeps what
+the server said when it started: one started before its harness was named has none. The Codex and Claude Code terminals
+follow `subagents` without it. A run on its host's model login has none.
 
 In a headless run with them on:
 
@@ -6823,10 +6824,15 @@ runner of the store. Another person, or the same person in another workspace, ge
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
-no trigger messages a run on one.
+no trigger messages a run on one, a wake the run set for itself included. Such a run stays on the version of its agent it
+started on.
 
 Only the owner, in the computer's workspace, sends such a run on: a message or an answer, a raise of its cap, a resume, a
-grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A call
+grade with words, and an attached terminal. Anyone else is refused with `403`, also after the computer is removed. A
+backend that sends a message, a raise or a resume on as itself, with no `AgentRun-Caller`, names the owner whose it is in
+`AgentRun-Owner: user:<name>`. The server compares that name with the computer's owner and uses it for nothing else: it
+makes nobody the caller, and nothing keeps it. Send it only after the backend has checked who asked. On any other route,
+beside `AgentRun-Caller`, or from any other token, the request is refused with `400`. A call
 to the computer, a take-over, a hand-back and a viewer link are refused to everybody: those routes take no request in a
 workspace, so none of them names the owner, who has the computer at hand. Whoever may stop, cancel,
 pause or delete the run still can, and may release its computer. **What the run shows is not held to the owner:** its

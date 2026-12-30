@@ -1,5 +1,5 @@
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { PackedGrid } from "@/components/PackedGrid";
 import { Button } from "@/components/ui/button";
@@ -9,6 +9,7 @@ import { waitingWords } from "@/lib/learning";
 import { ago, choicesOf, failureCount, failureGroups } from "@/lib/needs";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { NO_MESSAGES, runState } from "@/lib/runState";
+import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { pausedWords } from "@/components/NeedsYou";
 import { ComputerAskCard } from "@/components/ComputerAskCard";
@@ -81,6 +82,8 @@ export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], 
   });
   // What a run waits on now, as `what` names it: its card shows the words itself while it waits on the same thing.
   const waitsOn = (r: Run) => { const ask = askOf(r); return r.pending?.kind === "approval" ? r.pending.id : ask ? `ask:${ask.asked_at}` : null; };
+  const box = useRef<HTMLElement>(null);
+  const still = useStill(box);
   const failures = failureCount(failed);
   const waiting = learning.filter((a) => a.pending > 0);
   const learned = waiting.reduce((n, a) => n + a.pending, 0);
@@ -88,7 +91,7 @@ export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], 
   if (!needs && !live.length && !problem && !refused.length) return null;
   const at = now();
   return (
-    <section aria-label="Needs you" className="space-y-3">
+    <section ref={box} aria-label="Needs you" className="space-y-3" {...still}>
       {needs > 0 && <h2 className="caps text-small font-semibold">Needs you <span className="text-warning-text">· {needs}</span></h2>}
       {problem && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">{problem}</p>}
       {/* Said apart from the card unless that same approval's card still shows: the run may wait on its next call now. */}
@@ -144,7 +147,7 @@ export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], 
  *  the run and when it asked. */
 function Approval({ run, pending, agentName, at, onApprove }: { run: Run; pending: PendingApproval; agentName: string; at: number; onApprove: NeedsYouProps["onApprove"] }) {
   return (
-    <li data-run={run.run_id} className="min-w-0">
+    <li data-run={run.run_id} data-still={`${run.run_id} ${pending.id}`} className="min-w-0">
       <ApprovalCard compact pending={pending}
         heading={<Head run={run} agentName={agentName} since={`asked ${ago(pending.requested_at, at)} ago`} />}
         onAnswer={(decision, note, confirmed) => (onApprove ? (confirmed ? onApprove(run.run_id, pending.id, decision, note, confirmed) : onApprove(run.run_id, pending.id, decision, note)) : Promise.resolve("Open the run to answer it."))} />
@@ -156,7 +159,7 @@ function Approval({ run, pending, agentName, at, onApprove }: { run: Run; pendin
  *  screen (the run page, which opens on its Screen tab), and Done or Cancel where the page can answer. */
 function Asking({ run, ask, agentName, at, onHandBack }: { run: Run; ask: ComputerAsk; agentName: string; at: number; onHandBack?: (runId: string, ask: ComputerAsk, outcome: HandBackOutcome) => Promise<string | null> }) {
   return (
-    <li data-run={run.run_id} className="min-w-0 border border-warning/50 bg-warning/5">
+    <li data-run={run.run_id} data-still={`${run.run_id} ${ask.asked_at}`} className="min-w-0 border border-warning/50 bg-warning/5">
       <ComputerAskCard compact ask={ask}
         heading={<Head run={run} agentName={agentName} since={`asked ${ago(ask.asked_at, at)} ago`} />}
         open={<a href={runHref(run.run_id)} className="text-body underline underline-offset-2">Open its screen</a>}
@@ -215,7 +218,7 @@ function Asked({ run, agentName, at, onAnswer }: { run: Run; agentName: string; 
     if (p) setProblem(p); else setSent(answer);
   };
   return (
-    <li data-run={run.run_id} className="min-w-0 border border-warning/50 bg-warning/5 p-4">
+    <li data-run={run.run_id} data-still={`${run.run_id} ${pending?.asked_at ?? ""}`} className="min-w-0 border border-warning/50 bg-warning/5 p-4">
       <Head run={run} agentName={agentName} since={pending?.asked_at ? `asked ${ago(pending.asked_at, at)} ago` : undefined} />
       <p className="mt-2 text-base leading-snug">{question}</p>
       {sent ? (
@@ -269,7 +272,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
   // The square, the time and the button keep to the first line: opening the list of runs grows the row downwards and
   // moves none of them (centred on the whole row, they slid down as it opened).
   return (
-    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0" data-failed-group>
+    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
       {/* A line box of the first line's own text (an empty one: a zero-width space), the square centred in it. */}
       <span className="flex shrink-0 items-center text-lead" aria-hidden data-failed-mark>{"\u200b"}<span className="size-2 bg-destructive" /></span>
       <div className="min-w-0 flex-1">
@@ -314,7 +317,7 @@ function Live({ run, agentName, at, onStop }: { run: Run; agentName: string; at:
   // A run on the ChatGPT plan says its tokens there, never "nothing spent yet".
   const spent = planOf(run.cost) ? `${cost(run.cost)} so far` : usd === 0 ? "nothing spent yet" : typeof usd === "number" ? `${cost(run.cost)} so far` : soFar(run.cost) ? cost(run.cost) : "cost not known yet";
   return (
-    <li className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0">
+    <li data-still={`${run.run_id} at work`} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0">
       <span className="size-2 shrink-0 bg-run-active ring-4 ring-run-active/[0.18]" aria-hidden />
       <span className="shrink-0 font-mono text-small">{agentName}</span>
       <a href={runHref(run.run_id)} className="min-w-0 flex-1 truncate text-lead hover:underline">{runTitle(run)}</a>
