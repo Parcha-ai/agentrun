@@ -533,7 +533,7 @@ test("a run that is on a disk its start did not know of is asked for nothing tha
 
 // The second is sent with the word on files beside it, which its question had not said: it counts as given without.
 for (const [place_, more, word] of [["in its runner", {}, {}], ["in a process of its own", { childRuns: {} }, { told: "workspace_files" }]]) test(`given something before its server kept files on disks, a run ${place_} goes on no more: its message is given back in words, and its files stay where they are`, { timeout: 180_000 }, async t => {
-  withEnv(t, { ARCHIL_API_KEY: "fake-archil-account-key-0001" });
+  withEnv(t, { ARCHIL_API_KEY: "test-key" });
   const { api, ask, store, data, closeRunner } = await setup(t, WHERE);
   const { id, post } = await ask(where);
   await closeRunner();
