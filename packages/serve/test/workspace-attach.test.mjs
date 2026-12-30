@@ -479,6 +479,7 @@ const NOT_SYNCED = / event=command_end_sync_failed run=run-1 code=(\S+) level=wa
 test("attached, a copied folder: a KILL that lands after the answer: a sync is still asked after the command's end, and neither the answer nor onOutput changes", { timeout: 60_000 }, async (t) => {
   const { base, computer } = await copied();
   const late = killedLate(computer);
+  t.after(() => late.deliver());
   const rejected = unhandled(t);
   const lines = [];
   const syncs = [];
