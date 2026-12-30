@@ -17,6 +17,18 @@ const LINUX = process.platform === 'linux';
 const options = { skip: !LINUX && 'reads /proc (Linux)', timeout: 60_000 };
 const PRELOAD = new URL('./fixtures/no-children-list.mjs', import.meta.url).href;
 
+/** The lines of a TAP report that say what failed: each failed test, its error, and what was expected and what came, with
+ *  the lines under those two (a list's or an object's values). */
+function failed(out) {
+  let under;
+  return out.split('\n').filter((line) => {
+    const indent = line.search(/\S/);
+    if (under !== undefined && indent > under) return true;
+    under = /^\s*(expected|actual):/.test(line) ? indent : undefined;
+    return /^\s*(not ok|error:|expected:|actual:)/.test(line);
+  }).join('\n');
+}
+
 for (const file of ['own-helpers.test.mjs', 'own-tools-refused.test.mjs']) {
   test(`every test of ${file} passes with no children lists`, { ...options, timeout: 240_000 }, async () => {
     const { NODE_TEST_CONTEXT, ...env } = process.env;
@@ -24,7 +36,7 @@ for (const file of ['own-helpers.test.mjs', 'own-tools-refused.test.mjs']) {
     let out = '';
     child.stdout.on('data', (chunk) => (out += chunk));
     const code = await new Promise((resolve) => child.on('close', resolve));
-    assert.equal(code, 0, out.split('\n').filter((line) => /^\s*(not ok|error:|expected:|actual:)/.test(line)).join('\n') || out.slice(-2000));
+    assert.equal(code, 0, failed(out) || out.slice(-2000));
     assert.match(out, /^# fail 0$/m);
     assert.match(out, /^# pass [1-9]\d+$/m);
   });
