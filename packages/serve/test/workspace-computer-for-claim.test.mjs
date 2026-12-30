@@ -140,6 +140,28 @@ async function claim(setting, { mode = 1, keys = {}, groups = ["exec", "files", 
   return { root, record, run, made };
 }
 
+test("a mounted folder's save that fails in the middle of a run, told by its provider's connection, is one line on the claim's log: the run, the provider and the code", async () => {
+  const root = scratch();
+  const record = { created: [], released: [], options: [] };
+  const told = [];
+  const lines = [];
+  const provider = fakeProvider(root, record, ["exec", "files", "processes"]);
+  const connect = provider.connect;
+  provider.connect = async (ref, context) => (told.push(context?.onSaveFailed), connect(ref));
+  const answer = await computerForClaim(
+    { runId: "run-1", epoch: 3, ...WHOSE, computer: { kind: "sandbox", provider: "docker" } },
+    memoryStore(),
+    { mode: 1, kinds: KINDS, sealKey: randomBytes(32), providers: { docker: () => provider }, spec: SPEC, workspace: localWorkspace(root), check: { readBackOf, epoch: 3 }, startNow: true, log: (line) => void lines.push(line) },
+  );
+  assert.ok(told.length > 0 && told.every((one) => typeof one === "function"), "every connect is told where to say it");
+  const said = () => lines.filter((line) => line.includes("event=folder_save_failed"));
+  assert.deepEqual(said(), []);
+  told.at(-1)("gone");
+  assert.equal(said().length, 1);
+  assert.match(said()[0], / event=folder_save_failed run=run-1 provider=docker level=warn code=gone$/);
+  await answer.release();
+});
+
 test("kind none is no computer: nothing made, a release that does nothing", async () => {
   const { record, run } = await claim({ kind: "none" });
   const answer = await run();

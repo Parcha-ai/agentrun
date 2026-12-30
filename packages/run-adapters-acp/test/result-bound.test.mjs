@@ -17,13 +17,13 @@ const WINDOW_NOTE = /\n\[kept \d+ of 50016 characters: the result was cut to fit
 
 /** The end the host heard of one call of a tool answering `result`, on a session whose window is `options.contextWindow` (the
  *  adapter's) or `spec` (the session's own). */
-async function ended(t, { options = {}, spec = {}, result = BIG } = {}) {
+async function ended(t, { options = {}, spec = {}, result = BIG, finder } = {}) {
   const recipe = fakeRecipe(scratch(), { script: [{ call: 'lookup', args: {} }, { say: 'done' }] });
   const { countFile: _, ...plain } = recipe;
   const adapter = acpAdapter({ recipe: plain, sessionsDir: join(scratch(), 'sessions'), ...options });
   const events = [];
   const store = memorySessionStore();
-  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event) };
+  const io = { writer: await store.open('s1'), models: { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: (event) => events.push(event), ...(finder ? { crosses: finder } : {}) };
   const session = await adapter.open({ key: 's1', label: 'root', system: [], tools: [tool('lookup', () => result, 'safe')], context: 'fresh', ...spec }, io);
   t.after(() => session.close());
   await session.send('go');
@@ -65,4 +65,12 @@ test("ACP, an agent that hands its model so many bytes of a result (resultMaxByt
   }
   const both = await ended(t, { options: { ...options, contextWindow: 16_384 } });
   assert.ok(both.result.length <= SMALL_MAX, 'the window still binds where it is the smaller');
+});
+
+/** A finder naming one span across every bound: the cut comes back to its start, 100. */
+const crosses = (_text, at) => (at > 100 && at < 45_000 ? [100, 45_000] : undefined);
+
+test("ACP, the host's finder (SessionIO.crosses) reaches the tool bridge: the cut stands where it says", async (t) => {
+  const end = await ended(t, { options: { contextWindow: 16_384 }, finder: crosses });
+  assert.ok(end.result.startsWith(`${BIG.slice(0, 100)}\n[kept 100 of`), end.result.slice(0, 300));
 });

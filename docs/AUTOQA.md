@@ -328,7 +328,8 @@ run's claim from the kernel. It gives back:
   (`workspace/computer-hold.ts`).
 - The run's tools on its Workspace (`workspace/run-tools.ts`). The shell is in the computer when there is one (the folder
   at `/workspace`); with none, Archil's serverless exec in Mode 2 (a command runs 295 s at most), and no shell at all in
-  Mode 1, where a run has the file tools alone.
+  Mode 1, where a run has the file tools alone. On a machine's own disk (`workspace/machine-disk.ts`, which nothing starts
+  yet) the tools work in two folders there, the owner's and one of the run's own files, and never in the run's folder.
 - Serve, Settings → Computers (`computers.ts`): `GET /v2/computers`, `PUT /v2/computers/{provider}/keys` (sealed in the
   store; a key set in the environment overrides a saved one) and `POST /v2/computers/{provider}/test`; and Archil's
   (`archil-routes.ts`): `GET`, `PUT` and `DELETE /v2/workspace/archil` and `POST /v2/workspace/archil/test`. `GET
@@ -357,7 +358,7 @@ pnpm run build
 (cd packages/serve && node --test test/workspace-local.test.mjs test/workspace-run-tools.test.mjs \
   test/workspace-resolve-computer.test.mjs test/workspace-computer-for-claim.test.mjs test/computers.test.mjs \
   test/computers-route.test.mjs test/faux-computers.test.mjs test/computer-setting.test.mjs test/place.test.mjs \
-  test/files.test.mjs test/run-manifest.test.mjs)
+  test/files.test.mjs test/run-manifest.test.mjs test/machine-disk.test.mjs)
 pnpm --filter @parcha/agentrun-computer test
 ```
 
@@ -381,7 +382,8 @@ pnpm --filter @parcha/agentrun-computer run test:docker` (without the variable, 
    desktop's view closes `released` or `ended`.
 4. **Run tools**: `workspace-run-tools` passes. With no computer in Mode 1 a run has no shell, and `read` refuses a file
    of the server's outside the folder; with none in Mode 2 a command runs 295 s at most; with a computer, `bash` and `read`
-   go through it with none of the server's environment.
+   go through it with none of the server's environment. `machine-disk` passes: the owner's folder holds the agent's work
+   alone, and a write there leaves the run's folder on the server as it was.
 5. **Run files**: `files.test.mjs` never lists or serves a dotfile or a symlink, and refuses `..` with the contract's
    codes.
 6. **Run files told**: `run-manifest.test.mjs` passes. A run given `notes.txt` is sent "Summarize the attached file."
