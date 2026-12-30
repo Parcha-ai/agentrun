@@ -1909,6 +1909,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (takeoverPrompt?.command === command.id && given !== undefined && stopKept(given)) takeoverPrompt = { ...takeoverPrompt, stopped: true };
     if (cliRecord && command.id === takeoverPrompt?.command && !takeoverPrompt.stopped && !session.stoppedUnread?.(given ?? requestId)) {
       const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
+      // Recovery waits for this take. Flush the warning before it can carry the prompt again.
+      if (takeoverPrompt.again) {
+        await cliRecord.sending(command.id);
+        await deps.flush();
+      }
       gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
       await cliRecord.followUp(text, requestId, origin);
       return { taken: true };

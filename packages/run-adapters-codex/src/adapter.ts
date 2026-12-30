@@ -711,6 +711,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await closeHost();
         },
       });
+      // The same receipt check as the drive's recovery, against the rollout it will resume.
+      const placedWithoutReceipt = async (id: string) => {
+        const folded = drive.state();
+        if (!folded.placed.has(id)) return false;
+        const rollout = await resumedRollout(new NativeJournal(drive), spec);
+        return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
+      };
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
@@ -776,10 +783,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         holds: (id) => holdsSubmission(drive.state(), id),
         async lost(id) {
           if (!between() || session.state !== "idle") return false;
-          const folded = drive.state();
-          if (!folded.placed.has(id)) return false;
-          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+          return placedWithoutReceipt(id);
         },
+        resendsOnRecovery: placedWithoutReceipt,
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
