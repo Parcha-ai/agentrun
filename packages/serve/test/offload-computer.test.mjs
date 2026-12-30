@@ -15,9 +15,26 @@ const { intervalWrites } = await import("../dist/workspace/computer-intervals.js
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 const { computeLinesOf, runUsageOverStore, usageLinesOf } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
-const { runLabels } = await import("@parcha/agentrun-computer");
+const { releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
+
+const { toolsView } = await import("../dist/tools.js");
 
 const MINUTE = 60_000;
+/** What main served for these reads (the last digit too) before a run could have a second computer. */
+const SERVED_BEFORE = {
+  over: ['["modal","vcpu",9703.2209,0,"estimate",0.097032209]', '["modal","memory",16722.00293,0,"estimate",0.033444005859]'],
+  unbooked: [
+    '["modal","vcpu",2098.7639,2098.7639,"unpriced",null,0]', '["modal","memory",3616.895508,3616.895508,"unpriced",null,0]',
+    '["modal","vcpu",7604.457,7604.457,"unpriced",null,0]', '["modal","memory",13105.107422,13105.107422,"unpriced",null,0]',
+  ],
+  part: [
+    '["modal","vcpu",2098.7639,873.089006,"unpriced",null,0]', '["modal","memory",3616.895508,1504.634087,"unpriced",null,0]',
+    '["modal","vcpu",7604.457,3163.465794,"unpriced",null,0]', '["modal","memory",13105.107422,5451.744819,"unpriced",null,0]',
+    '["daytona","vcpu",2098.7639,2098.760052,"unpriced",null,0]', '["daytona","memory",3616.895508,3616.888877,"unpriced",null,0]',
+    '["daytona","vcpu",8101.2582,8101.243348,"unpriced",null,1]', '["daytona","memory",13961.267578,13961.241983,"unpriced",null,1]',
+  ],
+  rounded: 1631.492187,
+};
 /** A store with one run held by a runner at epoch 1 (`holds`: moved by a test), a clock, a vendor and a ledger. */
 async function setUp(t, { cap, on, epoch = 1 } = {}) {
   const { store: real } = await storeOn(t);
@@ -79,6 +96,30 @@ test("it reaches what the run's launch says, or nothing: never this server's set
   await taken(unsaid);
   await unsaid.release();
   assert.deepEqual(one.account.specs().map((made) => made.network), [{ allow: ["then.example"] }, "none"]);
+});
+
+test("a run with a network rule: its second computer has the same one, or none is made where its provider can't hold it", async (t) => {
+  const forms = { now: ["none", "open", "allow"] };
+  const one = await setUp(t);
+  const can = one.account.provider.capabilities;
+  one.account.provider.capabilities = () => ({ ...can(), network: forms.now });
+  const { computerSpecOf } = await import("../dist/workspace/index.js");
+  const spec = computerSpecOf({ AGENTRUN_BOX_ALLOW: "now.example" });
+  const rules = [[{ boxAllow: ["then.example"] }, { allow: ["then.example"] }], [{ boxAllow: "none" }, "none"], [{ boxAllow: ["then.example"], launch: { egress: "open" } }, "open"], [{ boxAllow: "none", launch: { egress: "open" } }, "none"]];
+  for (const [rule] of rules) {
+    const claim = await one.claim({ ...rule, more: { spec } });
+    await taken(claim);
+    await claim.release();
+  }
+  assert.deepEqual(one.account.specs().map((made) => made.network), rules.map(([, network]) => network));
+  // An open network alone holds neither a list of hosts nor none at all.
+  forms.now = ["open"];
+  for (const boxAllow of [["then.example"], "none"]) {
+    const got = await (await one.claim({ boxAllow, more: { spec } })).offload.take(4);
+    assert.deepEqual(got, { ok: false, words: "No second computer could be made." }, String(boxAllow));
+  }
+  assert.equal(creates(one), rules.length, "none is asked of the provider");
+  assert.equal((await one.rows()).length, rules.length);
 });
 
 test("the run's own computer and its second one at once: both billed whole, and the usage lines are the charge", async (t) => {
@@ -226,6 +267,39 @@ test("runner lost in the middle of the create, the run's own computer on another
   assert.equal((await one.rows())[0].providerId, "sb-1", "under its provider's own id");
   assert.equal(one.account.calls.find(([name]) => name === "list")[1][ROLE], "offload");
   await claim.release();
+});
+
+test("the next claim of a run whose own computer and second one are on the same provider, the second one's delete never answered: it gets its computer and its folder and waits for no answer; the second one's row stays open", async (t) => {
+  const isSecond = (id) => one.account.machines.get(id)?.labels[ROLE] === "offload";
+  const one = await setUp(t, { on: {
+    release: (ref, machines) => (isSecond(ref.id) ? new Promise(() => {}) : (machines.delete(ref.id), { ok: true, value: undefined })),
+    // As the provider takes the run's folder over in its create: the run's computers of earlier claims let go first.
+    create: async (make, { labels, mount }) => {
+      if (!mount) return make();
+      const older = await releaseOlder(one.account.provider, "run-1", Number(labels["agentrun.epoch"]), { serverId: await serverIdOf(one.store), leaveStarting: true });
+      return older.ok ? make() : older;
+    },
+  } });
+  const workspace = archilWorkspace(new FakeArchilDisk(), "agents/agent-1/runs/run-1/work", { region: "aws-us-east-1", mountToken: async () => "not-a-token" });
+  const own = { computer: { kind: "sandbox", provider: "modal" }, more: { mode: 2, workspace, startNow: true, settings: { archilRegion: "aws-us-east-1" } } };
+  const first = await one.claim(own);
+  await taken(first);
+  assert.equal(one.account.machines.size, 2);
+  // Its runner is lost here. Nothing moves a timer from now on: what waited for the delete's answer would never come.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  one.holds["run-1"] = { epoch: 2, runner: "runner-2" };
+  let next;
+  void one.claim(own).then((claim) => (next = claim), (error) => (next = error));
+  await turns(() => next !== undefined);
+  assert.ok(next.computer, next.message);
+  await turns(() => one.account.calls.some(([name, id]) => name === "release" && isSecond(id)));
+  const made = one.account.specs().filter((spec) => spec.mount);
+  assert.deepEqual(made.map((spec) => spec.labels["agentrun.epoch"]), ["1", "2"]);
+  assert.deepEqual(made[1].mount, made[0].mount, "the run's own folder, as the first claim had it");
+  const own2 = [...one.account.machines.values()].filter((machine) => machine.labels[ROLE] === undefined);
+  assert.deepEqual(own2.map((machine) => machine.labels["agentrun.epoch"]), ["2"], "its own earlier computer is gone, its new one stands");
+  assert.equal(one.account.calls.findLast(([name]) => name === "connect")[1], own2[0].id);
+  assert.deepEqual((await one.rows()).filter((row) => row.kind === "offload").map((row) => row.endedAt), [null]);
 });
 
 test("the run's end lets go of one a lost runner left, on whichever provider the run's own computer is", async (t) => {
@@ -419,6 +493,31 @@ test("one let-go has one wait, counted from its first call, whoever asks", async
   await turns(() => over.length === 2);
 });
 
+test("a person's stop while its end waits for the provider: the stop waits for that same end alone and sends no delete of its own, and its time is booked once, to its command's end", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const one = await setUp(t, { on: { release: () => new Promise(() => {}) } });
+  const claim = await one.claim();
+  const stop = new AbortController();
+  assert.equal((await claim.offload.take(4, stop.signal)).ok, true);
+  one.clock.at += MINUTE;
+  const over = [];
+  void claim.offload.letGo("its command is over").then(() => over.push("its end"));
+  await turns(() => one.account.names().includes("release"));
+  await turns(() => one.run.spent() > 0);
+  t.mock.timers.tick(10_000);
+  one.clock.at += 10_000;
+  stop.abort(new Error("a person stopped the run"));
+  void claim.release().then(() => over.push("the stop"));
+  for (let n = 0; n < 50; n++) await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(over, []);
+  assert.equal(one.account.names().filter((name) => name === "release").length, 1);
+  assert.equal((await claim.offload.take(4)).ok, false, "no other is made meanwhile");
+  t.mock.timers.tick(5_000);
+  await turns(() => over.length === 2);
+  assert.deepEqual((await one.rows()).map((row) => [row.bookedMs, row.endedAt]), [[MINUTE, null]], "its row stays open: it is asked for again until it is gone");
+  assert.ok(Math.abs(one.run.spent() - usd(4, 16, 60)) < 1e-9);
+});
+
 test("a runner closes while the provider never answers the second one's delete: the own computer's time is booked, its row kept and its park begun with no wait for it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const one = await setUp(t, { on: { release: () => new Promise(() => {}) } });
@@ -564,6 +663,27 @@ function linesOf(rows, booked, read = 10) {
   entries.sort((a, b) => Number(a.id) - Number(b.id));
   return usageLinesOf(entries.filter((entry) => !learned.has(entry)), undefined, new Map(), { rows: intervals, at: minute(read) }, [claimed(1, 1, T0), claimed(2, 100, minute(5))], entries).lines.filter((line) => line.meter === "compute_time");
 }
+test("with the switch unset the tool is not offered, and a run's computer lines are the ones served before there was a second computer, to the last digit", async (t) => {
+  assert.equal(toolsView({}).find((tool) => tool.name === "offload").available, false);
+  const one = await setUp(t, { cap: Infinity, on: { create: async (make) => make({ cpus: 1.7, memoryMb: 3000 }) } });
+  const claim = await one.claim({ computer: { kind: "desktop", provider: "modal" } });
+  for (const at of [5 * MINUTE + 7, 63 * MINUTE + 1]) {
+    const before = one.run.booked.length;
+    one.clock.at = T0 + at;
+    one.time.tick();
+    await until(() => one.run.booked.length > before, "its stretch is booked");
+  }
+  one.clock.at = T0 + 95 * MINUTE + 7_777;
+  await claim.release();
+  const over = (await usageOf(one)).map((line) => JSON.stringify(line));
+  // An hour is no limit of the run's own computer, one nobody booked is of unknown cost, and one still open counts on.
+  const row = (more) => ({ runId: "run-1", provider: "modal", providerId: "own", kind: "sandbox", gpuType: null, gpuCount: null, cpus: 1.7, memoryMb: 3000, diskGb: null, startedAt: T0, endedAt: T0 + 95 * MINUTE + 7_777, kept: false, bookedMs: 0, ...more });
+  const spans = (from, to) => [{ at: { attempt: 1, billable: true }, ms: 1_234_567 }, { at: { attempt: 2, billable: true }, ms: to - from - 1_234_567 }];
+  const [rounded] = computeLinesOf([row({ cpus: null, memoryMb: 1000, endedAt: T0 + 4_078_615, bookedMs: 2_407_967 })], T0 + 100 * MINUTE, new Map(), (from, to) => [{ at: { attempt: 1, billable: true }, ms: to - from }]).filter((line) => line.resource === "memory").map((line) => line.unheld_quantity);
+  const read = (...rows) => computeLinesOf(rows, T0 + 100 * MINUTE + 13, new Map(), spans).map((line) => JSON.stringify([line.provider, line.resource, line.quantity, line.unheld_quantity, line.basis, line.usd, line.open_computers]));
+  assert.deepEqual({ over, unbooked: read(row()), part: read(row({ bookedMs: 3_333_333 }), row({ provider: "daytona", endedAt: null, bookedMs: 11 })), rounded }, SERVED_BEFORE);
+});
+
 /** All attempts' unheld part of a resource, and the held one, as whoever bills by them adds them up. */
 const sumsOf = (lines, resource = "vcpu") => lines.filter((line) => line.resource === resource).reduce(([unheld, held], line) => [unheld + line.unheld_quantity, held + line.quantity - line.unheld_quantity], [0, 0]).map((sum) => Math.round(sum * 1e3) / 1e3);
 

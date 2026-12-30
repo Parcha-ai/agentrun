@@ -19,7 +19,7 @@ const { Channel } = await import("../dist/runner/run-channel.js");
 const { childDeps } = await import("../dist/runner/run-child-deps.js");
 const { withinCarried } = await import("../dist/paid-calls.js");
 const { OFFLOAD_DESCRIPTION } = await import("../dist/offload-names.js");
-const { bindOffload } = await import("../dist/offload-tool.js");
+const { bindOffload, offloadRegistration } = await import("../dist/offload-tool.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { toolsView } = await import("../dist/tools.js");
 const { saveToolSettings } = await import("../dist/tool-plane.js");
@@ -232,8 +232,12 @@ test("off by default: with no switch or no grant, the tool is not offered and a 
   assert.equal(toolsView(ON).find((tool) => tool.name === "offload").available, true);
   for (const more of [{}, { env: { AGENTRUN_OFFLOAD: "ws-1" } }, { env: ON, tools: ["bash"] }]) {
     const { held, claim } = await served(t, one, more);
-    await claim();
+    assert.equal("offload" in (await claim()), false, "nor does the run's process have a way to one");
     assert.equal(await held.offloadOffered(), false);
+    setHeld(held);
+    assert.deepEqual(await bindOffload({ env: ON, install: () => assert.fail("nothing to install") }), { tools: [], extensions: [] }, "a run's process with the switch in its own environment has no tool");
+    await assert.rejects(async () => offloadRegistration().execute({ command: "true", size: 4 }, { callId: "call-2" }), /isn't available to this run/);
+    setHeld(undefined);
     await assert.rejects(held.offloadCall({ command: "true", size: 4 }, "call-1"), /isn't available to this run/);
   }
   assert.deepEqual(one.state.sizes, []);
