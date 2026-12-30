@@ -135,6 +135,8 @@ export async function revisionMoveOf(
     ...rest,
     inputIssuesOf: async () => [],
     ...(disk ? { launchDiskOf: async () => disk } : {}),
+    // The machine stays in the region its start found, wherever a new one's would be now.
+    existingMachine: (named) => deps.existingMachine(named, launch.existingComputer?.region),
   };
   const body: Json = {
     input: { content },

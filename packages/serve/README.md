@@ -2144,7 +2144,8 @@ dedicated project where applicable, and its templates and snapshots must match t
 
 For a region-specific account without disk mode, set `AGENTRUN_COMPUTER_ARCHIL_REGION` on the server and runner to
 the account key's region, for example `aws-us-east-1`. A configured disk region takes precedence. A region without
-serverless exec offers no sandbox.
+serverless exec offers no sandbox. For [a sandbox you made](#a-run-on-a-computer-that-exists-already) the setting counts
+in disk mode too, and before the disk region.
 
 The stored run owns the computer. Each workspace's requests see only its own holds, calls, port opens and named
 volumes. The runner attaches the workspace's opaque tag as `agentrun.workspace` alongside the run, server, start
@@ -7281,8 +7282,21 @@ Today that is an [Archil](#computers) sandbox, in the account this server has a 
    provider, so list only a token whose holder may work on every sandbox of that account. The server does not start on an
    id that no token has.
 
-`GET /v2/capabilities` then answers `features.existing_computer: true`. It also needs the provider's key, and every
-runner on a release that knows the field.
+**Say which region the sandboxes are in.** A server opens the sandboxes of one Archil region:
+
+| The runs' folders | Region | Account key |
+|---|---|---|
+| On this server's own disk | `AGENTRUN_COMPUTER_ARCHIL_REGION` | `ARCHIL_API_KEY` |
+| On Archil disks | `AGENTRUN_COMPUTER_ARCHIL_REGION` if it is set, else the region of the server's disks (`AGENTRUN_ARCHIL_REGION`) | `ARCHIL_API_KEY` if that is the region of the server's disks, else `ARCHIL_API_KEY_<REGION>`, for example `ARCHIL_API_KEY_AWS_US_EAST_1` |
+
+- Set the region and the key on the server and on every runner.
+- It need not be the region of the run's own folder.
+- A run keeps the region its start found. A change of the setting counts for the runs started after it.
+- The server does not start on a region that Archil does not have, or one with no sandboxes.
+
+`GET /v2/capabilities` then answers `features.existing_computer: true`. It also needs every runner on a release that knows
+the field. While a setting or a key is missing it answers `false`, a start is refused, and the server's log names what is
+missing (`event=existing_computer_unopened`).
 
 **Prepare the sandbox.** A run is refused one that is not ready for it, in words that say what to change:
 
@@ -7304,6 +7318,7 @@ POST /v2/agents/builder/runs
 | Answer | When |
 |---|---|
 | 403 `forbidden`, `details.reason` `listed_token_only` | The credential is not a server token you listed. |
+| 409 `agent_not_runnable`, on `computer` | This server can't open such a sandbox now. Its log says what is missing. |
 | 422 `input_invalid` | This server has no launch hook, or the run asks for something it can't have there. `error.fields` names each. |
 | 503 `unavailable` | A runner of an earlier release is still up. Nothing was written: send it again. |
 

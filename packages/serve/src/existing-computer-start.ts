@@ -7,6 +7,7 @@ import { EXISTING_COMPUTER_TOKENS_ENV } from "./env-switch.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { existingComputerIssues } from "./existing-computer-rules.js";
 import type { RunLaunch } from "./run-launch.js";
+import { NOT_SET_UP } from "./runnable.js";
 import { isObject, type Json } from "./validate.js";
 import { workspaceTokenIds } from "./workspace-scope.js";
 import { type ExistingMachine, machineFilesOf } from "./workspace/existing-for-claim.js";
@@ -36,6 +37,12 @@ export const notListed = (): ApiError =>
 
 /** A run's own 1Password token beside such a computer, at its start or with a message. */
 export const noRunToken = (): InputIssue => ({ field: "onepassword_token", reason: "not_allowed", message: "onepassword_token does not go with a computer that exists already: no secret of the run's is put there.", fix: "Remove onepassword_token." });
+
+/** A start's refusal where this server can't open such a computer: its log says why, to its operator alone. */
+export const notOpenedHere = (): ApiError => {
+  const message = "This server can't open a computer that exists already now: its operator has to finish setting it up.";
+  return new ApiError("agent_not_runnable", message, { fields: [{ field: "computer", reason: NOT_SET_UP, message }] });
+};
 
 const FIELDS = ["kind", "provider", "existing", "folder"] as const;
 /** The start's fields that say something of a computer the server makes, or of learning, with why none goes with one. */
@@ -77,15 +84,18 @@ function folderIssue(folder: unknown): InputIssue | undefined {
   }
 }
 
+/** A machine as a start names it: its region is this server's to say (StartDeps.existingMachine). */
+export type NamedMachine = Omit<ExistingMachine, "region">;
+
 /** The machine a body that existingComputerBodyIssues passed names, or undefined. */
-export function existingMachineOf(value: unknown): ExistingMachine | undefined {
+export function existingMachineOf(value: unknown): NamedMachine | undefined {
   if (!isObject(value)) return undefined;
   const { provider, existing: id, folder } = value as { provider: string; existing: string; folder: string };
   return { provider, id, folder };
 }
 
 /** `machine` as a start's `computer` names it. */
-export const existingComputerBody = ({ provider, id, folder }: ExistingMachine): Json => ({ kind: "sandbox", provider, existing: id, folder });
+export const existingComputerBody = ({ provider, id, folder }: NamedMachine): Json => ({ kind: "sandbox", provider, existing: id, folder });
 
 /** Refuses a start whose run would ask for what it can't have on such a computer (existing-computer-rules.ts, as its claim
  *  does): `launch` as far as it is made. Each issue is on the field of `body` that asks for it, else on `computer`, where

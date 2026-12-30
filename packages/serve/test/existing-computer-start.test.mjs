@@ -3,6 +3,7 @@
 // computer is existing-machine-run.test.mjs's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { test } from "node:test";
 import { agent, answerFlow, call, client, cookieOf, serve, withEnv } from "./support.mjs";
 
@@ -18,6 +19,9 @@ const [HOST, OTHER] = ["host", "other"].map((name) => `not-a-secret-${name}-${"0
 const hook = { url: "http://127.0.0.1:9/hook", secret: mintSecret() };
 const tools = ["read", "write", "edit", "bash"];
 const mender = (more = {}) => agent("mender", { harness: "pi", computer: { kind: "sandbox", provider: "e2b" }, tools, ...more });
+/** A server whose runs' folders are on Archil disks, new ones in another region than its own, which has no sandboxes: one
+ *  account key for each region. */
+const TWO_REGIONS = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1,agent=aws-us-east-1", ARCHIL_API_KEY_AWS_US_EAST_1: "not-a-secret-either", AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1" };
 const fields = (answer) => (answer.body.error?.fields ?? []).map((one) => one.field);
 
 /** A server with two tokens, `host` listed for it, and its provider's key. */
@@ -69,6 +73,43 @@ test("only a server token the operator lists names a computer: another token, a 
   assert.equal(taken.status, 202, JSON.stringify(taken.body));
   const secret = await other("POST", `/runs/${id}/messages`, { content: "Go on.", onepassword_token: "ops_not-a-secret" });
   assert.deepEqual([secret.status, fields(secret)], [422, ["onepassword_token"]], JSON.stringify(secret.body));
+});
+
+test("a trigger starts no run on such a computer, its host's start of a firing neither; its message reaches one as its host delivers it", async (t) => {
+  let deliver;
+  const answers = [];
+  const firing = createServer(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const answer = await deliver(JSON.parse(raw));
+    answers.push(answer);
+    res.writeHead(answer.status, { "content-type": "application/json" }).end(JSON.stringify({ run_id: answer.body.run_id }));
+  });
+  await new Promise((resolve) => firing.listen(0, "127.0.0.1", resolve));
+  t.after(() => firing.close());
+  const { host } = await hosted(t, { launchHook: { ...hook, url: `http://127.0.0.1:${firing.address().port}/hook` } });
+  assert.equal((await host("POST", "/agents", mender())).status, 201);
+  const schedule = { kind: "schedule", every_s: 86_400 };
+  const target = { kind: "start_run", agent_id: "mender", input };
+  const carried = await host("POST", "/triggers", { name: "carried", source: schedule, target: { ...target, computer } });
+  assert.equal(carried.status, 422, JSON.stringify(carried.body));
+  const fire = async (name, aim) => {
+    const trigger = await host("POST", "/triggers", { name, source: schedule, target: aim });
+    assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
+    const fired = await host("POST", `/triggers/${trigger.body.id}/fire`, undefined, { "idempotency-key": name });
+    assert.equal(fired.status, 202, JSON.stringify(fired.body));
+    return answers.at(-1);
+  };
+  deliver = ({ agent_id, input: asked, trigger_id, firing_id }) => host("POST", `/agents/${agent_id}/runs`, { input: asked, computer, trigger_firing: { trigger_id, firing_id } });
+  const refused = await fire("starts", target);
+  assert.deepEqual([refused.status, fields(refused)], [422, ["computer"]], JSON.stringify(refused.body));
+  assert.deepEqual((await host("GET", "/runs")).body.runs, []);
+
+  const started = await host("POST", "/agents/mender/runs", { input, computer, max_cost_usd: 1 });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  deliver = ({ run_id, input: asked, trigger_id, firing_id }) => host("POST", `/runs/${run_id}/messages`, { content: asked.content, trigger_firing: { trigger_id, firing_id } });
+  const messaged = await fire("messages", { kind: "message_run", run_id: started.body.run_id, input });
+  assert.deepEqual([messaged.status, messaged.body.run_id], [202, started.body.run_id], JSON.stringify(messaged.body));
 });
 
 test("a start's computer is a sandbox of a provider that opens one, its id and its folder; each fault is on its field, and nothing starts", async (t) => {
@@ -138,15 +179,53 @@ test("features.existing_computer is true only where a start would be taken: a li
 for (const [what, options, answer] of [
   ["no token listed", { existingComputerTokens: [] }, [403, []]],
   ["no launch hook", { launchHook: undefined }, [422, ["computer"]]],
-  ["no key of its provider", { env: { ARCHIL_API_KEY: "" } }, [409, ["definition.computer"]]],
+  ["no key of its provider", { env: { ARCHIL_API_KEY: "" } }, [409, ["computer"]]],
+  ["no region for one", { env: { AGENTRUN_COMPUTER_ARCHIL_REGION: "" } }, [409, ["computer"]]],
+  ["its runs' folders on Archil disks and no key for the region of the computers", { env: { ...TWO_REGIONS, ARCHIL_API_KEY_AWS_US_EAST_1: "" } }, [409, ["computer"]]],
 ]) test(`a server with ${what} offers no such run, and refuses its start`, async (t) => {
-  const { host } = await hosted(t, options);
+  const lines = [];
+  const { host } = await hosted(t, { log: (line) => lines.push(line), ...options });
   assert.equal((await host("GET", "/capabilities")).body.features.existing_computer, false);
   assert.equal((await host("POST", "/agents", mender())).status, 201);
   const refused = await host("POST", "/agents/mender/runs", { input, computer });
   assert.deepEqual([refused.status, fields(refused)], answer, JSON.stringify(refused.body));
+  if (answer[0] !== 409) return;
+  // What is missing is its operator's to read, once, and never the caller's.
+  assert.doesNotMatch(JSON.stringify(refused.body), /ARCHIL|region/i);
+  const said = lines.filter((line) => line.includes("existing_computer_unopened"));
+  assert.equal(said.length, 1, said.join("\n"));
+  const [name] = Object.entries(options.env).find(([, value]) => value === "");
+  assert.match(said[0], new RegExp(`\\b${name}\\b`));
 });
 
-test("a server that lists a token it does not take does not start", async (t) => {
+test("where the runs' folders are on Archil disks in a region with no sandboxes, a computer that exists already is in the operator's region for computers, and its run keeps that region", async (t) => {
+  const { host, store } = await hosted(t, { env: TWO_REGIONS });
+  assert.equal((await host("GET", "/capabilities")).body.features.existing_computer, true);
+  assert.equal((await host("POST", "/agents", mender())).status, 201);
+  const started = await host("POST", "/agents/mender/runs", { input, computer });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const { body } = await store.runs.launch(started.body.run_id);
+  assert.deepEqual(body.existing_computer, { provider: "archil", id: ID, folder: "/work/repo", region: "aws-us-east-1" });
+});
+
+test("with no region named for computers, one that exists already is in the region of the server's Archil disks", async (t) => {
+  const { host, store } = await hosted(t, { env: { AGENTRUN_ARCHIL_REGION: "aws-us-west-2", AGENTRUN_COMPUTER_ARCHIL_REGION: "" } });
+  assert.equal((await host("GET", "/capabilities")).body.features.existing_computer, true);
+  assert.equal((await host("POST", "/agents", mender())).status, 201);
+  const started = await host("POST", "/agents/mender/runs", { input, computer });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  assert.equal((await store.runs.launch(started.body.run_id)).body.existing_computer.region, "aws-us-west-2");
+});
+
+test("a server that lists a token it does not take does not start, nor one whose computers would be in a region with no sandboxes", async (t) => {
   await assert.rejects(hosted(t, { existingComputerTokens: ["host", "nobody"] }), /AGENTRUN_EXISTING_COMPUTER_TOKENS names nobody/);
+  for (const [env, words] of [
+    [{ AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-9" }, /AGENTRUN_COMPUTER_ARCHIL_REGION is aws-us-east-9, which is no Archil region/],
+    [{ AGENTRUN_COMPUTER_ARCHIL_REGION: "gcp-us-central1" }, /AGENTRUN_COMPUTER_ARCHIL_REGION is in gcp-us-central1, where Archil has no sandboxes/],
+    [{ ...TWO_REGIONS, AGENTRUN_COMPUTER_ARCHIL_REGION: "" }, /this server's disks are in gcp-us-central1, where Archil has no sandboxes.*Set AGENTRUN_COMPUTER_ARCHIL_REGION to the region they are in: aws-us-east-1/],
+  ]) {
+    await assert.rejects(hosted(t, { env }), words);
+    // With no token listed, nobody can name a computer, and the server starts as it always has.
+    await hosted(t, { env, existingComputerTokens: [] });
+  }
 });

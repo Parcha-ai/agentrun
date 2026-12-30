@@ -7,7 +7,9 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { archilControlFetch } from "./archil-control-fake.mjs";
 import { API_KEY, ID, machineOf } from "./existing-machine.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const { computerDepsFrom } = await import("../dist/workspace/computer-deps.js");
@@ -23,28 +25,53 @@ const until = async (ready, what) => {
   assert.ok(await ready(), what);
 };
 
+/** Archil's disks and its control plane in each region, which takes that region's account key alone. New agents' disks are
+ *  in `region`; the server's own region is one with no sandboxes. */
+function archilDisks(region) {
+  const keys = { "gcp-us-central1": "the-servers-key", "aws-us-east-1": "the-east-key" };
+  const controls = Object.fromEntries(Object.keys(keys).map((at) => [at, archilControlFetch({ region: at, strict: true })]));
+  const disks = new Map();
+  // Each region's fake counts its disks from one, so an id is one region's only.
+  const makeDisk = ({ disk: id, region: at }) => {
+    assert.ok(controls[at].disks.has(id), `${id} was opened in ${at}, where it is not`);
+    const key = `${at}/${id}`;
+    if (!disks.has(key)) disks.set(key, Object.assign(new FakeArchilDisk(), { id, noExec: at === "gcp-us-central1" }));
+    return disks.get(key);
+  };
+  const fetch = async (input, init) => {
+    const { host } = new URL(input instanceof Request ? input.url : input);
+    const at = Object.keys(keys).find((one) => host.includes(one.replace(/^\w+-/, "")));
+    const authorization = new Request(input, init).headers.get("authorization");
+    assert.ok(authorization?.endsWith(keys[at]), `${host} was asked with another account's key`);
+    return await controls[at].fetch(input, init);
+  };
+  const env = { AGENTRUN_ARCHIL_REGION: "gcp-us-central1", ARCHIL_API_KEY: keys["gcp-us-central1"], ARCHIL_API_KEY_AWS_US_EAST_1: keys["aws-us-east-1"], ...(region === "aws-us-east-1" ? { AGENTRUN_ARCHIL_PLACEMENT: "workspace=aws-us-east-1,agent=aws-us-east-1" } : {}) };
+  return { env, fetch, makeDisk };
+}
+
 /** A server. `start(calls, body)` starts a run of a new agent (`definition`, `skills`) on the machine that makes those tool calls,
  *  given the id of its run and the folder of its own files there; `claims(n)` starts `n` runners, whose computers are the
  *  stand-in's. `host`: what the server's host answers of a machine that does not run, in turn, the last again and again;
  *  `asked`: its questions; `claimed`: each claim that asked for its computer; `copies()`: what the runners' log says of each
- *  copy of files to and from the machine, without how long it took. */
-async function world(t, { machine = machineOf({ real: true }), definition = {}, skills, host = ["waiting"], bounds = {}, timing = {} } = {}) {
-  withEnv(t, { AGENTRUN_MESSAGE_FILES: "1", ARCHIL_API_KEY: API_KEY, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", E2B_API_KEY: "not-a-secret", DAYTONA_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret" });
+ *  copy of files to and from the machine, without how long it took; `made`: the region and account key of each provider made.
+ *  `disks` (archilDisks): the runs' folders are on Archil's disks, not this machine's. */
+async function world(t, { machine = machineOf({ real: true }), definition = {}, skills, host = ["waiting"], bounds = {}, timing = {}, disks } = {}) {
+  withEnv(t, { AGENTRUN_MESSAGE_FILES: "1", ARCHIL_API_KEY: API_KEY, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", E2B_API_KEY: "not-a-secret", DAYTONA_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret", ...disks?.env });
   // The provider's own registry, not --faux's: only the runner's model is a script.
-  const server = await serve(t, { runner: false, faux: undefined, harnesses: false, existingComputerTokens: ["default"], launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
+  const server = await serve(t, { runner: false, faux: undefined, harnesses: false, existingComputerTokens: ["default"], launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() }, ...(disks ? { archilControl: { fetch: disks.fetch, makeDisk: disks.makeDisk } } : {}) });
   t.after(() => machine.endAll());
-  const [asked, claimed, lines] = [[], [], []];
+  const [asked, claimed, lines, made] = [[], [], [], []];
   const copies = () => lines.flatMap((line) => line.match(/ step=computer\.(copy_\w+) ms=\d+ (.*)$/)?.slice(1).join(" ") ?? []);
-  const { computerForClaim, computerDeps: { providers, keyOf } } = computerDepsFrom({ env: { ARCHIL_API_KEY: API_KEY }, store: server.store, load: async (id) => (assert.equal(id, "archil", "no other computer is made"), machine.provider) });
+  const { computerForClaim, computerDeps: { providers, keyOf } } = computerDepsFrom({ env: { ARCHIL_API_KEY: API_KEY, ...disks?.env }, store: server.store, load: async (id, { region, apiKey }) => (assert.equal(id, "archil", "no other computer is made"), made.push([region, apiKey]), machine.provider) });
   let [runners, agents] = [0, 0];
   const claims = async (count = 1) => {
     const closes = [];
     while (closes.length < count) {
       const n = ++runners;
       closes.push(await startInProcessRunner(server.data, {
-        faux: CALLS, runnerTiming: { name: `runner-${n}`, incarnation: `runner-${n}-1`, ...timing }, runLog: (line) => lines.push(line),
+        faux: CALLS, runnerTiming: { name: `runner-${n}`, incarnation: `runner-${n}-1`, ...timing }, runLog: (line) => lines.push(line), ...(disks ? { archil: { makeDisk: disks.makeDisk, control: { fetch: disks.fetch } } } : {}),
         computerForClaim: (launch, store, deps) => (claimed.push([launch.runId, launch.epoch]), computerForClaim(launch, store, {
-          ...deps, providers, keyOf, settings: { archilRegion: "aws-us-east-1" }, existingBounds: { everyMs: 20, ...bounds },
+          ...deps, providers, keyOf, existingBounds: { everyMs: 20, ...bounds },
           askComputer: async (question) => (asked.push(question), host.length > 1 ? host.shift() : host[0]),
         })),
       }));
@@ -86,6 +113,13 @@ async function world(t, { machine = machineOf({ real: true }), definition = {}, 
     assert.equal(status, 202, JSON.stringify(sent));
     await until(() => claimed.length > before, "a runner takes the message");
   };
+  /** The agent's next version, with `change`: its revision's id. */
+  const edit = async (name, change) => {
+    const { version: _version, place: _place, ...definition } = (await server.api("GET", `/agents/${name}`)).body.definition;
+    const saved = await server.api("PUT", `/agents/${name}/definition`, { definition: { ...definition, ...change } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    return (await server.api("GET", `/agents/${name}`)).body.revision;
+  };
   /** The run once it has ended `as`, with what its model was told and the answers of its last turn's calls. */
   const ended = async (id, as = "completed") => {
     await follow(server.api, id, ["completed", "failed", "cancelled"]);
@@ -93,7 +127,7 @@ async function world(t, { machine = machineOf({ real: true }), definition = {}, 
     assert.equal(run.status, as, JSON.stringify(run.error));
     return { run, ...(as === "completed" ? JSON.parse(run.result.final_answer) : {}) };
   };
-  return { server, api: server.api, machine, asked, claimed, copies, claims, start, known, message, upload, fetchFile, ended, row: () => server.store.settings.get(existingComputerKey("archil", ID)) };
+  return { server, api: server.api, machine, asked, claimed, copies, made, claims, start, known, message, edit, upload, fetchFile, ended, row: () => server.store.settings.get(existingComputerKey("archil", ID)) };
 }
 
 test("a run works in its owner's folder and keeps its own files apart: what it was given is there, what it puts in outputs/ is saved, and its programs run on after it", async (t) => {
@@ -134,6 +168,24 @@ test("a run works in its owner's folder and keeps its own files apart: what it w
   assert.equal((await row()).in_use, false);
   for (const path of ["", "/timeline", "/export", "/usage", "/files"]) assert.equal(JSON.stringify((await api("GET", `/runs/${id}${path}`)).body).includes(ID), false, `the machine's id is its owner's to tell, not ${path || "the run's"}`);
   assert.equal(JSON.stringify(run).includes(ID), false);
+});
+
+for (const region of ["gcp-us-central1", "aws-us-east-1"]) test(`a run whose own folder is on an Archil disk in ${region} works on a machine in the operator's region for computers, opened with that region's key`, async (t) => {
+  const disks = archilDisks(region);
+  const { api, server, machine, made, claims, start, message, edit, upload, fetchFile, ended } = await world(t, { disks });
+  assert.equal((await api("GET", "/capabilities")).body.features.existing_computer, true);
+  const { id, files, name } = await start((own) => [["bash", { command: `cat ${own}/inputs/plan.md; mkdir -p ${own}/outputs && echo report > ${own}/outputs/report.md` }]], { file_ids: [await upload("plan.md", "the plan\n")] });
+  assert.equal((await server.store.settings.get(`archil.agent.${name}`)).region ?? "gcp-us-central1", region, "where its folder is");
+  await claims();
+  assert.deepEqual((await ended(id)).answers, ["the plan\n"]);
+  assert.equal(await (await fetchFile(id, "outputs/report.md")).text(), "report\n");
+  // The operator names another region, which has no key yet, for the runs to come: this one's machine is where it was, also
+  // for a message that moves the run to another version of its agent.
+  withEnv(t, { AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-eu-west-1" });
+  assert.equal((await api("GET", "/capabilities")).body.features.existing_computer, false);
+  await message(id, [["bash", { command: `cat ${files}/outputs/report.md` }]], { revision: await edit(name, { instructions: "Mend it." }) });
+  assert.deepEqual((await ended(id)).answers, ["report\n"]);
+  assert.deepEqual([made, machine.opens.length, machine.touched], [[["aws-us-east-1", "the-east-key"], ["aws-us-east-1", "the-east-key"]], 2, []]);
 });
 
 test("a run's read says whether its turn works on the machine and when that last answered, so its owner knows when to pause it; nobody reaches the machine but the run's agent", async (t) => {
@@ -189,22 +241,16 @@ test("a message goes on where the run stopped: a new claim of the same machine, 
 });
 
 test("a message that moves a run to another version of its agent leaves it on its machine, whatever computer that version has; a version that can't work there is refused", async (t) => {
-  const { api, machine, claimed, claims, start, known, message, ended } = await world(t);
+  const { api, machine, claimed, claims, start, known, message, edit, ended } = await world(t);
   const { id, name } = await start(() => [["bash", { command: "echo one > made.txt" }]]);
   await claims();
   await ended(id);
-  const edit = async (change) => {
-    const { version: _version, place: _place, ...definition } = (await api("GET", `/agents/${name}`)).body.definition;
-    const saved = await api("PUT", `/agents/${name}/definition`, { definition: { ...definition, ...change } });
-    assert.equal(saved.status, 200, JSON.stringify(saved.body));
-    return (await api("GET", `/agents/${name}`)).body.revision;
-  };
-  const barred = await edit({ tools: ["read", "bash", "web_save"] });
+  const barred = await edit(name, { tools: ["read", "bash", "web_save"] });
   await known();
   const refused = await api("POST", `/runs/${id}/messages`, { content: "Go on.", revision: barred });
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
   assert.match(refused.body.error.fields[0].message, /can't have web_save/);
-  const moved = await edit({ tools: ["read", "bash"], computer: { kind: "sandbox", provider: "daytona" } });
+  const moved = await edit(name, { tools: ["read", "bash"], computer: { kind: "sandbox", provider: "daytona" } });
   await message(id, [["bash", { command: "cat made.txt" }]], { revision: moved });
   assert.deepEqual((await ended(id)).answers, ["one\n"]);
   assert.equal((await api("GET", `/runs/${id}`)).body.computer.provider, "archil");

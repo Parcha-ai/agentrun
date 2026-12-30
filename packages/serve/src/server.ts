@@ -340,7 +340,8 @@ import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
 import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
-import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom } from "./existing-computer-start.js";
+import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
+import { type ExistingMachine, machineOptions } from "./workspace/existing-for-claim.js";
 import { COMPUTER_ROUTES, computerHoldOf, runComputerKind } from "./computer-routes.js";
 import { entriesOf, runOver } from "./computer-commands.js";
 import { HOST_PHASE } from "./timeline/index.js";
@@ -361,11 +362,11 @@ import { noAccount, openAccount } from "./email/account.js";
 import { WORKSPACE_NO_EMAIL_TRIGGER } from "./email/names.js";
 import { emailRoute } from "./email/routes.js";
 import { calendarRoute } from "./calendar/routes.js";
-import { KEY_TABLE, providerOptions, settingOptions } from "./computer-keys.js";
+import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -379,7 +380,6 @@ import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
 import { forgetSdkInbox } from "./sdk/runs.js";
 import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKinds, runFolder, scratchFolder, computerProviderFactories, computerProviderMakers, boxMaxTunnelsOf, computerReadiness, dockerHostAddressesOf, isWorkspaceError, reconcileAgentComputer, removeFolderHeld, registryHere, runShellOf, serverRecordingsWorkspace, serverRunWorkspace, settingOf, type ShellPlace, storeLedger } from "./workspace/index.js";
-import { providerKeys } from "./workspace/resolve-computer.js";
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
@@ -1654,7 +1654,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const token = tokens[0]!.token;
   // Checked as AGENTRUN_WORKSPACE_TOKENS is (workspace-scope.ts): an API-only server's, naming tokens it takes.
   workspaceTokensFrom((options.workspaceTokens ?? []).join(","), tokens.map((entry) => entry.id), options.apiOnly === true);
-  existingComputerTokensFrom((options.existingComputerTokens ?? []).join(","), tokens.map((entry) => entry.id));
+  // Nor on a region no sandbox can be in (archil-settings.ts existingMachineRegion).
+  if (existingComputerTokensFrom((options.existingComputerTokens ?? []).join(","), tokens.map((entry) => entry.id)).length) existingMachineRegion(await loadArchilSettings(store, process.env), process.env);
   const workspaceHeldProvider = workspaceHeldProviders(process.env.AGENTRUN_WORKSPACE_HELD_PROVIDERS);
   // Given a token (AGENTRUN_TOKEN or AGENTRUN_TOKENS), a .token an earlier start made holds one this server refuses: it goes, so nothing
   // (a person told the token is there, a CLI that reads it) takes a dead token from it. A later start without one makes a
@@ -2372,17 +2373,39 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     const paneReady = await check({ region: paneRegion });
     return "ok" in paneReady ? paneReady : ready;
   };
-  /** Whether a computer that exists already at `provider` can be opened from here now (RunCreate `computer`), by what a
-   *  claim opens it with (workspace/existing-for-claim.ts): the provider's key and settings. Nothing is asked of it. */
-  const existingReady = async (provider: string): Promise<{ readonly ok: true } | { readonly refused: string }> => {
-    const keys = await providerKeys(await registryHere(claimRegistry(), runnerKeys()), runnerKeys())(provider);
-    const given = providerOptions(provider, keys, archilProviderSettings(await loadArchilSettings(store, process.env)), options.faux ? fauxOf().keyTable : KEY_TABLE);
-    return given.ok ? { ok: true } : { refused: given.error.message };
+  /** Why no computer that exists already could be opened here when it was last asked: said on the log once. */
+  let unopened: string | undefined;
+  /** The region a computer that exists already at `provider` is in (RunCreate `computer`), `kept` where a run's launch says
+   *  it, once it is known that a claim here can open it: by what the claim opens it with (workspace/existing-for-claim.ts
+   *  machineOptions). Undefined where none can, why on the server's log. Nothing is asked of the provider. */
+  const existingRegionAt = async (provider: string, kept?: string): Promise<string | undefined> => {
+    const disks = await loadArchilSettings(store, process.env);
+    const found = await (async () => {
+      const region = kept ?? existingMachineRegion(disks, archilEnv);
+      if (region === undefined) return { ok: false as const, why: `set ${ARCHIL_COMPUTER_REGION_ENV} to the region they are in` };
+      const opened = await machineOptions(provider, region, { kinds: await registryHere(claimRegistry(), runnerKeys()), keyOf: runnerKeys(), disks, env: archilEnv, ...(options.faux ? { keyTable: fauxOf().keyTable } : {}) });
+      return opened.ok ? { ok: true as const, region } : opened;
+    })().catch((error: unknown) => {
+      if (error instanceof ArchilSettingsEnvInvalid) return { ok: false as const, why: error.message };
+      throw error;
+    });
+    if (found.ok) return found.region;
+    if (found.why !== unopened) {
+      const line = logLine("existing_computer_unopened", { why: found.why, level: "warn" });
+      log ? log(line) : void process.stderr.write(`agentrun-serve: ${line}\n`);
+    }
+    unopened = found.why;
+    return undefined;
+  };
+  const existingMachine = async (named: NamedMachine, kept?: string): Promise<ExistingMachine> => {
+    const region = await existingRegionAt(named.provider, kept);
+    if (region === undefined) throw notOpenedHere();
+    return { ...named, region };
   };
   /** Whether a run can work on such a computer here now (features.existing_computer). */
   const existingComputersHere = async (): Promise<boolean> => {
     if (!existingComputerTokens.size || options.launchHook === undefined || !(await existingComputerKnown(store.runners))) return false;
-    for (const provider of EXISTING_PROVIDERS) if ("ok" in (await existingReady(provider))) return true;
+    for (const provider of EXISTING_PROVIDERS) if ((await existingRegionAt(provider)) !== undefined) return true;
     return false;
   };
   /** Where a run of an agent with computer `setting` has its shell here now (resolve-computer.ts runShellOf, in the
@@ -2766,6 +2789,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // fallbackPlace is declared later in startHolding. Its wrapper reads it only at request time.
     told,
     runnable,
+    existingMachine,
     // A capped run of a harness that sends each request with room for a least output its model budget cannot pay for
     // once (cap-short.ts shareShortOf: agy's), or a Claude Code pane's that cannot pay for its first prompt: refused at its
     // start, at the place it would run.
@@ -3721,7 +3745,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  run holds its computer (hold: true): kept from running by its model alone, it is not refused, and the refusal is
    *  returned for its launch, its start to answer it (computer-held.ts). `noFolder`: a computer held with no agent (POST
    *  /v2/computers/held), its computer checked as one that holds no run's folder (computerReady). `existing`: the provider
-   *  of the computer that exists already, which the run works on in place of its agent's own. Answers the tools the
+   *  of the computer that exists already, which the run works on in place of its agent's own: it opens here
+   *  (existingMachine), so only the rest is asked. Answers the tools the
    *  revision names that its run starts without (`leftOut`, runnable.ts Blocker.leftOut: never a refusal), checked in the
    *  env of every other check here, and a held run's refusal (`refused`). */
   async function runnable(revision: Revision, place: Place, { capped = false, price = decisionPrice, carried = [], held = false, mediaOnly = false, hostLogin = false, noFolder = false, agent, pane, diskRegion, namedDisk, existing, reading = false }: { reading?: boolean; existing?: string; capped?: boolean; price?: (model: string) => Promise<unknown>; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string } = {}): Promise<StartCheck | undefined> {
@@ -3821,7 +3846,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
     }
     const disk = diskRegion ? { region: diskRegion } : defaults;
-    const checkComputer = (setting: RevisionComputer) => (existing === undefined ? computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null }) : existingReady(existing));
+    const checkComputer = async (setting: RevisionComputer) => (existing !== undefined ? { ok: true as const } : await computerReady(setting, { noFolder, disk, reading, workspace: workspaceNow() ?? workspace ?? null }));
     const found = await blockersOf(withCarried(envAtPlace(env, shape.place), carried), shape, settings.get(), { capped, boxes: boxOffers, computerReady: checkComputer, shellOf: async (setting) => (existing === undefined ? await shellOf(setting, disk) : "computer"), noExec: noExecRegionOf(disk), offers, mcp: pinnedTools, mcpUrl: (server: string) => (Object.hasOwn(pin, server) ? pin[server]!.url : undefined), mcpPinned: true, monid, decisionPrice: price, ...(modelHarness ? { modelHarness } : {}) });
     // A tool the run starts without is no refusal: its launch says why (tools_left_out), each tool once.
     const leftOut = found.flatMap((b) => (b.leftOut ? [b.leftOut] : [])).filter((one, index, all) => all.findIndex((other) => other.tool === one.tool) === index);

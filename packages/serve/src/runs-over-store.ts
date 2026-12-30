@@ -6,7 +6,8 @@ import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/stor
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
 import { boxAllowBoth } from "./box-settings.js";
-import { existingMachineOf, refuseForExisting } from "./existing-computer-start.js";
+import { existingMachineOf, type NamedMachine, refuseForExisting } from "./existing-computer-start.js";
+import type { ExistingMachine } from "./workspace/existing-for-claim.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
@@ -900,7 +901,10 @@ export interface StartDeps {
    *  (StartOptions.agentless), its computer checked as one that holds no run's folder. Answers, where it does not refuse
    *  it, the tools the revision names that its run starts without (`leftOut`) and that held run's refusal (`refused`). `hostLogin`: the run is on a model login its host supplies (model-access.ts), so its model
    *  needs no key here. */
-  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string; /** The provider of the computer that exists already, which the run works on in place of its agent's own (RunCreate `computer`). */ existing?: string }): Promise<StartCheck | undefined>;
+  runnable(revision: Revision, place: Place, options: { capped: boolean; carried?: readonly string[]; held?: boolean; mediaOnly?: boolean; hostLogin?: boolean; noFolder?: boolean; agent?: string; pane?: AttachCli; diskRegion?: string; namedDisk?: string; /** The provider of the computer that exists already, which the run works on in place of its agent's own: existingMachine found that it opens here. */ existing?: string }): Promise<StartCheck | undefined>;
+  /** The computer that exists already, as the run's launch keeps it: with the region it is in, `kept` where a launch says
+   *  it already. Refused (409 agent_not_runnable) where this server can't open one there (server.ts). */
+  existingMachine(named: NamedMachine, kept?: string): Promise<ExistingMachine>;
   /** Why an agentic revision's run cannot start under `capUsd` (and its own model key's budget under `limits`, when it
    *  brings one) with `input`: its
    *  harness sends each request with room for an output its model budget cannot pay for once (cap-short.ts
@@ -1753,7 +1757,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // The run's place: where its computer is when its revision says neither a computer nor a place (the claim reads it from
   // the launch: workspace/computer-for-claim.ts settingOf).
   // On a computer that exists already (RunCreate `computer`): there, whatever its agent's definition says.
-  const existing = existingMachineOf(body.computer);
+  const machine = existingMachineOf(body.computer);
+  const existing = machine && await deps.existingMachine(machine);
   if (existing) refuseForExisting(revision, { ...(body.repo !== undefined ? { repo: String(body.repo) } : {}), ...(body.github === "operator" ? { github: "operator" } : {}), ...(body.hold === true ? { hold: { minutes: 0 } } : {}), ...(body.pane !== undefined ? { pane: body.pane as AttachCli } : {}) }, body);
   const place: Place = existing ? { mode: "sandbox", box: existing.provider } : resolvePlace(rbody.place as Place | undefined, await deps.fallbackPlace(revision.kind, revision.kind === "agentic" ? (rbody.tools ?? []) : []));
   // A run a caller starts with an input that says nothing and no file has no message to work on (blankInputIssue): refused
