@@ -2,6 +2,7 @@
 // From github.com/vercel-labs/durable-harness, packages/harness-process/src/recovery.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
+import { NOTE_MESSAGE_BYTES, wholeMessages } from './context-note.js';
 import { type OpenTurn, openTurn } from './records.js';
 import type { CutSpan } from '../types.js';
 import { clip, clipAnswer, withoutHunks } from './tools.js';
@@ -48,6 +49,10 @@ export interface RecoveryOptions {
    * the message was in the log).
    */
   prompts?: boolean;
+  /** The most bytes (UTF-8) the note takes in all, but for the messages it carries (`pending`). Its prompts are quoted whole
+   *  within half of it (wholeMessages), then its newest calls; of the older ones, those that ended are counted, not told.
+   *  Absent: every call is told, and each prompt within `clipChars`. */
+  maxBytes?: number;
   /** How much of a tool's output, input or error to quote. Default 1500 characters. */
   clipChars?: number;
   /** The agent runs tools of its own, whose calls the log does not hold: the note says so, and that one may have run. */
@@ -79,13 +84,23 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
     const texts = turn.placed
       .map((id) => state.submissions.find((s) => s.id === id)?.text)
       .filter((t): t is string => !!t);
-    if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t) => quote(clip(t, max, options.crosses))));
+    const whole = options.maxBytes === undefined ? undefined : wholeMessages(texts, Math.min(NOTE_MESSAGE_BYTES, Math.floor(options.maxBytes / 2)), options.crosses, 2, 3);
+    if (texts.length) lines.push('', 'The user\'s message in that turn:', ...texts.map((t, at) => quote(whole?.get(at) ?? clip(t, max, options.crosses))));
   }
   lines.push('');
   if (calls.length === 0) lines.push(options.ownTools ? 'The log records no tool call in that turn.' : 'No tool call had started in that turn.');
   else {
+    const told = calls.map((c) => describe(c, options.crosses));
+    const size = (some: readonly string[]) => some.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+    // A call that never ended is always told: whether it took effect is the agent's to look at.
+    const open = (c: RecoveryCall) => c.status !== 'completed' && c.status !== 'failed';
+    let room = options.maxBytes === undefined ? Infinity : options.maxBytes - size(lines) - told.reduce((sum, some, at) => sum + (open(calls[at]!) ? size(some) : 0), 0);
+    let from = calls.length;
+    for (; from > 0; from -= 1) if (!open(calls[from - 1]!) && (room -= size(told[from - 1]!)) < 0) break;
+    const left = calls.slice(0, from).filter((c) => !open(c)).length;
     lines.push('What the log records about the tool calls since that turn began:');
-    for (const c of calls) lines.push(...describe(c, options.crosses));
+    if (left > 0) lines.push(`- (${left} earlier ${left === 1 ? 'call' : 'calls'} of that turn that ended ${left === 1 ? 'is' : 'are'} left out here: look at what is there before you do any of it again)`);
+    for (const [at, some] of told.entries()) if (at >= from || open(calls[at]!)) lines.push(...some);
   }
   if (options.ownTools) lines.push('', 'The log does not hold the calls of your own tools: one you made in that turn may have taken effect.');
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');

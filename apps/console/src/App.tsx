@@ -787,8 +787,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   const answerKeys = useRef(keepersByRun()).current;
   // After an action the strip reads again in a moment, so an answered question or a run started again leaves it.
   const later = () => setTimeout(() => setNeedsTry((n) => n + 1), 2500);
-  const answer = async (runId: string, text: string) => {
-    try { await sendOnce(answerKeys(runId), runId, text, v2.sendMessage); later(); return null; } catch (e) { return problemOf(e); }
+  const answer = async (runId: string, text: string, askedAt?: string) => {
+    try { await sendOnce(answerKeys(runId), runId, text, v2.sendMessage, askedAt); later(); return null; } catch (e) { return problemOf(e); }
   };
   // A run is started again with the input and files its read serves (a list's run carries none), its effort and its
   // spend cap. Each start keeps its key until it lands, so a retry after a lost answer is the same start; the runs that

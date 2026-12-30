@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -305,6 +306,7 @@ __all__ = [
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
+    "DefinitionInputToolSettingsOffload",
     "DefinitionInputToolSettingsOpenrouter",
     "DefinitionInputToolSettingsParallel",
     "DefinitionInputToolSettingsPdfPages",
@@ -345,6 +347,7 @@ __all__ = [
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
+    "DefinitionToolSettingsOffload",
     "DefinitionToolSettingsOpenrouter",
     "DefinitionToolSettingsParallel",
     "DefinitionToolSettingsPdfPages",
@@ -1229,6 +1232,7 @@ __all__ = [
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
+    "PutToolSettingsBodyOffload",
     "PutToolSettingsBodyOpenrouter",
     "PutToolSettingsBodyParallel",
     "PutToolSettingsBodyPdfPages",
@@ -2161,6 +2165,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
     team: DefinitionToolSettingsTeam
+    offload: DefinitionToolSettingsOffload
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2250,6 +2255,10 @@ class DefinitionToolSettingsWake(TypedDict, total=False):
 class DefinitionToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2860,6 +2869,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
     team: DefinitionInputToolSettingsTeam
+    offload: DefinitionInputToolSettingsOffload
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2949,6 +2959,10 @@ class DefinitionInputToolSettingsWake(TypedDict, total=False):
 class DefinitionInputToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionInputToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -4417,6 +4431,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4447,6 +4462,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -12868,6 +12888,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
     host_cap: bool
     cap_pricing: bool
@@ -14189,6 +14210,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
     team: PutToolSettingsBodyTeam
+    offload: PutToolSettingsBodyOffload
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14268,6 +14290,10 @@ class PutToolSettingsBodyWake(TypedDict, total=False):
 
 
 class PutToolSettingsBodyTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyOffload(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 

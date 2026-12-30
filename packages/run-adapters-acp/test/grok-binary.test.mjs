@@ -223,6 +223,37 @@ async function fullConversation(t, { summary, models, summaries }) {
   return { asked, bodies, ends, ran, most };
 }
 
+test("after each summary Grok's model still has the messages it was given, word for word: the first and the person's own, none the host or somebody else wrote", async (t) => {
+  const bodies = [];
+  let [steps, summaries] = [0, 0];
+  const origin = await fakeAnthropic({
+    step: (body) => {
+      bodies.push(body);
+      return body.tools ? { text: `ANSWER_${++steps}.` } : { text: `A_SUMMARY number ${++summaries}.` };
+    },
+    // Full at the third step and at the sixth: the message after each is told from a summary.
+    usage: (body) => ({ input_tokens: body.tools && (steps === 3 || steps === 6) ? 190_000 : 20_000, output_tokens: 100 }),
+  });
+  t.after(() => origin.close());
+  const adapter = grokAdapter({ binary: join(INSTALL, 'grok'), runtime: join(INSTALL, 'runtime'), model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, sessionsDir: join(scratch(), 'sessions'), env: { PATH: process.env.PATH, LANG: 'C.UTF-8' } });
+  const { session } = await openSession(t, undefined, { adapter, tools: [], gate: async () => 'allow' });
+  const long = `TASK begins. ${Array.from({ length: 700 }, (_, n) => `point ${n};`).join(' ')} TASK ends.`;
+  const by = { kind: 'server', reason: 'background_ended' };
+  const said = [[long, { kind: 'trigger', owner: false }], ['PAINT_IT red'], ['HOST_WROTE_THIS', by], ['FOURTH message'], ['FROM_ELSEWHERE', { kind: 'trigger', owner: false }], ['MY_SCHEDULE says go', { kind: 'trigger', owner: true }], ['SEVENTH message']];
+  for (const [text, from] of said) {
+    await session.send(text, from ? { origin: from } : undefined);
+    assert.equal((await session.turnEnd()).status, 'completed');
+  }
+  assert.equal(summaries, 2);
+  const input = (body) => body.messages.flatMap((each) => (typeof each.content === 'string' ? [each.content] : each.content.map((part) => part.text ?? ''))).join('\n');
+  const after = bodies.flatMap((body, n) => (n > 0 && !bodies[n - 1].tools ? [input(body)] : []));
+  const times = (text, word) => text.split(word).length - 1;
+  // The message Grok answers next stands there twice: it shows that one itself, below its summary.
+  assert.deepEqual(after.map((text) => [long, 'PAINT_IT red', 'FOURTH message'].map((each) => times(text, each))), [[1, 1, 2], [1, 1, 1]]);
+  assert.deepEqual(after.map((text) => ['HOST_WROTE_THIS', 'FROM_ELSEWHERE', '## The messages you were given'].map((each) => times(text, each))), [[0, 0, 1], [0, 0, 1]]);
+  assert.deepEqual(['MY_SCHEDULE says go', 'SEVENTH message'].map((each) => times(after[1], each)), [1, 2]);
+});
+
 const HALF = 'A_SUMMARY of';
 /** The summaries sent in a message whose summary fails. Grok asks three times, the second and third for a shorter one. Where
  *  the model ended the second unfinished, the third is the same one again and is refused unsent (2). Where it failed with

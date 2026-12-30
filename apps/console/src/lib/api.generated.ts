@@ -259,6 +259,7 @@ export interface components {
       limits: boolean;
       ceiling?: boolean;
       pane_ceiling?: boolean;
+      allowances_used?: boolean;
       rates?: boolean;
       host_cap?: boolean;
       cap_pricing?: boolean;
@@ -468,6 +469,10 @@ export interface components {
       }[];
       rates?: Record<string, number>;
     };
+    allowances_used?: {
+      provider: string;
+      usd: number | null;
+    }[];
     unknown?: "booking_unread" | "job_unsplit";
     repair?: "pending" | "gave_up";
     cut_at_end?: number;
@@ -660,6 +665,9 @@ export interface components {
       team?: {
         permission?: "allow" | "ask" | "deny";
         agents?: string[];
+      };
+      offload?: {
+        permission?: "allow" | "ask" | "deny";
       };
       browser?: {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -8682,6 +8690,9 @@ export interface operations {
         permission?: "allow" | "ask" | "deny";
       };
       team?: {
+        permission?: "allow" | "ask" | "deny";
+      };
+      offload?: {
         permission?: "allow" | "ask" | "deny";
       };
       browser?: {
