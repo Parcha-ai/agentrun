@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { follow, scratch, serve, withEnv } from "./support.mjs";
-import { armed, droppingServer, fakeClock, firings, hookServer, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
+import { armed, droppingServer, fakeClock, firings, hookServer, keyOf, made, onlyLooks, schedule, until } from "./trigger-support.mjs";
 
 /** A firing's reason when its hook drops the connection unanswered: unreachable, with the code the fetch gave. */
 const UNREACHED = /^hook_failed \(unreachable\): the launch hook was not reached \(UND_ERR_SOCKET\)/;
@@ -25,7 +25,7 @@ const { uuidv7 } = await import("../dist/ids.js");
 const { claimSecrets } = await import("../dist/runner/claim-secrets.js");
 const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
-const { openRunLaunch } = await import("../dist/store/index.js");
+const { openRunLaunch, openStore } = await import("../dist/store/index.js");
 
 const answerJson = (res, status, body) => {
   res.writeHead(status, { "content-type": "application/json" });
@@ -1615,4 +1615,67 @@ for (const [name, replies, counts, restart] of [
     if (!trigger.enabled) break;
   }
   assert.deepEqual(observed, counts.map((count) => [count, count < 5, count === 5 ? "auto_paused" : undefined, count === 5]));
+});
+
+// Another server's hand on the firing is a hold written through the test's own handle, and let go before the kept time:
+// nothing another server holds keeps this one from the firing then. That server's POST is not made here, so any POST the
+// hook gets would be the firing's second.
+for (const [order, midWrite] of [["is written before it comes", false], ["is still being written when it comes", true]]) test(`a due firing passed over because another server has it in hand is not handed to the hook at its kept time: the host's start under its id ${order}, and there is one run`, { timeout: 120_000 }, async (t) => {
+  // The server's own store, watched: each hold the server takes on a firing, and its run write for a host's start,
+  // which waits on `write` when `midWrite`.
+  const taken = [];
+  let letWrite;
+  const write = new Promise((resolve) => (letWrite = resolve));
+  let writing = false;
+  const watched = async (options) => {
+    const store = await openStore(options);
+    const hold = store.triggers.hold.bind(store.triggers);
+    store.triggers.hold = async (triggerId, mine, at) => {
+      const others = await hold(triggerId, mine, at);
+      taken.push({ kind: mine.kind, passedOver: others.some((other) => other.key === mine.key) });
+      return others;
+    };
+    const create = store.runs.create.bind(store.runs);
+    store.runs.create = async (run) => {
+      if (run.firing && midWrite) {
+        writing = true;
+        await write;
+      }
+      return create(run);
+    };
+    return store;
+  };
+  const w = await webhookHook(t, (res) => answerJson(res, 200, {}), {}, { options: { openStore: watched } });
+  const passedAt = w.clock.now();
+  const key = keyOf("webhook", w.id, "evt-a");
+  const theirs = { key, holder: "another-server", kind: "drive" };
+  await w.store.triggers.hold(w.id, theirs, { now: passedAt, until: passedAt + 120_000 });
+  assert.equal(await w.deliver("evt-a"), key);
+  assert.ok(await until(() => taken.length === 1), "the server took the firing in hand");
+  assert.deepEqual(taken, [{ kind: "drive", passedOver: true }], "and passed it over: another server has it");
+  await armed(w.clock, passedAt + 5000);
+
+  const start = hostStart(w.api, "triage", w.id, key);
+  if (midWrite) assert.ok(await until(() => writing), "the host's start is writing its run");
+  else assert.equal((await start).status, 202);
+  await w.store.triggers.letGo(w.id, theirs);
+  const before = await w.firing(key);
+  assert.deepEqual([before.status, before.runId === null], midWrite ? ["due", true] : ["started", false], JSON.stringify(before));
+
+  // The kept time, and the look after it.
+  assert.ok(w.clock.timer.at <= passedAt + 5000, "a look is armed by the kept time");
+  w.clock.to(new Date(passedAt + 5000).toISOString());
+  await w.poll();
+  assert.deepEqual(w.handed(), [], "not handed to the hook again");
+  assert.equal(taken.filter((one) => one.kind === "drive").length, 1, "nor taken in hand to be driven again");
+  assert.equal((await runsOf(w.api, "triage")).length, midWrite ? 0 : 1);
+
+  letWrite();
+  const started = await start;
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  await w.poll();
+  const after = await w.firing(key);
+  assert.deepEqual([after.status, after.runId], ["started", started.body.run_id], JSON.stringify(after));
+  assert.deepEqual((await runsOf(w.api, "triage")).map((run) => run.run_id), [started.body.run_id], "one run for the firing");
+  assert.deepEqual(w.handed(), [], "and no POST for it at any time");
 });

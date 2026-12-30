@@ -6,7 +6,11 @@ import { factoryRunsPage } from "../dist/factory-runs.js";
 import { keptFactory, listingOverStore, summaryOverStore } from "../dist/store-view.js";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
-import { serve } from "./support.mjs";
+import { pageWakes, runWakesOf } from "../dist/run-wake-view.js";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { openStore } from "../dist/store/index.js";
+import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { serve, withEnv } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { firings, made } from "./trigger-support.mjs";
 
@@ -14,8 +18,8 @@ const url = (query = "scope=active") => new URL(`https://run.test/v2/runs?${quer
 // The page hands its rows to its caller together (factoryRunsPage): here each is its id alone.
 const brief = async (rows) => rows.map((row) => ({ run_id: row.id }));
 const launch = { body: { input: { content: "Work." }, title: "Work", place: { mode: "runner" } } };
-async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1" } = {}) {
-  await store.runs.create({ id, agentId: agent, revisionId: revision }, launch);
+async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels } = {}) {
+  await store.runs.create({ id, agentId: agent, revisionId: revision, ...(labels ? { labels } : {}) }, launch);
   if (!state || state === "queued") return;
   const claim = await store.claim(id, "runner-test", { leaseMs: 60_000 });
   if (state === "running") return;
@@ -74,10 +78,34 @@ test("factory keysets survive changing membership and tie timestamps, with bound
 
 test("factory rejects malformed cursors and filters before querying", async () => {
   const store = { runs: { list: () => { throw new Error("must not read"); } } };
-  for (const query of ["scope=unknown", "scope=active&status=working", "scope=active&archived=false", "scope=active&limit=0", "scope=active&limit=101", "scope=active&limit=1.5", "scope=active&cursor=0", `scope=active&cursor=factory.${Buffer.from(JSON.stringify({ version: 1, scope: "active", before: { startedAt: 1, id: "bad/id" } })).toString("base64url")}`]) {
+  for (const query of ["scope=unknown", "scope=active&status=working", "scope=active&archived=false", "scope=active&label=team", "scope=active&label=team:a&label=team:b", "scope=active&limit=0", "scope=active&limit=101", "scope=active&limit=1.5", "scope=active&cursor=0", `scope=active&cursor=factory.${Buffer.from(JSON.stringify({ version: 1, scope: "active", before: { startedAt: 1, id: "bad/id" } })).toString("base64url")}`]) {
     await assert.rejects(factoryRunsPage(store, url(query), {}, brief), { code: "bad_request" }, query);
   }
   await assert.rejects(factoryRunsPage(store, url(), { revision: "bad/id" }, brief), { code: "bad_request" });
+});
+
+test("each factory scope keeps to one label, page after page, and its cursor to that label", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const n of [1, 2, 3]) {
+    for (const team of ["a", "b"]) {
+      clock.now += 1;
+      await make(store, `open-${team}${n}`, { labels: { team } });
+      await make(store, `failed-${team}${n}`, { state: "failed", labels: { team } });
+    }
+    await make(store, `open-none${n}`);
+    await make(store, `failed-none${n}`, { state: "failed" });
+  }
+  // needs_person reads the summary's status too (needsPerson).
+  const read = async (rows) => rows.map((row) => ({ run_id: row.id, status: row.state === "failed" ? "failed" : "working" }));
+  for (const [scope, kind] of [["active", "open"], ["review", "failed"], ["needs_person", "failed"]]) {
+    const page = (more) => factoryRunsPage(store, url(`scope=${scope}&limit=2&${more}`), {}, read);
+    const first = await page("label=team:a");
+    assert.deepEqual(first.runs.map((run) => run.run_id), [`${kind}-a3`, `${kind}-a2`], scope);
+    const next = await page(`label=team:a&cursor=${first.next_cursor}`);
+    assert.deepEqual([next.runs.map((run) => run.run_id), next.next_cursor], [[`${kind}-a1`], null], scope);
+    for (const other of ["label=team:b", "agent="]) await assert.rejects(page(`${other}&cursor=${first.next_cursor}`), { code: "bad_request" }, `${scope} ${other}`);
+  }
 });
 
 test("active factory includes independently stored internal workers while ordinary history and terminal review keep their boundary", async t => {
@@ -251,4 +279,225 @@ test("a GitHub event's session links the delivery's own repository and pull requ
   assert.equal(page.status, 200, JSON.stringify(page.body));
   const run = page.body.runs.find((each) => each.run_id === firing.run_id);
   assert.deepEqual(run?.factory.github, { repository: "acme/widgets", issue: null, pull_request: 12, head_sha: null, provenance: "github_trigger" });
+});
+
+const needs = "scope=needs_person";
+const idsOf = (page) => page.runs.map((run) => run.run_id);
+const summarize = (store) => (rows) => Promise.all(rows.map(({ id }) => summaryOverStore(store, id, { origin: "https://run.test", serverSecrets: () => [] })));
+
+async function ownWake(store, run, id, missed = false) {
+  const nextAt = missed ? T0 : Date.now() + 3_600_000;
+  await store.triggers.create({
+    id, agentId: "agent-1", name: id, enabled: !missed, source: { kind: "schedule", at: new Date(nextAt).toISOString() },
+    target: wakeTarget(run, { by: "run", reason: "Check again." }), nextAt: missed ? null : nextAt, catchupWindowS: 3600,
+  });
+  if (missed) await store.triggers.record(id, [{ key: "fire-" + id, by: "schedule", nominalAt: T0, status: "skipped", reason: "not_ready" }]);
+}
+
+test("needs_person selects waits and broken turns from fresh summaries, excluding stops, sleeping runs and internal work", async (t) => {
+  const { store, file } = await storeOn(t);
+  await agentWithRevision(store);
+  const shown = new Map();
+  for (const kind of ["question", "approval", "budget", "browser", "computer", "model_key_spent"]) {
+    await make(store, kind, { state: "parked" });
+    shown.set(kind, { status: "input_required", state: kind === "model_key_spent" ? "idle" : "waiting", pending: { kind } });
+  }
+  for (const [id, more] of [["stop", {}], ["team", { by_team: true }], ["broken", { broke_off: true }], ["opens", { broke_off: true }], ["login", { reason: "login_required" }]]) {
+    await make(store, id, { state: "stopped", outcome: "stopped" });
+    shown.set(id, { status: "input_required", state: "idle", pending: { kind: "stopped", ...more } });
+  }
+  await ownWake(store, "opens", "opening");
+  t.mock.method(store.triggers, "opensEnd", async (id, run) => id === "opening" && run === "opens");
+  for (const id of ["failed", "archived", "audit.failed", "learn"]) {
+    await make(store, id, { state: "failed" });
+    shown.set(id, { status: "failed" });
+  }
+  await store.runs.archive("archived", true);
+  const db = await raw(file);
+  try {
+    await db.run(`INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, learning_run_id, created_at)
+      VALUES ('failed', 1, 'agent-1', '{}', '{}', 'learn', ?)`, T0);
+  } finally {
+    await db.close();
+  }
+  for (const id of ["review", "sleeping"]) {
+    await make(store, id, { state: "ended", outcome: "escalated" });
+    shown.set(id, { status: "completed", review: { reason: "Check." } });
+  }
+  await ownWake(store, "sleeping", "later");
+  await make(store, "idle", { state: "parked" });
+  shown.set("idle", { status: "working", state: "idle", idle_paused: true });
+  const page = () => factoryRunsPage(store, url(needs), {}, async (rows) => rows.map(({ id }) => ({ run_id: id, agent_id: "agent-1", ...shown.get(id) })));
+  assert.deepEqual(idsOf(await page()).sort(), ["approval", "broken", "browser", "budget", "computer", "failed", "login", "model_key_spent", "question", "review"]);
+  await store.agents.archive("agent-1", true);
+  assert.deepEqual(idsOf(await page()), []);
+});
+
+test("an interrupted turn holds its wake, a broken turn still needs a person when the wake cannot open it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const id of ["interrupted", "broken"]) {
+    await make(store, id, { state: "stopped", outcome: "stopped" });
+    await ownWake(store, id, "wake-" + id);
+  }
+  const summaries = async (rows) => rows.map(({ id }) => ({
+    run_id: id, agent_id: "agent-1", status: "input_required", state: "idle",
+    pending: { kind: "stopped", ...(id === "broken" ? { broke_off: true } : {}) },
+  }));
+  const cut = async () => ({ values: [] });
+  const [stopped] = await summaries([{ id: "interrupted" }]);
+  const wake = await pageWakes(store, cut);
+  assert.deepEqual(await wake(stopped), { wake_held: true });
+  assert.deepEqual(await wake(stopped), (await runWakesOf(store, [stopped], cut)).get("interrupted"));
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(needs), {}, summaries)), ["broken"]);
+});
+
+test("needs_person follows an applied workflow pause until resume", async (t) => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "flow", name: "Flow" }, { id: "rev", kind: "workflow", body: { workflow: { v: 2, name: "pause", root: { node: "chain", steps: [] } } } });
+  await make(store, "paused", { agent: "flow", revision: "rev" });
+  const claim = await store.claim("paused", "runner-test", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const event = async (kind) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind, data: { takes: [] } } });
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, await event("agentrun.pause")], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "parked", summary: "Paused." });
+  const page = () => factoryRunsPage(store, url(needs), {}, summarize(store));
+  assert.deepEqual(idsOf(await page()), ["paused"]);
+  await commitWrites(journal, [await event("agentrun.resume")], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "running", summary: null });
+  assert.deepEqual(idsOf(await page()), []);
+});
+
+test("needs_person pages past nonmatches with tied starts and changing membership, within the workspace and filters", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "One", workspace: "org:one" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await agentWithRevision(store, "other", "rev-2");
+  for (const id of ["a", "b", "c", "d", "e"]) await make(store, id, { state: "parked" });
+  await make(store, "f");
+  await make(store, "g", { state: "failed", agent: "other", revision: "rev-2" });
+  const filter = { workspace: "org:one" };
+  const page = (query, where = filter) => factoryRunsPage(store, url(query), where, async rows => rows.map(({ id }) => ({
+    run_id: id, agent_id: "agent-1", status: ["b", "c", "e"].includes(id) ? "working" : "input_required", state: "waiting",
+  })));
+  const first = await page(needs + "&limit=2");
+  assert.deepEqual(idsOf(first), ["f", "d"]);
+  assert.ok(first.next_cursor);
+  const claim = await store.claim("f", "finisher", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: clock.now });
+  clock.now++;
+  await make(store, "new", { state: "failed" });
+  const cursor = "&cursor=" + first.next_cursor;
+  const second = await page(needs + "&limit=2" + cursor);
+  assert.deepEqual(idsOf(second), ["a"]);
+  assert.equal(second.next_cursor, null);
+  for (const where of [{ agent: "other" }, { revision: "rev-2" }]) {
+    assert.deepEqual(idsOf(await page(needs, where)), ["g"]);
+    await assert.rejects(page(needs + cursor, where), { code: "bad_request" });
+  }
+  for (const q of ["scope=active" + cursor, needs + "&status=failed", needs + "&archived=false"]) await assert.rejects(page(q), { code: "bad_request" });
+});
+
+test("needs_person reads one question beside 200 current stops, and rechecks stale stops", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  const keep = async (id, pending, until = null) => {
+    const item = { run_id: id, status: "input_required", state: pending.kind === "question" ? "waiting" : "idle", pending };
+    assert.ok(await store.runs.putListing(id, await store.runs.listMark(id), { item, status: item.status, cut: "", live: false, until, flags: 0 }));
+  };
+  await make(store, "ask", { state: "parked" });
+  await keep("ask", { kind: "question", question: "Which file?" });
+  clock.now++;
+  for (let i = 0; i < 200; i++) {
+    const id = "stop-" + i;
+    await make(store, id, { state: "stopped", outcome: "stopped" });
+    await keep(id, { kind: "stopped" });
+  }
+  const list = t.mock.method(store.runs, "list");
+  const read = t.mock.fn(async rows => (await store.runs.listings(rows.map(row => row.id))).map(row => row.listing.item));
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(needs), {}, read)), ["ask"]);
+  assert.equal((await Promise.all(list.mock.calls.map(call => call.result))).flat().length, 1);
+  assert.equal(read.mock.calls.flatMap(call => call.arguments[0]).length, 1);
+
+  await keep("stop-1", { kind: "stopped", reason: "login_required" });
+  await keep("stop-2", { kind: "stopped", broke_off: true });
+  await keep("stop-3", { kind: "stopped" }, clock.now);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-3", "stop-2", "stop-1", "ask"]);
+});
+
+test("needs_person stops after five reads and continues after the last candidate even on empty and short pages", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const matches = ["run-23", "run-08", "run-05", "run-01"];
+  for (let i = 1; i <= 40; i++) await make(store, "run-" + String(i).padStart(2, "0"), { state: "parked" });
+  const list = t.mock.method(store.runs, "list");
+  const pages = [];
+  let cursor = null;
+  do {
+    const before = list.mock.callCount();
+    const page = await factoryRunsPage(store, url(needs + "&limit=2" + (cursor ? "&cursor=" + cursor : "")), {}, async rows =>
+      rows.map(({ id }) => ({ run_id: id, status: matches.includes(id) ? "input_required" : "working", state: "waiting" })));
+    const rounds = list.mock.callCount() - before;
+    assert.ok(rounds <= 5, `read ${rounds} batches`);
+    pages.push(idsOf(page));
+    cursor = page.next_cursor;
+    if (pages.length <= 2) {
+      assert.equal(rounds, 5);
+      assert.ok(cursor);
+      const last = (await list.mock.calls.at(-1).result).at(-1);
+      assert.deepEqual(JSON.parse(Buffer.from(cursor.slice("factory.".length), "base64url")).before, { startedAt: last.startedAt, id: last.id });
+    }
+    assert.ok(pages.length <= 4, "the cursor makes progress");
+  } while (cursor);
+  assert.deepEqual(pages, [[], ["run-23"], ["run-08", "run-05"], ["run-01"]]);
+});
+
+test("needs_person reads only the missed wake's run among 200 completions", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  for (let i = 0; i < 200; i++, clock.now++) await make(store, "done-" + i, { state: "ended", outcome: "completed" });
+  await ownWake(store, "done-0", "missed", true);
+  const list = t.mock.method(store.runs, "list");
+  const firings = t.mock.method(store.triggers, "firings");
+  const read = t.mock.fn(summarize(store));
+  const page = await factoryRunsPage(store, url(needs + "&limit=1"), {}, read);
+  assert.deepEqual(idsOf(page), ["done-0"]);
+  assert.equal(page.next_cursor, null);
+  assert.equal((await Promise.all(list.mock.calls.map(call => call.result))).flat().length, 1);
+  assert.equal(read.mock.calls.flatMap(call => call.arguments[0]).length, 1);
+  assert.equal(firings.mock.callCount(), 1);
+});
+
+test("HTTP needs_person shows the run's missed wake, isolates an unreadable firing and drops the run on a message", async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
+  let host;
+  const { store, api } = await serve(t, { runner: false, openStore: async (options) => (host = await openStore(options)) });
+  await agentWithRevision(store);
+  for (const id of ["miss", "other", "asleep"]) {
+    await make(store, id, { state: "ended", outcome: "completed" });
+    await ownWake(store, id, "wake-" + id, true);
+  }
+  await ownWake(store, "asleep", "future");
+  const read = (await api("GET", "/runs/miss")).body;
+  assert.equal(read.wake_missed.reason, "not_ready");
+  assert.equal(read.wake, undefined);
+  const firings = host.triggers.firings.bind(host.triggers);
+  t.mock.method(host.triggers, "firings", async id => {
+    if (id === "wake-other") throw new Error("unavailable");
+    return firings(id);
+  });
+  const page = async (path = "/runs") => {
+    const reply = await api("GET", path + "?" + needs);
+    assert.equal(reply.status, 200, JSON.stringify(reply.body));
+    assert.equal(reply.body.scope, "needs_person");
+    assert.deepEqual(reply.body.wake_unreadable, ["other"]);
+    return reply.body;
+  };
+  const first = await page();
+  assert.deepEqual(idsOf(first), ["miss"]);
+  assert.deepEqual(first.runs[0].wake_missed, read.wake_missed);
+  assert.deepEqual(schemaProblems((await api("GET", "/openapi.json")).body, { $ref: "#/components/schemas/RunList" }, first), []);
+  assert.ok((await api("POST", "/runs/miss/messages", { content: "Go on." })).status < 300);
+  assert.equal((await api("GET", "/runs/miss")).body.wake_missed, undefined);
+  assert.deepEqual(idsOf(await page("/agents/agent-1/runs")), []);
 });

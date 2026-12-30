@@ -270,7 +270,9 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -2), original.parameters);
       assert.deepEqual(op.parameters.slice(-2).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review"] });
+      assert.deepEqual(op.parameters.at(-2).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-2).schema);
+      assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-2).schema.enum);
       const { parameters: _a, description: _c, ...same } = rest;
       const { parameters: _b, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), "listRuns is the contract's but for its scope, label and description");

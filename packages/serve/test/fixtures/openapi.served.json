@@ -321,6 +321,7 @@
         "Features.workspaces.accounts",
         "Features.webhooks.env",
         "Features.files.content",
+        "RunList.wake_unreadable",
         "RunList.scope",
         "RunList.observed_at",
         "RunList.working",
@@ -1624,11 +1625,12 @@
             "name": "scope",
             "in": "query",
             "required": false,
-            "description": "Factory active executions (including archived) or unarchived terminal escalations and failures for this agent, excluding imports. Uses keyset cursors bound to filters; incompatible with status and archived. Default scoped page size 50, maximum 100.",
+            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
             "schema": {
               "enum": [
                 "active",
-                "review"
+                "review",
+                "needs_person"
               ]
             }
           },
@@ -3939,11 +3941,12 @@
             "name": "scope",
             "in": "query",
             "required": false,
-            "description": "Factory scope: active includes every nonterminal execution and continuable stopped turn, including archived runs; review selects unarchived terminal escalations and failures separately. Both exclude imported history and use keyset cursors bound to scope, agent and revision. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). No scope preserves the ordinary history listing.",
+            "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
             "schema": {
               "enum": [
                 "active",
-                "review"
+                "review",
+                "needs_person"
               ]
             }
           },
@@ -7228,6 +7231,16 @@
                             ],
                             "minimum": 0,
                             "description": "On a call of the built-in `fal` tool alone: the units fal billed its job, as fal's answer to the job's result read stated them (`X-Fal-Billable-Units`) and the tool's answer carried them (its `billable_units`, beside its `request_id`). Null where fal stated none (a model that reports no units) or none that reads as a number, and on a call with no answer yet. Absent on every other span. A record of fal's own figure: `usd` is what the run was charged, never worked out from this."
+                          },
+                          "tools_offered": {
+                            "type": [
+                              "array",
+                              "null"
+                            ],
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "The names of the tools a model request offered its model, sorted: names alone, whether or not one was called, and empty where it offered none. Given only where the list changes: a model span without it offered what the last model span before it with the same `parent_id` and `agent_label` did, or, where none before it has a list, its tools were not recorded. Null: from this request on they are not known. Absent on every other span."
                           }
                         }
                       }
@@ -8903,7 +8916,7 @@
           "runs"
         ],
         "summary": "An ended run as a share bundle, every string cut",
-        "description": "The run as one `agentrun.share/1` document: its view's allowlisted fields, its Timeline rows, a workflow's graph, its UTF-8 text files within the caps, what is left out (`omitted`), and its sha256. Every string in it from the run is cut by the scrubber, with the values this server holds and the sign-ins the run was handed as its held values: a known key format, a held value and a dump (env output, a .env file, ~/.ssh) are cut for good; a value beside a label (`PGPASSWORD=`, `Authorization:`, `--password`) and a personal detail (a home path's user, an email, a private address) are cut and may be restored. Each cut is a record in `cuts`: where it is, its rule and kind, whether it may be restored, and its shape, never its value. The document is the same bytes on every export of the run, and is read back before it is answered: a value the cut left, or a scrub that failed, answers `500` with an empty body. `restore` re-exports with those cuts' values in place, each record moved to `restored`; an id of a cut that may not be restored, or of no cut, is `400`, and nothing is restored. `409 run_not_final` until the run has ended; `403 forbidden` while this server can't read the browser sign-in the run was handed; `413 export_too_large` over 8 MiB, never cut short. Served in the API-only profile (`AGENTRUN_API_ONLY=1`) too, with the token.",
+        "description": "The run as one `agentrun.share/1` document: its view's allowlisted fields, its Timeline rows, a workflow's graph, its UTF-8 text files within the caps, what is left out (`omitted`), and its sha256. Every string in it from the run is cut by the scrubber, with the values this server holds and the sign-ins the run was handed as its held values: a known key format, a held value and a dump (env output, a .env file, ~/.ssh) are cut for good; a value beside a label (`PGPASSWORD=`, `Authorization:`, `--password`) and a personal detail (a home path's user, an email, a private address) are cut and may be restored. Each cut is a record in `cuts`: where it is, its rule and kind, whether it may be restored, and its shape, never its value. The document is the same bytes on every export of the run, and is read back before it is answered: a value the cut left, or a scrub that failed, answers `500` with an empty body. `restore` re-exports with those cuts' values in place, each record moved to `restored`; an id of a cut that may not be restored, or of no cut, is `400`, and nothing is restored. `409 run_not_final` until the run has ended; `409 not_exportable`, `details.reason` `files_incomplete`, for one started with `files_from_run` that never had all those files; `403 forbidden` while this server can't read the browser sign-in the run was handed; `413 export_too_large` over 8 MiB, never cut short. Served in the API-only profile (`AGENTRUN_API_ONLY=1`) too, with the token.",
         "parameters": [
           {
             "$ref": "#/components/parameters/RunId"
@@ -76932,10 +76945,19 @@
               "null"
             ]
           },
+          "wake_unreadable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Id"
+            },
+            "description": "Run IDs omitted from needs_person because a wake could not be checked. When present, the result is incomplete. Retry the request.",
+            "x-agentrun-serve": "factory/1"
+          },
           "scope": {
             "enum": [
               "active",
-              "review"
+              "review",
+              "needs_person"
             ],
             "description": "Present only for a scoped factory list.",
             "x-agentrun-serve": "factory/1"

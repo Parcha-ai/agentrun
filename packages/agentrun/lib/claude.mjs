@@ -266,10 +266,11 @@ export const CLAUDE = {
         // A page has its rows as they changed: their place in the run is `seq`.
         return [...saidRows.values()].sort((a, b) => a.seq - b.seq);
       };
-      // Why the run has no session, by its read; `{}` while its next one isn't up yet, or no answer came. A run this
-      // terminal may not read, or that is gone, has none to wait for.
+      // Why the run has no session, by its read; `{}` while its next one isn't up yet, `{ unread }` when no answer
+      // came. A run this terminal may not read, or that is gone, has none to wait for.
       const awayOf = async ({ answer: run, refused } = {}) => {
         if ([401, 403, 404].includes(refused?.status)) return { over: true };
+        if (!run) return { unread: true };
         const cap = atCap(run, runId, targetFlags(values), "send your message here");
         if (cap) return { cap };
         if (run?.idle_paused === true) return { paused: true };
@@ -280,7 +281,7 @@ export const CLAUDE = {
           // A stop is told from the next one by the last thing said before it.
           return { ended: status, end: run.ended_at ?? talk?.at(-1)?.id, movedAt: movedAt(run), answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk };
         }
-        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
+        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
       // The mode each message goes by after a run refused it as a follow-up: sent again under its key, it says the same.
@@ -289,7 +290,7 @@ export const CLAUDE = {
         // An answer names its question. A message to go on after an end names its mode, so that a run which asks by now
         // refuses it rather than take it for the answer.
         const mode = was.asks ? undefined : modes.has(key) ? modes.get(key) : "follow_up";
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}), ...(mode ? { expect_mode: mode } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...(typeof content === "string" ? { content } : content), ...(was.at ? { question_asked_at: was.at } : {}), ...(mode ? { expect_mode: mode } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
         // The run takes it otherwise by now. One that works again after its end takes it as a word to it. One still ending,
         // with no end read yet, takes it naming no mode, and goes on with it once it has stopped: a steer would be refused.
@@ -299,7 +300,8 @@ export const CLAUDE = {
         if (said?.refused?.status === 412) return { moved: true, ...(takes === "answer" ? { asks: true } : {}) };
         const later = notYet(said?.refused);
         if (said?.refused?.status < 500 || later) return { refused: printable(said.refused.message), ...later };
-        return { refused: "the server did not answer, and may have your message: send the same words again, and it is still one message", unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };
+        const again = typeof content === "string" ? "your message: send the same words again, and it is still one message" : "what you picked. If the question opens again, pick again: it is still one answer";
+        return { refused: `the server did not answer, and may have ${again}`, unsure: true, ...(said?.refused ? { words: printable(said.refused.message) } : {}) };
       };
       shim = await startClaudeShim({ runId, silentMs: silentMsOf(env), attach: attachOf(target, path, { signal: attaching.signal }), state: async () => awayOf(await readNow()), post, started: model?.split("/").at(-1).replace(/^(claude-[a-z]+-\d+)\.(\d+)$/, "$1-$2") });
     } catch (error) {

@@ -293,13 +293,21 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
   const unbegun = unbegunMessages();
-  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. One that names its
-   *  turn is that turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
+  /** How many clients' stops of the turn that runs are not done yet: it still reads as running. */
+  let stopping = 0;
+  /** A client's stop: of the turn running, or, before its message's turn has begun, of that message. Each stops one thing:
+   *  one that comes while the turn is still stopping is of the message that comes next. One that names its turn is that
+   *  turn's alone. A session that cannot tell whether a turn runs is told to stop, as ever. */
   const interrupt = async (named = false): Promise<boolean> => {
     const { turning } = opts.session;
-    if (!named && turning === false && unbegun.stopNext()) return true;
-    await opts.pressed?.();
-    await stopTold(() => given.interrupt());
+    if (!named && (turning === false || stopping > 0) && unbegun.stopNext()) return true;
+    stopping += 1;
+    try {
+      await opts.pressed?.();
+      await stopTold(() => given.interrupt());
+    } finally {
+      stopping -= 1;
+    }
     return turning === true;
   };
   /** The clients' messages the door has and has not answered. */

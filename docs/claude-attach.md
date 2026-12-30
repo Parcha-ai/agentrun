@@ -225,13 +225,20 @@ gone on meanwhile, nothing is sent and the terminal says so. The message after a
 (412), nothing is written, and the terminal says what the run asks. A message sent because a run that is still ending
 refused it names no mode once the run has answered that it is at work: a `steer` would be refused at its end.
 
-At a question the run holds its session on, the line stays up and the terminal says the same sentence from the
-`question` frame, once, also after a reconnect. The next message typed is its answer and names it. A message typed
+At a question the run holds its session on, the line stays up and the terminal says that sentence, choices included,
+from the `question` frame, once, also after a reconnect; no picker opens while the session is held. When the run then
+parks, a question the picker takes opens it. The next message typed is its answer and names it. A message typed
 before the sentence was shown is not sent as the answer: it comes back with "your message was not sent" and the
 question.
 
 At an approval a message is refused in words. A run that
 failed, was cancelled or expired, or that waits at its cap, closes the terminal.
+
+With no session up, a question with choices opens Claude Code's own picker (a `can_use_tool` request for `AskUserQuestion`, which the run never
+sees). What is picked, and the person's own words, go in as the message's `answers`; Esc goes back to typing, and so does an
+answer the run refused. After a pick the server gave no answer to, the picker opens again, and the same pick is still one
+answer. The picker closes when the run goes on without this terminal. It draws no previews: what the agent shows of its
+choices stands above it, in the conversation. A question without choices, or two with the same words, are asked in words.
 
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
 bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,

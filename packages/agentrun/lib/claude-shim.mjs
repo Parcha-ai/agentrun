@@ -213,6 +213,60 @@ const fetchBytes = (json) => {
   return 0;
 };
 
+/** A call of ask_person in words, a line for each question with its choices in brackets, and under it what the agent shows
+ *  of each choice (`preview`), which the TUI's picker does not draw; undefined when it holds none. */
+function askedLine(input) {
+  const line = (one) => {
+    const labels = (Array.isArray(one?.options) ? one.options : []).filter((option) => typeof option?.label === "string").map((option) => printable(option.label));
+    const previews = (Array.isArray(one?.options) ? one.options : []).filter((option) => typeof option?.label === "string" && typeof option.preview === "string" && option.preview.trim()).map(({ label, preview }) => {
+      const fence = "`".repeat(Math.max(3, 1 + Math.max(0, ...(preview.match(/`+/g) ?? []).map((marks) => marks.length))));
+      return `\n\n${printable(label)}:\n${fence}\n${preview.split("\n").map(plainLine).join("\n")}\n${fence}`;
+    });
+    return `${printable(one.question)}${labels.length ? ` [${labels.join(", ")}]` : ""}${previews.join("")}`;
+  };
+  const asked = [{ question: input.question }, ...(Array.isArray(input.questions) ? input.questions : [])].filter((one) => typeof one?.question === "string" && one.question.trim());
+  return asked.length ? asked.map(line).join("\n") : undefined;
+}
+
+/** A run's open questions as the TUI's own picker takes them, or undefined where it can't show them all: it has a place only
+ *  for a question with choices, and gives the answers back by the questions' words. */
+export function pickable(questions) {
+  if (!Array.isArray(questions) || !questions.length) return undefined;
+  const shown = questions.map((one) => ({
+    question: printable(one?.question ?? ""),
+    header: printable(one?.header ?? ""),
+    multiSelect: one?.multiSelect === true,
+    options: (Array.isArray(one?.options) ? one.options : []).map((option) => ({ label: option?.label, description: printable(option?.description ?? "") })),
+  }));
+  const fits = shown.every(({ question, options }) => question && options.length >= 2 && options.every(({ label }) => typeof label === "string" && label && printable(label) === label));
+  return fits && new Set(shown.map((one) => one.question)).size === shown.length ? shown : undefined;
+}
+const plainLine = (line) => line.replace(/[\p{Cc}\p{Cf}]/gu, " ");
+
+/** What the person gave in the picker for `questions` (pickable's), as POST /runs/{run_id}/messages takes `answers`: a
+ *  question left open is left out, and a note goes beside a pick alone. Where several can be picked, the picker joins them, and words of the person's own, with
+ *  ", ", each one that holds a comma or a quotation mark as a JSON string. */
+export function pickedAnswers(questions, { answers, annotations } = {}) {
+  const items = (given) => [...given.matchAll(/("(?:[^"\\]|\\.)*")(?:, |$)|(.+?)(?:, |$)/gs)].map(([, quoted, plain]) => {
+    try {
+      return quoted === undefined ? plain : JSON.parse(quoted);
+    } catch {
+      return quoted;
+    }
+  });
+  return questions.flatMap(({ question, multiSelect, options }, place) => {
+    const given = isObject(answers) && Object.hasOwn(answers, question) ? answers[question] : undefined;
+    if (typeof given !== "string" || !given.trim()) return [];
+    const all = multiSelect ? items(given) : [given];
+    const isLabel = (one) => options.some((option) => option.label === one);
+    const picked = [...new Set(all.filter(isLabel))];
+    const words = all.filter((one) => !isLabel(one));
+    const own = words.join(", ");
+    const note = isObject(annotations) && isObject(annotations[question]) && typeof annotations[question].notes === "string" ? annotations[question].notes.trim() : "";
+    return [{ question: place, ...(picked.length ? { picked } : {}), ...(picked.length ? { ...(own ? { text: own } : {}), ...(note ? { note } : {}) } : { text: [own, note].filter(Boolean).join("\n") }) }];
+  });
+}
+
 /** `message` as the TUI draws it. A host tool call (`mcp__hands__<tool>`) becomes its native call (NATIVE_TOOLS); one
  *  with no native tool becomes a line of text followed by the call under the run's name, so an error result still
  *  matches a call and is drawn under the line. `tools` remembers each host call by id: results of Bash, Edit, Write,
@@ -227,7 +281,7 @@ export function shownAs(message, tools) {
       const native = Object.hasOwn(NATIVE_TOOLS, host[1]) ? NATIVE_TOOLS[host[1]] : undefined;
       if (!native) {
         const args = Object.entries(input).map(([key, value]) => `${key}: ${JSON.stringify(value)}`).join(", ");
-        const line = { type: "text", text: backgroundLine(host[1], input) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
+        const line = { type: "text", text: backgroundLine(host[1], input) ?? (host[1] === "ask_person" ? askedLine(input) : undefined) ?? `${host[1]}(${args.length > 200 ? `${args.slice(0, 200)}…` : args})` };
         const call = { ...block, name: host[1] };
         tools.set(block.id, call);
         return [line, call];
@@ -359,12 +413,14 @@ const WORK_MS = 2_000;
  * `state()` reads why the run has no session: asked when a dial after the first history finds none (the throw's `status`
  * 404; any other refusal, as access taken away, is final), and at the close that says the run ended. It answers
  * `{ paused: true }` (nothing to do: a turn typed here wakes it), `{ cap }` (what is said of a run at its cap),
- * `{ asks, id, at }` (its question, what tells it from the next one, and when it was asked, which `post` sends along), `{ waits }` (what else it waits for a person for),
+ * `{ asks, id, at, questions }` (its question, what tells it from the next one, when it was asked, which `post` sends along,
+ * and its questions with their choices, which the TUI's own picker shows), `{ unread: true }` (no answer came), `{ waits }` (what else it waits for a person for),
  * `{ ended, end, movedAt, answer, talk }` (an end a message goes on from, "completed" or "stopped", what tells it from the
  * next one, when the run had last moved at that read (`movedAt` here, for whoever wakes it), the run's last answer, and
  * where its timeline was read each message a person sent it and each answer, `{ type, text }`, oldest first), `{ over: true }`
  * (nothing more comes: final) or `{}` (its session is not up yet). The TUI stays through all but `over`, and through `cap`
- * only where the run was paused before it. `post(text, key, was)` sends the run a message without a session, as the answer
+ * only where the run was paused before it. `post(content, key, was)` sends the run a message without a session, its text or
+ * the `{ answers }` picked, as the answer
  * to the question `was` (`state`'s answer) names, or to go on after its end: `{ id }`, `{ moved: true }` when the run
  * no longer waits on that question (`asks` with it: a run read as ended waits on one now), or `{ refused }` in words, with `unsure` when no answer came and the run may have the
  * message (`words`: what the server did say), or with pane.mjs notYet's fields when it is refused for now: with `ms`, the
@@ -428,6 +484,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let namesQuestions = false;
   const marks = new WeakMap(); // a typed turn, `{ at, mine }`: the question it answers (null for none), and `typings` then
   const questionWords = (text) => `the run asks you: ${text} Your next message here is the answer.`;
+  let picker; // the TUI's own picker, open on the run's question: its request's id, the question's, and what it shows
+  let inWords; // the question the person answers by typing, by its id: they closed the picker, or its answer did not go in
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
   let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
   let givenBack = 0; // `typings` when a message sent with no session up was last given back: what was typed up to then does not go in
@@ -614,6 +672,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       takesAgain = frame.again === true;
       namesQuestions = frame.questions === true;
       if (frame.open === true && question) question.open = false;
+      closePicker();
       // A later history cut at its start is whole here when it begins within what was served: only a gap is said.
       if (frame.truncated === true && !frame.history.some((message) => uuids.has(message?.uuid))) note(started ? "agentrun: more was said while this terminal was away than it can show: here is the latest part" : "agentrun: only the latest part of this run's conversation is shown");
       // The TUI keeps a person's message back until an answer names it, or its turn ends: one answered while the line was
@@ -707,6 +766,35 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     return live.length ? true : untilWoken();
   };
 
+  // The run is past the question the picker shows, or a session is up: it goes away, and what is still picked in it is dropped.
+  const closePicker = () => {
+    if (!picker) return;
+    push({ type: "control_cancel_request", request_id: picker.request });
+    picker = undefined;
+  };
+  const openPicker = ({ id }, questions) => {
+    picker = { request: `agentrun-question-${randomUUID()}`, id, questions };
+    push({ type: "control_request", request_id: picker.request, request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: `toolu_${randomUUID().replaceAll("-", "")}`, input: { questions }, requires_user_interaction: true } });
+  };
+  // What came back from it. Closed with Esc, or sent with nothing picked, the question is said in words, as one without
+  // choices is, and the next message typed is its answer. So it is when the answer did not go in.
+  const pickedHere = async (response) => {
+    if (!picker || response?.request_id !== picker.request) return;
+    const { id, questions } = picker;
+    picker = undefined;
+    const given = response.subtype === "success" && response.response?.behavior === "allow" ? response.response.updatedInput : undefined;
+    const answers = pickedAnswers(questions, given ?? {});
+    const words = answers.map(({ picked = [], text }) => [...picked, ...(text ? [text] : [])].join(", ")).join("; ");
+    const refusal = answers.length ? await sayAway({ type: "user", uuid: randomUUID(), message: { role: "user", content: words }, answers }) : undefined;
+    if (shut || (answers.length && !refusal)) return;
+    if (refusal) note(refusal);
+    // No answer came: the picker opens again, and the same pick goes under the same key.
+    if (refusal && unsure?.to === id) return;
+    inWords = id;
+    if (away?.asks && away.id === id) note(`agentrun: ${away.words}`);
+    idle();
+  };
+
   // No session, and the run goes on or can: said once, and what is typed meanwhile goes in through `post` where that is an
   // answer or goes on with an ended run. Dialed again in a moment; an ended run only once it goes on.
   const awayHere = async (now) => {
@@ -714,6 +802,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (lost !== true) lost = undefined;
     const asks = now.asks !== undefined && now.id !== answered;
     const over = now.ended === "stopped" ? "was stopped from outside this terminal" : "ended while this terminal was away";
+    // A read that got no answer says nothing new: the question stands as it was said, its picker open, half filled maybe.
+    if (now.unread && away?.asks && away.at !== undefined) return void (await new Promise((resolve) => setTimeout(resolve, awayMs)));
+    const picks = asks && now.at !== undefined && now.id !== inWords ? pickable(now.questions) : undefined;
+    if (picker && (!asks || picker.id !== now.id)) closePicker();
     const words = asks ? questionWords(now.asks) : now.ended ? `the run ${over}. Its conversation is kept, and your next message here goes on with it.` : now.waits && `the run ${now.waits}`;
     // A later end than the one said: the run went on and ended again before this terminal joined it. Said as well.
     const again = Boolean(now.end && away?.end && now.end !== away.end);
@@ -744,7 +836,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     // An answer the talk could not be placed for is drawn alone.
     here.push(...before, ...(placed ? missed : missed.map((one) => ({ ...one, alone: true }))));
-    if (words && (again || words !== away?.words)) {
+    if (picks) {
+      if (!picker) idle(), openPicker(now, picks);
+    } else if (words && (again || words !== away?.words)) {
       // One its held session already told here is not said again.
       if (!(asks && now.at && now.at === question?.at)) note(`agentrun: ${words}`);
       idle();
@@ -765,7 +859,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       try {
         ws = await attach({ wake: asked });
       } catch (error) {
-        const now = error.status === 404 && started && !shut ? await state().catch(() => ({})) : { over: true };
+        const now = error.status === 404 && started && !shut ? await state().catch(() => ({ unread: true })) : { over: true };
         if (shut) return;
         const why = now.over || now.asks !== undefined || now.ended || now.waits;
         if (paused && !why) {
@@ -842,7 +936,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         continue;
       }
       // The close can come before the run's record says the end: dialed again then, and read again.
-      const now = started && reason === "the run ended" ? await state().catch(() => ({})) : { over: true };
+      const now = started && reason === "the run ended" ? await state().catch(() => ({ unread: true })) : { over: true };
       if (!now.over) {
         await awayHere(now);
         continue;
@@ -878,7 +972,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       }
       return undefined;
     }
-    if (payload.type === "control_response") return void sendFrame({ event: payload });
+    if (payload.type === "control_response") {
+      if (String(payload.response?.request_id).startsWith("agentrun-question-")) return void pickedHere(payload.response);
+      return void sendFrame({ event: payload });
+    }
     if (payload.type !== "user") return undefined;
     if (CLEARS.test(textOf(payload.message?.content).trim())) return CLEAR_REFUSAL;
     // Before anything wakes or reaches the run.
@@ -995,9 +1092,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const was = away;
     const typedFor = was.asks && was.at && marks.get(payload)?.at === was.at;
     if (before ? !was.ended && !typedFor : !was.asks && !was.ended) return `agentrun: your message was not sent: ${was.words}`;
-    const text = textOf(payload.message?.content);
+    const { answers } = payload; // picked in the picker: sent as the choices they are, and drawn from the run's own copy
+    const text = answers ? JSON.stringify(answers) : textOf(payload.message?.content);
     // Meant for the terminal, never an answer or a message. While a session is up the run's own door says so.
-    const [command] = /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim()) ?? [];
+    const [command] = (!answers && /^\/(?:mcp|agents|compact(?: .+)?)$/.exec(text.trim())) || [];
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
     away = { end: was.end };
     answered = was.id;
@@ -1008,7 +1106,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // by now, its next question's answer too. So the run is read once more first.
     const send = async () => {
       const now = was.at ? was : await state().catch(() => ({}));
-      return now.id === was.id && now.ended === was.ended ? post(text, key, was) : { moved: true };
+      return now.id === was.id && now.ended === was.ended ? post(answers ? { answers } : text, key, was) : { moved: true };
     };
     let sent = await send();
     let settle;
@@ -1040,8 +1138,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       return `agentrun: ${refused ?? (sent.asks ? ASKS_NOW : `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`)}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
-    known.push({ type: "user", text: text.trim() });
-    here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
+    if (!answers) {
+      known.push({ type: "user", text: text.trim() });
+      here.push({ type: "user", text: text.trim(), uuid: payload.uuid });
+    }
     wake?.(false);
     return undefined;
   };
