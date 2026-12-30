@@ -4814,8 +4814,9 @@ class SqliteStore implements Store, LeaseStore {
       if (over) [body, settings] = [unshared, { ...settings, [liveKey(runId)]: undefined, [liveOverKey(runId)]: over }];
       if (questionMark !== undefined) {
         // Journal commits, claims, cancellation and every command move list_mark in their
-        // own transaction. Lock the version through insert, including across API processes.
-        await tx.dialect.lockRow(tx, "runs", "id", runId);
+        // own transaction. Lock the version through insert, including across API processes. A message that also names
+        // after_message_id takes its stronger lock here: raised later, it would wait for a journal commit that waits for this one.
+        await tx.dialect.lockRow(tx, "runs", "id", runId, afterMessageId === undefined ? undefined : "update");
         const row = await tx.get<{ list_mark: number | string }>("SELECT list_mark FROM runs WHERE id = ? AND purged_at IS NULL", runId);
         if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
       }
