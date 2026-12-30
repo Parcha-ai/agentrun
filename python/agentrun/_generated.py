@@ -12921,6 +12921,7 @@ class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     allowances_used: bool
     rates: bool
     host_cap: bool
+    host_cap_with_caller: bool
     cap_pricing: bool
     raises: bool
     tool_providers: list[str]

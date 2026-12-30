@@ -2027,6 +2027,7 @@ export type Capabilities = {
     allowances_used?: boolean;
     rates?: boolean;
     host_cap?: boolean;
+    host_cap_with_caller?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
     tool_providers?: Array<string>;
