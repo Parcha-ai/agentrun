@@ -18,6 +18,9 @@ stand-in session with the CLI's own recorded output:
 - It shows that the session works, and sends Esc on, once an answer has begun or the person sent a message at rest. So the
   hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
   or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
+- It draws a call that a page of the session leaves with no result as lost, shows no work, and sends no Esc on. So while a
+  turn runs, the shim ends the page before the first call still running: that call, and what came after it, go over the
+  stream, where the TUI draws the call at work.
 - It takes that sign away when one of its own dialogs (`/help`, `/diff`) closes, and says nothing of it. So while a turn
   works, the shim gives it the start of an answer again every 2 seconds, with nothing in it and nothing sent to the run.
   A turn works from a `live` frame (its start, or a piece of its answer) until its result or the connection's loss: none

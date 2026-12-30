@@ -950,8 +950,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 1000);
     const cursor = Number(url.searchParams.get("cursor"));
     const desc = url.searchParams.get("sort_order") === "desc";
+    // The TUI draws a call that a page leaves with no result as lost, and no turn as running, so its Esc stops nothing:
+    // while a turn runs, a page ends before the first call still running. The stream goes on after it.
+    const running = last !== "result" && waiting.size ? events.find((event) => event.event_type === "assistant" && blocksOf(event.payload, "tool_use").some((block) => waiting.has(block.id))) : undefined;
     // An answer's pieces are for the stream alone: a page has it whole.
-    const kept = events.filter((event) => event.event_type !== "stream_event");
+    const kept = (running ? events.slice(0, running.sequence_num - 1) : events).filter((event) => event.event_type !== "stream_event");
     const from = desc ? kept.filter((event) => !cursor || event.sequence_num < cursor).reverse() : kept.filter((event) => !cursor || event.sequence_num > cursor);
     const data = from.slice(0, limit);
     const more = from.length > limit;
