@@ -156,7 +156,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
-import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
+import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { answerHad, escaped, everWoke, GOAL_NEEDS_KEY, GOAL_OPEN, GOAL_UNANSWERED, GOAL_UNCHECKED, GOAL_UNREAD, GOAL_WAITS, goalOf, goesOnAfter, type GoingOnData, type Kept, keptOf, mayOpenAgain, type Next, nextOf, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { goalTarget } from "../run-wakes.js";
 import { goalRowId } from "../store/goal-row.js";
@@ -2726,8 +2726,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // it: the first reading alone may name too little.
               const recovered = await capSessions.read(spec.session.key).then(pricedAnswers, () => undefined);
               if (recovered === undefined) return { ...answer, figures };
-              const typical = Math.max(typicalCost(capNote.costs, step0Usd), typicalCost(recovered, step0Usd));
-              const work = workNeedsFor({ leastUsd, step0Usd }, typical, spentUsd, heldUsd);
+              const fresh = { leastUsd, step0Usd };
+              const typical = Math.max(typicalForWork(capNote.costs, fresh), typicalForWork(recovered, fresh));
+              const work = workNeedsFor(fresh, typical, spentUsd, heldUsd);
               return { ...answer, figures: work === undefined ? figures : { ...figures, workNeedsUsd: work } };
             }
             return answer;

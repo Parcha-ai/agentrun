@@ -21,6 +21,12 @@ export function typicalCost(costs: readonly unknown[], nextExpected: number): nu
   return warm.length % 2 ? warm[mid]! : (warm[mid - 1]! + warm[mid]!) / 2;
 }
 
+/** The first tool call can come before or after the answer is booked. Size the work figure for both orders
+ *  at the request's least. A costlier answer can raise the typical cost further. */
+export function typicalForWork(costs: readonly number[], { step0Usd, leastUsd }: RequestFigures): number {
+  return Math.max(typicalCost(costs, step0Usd), typicalCost([...costs, leastUsd], step0Usd));
+}
+
 /** How far a run's cap may reach: the higher of the cap and its host's ceiling (`ceiling_usd`, how far the host may raise
  *  the cap without asking anyone), the cap alone with no ceiling or one that is no figure. The wrap-up counts what is
  *  left against it; the cap stays where the run parks. No cap, no reach. */
@@ -61,7 +67,7 @@ const noteNeeds = (typical: number, least?: number) => Math.max(
   least !== undefined && Number.isFinite(least) ? WRAP_UP_LEAST_FACTOR * least : -Infinity,
 );
 
-/** Room for a request at its standalone bounds and its first tool. Check the cap a caller can reconstruct
+/** Room for a standalone request at its least and its first tool call. Check the cap a caller can reconstruct
  *  from the displayed millionths against both comparisons, including their different addition orders. */
 export function workNeedsFor(figures: RequestFigures, typical: number, spent: number, held: number): number | undefined {
   const { leastUsd } = figures;

@@ -145,7 +145,7 @@ export interface RefusalFigures {
   readonly freshNeedsUsd?: number;
   /** The same request at step zero, so a host with a journal can apply its own priced history. */
   readonly freshStep0Usd?: number;
-  /** Room for the request without a wrap-up note and for its first tool call. */
+  /** Room at the request's standalone minimum to avoid a wrap-up note and pass the first tool call's wrap-up gate. */
   readonly workNeedsUsd?: number;
   readonly leastCapUsd: number;
   /** A paid call's refusal: the call (its name, hold and basis), so a pause that lands after the refusal can say it again

@@ -6,7 +6,7 @@
 import { CapRefused } from "./errors.js";
 import type { InputRead } from "../../booking.js";
 import { cachedOf, FIT_TOLERANCE, inputBound, mostOutput, outputAsked, outputLeast, pricingOf, readInputPrice, requestPrice, STOP_ALLOWANCE_TOKENS, thinkingWithin } from "./price.js";
-import { capReachOf, typicalCost, workNeedsFor, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
+import { capReachOf, typicalCost, typicalForWork, workNeedsFor, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
 import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
 import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js";
 
@@ -90,7 +90,7 @@ function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: sp
     const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
     const fresh = freshNeeds(request, p.cost(p.least));
     if (!fresh) throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
-    const work = workNeedsFor(fresh, typicalCost(costs, fresh.step0Usd), spent, held);
+    const work = workNeedsFor(fresh, typicalForWork(costs, fresh), spent, held);
     throw new CapRefused(text, { forGood: false, spentUsd: spent, figures: {
       ...figures, freshNeedsUsd: fresh.leastUsd, ...(work === undefined ? {} : { freshStep0Usd: fresh.step0Usd, workNeedsUsd: work }),
     } });

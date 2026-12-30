@@ -9890,10 +9890,11 @@ below `needs_usd`; absent when it is not known), the least cap that sends it, th
 and when it came.
 
 To resume with room for a tool call, add `work_needs_usd` to `spent_usd` and `held_usd`. Also allow for any computer
-hold renewed on wake and the extra input from the raise message. At the same standalone bounds as `fresh_needs_usd`,
-with uncached input, this leaves room to send the request without a wrap-up note and pass the wrap-up gate on its
-first tool call. A paid tool still needs room for its own charge. The figure is never below `fresh_needs_usd` and is
-absent when unknown, for a paid call's refusal and on a plan.
+hold renewed on wake and the extra input from the raise message. The figure assumes the same uncached input and minimum
+output as `fresh_needs_usd`. At that cost, the request goes without a wrap-up note and its first tool call passes the
+wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical
+cost further, so the gate may still refuse the call. A paid tool also needs room for its own charge. The figure is
+never below `fresh_needs_usd` and is absent when unknown, for a paid call's refusal and on a plan.
 
 `least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
 cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
