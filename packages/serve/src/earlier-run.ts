@@ -16,7 +16,6 @@ import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { holdsPlace } from "./given-place.js";
 import { launchOf, RETIRED_MAX } from "./handed-values.js";
-import { countGoing, saidRuns, takenAlong } from "./run-census.js";
 import { runCutValues } from "./run-cut.js";
 import type { FilesFromRun, RunLaunch } from "./run-launch.js";
 import type { SignInReader } from "./run-view.js";
@@ -30,17 +29,11 @@ const FIELD = "files_from_run";
 /** Whether `run`, or its folder, was deleted, whole or in part. */
 export const folderGone = async (store: Pick<Store, "settings">, run: Pick<RunRow, "id" | "purgedAt">): Promise<boolean> => run.purgedAt !== null || (await store.settings.get(folderGoingKey(run.id))) !== undefined;
 
-/** Why the folder of `run` can't be taken now: it has not ended, its computer is still kept or being saved, or the
- *  count of its files that follows its end is still being made (run-census.ts Census.later). */
-export async function notAtRest(store: Pick<Store, "settings" | "runs">, run: Pick<RunRow, "id" | "state">): Promise<"earlier_run_busy" | "earlier_run_saving" | undefined> {
+/** Why the folder of `run` can't be taken now: it has not ended, or its computer is still kept or being saved. */
+export async function notAtRest(store: Pick<Store, "settings">, run: Pick<RunRow, "id" | "state">): Promise<"earlier_run_busy" | "earlier_run_saving" | undefined> {
   if (!FINAL_STATES.includes(run.state)) return "earlier_run_busy";
   const kept = await readKept(store.settings, run.id);
-  if (kept !== undefined && !kept.ending && !kept.ended) return "earlier_run_saving";
-  const census = await store.runs.launchWithCensus(run.id).then((row) => row.census, (error: unknown) => {
-    if (error instanceof StoreLaunchMissing) return null;
-    throw error;
-  });
-  return census !== null && countGoing(census) ? "earlier_run_saving" : undefined;
+  return kept !== undefined && !kept.ending && !kept.ended ? "earlier_run_saving" : undefined;
 }
 
 /** Whether a last copy of run `id`'s folder did not land (its view's `folder_sync_failed`). */
@@ -72,8 +65,6 @@ const refused = (reason: string, message: string, retryable: boolean): ApiError 
 export type EarlierRuns = {
   /** The run a start names, as its launch keeps it; refused in words when it can't be taken. */
   readonly named: (agentId: string, id: string) => Promise<FilesFromRun>;
-  /** For a message to run `runId`: what the earlier runs its files came from said, that a turn before was sealed with. */
-  readonly saidFor: (runId: string) => Promise<Readonly<Record<string, readonly string[]>>>;
   /** The launch row's sealed part and census for run `runId` started with `from`'s files, over what the start sealed. */
   readonly carried: (runId: string, from: FilesFromRun, sealed: Uint8Array | null | undefined) => Promise<{ readonly sealed?: Uint8Array | null; readonly census?: string }>;
 };
@@ -89,27 +80,7 @@ export async function filesUnfinished(store: Pick<Store, "runs" | "settings">, r
 }
 
 export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly store: Store; readonly sealKey: Buffer | undefined; readonly signIns?: SignInReader; readonly outOfScope: (runId: string) => Promise<boolean> }): EarlierRuns {
-  /** What the persons of the earlier runs `runs` typed, and their sign-ins' pointers, read anew from each; without one that
-   *  was deleted, can't be read, or would be more than a launch keeps: what waits for it goes on waiting. */
-  const saidBy = async (runs: readonly string[]): Promise<Record<string, readonly string[]>> => {
-    const out: Record<string, readonly string[]> = {};
-    let room = Math.floor(RETIRED_MAX / 2);
-    for (const run of runs) {
-      const row = await store.runs.get(run);
-      if (!row || row.purgedAt !== null) continue;
-      const launch = await store.runs.launchWithCensus(run).catch(() => undefined);
-      if (!launch || launch.sealed !== null) continue;
-      const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, run);
-      if (cut === "unreadable") continue;
-      const values = [...new Set(cut.values)];
-      if (!values.length || values.length > room) continue;
-      room -= values.length;
-      out[run] = values;
-    }
-    return out;
-  };
   return {
-    saidFor: async (runId) => saidBy(saidRuns(await store.runs.launchWithCensus(runId).then((row) => row.census, () => null))),
     named: async (agentId, id) => {
       const run = await store.runs.get(id);
       const same = run !== undefined && run.purgedAt === null && run.agentId === agentId && !(await outOfScope(id)) && ((await store.runs.workspace(id)) ?? null) === ((await store.agents.workspace(agentId)) ?? null);
@@ -129,23 +100,19 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);
       if (cut === "unreadable") return { census: CENSUS_UNSCANNED };
-      const row = await store.runs.launchWithCensus(from.run).catch((error: unknown) => {
+      // That run's census goes along as it is, whatever it says: each file is cut where that run's end counted it, and any
+      // other is withheld, as in a later turn of the same run. The folder may hold what came after the count.
+      const census = await store.runs.launchWithCensus(from.run).then((row) => row.census ?? undefined, (error: unknown) => {
         if (error instanceof StoreLaunchMissing) return undefined;
         throw error;
       });
-      // That run's census goes along whatever it says: each file is cut where that run's end counted it, and any other is
-      // withheld, as in a later turn of the same run. The folder may hold what came after the count.
-      const census = row?.census != null ? takenAlong(row.census, from.run) : undefined;
-      const now = [...new Set(cut.values)];
-      // By its run where that is all it is: what its person typed, and its sign-in's pointers.
-      const byRun = { ...(row?.sealed == null && now.length ? { [from.run]: now } : {}), ...await saidBy(saidRuns(census ?? null).filter((run) => run !== from.run)) };
-      const said = [...new Set([...now, ...Object.values(byRun).flat()])];
+      const said = [...new Set(cut.values)];
       if (!said.length) return census !== undefined ? { census } : {};
       if (!sealKey) return { census: CENSUS_UNSCANNED };
       const held = openRunLaunch(sealKey, runId, sealed ?? null);
       if (!held) return { census: CENSUS_UNSCANNED };
       const retired = [...new Set([...(held.retired ?? []), ...said])];
-      return { sealed: sealRunLaunch(sealKey, runId, { ...held, ...(retired.length > RETIRED_MAX ? { lost: true as const } : { retired, said: byRun }) }), ...(census !== undefined ? { census } : {}) };
+      return { sealed: sealRunLaunch(sealKey, runId, { ...held, ...(retired.length > RETIRED_MAX ? { lost: true as const } : { retired }) }), ...(census !== undefined ? { census } : {}) };
     },
   };
 }
