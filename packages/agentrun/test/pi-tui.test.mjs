@@ -1243,3 +1243,106 @@ test("live pieces clear on retry/clear frame, on agent_settled without message_e
   await settle(80);
   assert.equal((await term.screen()).includes("bad"), false);
 });
+
+const keptStop = "The stop is sent once the run is back.";
+const endedTurn = "The turn had already ended.";
+const uncertainTurn = "The run may have gone on to another turn. Press Esc again to stop it.";
+
+async function cutBeforeHistory(hub) {
+  hub.history = {};
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "reconnected without history");
+}
+
+for (const [name, history, open, notice] of [
+  ["still working", ["first"], true],
+  ["settled", ["first"], false, endedTurn],
+  ["a wake started another turn", ["first", "wake"], true, endedTurn],
+  ["missing from truncated history", ["later"], true, uncertainTurn],
+  ["the same words twice", ["first", "first"], true, uncertainTurn],
+]) test(`Esc during reconnect waits for history: ${name}`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  for (let i = 0; i < 3; i++) await term.type("\x1b");
+  const waiting = await term.screen();
+  assert.deepEqual(hub.got, []);
+  hub.send({ history: history.map(user), open, truncated: name.startsWith("missing") });
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event), notice ? [] : [{ type: "abort" }]);
+  const screen = await term.screen();
+  if (notice) assert.ok(screen.includes(notice), screen);
+  assert.equal(count(waiting, keptStop), 1);
+  assert.ok(!screen.includes(keptStop));
+  assert.doesNotMatch(screen, /not connected to the run/);
+});
+
+test("a stop for a just-sent message precedes a line typed during the cut", async (t) => {
+  const hub = await hubOf(t, { history: [user("earlier")] });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("earlier"), "attached");
+  await term.type("new task");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "prompt");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await term.type("next task");
+  await term.type("\r");
+  hub.send({ history: [user("earlier"), user("new task")], open: true });
+  await until(() => hub.got.length >= 2, "replay");
+  await settle();
+  assert.deepEqual(hub.got.slice(1).map(({ event }) => event), [{ type: "abort" }, { type: "steer", message: "next task" }]);
+});
+
+for (const newer of [false, true]) test(`a stop whose ack was lost checks history (newer message: ${newer})`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "stop");
+  await cutBeforeHistory(hub);
+  hub.send({ history: newer ? [user("first"), user("second")] : [user("first")], open: true });
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event.type), newer ? ["abort"] : ["abort", "abort"]);
+  assert.doesNotMatch(await term.screen(), /may still have taken this message/);
+});
+
+for (const outcome of ["echo", "refusal", "cut", "queued", "ack"]) test(`Sending preview clears on ${outcome}`, async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("small task");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "sent");
+  assert.match(await term.screen(), /Sending: small task/);
+  if (outcome === "echo") hub.live({ type: "message_end", message: user("small task") });
+  else if (outcome === "cut") await cutBeforeHistory(hub);
+  else if (outcome === "queued") hub.live({ type: "queue_update", steering: ["small task"] });
+  else hub.send({ ack: hub.got[0].ack, ...(outcome === "refusal" ? { error: { message: "Try tomorrow" } } : {}) });
+  await settle();
+  const screen = await term.screen();
+  assert.doesNotMatch(screen, /Sending:/);
+  assert.equal(count(screen, "small task"), ["echo", "queued"].includes(outcome) ? 1 : 0);
+  if (outcome === "refusal") assert.match(screen, /Try tomorrow/);
+});
+
+test("Sending survives an unrelated queue update while the streaming answer finishes in place", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  hub.send({ live: { id: "a", at: 0, text: "Blue sky" } });
+  await until(async () => (await term.screen()).includes("Blue sky"), "partial answer");
+  await term.type("another task");
+  await term.type("\r");
+  hub.live({ type: "queue_update", steering: ["other"] });
+  hub.send({ live: { id: "a", at: 0, text: " today" } });
+  await until(async () => (await term.screen()).includes("Blue sky today"), "continued answer");
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: "Blue sky today." }]) });
+  await until(async () => (await term.screen()).includes("Blue sky today."), "finished answer");
+  const screen = await term.screen();
+  assert.equal(count(screen, "Blue sky"), 1);
+  assert.match(screen, /Sending: another task/);
+});

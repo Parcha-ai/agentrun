@@ -1407,3 +1407,20 @@ test("a line sent before the question shows goes back to the editor, and one lin
     assert.deepEqual([stand.seen.messages, stand.seen.ws], [[], []], "nothing sent");
   }
 });
+
+test("leaving with a stop waiting for reconnect names the command to stop the run", { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    history: () => ({ ...HISTORY, open: true }),
+    answers: (n) => (n <= 2 ? undefined : 503),
+    closeWith: { code: 1006, reason: "" },
+    closeOnce: true,
+  });
+  const run = joined(t, stand);
+  await drawn(run);
+  await until(() => stand.seen.upgrades.length >= 3, "the reconnect dial");
+  run.term.type("\x1b");
+  await sleep(150);
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(run.err(), /stop was not sent.*agentrun runs stop run-7/);
+});
