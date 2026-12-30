@@ -39,8 +39,8 @@ const READS = { ...ON, childRuns: true };
 const at = (ms = 0) => new Date(Date.now() - 60_000 + ms).toISOString();
 const gate = (more = {}) => ({ latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: at(), ...more });
 const live = { question: "Where are you?", wants: "location", live: true };
-// Not the seconds of a time of day, as in 21:40:13.314.
-const NUMBERS = /(?<![:\d])(?:52\.5|13\.3)/;
+/** No number of a place stands in `text` (all of them begin so; `numbers`: which ones), the seconds of a time of day aside, as in 21:40:52.517Z. */
+const noNumbers = (text, numbers = /(?<!\d)(?:52\.5|13\.3)/) => assert.doesNotMatch(text.replace(/(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d\.\d+Z?/g, ""), numbers);
 
 /** The rows an answer begins it with, with no message. */
 const begin = async (store, ...answer) => {
@@ -90,6 +90,11 @@ const said = async (telling) => Object.values(await telling).join(" ");
 const on = async (answer) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "on" }]);
 const refused = (answer, field, reason) => assert.deepEqual([answer.status, answer.body.error?.fields?.[0]?.field, answer.body.error?.fields?.[0]?.reason], [422, field, reason], JSON.stringify(answer.body));
 
+test("the looks for a number of a place find one after a colon, and not a time of day", () => {
+  noNumbers('{"at":"2026-12-30T13:44:52.517Z","text":"at 21:40:13.314"}');
+  for (const row of ['{"latitude":52.51}', '{"at":"2026-12-30T13:44:52.517Z","longitude":13.38}', "at 13.38"]) assert.throws(() => noNumbers(row), { code: "ERR_ASSERTION" }, row);
+});
+
 test("only the person's answer to a question that asked for it begins it", { timeout: 120_000 }, async (t) => {
   const { api, start } = await setup(t);
   assert.deepEqual((({ device_answers, live_location }) => [device_answers, live_location])((await api("GET", "/capabilities")).body.features), [["location"], true]);
@@ -135,9 +140,10 @@ test("the newest point wins, and the agent reads it on its own call alone", { ti
   const whole = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
   for (const page of [rows, whole.rows]) {
     assert.equal(page.filter((row) => row.kind === "user_message").length, 2);
-    assert.doesNotMatch(JSON.stringify(page.filter((row) => row.kind !== "user_message")), NUMBERS);
+    noNumbers(JSON.stringify(page.filter((row) => row.kind !== "user_message")));
   }
-  assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
+  // The answer gave 52.52; the point that came after it is in no row at all.
+  noNumbers(JSON.stringify(rows), /52\.51/);
 });
 
 test("the tool's words: fresh, old and over, by the place's own time", async (t) => {
@@ -721,11 +727,12 @@ test("a stored result with no name shows no text until its call comes, to who fo
     await until(() => followed.includes("tool_result"));
     const [between, sent] = [await result(), followed];
     assert.deepEqual([between.tool_result_preview, between.tool_result_text ?? null], [null, null]);
-    assert.doesNotMatch(JSON.stringify(between) + sent, /52\.52|13\.38|Three notes/);
+    noNumbers(JSON.stringify(between) + sent);
+    assert.doesNotMatch(JSON.stringify(between) + sent, /Three notes/);
     await write(stored.assistant([stored.call("p1", tool)], 2));
     await until(() => followed.slice(sent.length).includes(shows));
     assert.deepEqual([(await result()).tool_name, (await result()).tool_result_preview], [tool, shows]);
-    assert.doesNotMatch(followed, /52\.52|13\.38/);
+    noNumbers(followed);
     ended.abort();
   }
 });
@@ -742,7 +749,7 @@ test("no row of person_location's result has a number of a place in its preview 
     const rows = timelineOf([stored.user("Where am I?", 0), ...entries], options);
     const [row, ...more] = rows.filter((one) => one.kind === "tool_result");
     assert.deepEqual([more.length, row.tool_name, row.tool_status, row.tool_result_preview], [0, "person_location", "success", "Shown to the agent alone."]);
-    assert.doesNotMatch(JSON.stringify(rows), NUMBERS);
+    noNumbers(JSON.stringify(rows));
   }
 });
 
@@ -953,7 +960,7 @@ test("a read of the place that a runner's end cut off is no read at the next one
   await follow(api, run.id, ["completed", "failed"]);
   assert.equal((await run.view()).result?.final_answer, "Bye.");
   const { rows } = (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body;
-  assert.doesNotMatch(JSON.stringify(rows.filter((row) => row.kind === "tool_result")), NUMBERS);
+  noNumbers(JSON.stringify(rows.filter((row) => row.kind === "tool_result")));
   assert.equal(await run.kept(), undefined);
 });
 
@@ -1270,13 +1277,13 @@ test("a point is as fine as the question asked and the person gave, and no refus
   for (const run of [rough, chose]) {
     const answer = await run.put({ ...fine, at: at(10) });
     refused(answer, "latitude", "not_allowed");
-    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+    noNumbers(JSON.stringify(answer.body));
   }
   await on(exact.put({ ...fine, accuracy_m: 9, at: at(10) }));
   for (const [body, field] of [[{ longitude: 200 }, "longitude"], [{ at: "now" }, "at"], [{ live: true }, "body"], [{ accuracy_m: undefined }, "accuracy_m"]]) {
     const answer = await rough.put(body);
     assert.deepEqual([answer.status, answer.body.error.fields[0].field], [422, field]);
-    assert.doesNotMatch(JSON.stringify(answer.body), NUMBERS);
+    noNumbers(JSON.stringify(answer.body));
   }
   for (const run of [rough, chose, exact]) await run.step("Bye.");
   await follow(api, exact.id, ["completed"]);
@@ -1299,9 +1306,9 @@ test("no point in the run, its lists, the export's refusal or the log", { timeou
   assert.equal((await run.view()).not_exportable, "location");
   const refusal = await api("GET", `/runs/${run.id}/export`);
   assert.deepEqual([refusal.status, refusal.body.error.code], [409, "not_exportable"]);
-  for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) assert.doesNotMatch(JSON.stringify(body), NUMBERS);
-  assert.doesNotMatch(lines.join(""), /52\.51|13\.38/);
-  assert.equal((await store.settings.all()).some(({ value }) => NUMBERS.test(JSON.stringify(value))), false, "nothing of it is left");
+  for (const body of [refusal.body, await run.view(), (await api("GET", "/runs")).body, (await run.rows()).rows.filter((row) => row.kind !== "user_message")]) noNumbers(JSON.stringify(body));
+  noNumbers(lines.join(""));
+  noNumbers(JSON.stringify((await store.settings.all()).map(({ value }) => value)));
 });
 
 test("off, the tools, the routes, the capabilities and the document are as without it", { timeout: 120_000 }, async (t) => {
