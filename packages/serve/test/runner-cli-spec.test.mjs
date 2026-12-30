@@ -19,6 +19,9 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 
@@ -35,7 +38,7 @@ const { heldFor } = await import("../dist/runner/run-child-host.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { settingFor: claudeLoginSetting } = await import("../dist/claude-login.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
-const { runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
+const { agentFolder, runFolder, runKey, scratchFolder } = await import("../dist/workspace/paths.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { ARCHIL_API_KEY_ROW } = await import("../dist/workspace/index.js");
 const { sealColumn, sealedAt, sealRunLaunch } = await import("../dist/store/seal.js");
@@ -516,6 +519,27 @@ for (const [where, given] of WHERE) {
     const skills = { "probe/SKILL.md": "---\nname: probe\ndescription: A probe.\n---\nProbe.\n" };
     const { spec: built } = await specOn(t, "claude-agent", { body: { skills: ["probe"] }, skills, deps: given, model: CLAUDE_MODEL, env: CLAUDE_KEY, prepare: (data) => linkHarnesses(data) });
     assert.ok(!/<skill name="probe">/.test(built.session.system.join("\n")), "the skill is the CLI's own, not inlined");
+  });
+}
+
+// A run on its agent's one folder (AGENTRUN_ONE_FILE_SYSTEM): only the tools reach that folder, in the computer. The CLI
+// itself works on this machine, in the run's scratch folder, so nothing another run left in the shared one (a hook, an
+// agent's definition, a project's settings) is ever read as its own.
+for (const [harness, more] of [["claude-agent", { model: CLAUDE_MODEL, env: CLAUDE_KEY }], ["codex", {}]]) {
+  test(`a ${harness} run on its agent's one folder works in its scratch folder, and tells its agent the two folders in the computer`, async (t) => {
+    let folder;
+    const computerForClaim = async (_launch, _store, { workspace }) => {
+      folder = (await workspace.mountSpec()).path;
+      return { computer: { kind: "sandbox", computer: realProcesses(fakeComputer(folder), folder), check: { readBackOf } }, release: async () => {} };
+    };
+    const { spec: built, cwd, dir } = await specOn(t, harness, { ...more, launch: { oneFileSystem: true }, deps: { computerForClaim }, prepare: (data) => linkHarnesses(data) });
+    assert.equal(folder, agentFolder(realpathSync(dir), "agent-1"));
+    assert.equal(built.cwd, cwd);
+    assert.ok(!cwd.startsWith(join(dir, "disk")), "the scratch folder is on no disk an agent reaches");
+    const told = built.session.system.join("\n");
+    assert.ok(told.includes("you start in your own folder, /workspace, and file paths are relative to it."), told.slice(0, 800));
+    assert.ok(told.includes(`Put files that are only about this run in /workspace/runs/${RUN}/work`), told.slice(0, 800));
+    assert.ok(!told.includes(cwd), "never the folder it works in here");
   });
 }
 

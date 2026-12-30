@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -2821,6 +2821,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
+    oneFileSystem: oneFileSystemOn(env),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }
       catch (error) { if (error instanceof SnapshotError) throw new ApiError("agent_not_runnable", error.message); throw error; }

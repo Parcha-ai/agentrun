@@ -1,0 +1,156 @@
+// A run on its agent's one folder (AGENTRUN_ONE_FILE_SYSTEM; workspace/run-places.ts): its shell and its relative paths
+// start in the agent's folder, which every run of the agent has, and what is only this run's is in a folder of its own
+// inside it, at the place the server keeps any run's. The answer is the start's, kept for the run's life. A copied
+// computer holds the run's folder alone, so nothing changes there; nor does anything with the switch off.
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { environmentLine, subagentFolderNote } from "../dist/environment.js";
+import { launchBody, readLaunchBody } from "../dist/run-launch.js";
+import { agentFolder, runFolder } from "../dist/workspace/paths.js";
+import { mountedKey, mountsOf, placed, placesOf } from "../dist/workspace/run-places.js";
+import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
+import { answerText } from "../dist/workspace/executors.js";
+import { runHands } from "../dist/workspace/run-tools.js";
+import { runnerGate, verdictOf } from "./gate-support.mjs";
+import { agent, serve, whenFree, withEnv } from "./support.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
+
+const held = async () => true;
+const dirs = [];
+after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+function dataDir() {
+  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-one-folder-")));
+  dirs.push(dir);
+  return dir;
+}
+
+/** A run's hands on a computer that binds what its Workspace says it mounts. */
+async function handsOf(data, runId, { sync } = {}) {
+  const opened = await openRunWorkspace({ mode: 1, agentId: "helper", runId, data, log: () => {}, mounts: "agent" });
+  const mount = await opened.workspace.mountSpec();
+  const computer = realProcesses(fakeComputer(mount.path), mount.path);
+  const run = await runHands(opened.workspace, { kind: "sandbox", computer, check: { readBackOf, ...(sync ? { sync } : {}) } }, { mode: 1, context: ctx, places: opened.places });
+  return { ...run, computer, mount, places: opened.places, sh: async (command) => answerText(await run.executors.bash({ command }, {})), read: async (path) => run.executors.read({ path }, {}) };
+}
+
+test("the places: with the agent's folder mounted the run starts at its top; with the whole disk mounted, in the agent's folder under it", () => {
+  const at = placesOf("helper", "r1", "agent");
+  assert.deepEqual(at, { root: "/workspace", cwd: "/workspace", run: "/workspace/runs/r1/work" });
+  const whole = placesOf("helper", "r1", "workspace");
+  const folder = mountedKey("helper", "agent");
+  assert.match(folder, /^agents\/helper-[0-9a-f]{16}$/);
+  assert.deepEqual([mountedKey("helper", "workspace"), whole], ["", { root: "/workspace", cwd: `/workspace/${folder}`, run: `/workspace/${folder}/runs/r1/work` }]);
+  // A path is the agent's folder's, or any other inside what is mounted, and never one outside it.
+  assert.equal(placed("notes.md", whole), `${whole.cwd}/notes.md`);
+  assert.equal(placed("../../skills/a.md", whole), "/workspace/skills/a.md");
+  assert.equal(placed("/scratch/run/notes.md", whole, ["/scratch/run"]), `${whole.cwd}/notes.md`, "a CLI's own working directory is the agent's folder to it");
+  assert.equal(placed("/etc/passwd", whole), undefined);
+  assert.equal(placed("../../../etc/passwd", whole), undefined);
+});
+
+test("two runs of one agent start in its folder, each with a folder of its own: temporary files and long outputs apart, and one's end leaves the other's", async () => {
+  const data = dataDir();
+  const one = await handsOf(data, "r1");
+  const two = await handsOf(data, "r2");
+  assert.deepEqual(one.mount, { kind: "bind", path: agentFolder(data, "helper") }, "the agent's folder is mounted, no other agent's");
+  assert.equal(one.cwd, "/workspace");
+  assert.equal(await one.sh("echo \"$AGENTRUN_RUN_FOLDER $TMPDIR\""), "/workspace/runs/r1/work /workspace/runs/r1/work/.agentrun/tmp\n");
+  assert.equal(one.computer.calls.findLast(([method]) => method === "process.start")[1].cwd, "/workspace", "a command starts in the agent's folder");
+  assert.equal(await two.sh("echo \"$AGENTRUN_RUN_FOLDER $TMPDIR\""), "/workspace/runs/r2/work /workspace/runs/r2/work/.agentrun/tmp\n");
+
+  await one.sh("echo kept > notes.md; echo mine > runs/r1/work/report.md; echo t > runs/r1/work/.agentrun/tmp/t");
+  assert.equal(readFileSync(join(agentFolder(data, "helper"), "notes.md"), "utf8"), "kept\n");
+  assert.equal(readFileSync(join(runFolder(data, "helper", "r1"), "report.md"), "utf8"), "mine\n", "the server finds the run's files where it keeps any run's");
+  assert.equal(answerText(await two.read("notes.md")), "kept\n", "a relative path is the agent's folder's");
+  assert.equal(answerText(await two.read("/workspace/runs/r1/work/report.md")), "mine\n", "an agent reads its other runs' files");
+
+  const long = await two.sh("seq 1 5000");
+  const full = long.match(/Full output: (\S+)$/)?.[1];
+  assert.ok(full?.startsWith("/workspace/runs/r2/work/.agentrun/output/"), long.slice(-200));
+  assert.match(answerText(await two.executors.read({ path: full, offset: 5000 }, {})), /^5000\n/);
+
+  await one.sweep(held);
+  assert.deepEqual(readdirSync(join(runFolder(data, "helper", "r1"), ".agentrun")), []);
+  assert.ok(existsSync(join(runFolder(data, "helper", "r2"), full.slice("/workspace/runs/r2/work/".length))), "the other run's output stays");
+  assert.ok(existsSync(join(agentFolder(data, "helper"), "notes.md")), "and what the agent keeps");
+});
+
+test("the file tools write in the agent's folder and in the run's, refuse a path outside what is mounted, and keep the run's skills from being changed", async () => {
+  const data = dataDir();
+  const run = await handsOf(data, "r1");
+  const write = async (path) => run.executors.write({ path, content: "x\n" }, {});
+  for (const [path, on] of [["a/new.md", join(agentFolder(data, "helper"), "a", "new.md")], ["/workspace/runs/r1/work/out.md", join(runFolder(data, "helper", "r1"), "out.md")]]) {
+    answerText(await write(path));
+    assert.equal(readFileSync(on, "utf8"), "x\n", path);
+  }
+  for (const path of ["/etc/x.md", "../x.md", "/workspace/runs/r1/work/.agents/skills/a/SKILL.md", "runs/r1/work/.agents/skills/a/SKILL.md"]) {
+    const refused = await write(path);
+    assert.ok(refused.isError === true || refused.error !== undefined, `${path} is refused: ${JSON.stringify(refused)}`);
+  }
+  // A link that leads out of the agent's folder on this machine is not followed by the server's own reads.
+  writeFileSync(join(data, "server-only"), "fake-test-key");
+  symlinkSync(join(data, "server-only"), join(agentFolder(data, "helper"), "link"));
+  assert.ok(!answerText(await run.read("link")).includes("fake-test-key"));
+});
+
+test("a copied computer has no such places: the run starts in its own folder, as any run does", async () => {
+  const data = dataDir();
+  const opened = await openRunWorkspace({ mode: 1, agentId: "helper", runId: "r1", data, log: () => {}, mounts: "agent" });
+  const root = runFolder(data, "helper", "r1");
+  mkdirSync(root, { recursive: true });
+  const computer = realProcesses(fakeComputer(root, { readBack: { kind: "bind", path: agentFolder(data, "helper") } }), root);
+  const run = await runHands(opened.workspace, { kind: "sandbox", computer, check: { readBackOf, sync: true } }, { mode: 1, context: ctx, places: opened.places });
+  assert.equal(run.places, undefined);
+  assert.equal(answerText(await run.executors.bash({ command: "echo \"$TMPDIR [$AGENTRUN_RUN_FOLDER]\"" }, {})), "/workspace/.agentrun/tmp []\n");
+});
+
+test("a save under the run's inputs is refused by each of its names; a folder called inputs elsewhere is the agent's to write", async () => {
+  const places = placesOf("helper", "r1", "workspace");
+  const gate = runnerGate({ settings: { web_save: { permission: "allow" } }, harness: "pi", root: "/workspace", places, tools: ["read", "web_save"] });
+  const said = (path) => verdictOf(gate, "web_save", { url: "https://example.com/page", path });
+  for (const path of ["inputs/a.html", `${places.run}/inputs/a.html`]) assert.match(await said(path), /is in inputs\/, the folder of the files given to this run/, path);
+  for (const path of [`${places.cwd}/inputs/a.html`, "pages/a.html", `${places.cwd}/runs/r2/work/inputs/a.html`]) assert.equal(await said(path), "allow", path);
+});
+
+test("what an agent is told: one text for a lead and its helpers, with whole paths; the disk's name only where it is mounted", () => {
+  const now = new Date("2026-11-16T03:00:00Z");
+  const whole = placesOf("helper", "r1", "workspace");
+  const said = environmentLine(now, "UTC", whole.cwd, undefined, whole);
+  assert.ok(said.includes(`you start in your own folder, ${whole.cwd}, and file paths are relative to it. It stays between runs, and the whole workspace at /workspace is yours to use.`), said);
+  assert.ok(said.includes(`Put files that are only about this run in ${whole.run} (in commands $AGENTRUN_RUN_FOLDER).`), said);
+  assert.ok(said.includes("Don't write passwords or keys into files."), said);
+  const words = said.slice(said.indexOf("you start in"));
+  assert.ok(subagentFolderNote(whole.cwd, "/scratch/run", whole).includes(words));
+  const own = placesOf("helper", "r1", "agent");
+  assert.ok(!environmentLine(now, "UTC", own.cwd, undefined, own).includes("whole workspace"));
+});
+
+test("the launch keeps the start's answer, and only a true one reads as on", () => {
+  const base = { input: { content: "hi" }, title: "t", place: { mode: "runner" } };
+  assert.deepEqual([launchBody({ ...base, oneFileSystem: true }), { ...launchBody(base), one_file_system: "yes" }, launchBody(base)].map((body) => readLaunchBody(body).oneFileSystem), [true, undefined, undefined]);
+  assert.deepEqual([mountsOf({ oneFileSystem: true }, false), mountsOf({}, false), mountsOf({ oneFileSystem: true }, true)], [{ mounts: "agent" }, {}, {}], "an Archil box mounts one run's folder alone");
+});
+
+for (const on of [undefined, "1"]) {
+  test(`a run started with the switch ${on ? "on works on its agent's one folder" : "off keeps to its own folder"}, whatever the runner is set to`, { timeout: 60_000 }, async (t) => {
+    withEnv(t, { AGENTRUN_ONE_FILE_SYSTEM: on, AGENTRUN_TOOL_ADMISSION_V1: "1" });
+    const { api, store } = await serve(t, { runner: false });
+    assert.equal((await whenFree(() => api("POST", "/agents", agent("helper")))).status, 201);
+    const started = await api("POST", "/agents/helper/runs", { input: { content: "hi" } });
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    const body = (await store.runs.launch(started.body.run_id)).body;
+    assert.equal(body.one_file_system, on ? true : undefined);
+    if (on) {
+      // A host's own caller may be no member of the workspace: this server can't tell, so that run mounts its folder alone.
+      const hosted = await api("POST", "/agents/helper/runs", { input: { content: "hi" }, host_scope: { source: "example", kind: "session", id: "scope-42", version: "1" } });
+      assert.equal(hosted.status, 202, JSON.stringify(hosted.body));
+      assert.equal((await store.runs.launch(hosted.body.run_id)).body.one_file_system, undefined);
+    }
+  });
+}

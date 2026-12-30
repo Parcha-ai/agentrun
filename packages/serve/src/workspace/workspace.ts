@@ -265,6 +265,9 @@ export interface Workspace {
   /** The absolute path the run's model reaches this folder by, where a relative path of its is another folder's (the
    *  run's own files on a machine's own disk: machine-disk.ts). Absent: a relative path is this folder's. */
   readonly at?: string;
+  /** This folder attached to a computer that mounts more than it (run-places.ts): what it mounts, and the folder the
+   *  run starts in, each reached through the same computer. Absent where the computer holds this folder alone. */
+  readonly around?: { readonly root: Workspace; readonly cwd: Workspace };
 }
 
 /** `path` of `work`, as the run's model is told it so that its own file tools find it there. */

@@ -868,6 +868,8 @@ export interface StartDeps {
   /** Whether the server lets a run on this harness start sub-agents of its own (subagents-setting.ts harnessSubagents),
    *  written on each run's launch. */
   readonly subagentsOffered?: (harness: string) => boolean;
+  /** A run started here works on its agent's one folder (env-switch.ts oneFileSystemOn), written on each run's launch. */
+  readonly oneFileSystem?: boolean;
   /** A new run id; defaults to a UUIDv7. */
   readonly newRunId?: () => string;
   /** newRunId names an id the caller chose (a create's `run_id`), which another start may be asking for at once: the start
@@ -1002,6 +1004,8 @@ export interface StartOptions {
   readonly labels?: Readonly<Record<string, string>>;
   /** A trigger's run whose repository is its revision's `repo`, and never one its first message names: a lead's worker. */
   readonly ownRepo?: boolean;
+  /** Whether a lead's worker works on its agent's one folder: as its lead does, whatever the server is set to since. */
+  readonly oneFileSystem?: boolean;
   /** The run's launch secrets, sealed for its id once it has one (the create body's mcp_auth and model_key, server.ts),
    *  given the launch the start prepared and where its model requests go (run-model-key.ts keyTargetOf), which the sealer
    *  may refuse (a model key where the run's model takes none). */
@@ -1363,7 +1367,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still, labels: own, ownRepo, oneFileSystem }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1401,7 +1405,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}), ...(oneFileSystem !== undefined ? { oneFileSystem } : {}) });
   const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1713,7 +1717,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, oneFileSystem, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1980,6 +1984,10 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
+  // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
+  // copies of its project beside its folder, which no computer is to be given.
+  const oneFolder = revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (oneFileSystem ?? deps.oneFileSystem === true);
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -2014,6 +2022,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(subagentsSettingOf(body.subagents) ? { subagents: subagentsSettingOf(body.subagents)! } : {}),
     ...(deps.subagentsDefault ? { subagentsDefault: deps.subagentsDefault } : {}),
     ...(pane === undefined && deps.subagentsOffered?.(harnessOfBody(revision.body)) ? { subagentsOffered: true as const } : {}),
+    ...(oneFolder ? { oneFileSystem: true as const } : {}),
     // How far its host may raise its cap (RunCreate `ceiling_usd`, checked with the body's fields: at or above the cap).
     ...(typeof body.ceiling_usd === "number" ? { ceilingUsd: body.ceiling_usd } : {}),
     // The cap in its host's dollars (RunCreate `host_cap`, checked with the body's fields).

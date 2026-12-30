@@ -1,0 +1,39 @@
+// Where a run on its agent's one folder finds its files, by their names in its computer. Such a run (its launch says
+// oneFileSystem, for its life) starts where every other run of its agent does, and has a folder of its own inside:
+//   root  what the computer mounts, at MOUNT_AT: the agent's folder, or the whole of the workspace's disk
+//   cwd   the agent's folder, where its shell starts and its relative paths are
+//   run   the run's own folder: its inputs, skills, temporary files and logs, and what is listed, shared and deleted
+//         with it. The server keeps it where it keeps any run's (paths.ts runKey).
+// A copied computer holds the run's folder alone, so it has no such places and works as any run does.
+import { posix } from "node:path";
+import { COMPUTER_ROOT, agentKey, portPath, runKey } from "./paths.js";
+
+export type RunPlaces = { readonly root: string; readonly cwd: string; readonly run: string };
+
+/** What a computer mounts for such a run: its agent's folder alone, or the disk with every agent's. */
+export type Mounts = "agent" | "workspace";
+
+/** The disk key of what is mounted ("" for the whole disk). */
+export const mountedKey = (agentId: string, mounts: Mounts): string => (mounts === "workspace" ? "" : agentKey(agentId));
+
+/** openRunWorkspace's `mounts` for the run launched as `launch`. None on an Archil disk (`archil`), whose box image mounts
+ *  one run's folder alone: such a run starts in its own folder, as any run does. */
+export const mountsOf = (launch: { readonly oneFileSystem?: true }, archil: boolean): { readonly mounts?: Mounts } => (launch.oneFileSystem && !archil ? { mounts: "agent" } : {});
+
+export function placesOf(agentId: string, runId: string, mounts: Mounts): RunPlaces {
+  const under = mountedKey(agentId, mounts);
+  const at = (key: string): string => posix.join(COMPUTER_ROOT, key.slice(under.length));
+  return { root: COMPUTER_ROOT, cwd: at(agentKey(agentId)), run: at(runKey(agentId, runId)) };
+}
+
+/** The variable that names `run` to the agent's commands. */
+export const RUN_FOLDER_ENV = "AGENTRUN_RUN_FOLDER";
+
+/** `given` as the absolute path in the computer it names: relative to `cwd`, one under a name of `aliases` (a CLI's own
+ *  working directory) as under `cwd`. Undefined outside `root`. */
+export function placed(given: string, { root, cwd }: RunPlaces, aliases: readonly string[] = []): string | undefined {
+  const rel = portPath(given, [cwd, ...aliases]);
+  if (rel !== undefined) return posix.join(cwd, rel);
+  const under = portPath(posix.isAbsolute(given) ? given : posix.join(cwd, given), [root]);
+  return under === undefined ? undefined : posix.join(root, under);
+}

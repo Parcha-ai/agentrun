@@ -561,6 +561,16 @@ test("a lead's message reaches a sleeping and a working worker, and waits while 
   await heard(asker, "asker");
 });
 
+test("a worker works on its agent's one folder as its lead does, whatever the server is set to when it starts", { timeout: 300_000 }, async (t) => {
+  for (const [first, then] of [["1", "0"], ["0", "1"]]) {
+    const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: first } });
+    process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
+    await one.restart();
+    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === true;
+    assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
+  }
+});
+
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {
   const one = await teamed(t);
   const hold = join(one.dir, "never");

@@ -85,6 +85,7 @@ import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { mountsOf, placesOf, type RunPlaces } from "../workspace/run-places.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -1352,14 +1353,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let rootMade = false;
   /** The open found the run's folder on this machine (RunWorkspace.folderFound): the claim's computer is told. */
   let folderFound = false;
+  /** What the agent calls its run's own folder, where it starts in another: once a computer mounts both. */
+  let filesAt: string | undefined;
+  let runPlaces: RunPlaces | undefined;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
+      const oneFolder = mountsOf(launch, made !== undefined);
+      runPlaces = oneFolder.mounts && placesOf(run.agentId, claim.runId, oneFolder.mounts);
       const at = opened = openedAtUse(async () => {
         const began = stepNow();
         const ws = await (made === undefined
-          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
+          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log, ...oneFolder })
+          : openRunWorkspace({ mode: 2, ...oneFolder, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         folderFound = ws.folderFound === true;
@@ -1615,7 +1621,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // answer files something; after the claim's release a filing opens nothing (openedAtUse). work() is read only when a
       // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
       // (run-tools.ts agentsShut).
-      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
+      // On its agent's one folder the agent starts elsewhere, so it's told the whole path (filesAt).
+      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace(), undefined, filesAt);
       // The run's own process asks for no bound of its own: it is read here, from the facts of the revision's harness.
       const ran = launch.harness ?? (revision.body as { harness?: string }).harness;
       const resultMaxBytes = ran === undefined ? undefined : harnessOf(deps.env, ran)?.facts?.resultMaxBytes;
@@ -1969,6 +1976,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
       // there, in either mode.
+      const held = (got as { computer?: RunComputer } | undefined)?.computer;
+      filesAt = held && "check" in held && held.check && !held.check.sync ? runPlaces?.run : undefined;
       if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;

@@ -141,6 +141,9 @@ export interface RunLaunch {
   /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
    *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
   readonly subagentsOffered?: true;
+  /** The run works on its agent's one folder (workspace/run-places.ts), as the server had it when the run started: for the
+   *  run's life, whatever the server is set to since. */
+  readonly oneFileSystem?: true;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -421,6 +424,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
+    ...(launch.oneFileSystem ? { one_file_system: true } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
@@ -583,6 +587,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
+    ...(stored.one_file_system === true ? { oneFileSystem: true as const } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
