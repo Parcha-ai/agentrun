@@ -319,6 +319,8 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
         if (why?.ending && takes.next && open) return { ending: true };
         if (why) return stop.signal.aborted ? { why: why.words } : (refuse(request.id, -32600, why.words), { moved: why.moved });
         waits = undefined;
+        // Its turn is past any question shown before it.
+        shown = undefined;
         n = 0;
         for (const message of taken(request, open && !held)) tell(message);
         return { took: true };

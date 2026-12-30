@@ -629,6 +629,15 @@ for (const [name, pending, says] of [
   assert.deepEqual(notices, [says], "what it waits for is said, never that it was stopped");
 });
 
+test("a question shown before the run ended, and the run, back with the message it was sent then, asks it again: it is said in full, though this machine's clock is a minute ahead of the server's", { timeout: 60_000 }, async (t) => {
+  const run = ruled((written) => (written.length ? "answer" : "follow_up"));
+  let again;
+  const asks = () => (again ??= { status: 200, body: { ...ASKS.body, pending: { ...ASKS.body.pending, asked_at: new Date(Date.now() - 60_000).toISOString() } } });
+  const { answer, notices } = await attach(t, "over-shown", { tells: [QUESTION_TOLD], sends: RUN_OVER, dropAfterMs: 300, drop: ENDS, awayMs: 60_000, readAway: () => (run.written.length ? asks() : STOPPED), take: (_n, post) => ({ ...run.take(post), away: true }) }, { SAY: "1", INPUTS: JSON.stringify([words("one")]), GO_TYPED: "5000" });
+  assert.ok(answer("words0")?.result?.turn.id);
+  assert.deepEqual(notices, [SAY_ASKS]);
+});
+
 /** `messagePost` on a run that answers by `run.take`; `lost(n)`: whether the nth answer never comes. Also `posts`, all it was sent. */
 function posting(run, lost = () => false) {
   const posts = [];
