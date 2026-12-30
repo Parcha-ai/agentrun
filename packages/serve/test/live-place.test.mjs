@@ -433,6 +433,9 @@ test("each end is for good: the answer done, failed, stopped, cancelled, silence
 });
 
 test("two servers: once the run's work is done, the very next point hears that it is over, never that it came too soon, also where the end left the place's row", { timeout: 120_000 }, (t) => twoServers(t, async ({ api, start, store, second }) => {
+  // The server's own look of each minute would end a row left here first, with a word of its own.
+  const all = store.settings.all.bind(store.settings);
+  t.mock.method(store.settings, "all", async (of) => (of?.prefix === liveKey("") ? [] : all(of)));
   const state = async (run) => (await store.runs.get(run.id)).state;
   for (const [end, final, why] of [
     [(run) => run.step("Done."), "ended", "done"],
