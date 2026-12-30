@@ -28,6 +28,8 @@ function lineOf({ type, data }) {
     type: type === "test:pass" ? "pass" : "fail", name: data.name, file: data.file, line: data.line,
     // The test file it ran in: `file` is a helper's when the helper calls test().
     of: data.entryFile ?? data.file,
+    // 0 for a test or a suite no other one holds: those of a file run one after the other, so their times are the file's.
+    nesting: data.nesting,
     suite: data.details?.type === "suite" || undefined, skip: said(data.skip), todo: said(data.todo), ms: data.details?.duration_ms,
     failure: error?.failureType,
   })}\n`;

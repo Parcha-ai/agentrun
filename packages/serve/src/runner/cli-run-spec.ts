@@ -81,7 +81,7 @@ import { computerFilesNote, computerKeptWords, computerReachNote, computerReadyT
 import { computerTurnedOff, hadComputer, recordComputerOff } from "./computer-journal.js";
 import { keptBefore, lettingKeptGo, mayRefuseWrites } from "./kept-folder.js";
 import { type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
-import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, goesOnOf, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
+import { adapterRunGate, type AdapterSpecDeps, answersCut, BROWSER_TOOL, browserHostTools, browserListed, browserSkillLaid, buildToolHost, capModelOf as capModelOfRoute, claimLiveAt, graderRouteOf, heldModelOf, hostToolCtxOf, type LearnedTier, learnedTierRoutes, learnedTiers, learnedWorkflowHostTool, learnsWorkflows, mcpReachOf, modelAskOf, PI_WIRES, seedEvalFiles, webHostTools } from "./adapter-run-spec.js";
 import { childLearningOf } from "./child-learning.js";
 import { GITHUB_OPERATOR, runOperatorGithub } from "./operator-github.js";
 import { withDiskTokenNote, withRunToken, withRunTokenNote } from "../onepassword/run-token.js";
@@ -120,7 +120,6 @@ import { fastModelOf, type LearnedFirst, learnedFirstWhereHeld } from "./learned
 import { servedDigests, servedLearning } from "./learning-served.js";
 import { AUDIT_PARKED, withAudit } from "./audit.js";
 import { compareEndOfRun, GRADER, withGrader } from "./compare-end.js";
-import { GOAL_READER } from "./goal-reader.js";
 import { runPathMetricsOverStore } from "../store-reads/learning.js";
 import { type SpecHolds, specBuilt } from "./spec-holds.js";
 import { heldRedactor, holdClaimed, mustHold, runnerSecrets, secretRedactor } from "./redact.js";
@@ -1360,8 +1359,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // None for a held run its model kept from running, whose model runs nowhere.
   const graderRoute = (launch.replay || launch.audit) && heldRefusal === undefined ? await graderRouteOf({ ...(body as object), learning: childLearningOf(launch, body) }, keyed, runKey, claimed, cut, log, { ...deps, handBack: run.handBack, signal: run.signal }, [held, cut], claim, modelAskOf(launch.model, body.model)) : undefined;
   if (graderRoute) tierRoutes.set(GRADER as Tier, graderRoute.route);
-  const goesOn = heldRefusal === undefined ? await goesOnOf({ launch, granted, kind: revision.kind, ownModel: chosen.model.modelId, claimed, runKey, ownLogin: hostLogin !== undefined || login !== undefined, claim, cut, log }, deps, run.ledger) : undefined;
-  if (goesOn?.route) tierRoutes.set(GOAL_READER as Tier, goesOn.route);
   // Each step writes the store or reads another run (runner/learned-first.ts): in a run's own process its runner takes
   // them (held.ts learnedFirst), over the workflows it reads at the claim's seed itself. A held run its model kept from
   // running takes none of them, as on pi: it settles no audit and starts no replay run, starts on no workflow, and its
@@ -1533,7 +1530,6 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(launch.onModelKeySpent === "wait" ? { waitsOnSpentKey: true as const } : {}),
     // The run's end-of-run step, when it learns (the spec's, preferred over the loop's deps': adapter-loop.ts stepOf).
     ...(endOfRun ? { endOfRun } : {}),
-    ...(goesOn ? { goesOn: goesOn.spec } : {}),
     ...(start ? { learningLaid: laidOf(seedLaid, served?.withheld) } : {}),
     ...(workflowFirst ? { workflowFirst } : {}),
     ...(workflowRevise ? { workflowRevise } : {}),

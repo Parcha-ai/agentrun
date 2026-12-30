@@ -47,6 +47,11 @@ const LEFT_OPEN_MS = limit('CI_SHARD_LEFT_OPEN_MS', 2 * 60_000);
 const root = process.cwd();
 const [wanted] = process.argv.slice(2);
 let config, timings;
+// Ends once what was written has left: process.exit() drops what a pipe whose reader is behind has not taken yet.
+const end = async (status) => {
+  await Promise.all([process.stdout, process.stderr].map((stream) => new Promise((resolve) => { stream.write('', resolve); })));
+  process.exit(status);
+};
 try { ({ config, timings } = readConfig(root)); } catch (error) { console.error(`ci-shard: ${error.message}`); process.exit(1); }
 const matrix = wanted === '--matrix';
 const expected = process.env.CI_ANY_PLAN;
@@ -90,7 +95,7 @@ if (matrix) {
   const output = `test_shards=${JSON.stringify(testMatrix(shards, consumers))}\nany_plan=${fingerprint}\ntool_shards=${JSON.stringify(toolShards)}\npg_shards=${JSON.stringify(pg.shares)}\npg_files=${pg.files}\n`;
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, output);
   process.stdout.write(output);
-  process.exit(0);
+  await end(0);
 }
 if (shards[wanted]?.pool === 'any' && expected !== undefined && expected !== fingerprint) {
   console.error(`ci-shard: ${wanted} disagrees with the plan job's test assignments`);
@@ -102,7 +107,7 @@ const shown = (command) => command.map((arg) => (arg === process.execPath ? 'nod
 
 if (wanted === '--list') {
   for (const [name, shard] of Object.entries(shards)) console.log(`${name} (${shard.seconds} s modelled): ${commands(shard).map(shown).join('; ')}`);
-  process.exit(0);
+  await end(0);
 }
 const shard = shards[wanted];
 if (!shard) { console.error(`usage: node scripts/ci-shard.mjs <${Object.keys(shards).join('|')}> | --list | --matrix`); process.exit(2); }
@@ -121,7 +126,7 @@ else if (shard.affected) {
   console.log(`ci-shard: the ${shard.pool} pool runs the ${count(picked, 'test file or suite', 'test files and suites')} nearest these changes, not every one; the merge queue runs every test`);
 }
 if (!commands(shard).length) {
-  if (shard.affected) { console.log(`ci-shard: ${wanted} has nothing to run: the plan gave it none of the tests these changes reach`); process.exit(0); }
+  if (shard.affected) { console.log(`ci-shard: ${wanted} has nothing to run: the plan gave it none of the tests these changes reach`); await end(0); }
   console.error(`shard ${wanted} has nothing to run`);
   process.exit(1);
 }
@@ -211,4 +216,4 @@ console.log(`ci-shard: ${wanted} ran ${took} s, modelled ${shard.seconds} s`);
 const drift = timingDrift(wanted, shard.seconds, took, { untimedRunner: Boolean(process.env.CI_SHARD_UNTIMED_RUNNER) });
 if (drift) console.log(drift);
 if (process.env.AGENTRUN_TEST_RESULTS) console.log(`ci-shard: ${wanted} had ${skippedWhole} test files skipped whole (test-run: SKIPPED WHOLE, above)`);
-if (failed.length) { console.error(`failed: ${failed.join(', ')}`); process.exit(1); }
+if (failed.length) { console.error(`failed: ${failed.join(', ')}`); await end(1); }

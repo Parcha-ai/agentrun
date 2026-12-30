@@ -248,3 +248,8 @@ for (const [name, entries, expected] of [
 ]) test(`the newest turn's recorded end: ${name}`, () => {
   assert.deepEqual(recordedTurnEnd(entries, (entry) => entry === pause), expected);
 });
+
+for (const next of ["pi.user", KINDS.input]) test(`a new Pi input (${next}) leaves the earlier turn behind`, () => {
+  const entries = [{ kind: "pi.user" }, turnEnd({ status: "interrupted", stop: null }), { kind: next }];
+  assert.equal(recordedTurnEnd(entries, () => false, true), undefined);
+});

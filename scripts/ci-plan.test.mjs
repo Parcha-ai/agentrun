@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { isAlias, parse, parseDocument } from 'yaml';
-import { pgShares, checkCover, commandsOf, modelSeconds, plan, pools, readConfig, readSuites, testMatrix, testShards, timingDrift, unitsOf } from './ci-plan.mjs';
+import { PG_SHARDS, pgShares, checkCover, commandsOf, modelSeconds, plan, pools, readConfig, readSuites, testMatrix, testShards, timingDrift, unitsOf } from './ci-plan.mjs';
 
 const scratch = mkdtempSync(join(tmpdir(), 'ci-plan-'));
 after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -143,7 +143,7 @@ test('each suite is in one pool, and the pool without a list takes every other s
 
 test('a shard that runs a quarter and a minute over its model warns that ci-timings.json is stale, naming it; one within either does not', () => {
   // any-2 on 11-04: modelled 275 s, its tests ran 398 s, from a timings file a day old.
-  assert.match(timingDrift('any-2', 275, 398), /^::warning title=ci-timings\.json is stale::any-2 ran 398 s, modelled 275 s: refresh scripts\/ci-timings\.json from CI's job logs \(node scripts\/ci-timings\.mjs <job log>\.\.\.\)/);
+  assert.match(timingDrift('any-2', 275, 398), /^::warning title=ci-timings\.json is stale::any-2 ran 398 s, modelled 275 s: refresh scripts\/ci-timings\.json from CI's job logs and kept results \(node scripts\/ci-timings\.mjs <job log>\.\.\. <results>\.ndjson\.\.\.\)/);
   assert.equal(timingDrift('any-1', 275, 335), undefined, 'a minute over is a runner\'s noise');
   assert.equal(timingDrift('any-1', 20, 70), undefined, 'under a minute over, however many times its model');
   assert.equal(timingDrift('any-1', 400, 470), undefined, 'over by a minute but under a quarter');
@@ -265,7 +265,7 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   assert.deepEqual(parseShard('--shard=2/4'), { k: 2, n: 4 });
   for (const text of ['--shard=0/4', '--shard=5/4', '--shard=2', '--shard=a/b', '--shard', '--shard=1/4x']) assert.throws(() => parseShard(text), /is not --shard=<k>\/<n>/, text);
   const files = pgTestFiles(join(root, 'packages/serve'));
-  for (const n of [1, 7]) {
+  for (const n of [1, 7, PG_SHARDS]) {
     const shares = Array.from({ length: n }, (_, index) => shareOf(files, { k: index + 1, n }));
     assert.deepEqual(shares.flat().sort(), [...files].sort(), `${n} shares hold every file once`);
   }
@@ -294,18 +294,37 @@ test("the Postgres job's shares hold every test file that opens the store once, 
   assert.ok(shares.every((share) => share.length), `Empty Postgres share\n${split}`);
 });
 
-test("the Postgres job's shares hold every file once and take about the same expected time, for 1 to 7 shares", async () => {
+test("the Postgres job's shares hold every file once and take about the same expected time, however many shares", async () => {
   const { expectedSeconds, pgTestFiles, shareOf, TIMED } = await import('../packages/serve/scripts/test-pg-files.mjs');
   const files = pgTestFiles(join(root, 'packages/serve'));
   assert.deepEqual(Object.keys(TIMED).filter((file) => !files.includes(file)), [], 'a listed time names no test file that opens the store');
   const sum = (share) => share.reduce((total, file) => total + expectedSeconds(file), 0);
-  for (let n = 1; n <= 7; n++) {
+  for (let n = 1; n <= PG_SHARDS; n++) {
     const shares = Array.from({ length: n }, (_, index) => shareOf(files, { k: index + 1, n }));
     assert.deepEqual(shares.flat().sort(), [...files].sort(), `${n} shares hold every file once`);
     const times = shares.map(sum);
     const most = Math.max(1.1 * sum(files) / n, ...files.map(expectedSeconds));
     assert.ok(Math.max(...times) <= most, `of ${n} shares one is expected to take over ${Math.round(most)} s: ${times.map(Math.round).join(', ')}`);
   }
+});
+
+test('every step of the runas job runs in one named half or in both, and the two halves run every suite the job names', () => {
+  const { runas } = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8')).jobs;
+  const parts = runas.strategy.matrix.part;
+  assert.deepEqual(parts, ['scripts', 'logins']);
+  assert.deepEqual([runas.strategy.matrix.include, runas.strategy.matrix.exclude], [undefined, undefined], 'every half on every runner');
+  const halves = Object.fromEntries(parts.map((part) => [part, []]));
+  for (const step of runas.steps) {
+    const what = step.name ?? step.uses ?? step.run;
+    if (step.if === undefined || step.if === 'always()') {
+      assert.doesNotMatch(step.run ?? '', /test-run\.mjs|go test/, `${what}: a suite runs in one half`);
+      continue;
+    }
+    const part = /^matrix\.part == '(\w+)'$/.exec(step.if)?.[1];
+    assert.ok(parts.includes(part), `${what} runs in no half: if: ${step.if}`);
+    if (/test-run\.mjs|go test/.test(step.run ?? '')) halves[part].push(what);
+  }
+  assert.deepEqual(parts.map((part) => halves[part].length), [3, 6], JSON.stringify(halves));
 });
 
 test("a pull request's Postgres shares grow with its picks, about a minute of tests each; no pick, no job", () => {
