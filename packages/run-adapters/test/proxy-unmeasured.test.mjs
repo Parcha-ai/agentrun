@@ -41,7 +41,7 @@ async function proxied(t, measures, noteText) {
   };
   const p = await startModelProxy({ policy, model: 'claude-main', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks, price: () => 0.001, log: () => {}, fetch: async (_url, init) => { sentBodies.push(JSON.parse(String(init.body))); return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }); } }, KEY);
   t.after(() => p.close());
-  const send = async (body) => (await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) })).text();
+  const send = async (body, written = JSON.stringify(body)) => (await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: written })).text();
   return { calls, asked, send, sentBodies };
 }
 
@@ -89,4 +89,13 @@ test("a request that asks for an hour's cache writes says so to its host; one th
   await send(marked({ type: 'ephemeral' }));
   await send({ ...first, messages: [{ role: 'user', content: 'What does {"ttl":"1h"} do?' }] });
   assert.deepEqual(asked.map((request) => request.cacheWriteLong), [true, undefined, undefined]);
+});
+
+test("a client that writes its body with spaces asks for an hour's cache writes all the same", async (t) => {
+  const { asked, send } = await proxied(t, true);
+  const body = { ...first, messages: [{ role: 'user', content: [{ type: 'text', text: 'Hi', cache_control: { type: 'ephemeral', ttl: '1h' } }] }] };
+  const written = JSON.stringify(body, null, 1);
+  assert.ok(written.includes('"ttl": "1h"'), written);
+  await send(body, written);
+  assert.equal(asked[0].cacheWriteLong, true);
 });
