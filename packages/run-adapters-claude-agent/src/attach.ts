@@ -12,7 +12,8 @@
 // - A client's `user` event is the run's next message, through the host's door (the console's own way in), under the
 //   client's id. Its `interrupt` is the host's stop of the run's turn. Its `stop_task` is the host's stop of one
 //   background command, where the door has one. Its `file_suggestions` (what follows `@`) is answered with names of the
-//   run's files, where the door lists them. `get_context_usage` and `list_models` are answered
+//   run's files, where the door lists them, and `get_workspace_diff` with its read of the changes.
+//   `get_context_usage` and `list_models` are answered
 //   (the context by the run's program, the run's one model). Every other control request is refused in words.
 // The host applies the run's redactor to every frame it sends a client: the CLI's messages come as it wrote them, and
 // only the host holds the run's secrets. The frames are the ones docs/claude-attach.md lists.
@@ -47,6 +48,8 @@ export interface AttachDoor {
   /** The names of the run's files that answer what a client typed after `@`: paths from the run's folder (`cwd`), a
    *  folder's ending in `/`. Absent: a client is told the run does not offer it. */
   files?(query: string): Promise<{ readonly suggestions: readonly { readonly path: string }[]; readonly cwd: string }>;
+  /** The run's checkout changes for /diff, already redacted. Undefined when there is no checkout to read. */
+  diff?(): Promise<Frame | undefined>;
 }
 
 /** A client joined: the host hands it each frame the client sent, and closes it when the client goes. */
@@ -588,6 +591,15 @@ export class ClaudeAttachHub implements AttachTap {
         void (this.context?.() ?? Promise.reject(new Error('no program to ask')))
           .then((usage) => reply(undefined, fullness(usage, this.source.model)), () => reply(CONTEXT_LATER))
           .catch(() => reply(NOT_OFFERED)).then(done);
+        return false;
+      }
+      if (subtype === 'get_workspace_diff') {
+        // Like suggestions, this never queues a turn or delays an interrupt. Let the terminal explain an absent checkout.
+        void Promise.resolve()
+          .then(() => door.diff?.())
+          .catch(() => undefined)
+          .then((diff) => reply(undefined, diff ? { diff } : { diff: null, noDiffReason: 'no-repository' }))
+          .then(() => done());
         return false;
       }
       if (subtype === 'file_suggestions' && door.files) {

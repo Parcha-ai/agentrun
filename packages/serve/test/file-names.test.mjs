@@ -6,7 +6,8 @@ import { existsSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileNames, FILE_NAMES_ANSWERED, FILE_NAMES_BYTES, FILE_NAMES_KEPT_MS, FILE_NAMES_MAX, LIST_COMMAND, namesOf, search } from "../dist/runner/file-names.js";
+import { secretRedactor } from "../dist/runner/redact.js";
+import { fileNames, fileViews, FILE_NAMES_ANSWERED, FILE_NAMES_BYTES, FILE_NAMES_KEPT_MS, FILE_NAMES_MAX, LIST_COMMAND, namesOf, search } from "../dist/runner/file-names.js";
 import { scratch } from "./support.mjs";
 
 /** A shell in `folder` as the run's hands answer one; `ran` keeps each command. */
@@ -167,10 +168,7 @@ test("a listing that fails or takes too long names nothing, never an error; one 
   assert.equal(started, 1);
 });
 
-import * as views from "../dist/runner/file-names.js";
-import { secretRedactor } from "../dist/runner/redact.js";
-
-const diffOf = (hands, more = {}) => views.fileViews({ hands, cwd: ".", there: () => true, redact: same, ...more }).diff;
+const diffOf = (hands, more = {}) => fileViews({ hands, cwd: ".", there: () => true, redact: same, ...more }).diff;
 
 async function checkout(t, files = {}, nested = false) {
   const root = await scratch(t);
@@ -191,7 +189,7 @@ async function checkout(t, files = {}, nested = false) {
 
 test("workspace diff includes tracked, staged, deleted, renamed, binary and untracked files, without running checkout programs", async (t) => {
   const { git, put, head, cwd, ask } = await checkout(t, {
-    ".gitignore": "*.log\n", ".gitattributes": "*.ts diff=custom\n", "alpha.ts": "one\ntwo\n", gone: "deleted\n", old: "moved\n",
+    ".gitignore": "*.log\n", ".gitattributes": "*.ts diff=custom filter=custom\n", "alpha.ts": "one\ntwo\n", gone: "deleted\n", old: "moved\n",
   });
   git("mv", "old", "new name");
   await rm(join(cwd, "gone"));
@@ -203,7 +201,7 @@ test("workspace diff includes tracked, staged, deleted, renamed, binary and untr
   await put("skip.log", "ignored");
   await mkdir(join(cwd, ".agentrun"));
   await put(".agentrun/scratch", "scratch");
-  for (const key of ["diff.external", "diff.custom.command", "diff.custom.textconv", "core.fsmonitor", "core.pager"]) git("config", key, "touch ran; exit 1");
+  for (const key of ["diff.external", "diff.custom.command", "diff.custom.textconv", "filter.custom.clean", "core.fsmonitor", "core.pager"]) git("config", key, "touch ran; exit 1");
   const diff = await ask();
   assert.equal(existsSync(join(cwd, "ran")), false);
   assert.deepEqual(diff.headCommits, [head]);

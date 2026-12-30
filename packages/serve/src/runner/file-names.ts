@@ -3,6 +3,7 @@
 // searched here, never made part of a command. It is a look, not work: it runs outside any tool call, so it starts no
 // computer and replaces none (computer-for-claim.ts lostAware), and it writes nothing on the run.
 import type { Hands } from "@parcha/agentrun-kernel/kernel";
+import { workspaceDiff } from "./workspace-diff.js";
 import { within } from "../workspace/computer-reconnect.js";
 
 /** The most names one list holds, folders among them. */
@@ -170,4 +171,9 @@ export function fileNames({ hands, cwd, there, redact, now = Date.now, listMs = 
       return none;
     }
   };
+}
+
+/** The read-only controls of a joined Claude terminal share the same shell, computer check and redactor. */
+export function fileViews(options: FileNamesOptions & { readonly diffMs?: number }) {
+  return { files: fileNames(options), diff: workspaceDiff(options) };
 }
