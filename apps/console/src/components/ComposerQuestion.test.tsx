@@ -83,6 +83,29 @@ describe("an answer sent from the run's page", () => {
     expect(sendMessage.mock.calls[1]).toEqual(sendMessage.mock.calls[0]);
   });
 
+  const approval = madeRun("one", { status: "input_required", state: "waiting", pending: { kind: "approval", id: "two", tool: "email_send", args_preview: "{}", requested_at: SECOND } } as Partial<Run>);
+  const stopped = madeRun("one", { status: "input_required", state: "idle", pending: { kind: "stopped" } } as Partial<Run>);
+  it.each([["the next question", asks(FIRST), asks(SECOND), SECOND], ["an approval, after words sent while it worked", works(), approval, undefined], ["a run stopped since", works(), stopped, undefined]])("whose reply was lost is no answer to %s: the same words there are a new request", async (_, before, after, named) => {
+    let now = before;
+    const sendMessage = vi.fn(async (..._: unknown[]) => ({ mode: "answer", message_id: "m" }));
+    const v2 = madeClient(now, [], { one: [] }, { sendMessage, getRun: async () => now } as never);
+    await act(async () => root.render(<LiveRun v2={v2} runId="one" caps={CAPS} agentName={() => "Coder"} />));
+    await vi.waitFor(() => expect(box()).toBeTruthy());
+    await type("No");
+    sendMessage.mockImplementationOnce(async () => { now = after; throw new TypeError("Failed to fetch"); });
+    await enter();
+    await vi.waitFor(() => expect(box().readOnly).toBe(false));
+    await enter();
+    // What it asks is held once first; a stopped run asks nothing.
+    if (after !== stopped) {
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      await enter();
+    }
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(2));
+    expect(sendMessage.mock.calls[1]![3]).toBe(named);
+    expect(sendMessage.mock.calls[1]![2]).not.toBe(sendMessage.mock.calls[0]![2]);
+  });
+
   it("that the server refused goes to the next question as a new request", async () => {
     let now = asks(FIRST);
     const sendMessage = vi.fn(async (..._: unknown[]) => ({ mode: "answer", message_id: "m" }));
