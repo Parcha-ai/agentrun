@@ -19,6 +19,7 @@ import { Channel } from "../dist/runner/run-channel.js";
 import * as big from "../dist/runner/big-writes.js";
 import { webFixtureOf } from "../dist/web-fake.js";
 import { PNG } from "./fixtures/faux-web-files.mjs";
+import { zipOf } from "./fixtures/zip-of.mjs";
 import { SAMPLES } from "./fixtures/media-samples.mjs";
 import { follow, runDir, scratch, serve, startRun } from "./support.mjs";
 
@@ -1063,6 +1064,8 @@ test("binary glTF saves by its signature as model/gltf-binary at a .glb path, an
   assert.match(typeFor(glb, "image/png", "media/mesh.glb").refused, /host says image\/png/);
 });
 
+const usdLayer = { name: "scene.UsDc", method: 0, bytes: Buffer.from("PXR-USDC") };
+
 test("model and motion files are listed and downloaded unchanged, always as attachments", async (t) => {
   const { api, data, baseUrl, token } = await serve(t);
   const { run_id } = await startRun(api, "plain", "Hello.");
@@ -1075,7 +1078,9 @@ test("model and motion files are listed and downloaded unchanged, always as atta
     ["mesh.stl", text("solid box\nendsolid box\n"), "model/stl"],
     ["binary.stl", Buffer.alloc(84), null],
     ["cloud.ply", bytes("ply\nformat binary_little_endian 1.0\nend_header\n", TAIL), null],
-    ["mesh.usdz", bytes("PK\x03\x04", TAIL), "application/zip"],
+    ["mesh.usdz", zipOf([usdLayer]), "application/zip"],
+    ["stage.usdz", zipOf([{ ...usdLayer, name: "stage.USD" }]), "application/octet-stream"],
+    ["scene.usdz", zipOf([{ name: "scene.usda", method: 0, bytes: text("#usda 1.0\n") }]), null],
     ["mesh.gltf", text('{"asset":{"version":"2.0"}}'), "application/json"],
     ["mesh.mtl", text("newmtl blue\nKd 0 0 1\n"), null],
     ["clip.bvh", text("HIERARCHY\nROOT Hips\n"), null],
@@ -1121,3 +1126,19 @@ test("a page, error or bad binary signature never reaches the model file write",
     assert.equal(existsSync(join(work, path)), false);
   }
 });
+
+for (const [why, body] of [
+  ["a compressed layer", zipOf([{ ...usdLayer, method: 8 }])],
+  ["a different file first", zipOf([{ ...usdLayer, name: "texture.png" }, usdLayer])],
+  ["a truncated local header", zipOf([usdLayer]).subarray(0, 29)],
+  ["a truncated name", zipOf([usdLayer]).subarray(0, 34)],
+]) {
+  test(`USDZ refuses ${why} before writing`, async (t) => {
+    const { ws, work } = await folders(t);
+    const url = "https://cdn.example/model.usdz";
+    const path = "media/model.usdz";
+    const saved = await webSave({ url, path }, ws, serving(url, body, "application/zip"));
+    assert.match(saved.refused, /\.usdz/);
+    assert.equal(existsSync(join(work, path)), false);
+  });
+}

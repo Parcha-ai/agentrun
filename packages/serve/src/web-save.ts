@@ -173,6 +173,18 @@ export function signatureOf(bytes: Uint8Array, allowed: ReadonlySet<string>, ...
   return undefined;
 }
 
+/** A USDZ starts with a stored USD layer. The first ZIP local header has 30 fixed bytes,
+ *  followed by the file name and extra field. Check both lengths without unpacking the archive. */
+function startsUsdz(bytes: Uint8Array): boolean {
+  if (bytes.length < 30 || !ascii(bytes, 0, "PK\x03\x04")) return false;
+  const header = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (header.readUInt16LE(8) !== 0) return false;
+  const nameEnd = 30 + header.readUInt16LE(26);
+  if (nameEnd + header.readUInt16LE(28) > bytes.length) return false;
+  const name = header.toString("latin1", 30, nameEnd);
+  return !name.includes("\0") && /\.usd[ac]?$/i.test(name);
+}
+
 /** A model is always an attachment. Check a signature only for the requested extension.
  *  ASCII FBX starts with a comment or a section, binary STL has a facet count after its 80-byte header. */
 function modelDownload(bytes: Uint8Array, said: string, ext: string): { type: string } | { refused: string } {
@@ -181,7 +193,7 @@ function modelDownload(bytes: Uint8Array, said: string, ext: string): { type: st
     return { refused: "refused: a model download cannot be HTML" };
   let valid: boolean;
   switch (ext) {
-    case ".usdz": valid = ascii(bytes, 0, "PK\x03\x04"); break;
+    case ".usdz": valid = startsUsdz(bytes); break;
     case ".ply": valid = ascii(bytes, 0, "ply") && (bytes[3] === 10 || bytes[3] === 13); break;
     case ".fbx":
       valid = ascii(bytes, 0, "Kaydara FBX Binary") || (/^(?:;|\w+\s*:\s*\{)/.test(start) && isText(bytes));
