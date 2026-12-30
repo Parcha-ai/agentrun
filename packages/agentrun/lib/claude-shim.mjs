@@ -1191,6 +1191,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (command) return `agentrun: ${command.split(" ")[0]} does nothing here. Nothing was sent`;
     away = { end: was.end };
     answered = was.id;
+    if (question) question.open = false; // picked in the picker, it did not go through `take`
     // One whose answer was lost goes again under its key, to the same question or end alone.
     const again = unsure?.text === text && unsure.to === was.id;
     const key = again ? unsure.key : payload.uuid;
@@ -1226,6 +1227,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (moved) wake?.(false);
       else if (away) away = was;
       answered = undefined;
+      // Not taken, its question stands for the next message, unless the run is past it.
+      if (!moved && was.at && question?.at === was.at) question.open = true;
       for (const resolve of live.splice(0)) resolve();
       return `agentrun: ${refused ?? (sent.asks ? ASKS_NOW : `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`)}`;
     }

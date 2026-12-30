@@ -3570,3 +3570,44 @@ test("a held question with choices whose run then parks: said in words while hel
   await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
   assert.deepEqual([run.posts.map((one) => one.content), run.to], [[{ answers: [{ question: 0, picked: ["Red"] }] }], [AT]]);
 });
+
+test("a pick made in the picker leaves no question to answer: a message typed before the run is back goes in once and names none", async (t) => {
+  const { run, hub, shown, dialed, post, type } = await sessionLost(t, CHOICE);
+  hub.history = { ...hub.history, questions: true };
+  hub.send(hub.history);
+  run.leave();
+  await dialed();
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  const next = type("0c0c0c0c-1111-4222-8333-444444444444", "and then go on");
+  await dialed();
+  run.back();
+  hub.history = { ...hub.history, questions: true };
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await next).status, 200);
+  assert.deepEqual([hub.got.length, hub.got[0].question_asked_at, run.posts.length], [1, null, 1]);
+});
+
+test("a message never sent, typed before the held question was shown, waits for no turn: Esc on the answer's turn says nothing of one behind it", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(HELD), { redialMs: 500 }));
+  const { hub, turns, passes } = w;
+  hub.history = undefined;
+  hub.drop(1006);
+  const early = w.post(typedTurn("carry on", "0d0d0d0d-1111-4222-8333-444444444444"));
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  hub.send(HELD);
+  hub.send(heldAsk());
+  assert.match((await early).body, /your message was not sent: the run asks you: /);
+  const answer = w.post(typedTurn("Blue", "0e0e0e0e-1111-4222-8333-444444444444"));
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answer).status, 200);
+  hub.send({ live: { starts: true } });
+  await passes(0);
+  const had = turns().length;
+  await pressEsc(w, "esc-1");
+  await passes(0);
+  assert.deepEqual(turns().slice(had), [], "the terminal hears of that turn's end from the run alone");
+});
+
