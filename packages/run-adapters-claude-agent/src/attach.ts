@@ -381,7 +381,8 @@ export class ClaudeAttachHub implements AttachTap {
     }
     this.take(shown.uuid);
     this.last = shown.type === 'result' ? 'result' : 'turn';
-    if (shown.type !== 'user') this.atWork = shown.type === 'assistant';
+    // A message that came in, drawn as a prompt or as a notice (fromRunner), leaves it as it is.
+    if (shown.type === 'assistant' || shown.type === 'result') this.atWork = shown.type === 'assistant';
     // Of an answer a stop or a refusal cut, nothing more is sent.
     if (shown.type === 'result') this.writing = undefined;
     this.sessionId = shown.session_id;

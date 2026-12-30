@@ -1320,6 +1320,19 @@ test('clients are told once that a turn begins, whoever began it: at the drive\'
   assert.deepEqual(frames(one, 10), ['result', 'result']);
 });
 
+test('a turn the runner starts itself (a wake, "Continue.") is told as begun once too: the notice its prompt is drawn as takes nothing back', async () => {
+  const { hub, one } = await joined();
+  hub.turnStarted();
+  hub.message({ type: 'user', uuid: 'p', session_id: 's', parent_tool_use_id: null, message: { role: 'user', content: 'Continue.' } }, 'note:');
+  const late = client();
+  hub.join(late, door());
+  await tick();
+  assert.deepEqual(late.frames.at(-1), { live: STARTS }, 'one that joins before the first words sees the turn at work');
+  hub.message(begins('m'));
+  assert.deepEqual(one.frames.slice(1).map((f) => f.live ?? f.message.type), [STARTS, 'system']);
+  assert.equal(late.frames.filter((f) => f.live).length, 1);
+});
+
 test('a message taken in the middle of a turn is named by the next answer alone, under the client\'s id', async () => {
   const { hub, one } = await joined();
   send(hub, A);
