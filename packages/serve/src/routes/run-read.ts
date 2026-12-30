@@ -157,6 +157,9 @@ export function runReadRoutes({
    *  and a shared run's bundle, built from the view, never does. */
   const teamNow = async (run: Record<string, unknown>) => (teams ? (await teamsOf(readSources.store, [run])).get(String(run.run_id)) : undefined);
 
+  /** Whether the read `run` shows it ended or stopped (a stopped run's `pending` says so, or that its model key was spent). */
+  const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
+
   async function getRun(res: ServerResponse, id: string, origin: string, ended: boolean, trusted: boolean) {
     let host_scope: HostScope | undefined;
     if (trusted) {
@@ -188,8 +191,8 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          // The run may have ended since `ended` was read, and this view be the last its client asks for.
-          const said = ended || run.poll_after_ms === 0 ? await withClaimHistory(run, readSources.store) : run;
+          // The run may have ended or stopped since `ended` was read, and this view be the last its client asks for.
+          const said = ended || atRest(run) ? await withClaimHistory(run, readSources.store) : run;
           return send(res, 200, { ...(await withWaiting(said)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)) });
         }
       } catch (error) {
@@ -211,8 +214,8 @@ export function runReadRoutes({
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const wake = wakes && (await wakeNow(read));
-    // A run that ended since `ended` was read answers its last view here; one at work pays no read for its claims.
-    const said = read.poll_after_ms === 0 ? await withClaimHistory(read, readSources.store) : read;
+    // A run that ended or stopped since `ended` was read answers that view here; one at work pays no read for its claims.
+    const said = atRest(read) ? await withClaimHistory(read, readSources.store) : read;
     const run = { ...(await withWaiting(said)), ...(wake || {}), ...(await teamNow(read)) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
