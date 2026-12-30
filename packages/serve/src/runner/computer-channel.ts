@@ -29,10 +29,10 @@ export type LoopComputer = {
   readonly lost?: () => boolean | Promise<boolean>;
 };
 
-/** The loop's computer for a claim's (computerForClaim's `computer`, `held` and `port`): none for no computer or a
- *  browser. */
+/** The loop's computer for a claim's (computerForClaim's `computer`, `held` and `port`): none for no computer, a
+ *  browser, or a machine somebody else made, which the run's own tools alone reach. */
 export function loopComputerOf(computer: RunComputer | undefined, held: HeldComputer | undefined, port?: OpenPort): LoopComputer | undefined {
-  if (!computer || computer.kind === "browser") return undefined;
+  if (!computer || computer.kind === "browser" || ("machine" in computer && computer.machine)) return undefined;
   return {
     kind: computer.kind,
     client: computer.computer.client,

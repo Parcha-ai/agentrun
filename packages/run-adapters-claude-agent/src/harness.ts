@@ -672,6 +672,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const input = new MessageQueue<CliUserMessage>();
         /** User messages sent and not yet consumed by a turn (by `uuid`). */
         const outstanding = new Set<string>();
+        /** A turn the CLI started itself, with what was sent still unanswered: the session's turn goes on past its end. */
+        const goesOnUnasked = (end: TurnEnd) => end.unasked === true && outstanding.size > 0;
         // A turn can end with handlers still waiting for lines the CLI will never send.
         let turn = new AbortController();
         let barriers = AbortSignal.any([ctx.signal, turn.signal]);
@@ -1300,8 +1302,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (refusal) refusedWords = byToken.planRefused(refusal).message;
             }
             const end = transcript.observe(m);
-            // A turn on a login ends once its responses are booked.
             if (end) {
+              // Its clients have this end now, and the session's turn may go on past it, which is known only further down.
+              if (options.attach) options.attach.mayGoOn = children?.mayGoOn === true || goesOnUnasked(end);
+              // A turn on a login ends once its responses are booked.
               await booking?.settle();
               return refusedWords === undefined ? end : { ...end, error: refusedWords };
             }
@@ -1368,12 +1372,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               // One it started itself to say what a restart cut has answered none of what was sent.
               // One that failed ends the session's turn so, and its sub-agents with it.
               const working = (await children?.goesOn()) === true;
-              const goesOn = (working && end.status !== 'failed') || (end.unasked === true && outstanding.size > 0);
+              const goesOn = (working && end.status !== 'failed') || goesOnUnasked(end);
+              if (options.attach) options.attach.mayGoOn = false;
               if (goesOn) {
                 transcript.goOn(undefined);
                 ctx.live({ type: 'text_end' });
-                // A client that joins now joins a running turn, though the CLI gave the main conversation's result.
-                options.attach?.turnStarted();
+                options.attach?.turnGoesOn();
               } else {
                 transcript.endTurn(end);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
@@ -1393,6 +1397,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (outstanding.size === 0) break;
             }
           } finally {
+            // The clients outlive this drive: one cut before it knew leaves nothing open for them.
+            if (options.attach) options.attach.mayGoOn = false;
             turn.abort();
             await stopSteering();
           }

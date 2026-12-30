@@ -214,6 +214,23 @@ export const CASES = [
 		},
 	},
 	{
+		name: "many bytes due their second read are summed in the computer: nothing is read again but the one rewritten at its size in the same second, whatever the files are named",
+		setup: "true",
+		async run(folder) {
+			const odd = ["-rf", "a b", "it's", 'say "x"', "line\nend", "$(touch no)", "*", "é", "--", " 0f  x"];
+			const quoted = odd.map((name) => `'./t/${name.replaceAll("'", "'\\''")}'`).join(" ");
+			await folder.sh(`mkdir t && for f in ${quoted}; do head -c 200000 /dev/zero > "$f"; done; touch -d '2026-01-02 03:04:05' t/*  `);
+			assert.deepEqual(await folder.sync(10_000), { put: odd.length, mkdir: 0, removed: 0, meta: false });
+			folder.reads.length = 0;
+			await folder.sh(`printf x | dd of='./t/$(touch no)' conv=notrunc 2>/dev/null && touch -d '2026-01-02 03:04:05' './t/$(touch no)'`);
+			assert.deepEqual(await folder.sync(10_000 + RACY_MS), { put: 1, mkdir: 0, removed: 0, meta: false });
+			assert.deepEqual(folder.reads, [["files.read", "t/$(touch no)"]]);
+			assert.deepEqual(folder.sink.calls.at(-1), ["put", "t/$(touch no)", "200000 bytes"]);
+			assert.deepEqual(await folder.sync(20_000), { put: 0, mkdir: 0, removed: 0, meta: false });
+			assert.equal(folder.reads.length, 1, "settled: nothing read again");
+		},
+	},
+	{
 		name: "a same-ms same-size rewrite: not seen within 1 s of the listing that found the file racy, put once at the first sync 1 s after",
 		setup: "true",
 		async run(folder) {

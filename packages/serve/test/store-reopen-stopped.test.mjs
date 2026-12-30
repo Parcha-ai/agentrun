@@ -81,6 +81,25 @@ test("runs.reopen refuses a failed run", async (t) => {
   await refused(store, "run-1", "a failed run");
 });
 
+test("runs.reopen takes a run that failed since the machine it was given could not be had; a message that waited at that end does not open it by itself", async (t) => {
+  const { store } = await storeOn(t);
+  const words = "computer_unavailable: the machine this run was given is stopped, and was not back in time";
+  await endedWith(store, "run-1", { state: "failed", summary: words });
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } });
+  const reopened = await store.runs.get("run-1");
+  assert.deepEqual([reopened.state, reopened.summary, reopened.endedAt], ["running", null, null]);
+  assert.ok((await store.runs.claimable()).includes("run-1"));
+
+  await queued(store, "run-2");
+  await store.command("run-2", { kind: "steer", body: { text: "Are you there?" } });
+  const failed = await endedWith(store, "run-2", { state: "failed", summary: words });
+  assert.equal(failed.state, "failed");
+  assert.match((await store.commands("run-2", 0))[0].refused, /failed/);
+
+  await endedWith(store, "run-3", { state: "failed", summary: "computer_unavailable: the sandbox could not be started" });
+  await refused(store, "run-3", "a failed run of any other computer");
+});
+
 test("runs.reopen refuses an imported run, even one that reads stopped by a person", async (t) => {
   const { store } = await storeOn(t);
   await agentWithRevision(store);
