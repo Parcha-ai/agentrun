@@ -134,9 +134,9 @@ test("a restart with nothing in flight tells nothing, and nothing is asked while
   assert.equal(browser.asked(), 0, "an idle observer never asks for the network service");
   // A busy spell sets what the service was, then it restarts while nothing is in flight.
   browser.announce("R1");
+  await serviceKnown(observer, 1);
   browser.pause("F1", "R1");
   await observer.flush(undefined, 1_000);
-  await serviceKnown(observer, 1);
   browser.restart(200);
   await sleep(600);
   // A request after the restart is the new service's, on its way: it is not lost, whatever the first answer about the service says.
@@ -337,8 +337,8 @@ test("three requests lost together are all told before flush returns, however sl
   await serviceKnown(observer, 3);
   browser.restart(200);
   await observer.flush(undefined, 1_000);
+  assert.deepEqual([...lost].sort(), ["R1", "R2", "R3"], "all three were told before the flush returned");
   stop();
-  await until("all three to be told", () => lost.length >= 3);
   await sleep(300);
   assert.deepEqual(lost.sort(), ["R1", "R2", "R3"]);
 });
