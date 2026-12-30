@@ -10,6 +10,7 @@ import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/index.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import { keepCutCommands } from "./loop/cut-commands.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
 
@@ -200,9 +201,10 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
 export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending">, told: Told): void {
   const { endCommands, finalSync, settle, ending } = computer;
-  if (endCommands) register.beforeRelease(async () => {
+  if (endCommands) register.beforeRelease(async (harness) => {
     const cut = await endCommands();
     if (cut.length > 0) told.log(`run ${told.runId}: its runner stops: ${cut.filter(({ ended }) => ended).length} of the ${cut.length} commands it had running in its computer ended before the computer is let go of`);
+    await keepCutCommands(harness, cut);
   });
   if (finalSync) {
     if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());

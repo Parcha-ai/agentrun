@@ -1,0 +1,72 @@
+// What a stopping runner keeps of the commands it ended (runner/loop/cut-commands.ts), and what the model is told of each
+// call by it.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+const { cutWordsOf, keepCutCommands, lookAtLeftCommands } = await import("../dist/runner/loop/cut-commands.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+
+/** The root's entries after keepCutCommands(cut), and how many commits that took. */
+async function kept(cut) {
+  const entries = [];
+  let commits = 0;
+  await keepCutCommands({ commit: async (work) => { commits += 1; await work({ appendEntry: async (_conversation, entry) => void entries.push(entry) }); } }, cut);
+  return { entries, commits };
+}
+const command = (given) => ({ id: "p1", call: "c1", on: "box-1", at: 1_000, pid: 40, argv: ["/bin/sh", "-c", "make --token made-up-value"], ranMs: 4_200, ended: "stopped", ...given });
+const told = async (...cut) => cutWordsOf((await kept(cut)).entries)("c1");
+
+test("a command this runner ended: after how long, that nothing of it runs any more, and what to look at", async () => {
+  assert.equal(await told(command()), "interrupted: the server running this command had to stop, so it ended the command after 4 seconds, before it was finished. Nothing of it runs any more. What it had done by then is done: look at that before you run it again.");
+  assert.match(await told(command({ ranMs: 300 })), /after 1 second, before/);
+});
+
+test("a command that had ended by itself: its exit code, and that its output was not read", async () => {
+  assert.equal(await told(command({ ended: "itself", exitCode: 0 })), "this command ended by itself with exit code 0: it was not interrupted, and what it changed stands. The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.");
+});
+
+test("nothing is said of a call with a command nobody saw end, nor of one with no command cut", async () => {
+  assert.equal(await told(command({ ended: undefined })), undefined);
+  assert.equal(await told(command(), command({ id: "p2", ended: undefined })), undefined, "one of two still open");
+  assert.equal(await told(command({ call: "c2" })), undefined);
+  assert.equal(cutWordsOf([{ kind: KINDS.callStart, data: { callId: "c1" } }])("c1"), undefined);
+});
+
+test("kept in one commit, by the call: nothing of what the command was, and nothing at all for a command of no call", async () => {
+  const { entries, commits } = await kept([command(), command({ id: "p2", call: "c2", ended: "itself", exitCode: 3, ranMs: 10 }), command({ id: "p3", call: undefined })]);
+  assert.equal(commits, 1);
+  assert.deepEqual(entries, [
+    { kind: KINDS.commandCut, data: { callId: "c1", ranMs: 4_200, ended: "stopped" } },
+    { kind: KINDS.commandCut, data: { callId: "c2", ranMs: 10, ended: "itself", exitCode: 3 } },
+  ]);
+  assert.equal((await kept([])).commits, 0);
+  assert.equal((await kept([command({ call: undefined })])).commits, 0);
+});
+
+/** The root's entries once the next claim looked for what `cut` left open, `found` its computer's answers; `asked`: what it was asked for. */
+async function looked(cut, found) {
+  const { entries } = await kept(cut);
+  const asked = [];
+  const harness = { commit: async (work) => work({ appendEntry: async (_conversation, entry) => void entries.push(entry) }) };
+  const wrote = await lookAtLeftCommands(harness, entries, async (left) => (asked.push(...left), found), {});
+  return { entries, asked, wrote, words: cutWordsOf(entries)("c1") };
+}
+
+test("a command nobody saw end is kept with what names it, never with what it was, and the next claim looks for that one alone", async () => {
+  const { asked, entries } = await looked([command(), command({ id: "p2", call: "c2", pid: 41, ended: undefined })], [{}]);
+  assert.deepEqual(asked, [{ on: "box-1", id: "p2", pid: 41, at: 1_000 }]);
+  assert.doesNotMatch(JSON.stringify(entries), /made-up-value|make/);
+});
+
+test("found still running and ended by the next claim, found ended by itself, and not found", async () => {
+  const open = [command({ ended: undefined })];
+  assert.equal((await looked(open, [{ ended: "stopped" }])).words, "interrupted: the server running this command had to stop. The command still ran when the next server took over, which ended it before it was finished. Nothing of it runs any more. What it had done by then is done: look at that before you run it again.");
+  assert.match((await looked(open, [{ ended: "itself", exitCode: 0 }])).words, /^this command ended by itself with exit code 0: it was not interrupted, and what it changed stands/);
+  assert.match((await looked(open, [{ ended: "itself" }])).words, /^this command ended by itself: it was not interrupted/);
+  const unknown = await looked(open, [{}]);
+  assert.deepEqual([unknown.words, unknown.wrote], [undefined, false]);
+});
+
+test("looked for once: what a claim found is not asked for again by the next one", async () => {
+  const { entries } = await looked([command({ ended: undefined })], [{ ended: "stopped" }]);
+  assert.equal(await lookAtLeftCommands({ commit: async () => assert.fail("nothing to keep") }, entries, async () => assert.fail("nothing to look for"), {}), false);
+});

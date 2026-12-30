@@ -22,7 +22,7 @@ function computer({ startMs = 0, quick = false, deaf = false, mute = false } = {
     "process.start": ({ argv }, signal, late) => new Promise((resolve) => {
       let cancelled = false;
       const began = () => {
-        const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, exitCode: null, signal: null, waiting: [] };
+        const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, exitCode: null, signal: null, startedAt: Date.now(), waiting: [] };
         all.set(one.id, one);
         return ok({ id: one.id, pid: one.pid });
       };
@@ -47,6 +47,12 @@ function computer({ startMs = 0, quick = false, deaf = false, mute = false } = {
       const one = all.get(id);
       if (one.running) await Promise.race([new Promise((resolve) => one.waiting.push(resolve)), tick(timeoutMs)]);
       return ok({ running: one.running, exitCode: one.exitCode, signal: one.signal });
+    },
+    // Two to a page, as a long list is cut.
+    "process.list": async ({ from = 0 }) => {
+      if (mute) return await new Promise(() => {});
+      const page = [...all.values()].slice(from, from + 2).map(({ id, pid, argv, running, exitCode, signal, startedAt }) => ({ id, pid, argv, argvClipped: false, pty: false, running, exitCode, signal, startedAt, endedAt: null }));
+      return ok({ processes: page, truncated: all.size > from + 2, next: from + page.length });
     },
     "process.read": async ({ id }) => ok({ data: "", nextOffset: 0, dropped: 0, exited: !all.get(id).running, size: 0 }),
     "file.read": async () => ok({ data: "" }),
@@ -94,8 +100,9 @@ test("a closing runner ends each command still running, sees it ended, and says 
   held.close();
   const [cut, ...rest] = await commands.end();
   assert.deepEqual(rest, []);
-  assert.deepEqual({ ...cut, ranMs: undefined }, { id: "p1", pid: 40, argv: ["/bin/sh", "-c", "sleep 60"], ranMs: undefined, ended: "stopped" });
-  assert.ok(cut.ranMs >= 0);
+  const { ranMs, at, ...what } = cut;
+  assert.deepEqual(what, { id: "p1", on: "c1", pid: 40, argv: ["/bin/sh", "-c", "sleep 60"], ended: "stopped" });
+  assert.ok(ranMs >= 0 && at <= Date.now() && at > Date.now() - 60_000);
   assert.equal(one.all.get("p1").running, false);
   assert.ok(!one.sent.includes("process.signal p2 KILL"));
 });
@@ -329,4 +336,51 @@ test("where no computer was made yet, a command that waits for one is given up a
   assert.deepEqual(await commands.end(), []);
   assert.ok(performance.now() - at < 1_000);
   assert.equal((await going).error.code, "aborted");
+});
+
+/** A command an earlier claim left in the computer, as its runner would have noted it. */
+const leftOf = (one, more = {}) => ({ on: "c1", id: one.id, pid: one.pid, at: one.startedAt, ...more });
+
+test("the next claim: a command left running is ended, one that ended meanwhile is said with its exit code, both found past the list's first page", async () => {
+  const one = computer(), before = openCommands(one.client, machine, claim().of);
+  for (const name of ["first", "second", "third"]) await run(before.client, name);
+  one.ends("p2", 3);
+  const next = openCommands(one.client, machine, claim().of);
+  one.sent.length = 0;
+  assert.deepEqual(await next.look(["p3", "p2"].map((id) => leftOf(one.all.get(id)))), [{ ended: "stopped" }, { ended: "itself", exitCode: 3 }]);
+  assert.deepEqual(one.sent, ["process.list", "process.list", "process.wait p3", "process.signal p3 KILL", "process.wait p3"]);
+  assert.equal(one.all.get("p1").running, true, "one nobody asked about lives on");
+});
+
+test("a command whose id, pid or start fits no program here is left alone, and so is all of another computer", async () => {
+  const one = computer(), next = openCommands(one.client, machine, claim().of);
+  await run(next.client, "another's");
+  const program = one.all.get("p1");
+  assert.deepEqual(await next.look([leftOf(program, { pid: 7 }), leftOf(program, { id: "p9" }), leftOf(program, { at: program.startedAt - 3_600_000 })]), [{}, {}, {}]);
+  assert.equal(program.running, true);
+  one.sent.length = 0;
+  assert.deepEqual(await next.look([leftOf(program, { on: "c0" })]), [{}]);
+  assert.deepEqual(one.sent, [], "another computer's command: nothing is sent");
+});
+
+test("a computer that answers no list holds the next claim up for the bound alone, and nothing is known then; a lost claim asks nothing", async () => {
+  const one = computer({ mute: true });
+  const startedAt = Date.now();
+  assert.deepEqual(await openCommands(one.client, machine, claim().of, 60).look([{ on: "c1", id: "p1", pid: 40, at: startedAt }]), [{}]);
+  assert.ok(Date.now() - startedAt < 2_000);
+  const lost = claim();
+  lost.lose();
+  one.sent.length = 0;
+  assert.deepEqual(await openCommands(one.client, machine, lost.of).look([{ on: "c1", id: "p1", pid: 40, at: startedAt }]), [{}]);
+  assert.deepEqual(one.sent, []);
+});
+
+test("a program that has ended with no exit code before the runner asks (its memory ran out) is said to have ended by itself, and is sent no signal", async () => {
+  const one = computer(), held = claim();
+  const commands = openCommands(one.client, machine, held.of);
+  await run(commands.client, "make");
+  one.ends("p1", null);
+  held.close();
+  assert.deepEqual((await commands.end()).map(({ ended, exitCode }) => [ended, exitCode]), [["itself", undefined]]);
+  assert.ok(!one.sent.some((call) => call.startsWith("process.signal")));
 });

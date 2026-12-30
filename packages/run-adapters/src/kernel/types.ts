@@ -31,6 +31,8 @@ export interface EffectError {
   message: string;
   /** The effect's drive went away before it reported an outcome: it may or may not have taken effect. */
   interrupted?: boolean;
+  /** `message` is what the host knows of an interrupted one's end (OpenDriveOptions.cutWords), in the host's own words. */
+  known?: true;
   /** What it reported before it was interrupted. */
   partial?: unknown[];
 }

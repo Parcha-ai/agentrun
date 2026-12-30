@@ -103,7 +103,7 @@ import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
 import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
-import type { CutCommand, RunnerClose } from "./open-commands.js";
+import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-commands.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -416,6 +416,9 @@ export interface ClaimComputer {
    *  5 s at most, once a claim; nothing where the runner isn't closing, or the claim is lost. Absent: a claim with no
    *  computer of its own that runs any. */
   endCommands?(): Promise<readonly CutCommand[]>;
+  /** What became of the commands an earlier claim's runner did not see end (open-commands.ts OpenCommands.look): one still
+   *  running in this computer is ended. Asked once, before the run's model is told of their calls. Absent as `endCommands`. */
+  lookAtLeft?(left: readonly LeftCommand[]): Promise<readonly LeftEnd[]>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
@@ -3555,6 +3558,7 @@ export async function computerForClaim(
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
     ...(started.endCommands ? { endCommands: started.endCommands } : {}),
+    ...(started.lookAtLeft ? { lookAtLeft: started.lookAtLeft } : {}),
     ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;

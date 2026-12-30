@@ -514,6 +514,10 @@ export interface SessionIO {
   onEvent(event: AdapterEvent): void;
   /** The model may lack the answer of call `callId` (given up on), or with none every answer of the turn (a rebuilt drive). */
   answerLost?(callId?: string): void;
+  /** What the host knows of call `callId`, which an earlier process of the run left with no outcome (its command was ended
+   *  as the run's runner stopped), in words the model reads in place of "it may or may not have taken effect". An adapter
+   *  hands it to each drive it opens (OpenDriveOptions.cutWords). Undefined, or absent: nothing is known. */
+  cutWords?(callId: string): string | undefined;
   /** The host's gate, asked about a call of a host tool before anything of it is written (before its intent, and before
    *  the flush a call that runs at most once takes): "allow" runs it; a deny answers the model with the host's words and
    *  runs nothing; a park holds the call, writing nothing, until the session's signal is aborted (the run parks on a
