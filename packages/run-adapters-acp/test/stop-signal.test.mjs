@@ -137,6 +137,27 @@ for (const [what, io] of [['its host goes on', { hostCloses: async () => false }
   });
 }
 
+for (const [what, closes, left] of [['closes: the turn is left open, no end written, and the next opening goes on with it', true, ['open_turn', []]], ['goes on: the turn ends interrupted, and the session takes the next message', false, ['idle', ['interrupted']]]]) {
+  test(`an agent that cancels its own turn on a stop signal while its host ${what}`, {}, async (t) => {
+    const [store, dir, cwd] = [memorySessionStore(), scratch(), scratch()];
+    const recipe = fakeRecipe(dir, { tally: join(dir, 'tally'), script: [{ hang: true, once: true }, { say: 'done' }], style: 'cursor', termCancels: true });
+    let asked = 0;
+    const first = await openSession(t, recipe, { store, cwd, sessionsDir: join(dir, 's'), io: { hostCloses: async () => (asked++, closes) } });
+    await first.session.send('go');
+    await until(() => fakeEvents(recipe).some((e) => e.type === 'hang'), 'the model to be asked');
+    for (const pid of below()) if (/fake-acp-agent/.test(field(pid, 'cmdline'))) process.kill(pid, 'SIGTERM');
+    const end = await ended(first.session);
+    assert.deepEqual([end.status, end.error, asked], ['interrupted', undefined, 1]);
+    assert.deepEqual([first.session.state, await ends(store)], left);
+    await first.session.close();
+    const second = await openSession(t, recipe, { store, cwd, sessionsDir: join(dir, 's') });
+    await (closes ? second.session.recover() : second.session.send('go on'));
+    const done = await ended(second.session);
+    assert.equal(done.status, 'completed', done.error);
+    assert.deepEqual(await ends(store), [...left[1], 'completed']);
+  });
+}
+
 test("a person's stop is never taken for the host's close: its host is not asked", {}, async (t) => {
   let asked = 0;
   let ran = 0;
