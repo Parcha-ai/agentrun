@@ -40,10 +40,9 @@ export class ImportDisk extends FakeArchilDisk {
     const { source, target } = request.disks;
     const old = join(this.disks.get(source.disk).root, source.subdirectory);
     const dest = join(this.root, target?.subdirectory ?? "absent");
-    if (target && !existsSync(dest)) {
+    if (!existsSync(old) || (target && !existsSync(dest))) {
       throw Object.assign(new Error("the configured subdirectory does not exist"), { status: 400 });
     }
-    mkdirSync(old, { recursive: true });
 
     assert.match(request.command, / 2510 [A-Za-z0-9+/=]+ 2>\/dev\/null$/);
     const command = request.command.replaceAll("/mnt/archil/source", old).replaceAll("/mnt/archil/target", dest)

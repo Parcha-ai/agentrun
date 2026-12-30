@@ -602,18 +602,33 @@ test("preview of an absent destination is empty and creates no folder or journal
   assert.deepEqual(await store.settings.all({ prefix: "archil.import-move." }), []);
 });
 
-test("the server creates an empty folder marker and the write hands only that root to the run user", async (t) => {
-  const { src, dest, put, send, reserve, to } = await folders(t);
-  await reserve();
-  put(src, "home/entry", "one");
+// The local exec may run without root. Show the marker as root-owned until its first chown.
+function rootOwnedMarker(to, dest) {
   const trace = join(to.root, "root-owner");
-  to.beforeRun = (command) => command.replace("import base64,", `import sys
+  to.beforeRun = (command) => command.replace("import base64,", `import os, stat, sys
+lstat = os.lstat
+def owner(path, **kwargs):
+    s = lstat(path, **kwargs)
+    if path == "${dest}" and not os.path.exists("${trace}"):
+        fields = list(s)
+        fields[stat.ST_UID] = 0
+        return os.stat_result(fields)
+    return s
+os.lstat = owner
 def record(event, args):
     if event == "os.chown" and args[0] == "${dest}":
         with open("${trace}", "a") as out:
             print(*args[1:3], file=out)
 sys.addaudithook(record)
 import base64,`);
+  return trace;
+}
+
+test("the server creates an empty folder marker and the write hands only that root to the run user", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/entry", "one");
+  const trace = rootOwnedMarker(to, dest);
   const reply = await send({});
   assert.equal(reply.status, 200, reply.text);
   assert.ok(to.calls.some(({ key, size }) => key === agentFolderKey(reply.body.agent_id) + "/" && size === 0));
@@ -665,11 +680,11 @@ import base64,`);
 test("a failed file and an expired copy are refused individually while later files land", async (t) => {
   const { src, dest, put, send, reserve, to } = await folders(t);
   await reserve();
-  for (const path of ["bad", "large", "ok"]) put(src, "home/" + path, "abc");
+  for (const path of ["large", "malformed", "ok"]) put(src, "home/" + path, "abc");
   to.beforeRun = (command) => command.replace("import base64,", `import subprocess
 run = subprocess.run
 def limited(argv, **kwargs):
-    if argv[-2].endswith("/bad"):
+    if argv[-2].endswith("/malformed"):
         raise subprocess.CalledProcessError(1, "cp")
     if argv[-2].endswith("/large"):
         assert 0 < kwargs["timeout"] < 120
@@ -682,8 +697,8 @@ import base64,`);
   assert.equal(page.body.done, true);
   assert.equal(page.body.same, false);
   assert.equal(page.body.refused.count, 2);
-  assert.match(page.body.refused.paths[0], /home\/bad/);
-  assert.match(page.body.refused.paths[1], /home\/large.*this file is too large to move in one call/);
+  assert.match(page.body.refused.paths[1], /home\/malformed/);
+  assert.match(page.body.refused.paths[0], /home\/large.*this file is too large to move in one call/);
   assert.deepEqual(readdirSync(join(dest, "home")), ["ok"]);
 });
 
@@ -700,7 +715,7 @@ test("invalid UTF-8 filenames are refused before the SQLite or Postgres move jou
   assert.equal(page.body.same, false);
   assert.deepEqual(readdirSync(join(dest, "home")), ["ok"]);
   const [journal] = await store.settings.all({ prefix: "archil.import-move." });
-  assert.deepEqual(Object.keys(journal.value.held), ["home/ok"]);
+  assert.deepEqual(Object.keys(journal.value.held), [createHash("sha256").update("home/ok").digest("hex").slice(0, 16)]);
   assert.ok(!JSON.stringify(journal.value).includes("old-"));
 });
 
@@ -786,4 +801,125 @@ test("record and verify the caller's workspace import answers", async (t) => {
   const fixture = new URL("./imr-answers.json", import.meta.url);
   if (process.env.WRITE_IMPORT_ANSWERS === "1") writeFileSync(fixture, JSON.stringify(record, null, 2) + "\n");
   assert.deepEqual(record, JSON.parse(readFileSync(fixture, "utf8")));
+});
+
+test("a retry takes ownership after marker creation was interrupted before the journal write", async (t) => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/file", "one");
+  const trace = rootOwnedMarker(to, dest);
+  const create = to.createObject.bind(to);
+  to.createObject = async (...args) => {
+    await create(...args);
+    throw new Error("interrupted");
+  };
+  assert.equal((await send({})).status, 424);
+  assert.ok(existsSync(dest));
+  assert.deepEqual(await store.settings.all({ prefix: "archil.import-move." }), []);
+  assert.equal((await send({ dry: true })).status, 200);
+  assert.equal(existsSync(trace), false);
+  const retry = await send({});
+  assert.equal(retry.body.same, true, retry.text);
+  assert.equal(readFileSync(trace, "utf8").trim(), localOwner + " " + localOwner);
+  assert.equal(statSync(dest).uid, localOwner);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "one");
+});
+
+test("a missing source folder is a completed empty page for previews and writes", async (t) => {
+  const { src, dest, to, send, reserve, store } = await folders(t);
+  await reserve();
+  for (const dry of [true, false]) {
+    const reply = await send({ dry });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.done, true);
+    assert.equal(reply.body.next, null);
+    assert.equal(reply.body.closed, undefined);
+    assert.equal(reply.body.same, true);
+    assert.equal(reply.body.written, 0);
+    assert.equal(reply.body.refused.count, 0);
+    for (const kind of ["file", "link", "folder"]) assert.deepEqual(reply.body.counts[kind], { count: 0, bytes: 0 });
+    assert.equal(to.requests.at(-1).disks.target, undefined);
+    assert.equal(existsSync(src), false);
+    assert.equal(existsSync(dest), false);
+  }
+  assert.deepEqual(await store.settings.all({ prefix: "archil.import-move." }), []);
+});
+
+for (const pass of ["planning", "writing"]) {
+  test(`a late file gets a fresh page after time runs out during ${pass}`, async (t) => {
+    const { src, dest, put, send, reserve, to } = await folders(t);
+    await reserve();
+    put(src, "home/a", "first");
+    put(src, "home/b", "second");
+    chmodSync(join(src, "home/b"), 0o755);
+    // Advance the clock on the first file. The next file needs more time than remains.
+    to.beforeRun = (command) => command.replace("import base64,", `import os, subprocess, time
+open_file = os.open
+run = subprocess.run
+def slow_read(path, *a, **kw):
+    if not apply and "${pass}" == "planning":
+        if path.endswith("/a"):
+            time.monotonic = lambda: deadline - 5
+        if path.endswith("/b") and remaining() < 10:
+            raise TimeoutError()
+    return open_file(path, *a, **kw)
+def slow_copy(argv, **kw):
+    if "${pass}" == "writing":
+        if argv[-2].endswith("/a"):
+            time.monotonic = lambda: deadline - 5
+        if argv[-2].endswith("/b") and kw["timeout"] < 10:
+            raise subprocess.TimeoutExpired("cp", kw["timeout"])
+    return run(argv, **kw)
+os.open = slow_read
+subprocess.run = slow_copy
+import base64,`);
+    const first = await send({});
+    assert.equal(first.status, 200, first.text);
+    assert.equal(first.body.next, "home/a", first.text);
+    assert.equal(first.body.done, false);
+    assert.equal(first.body.programs, 0);
+    assert.deepEqual(first.body.counts.file, { count: 1, bytes: 5 });
+    assert.equal(readFileSync(join(dest, "home/a"), "utf8"), "first");
+    assert.deepEqual(readdirSync(join(dest, "home")), ["a"]);
+    const last = await send({ cursor: first.body.next });
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.next, null);
+    assert.equal(last.body.programs, 1);
+    assert.deepEqual(last.body.counts.file, { count: 1, bytes: 6 });
+    assert.equal(readFileSync(join(dest, "home/b"), "utf8"), "second");
+    for (const { body } of [first, last]) {
+      assert.equal(body.written, 1);
+      assert.equal(body.same, true);
+      assert.deepEqual(body.different, []);
+      assert.deepEqual(body.refused, { count: 0, paths: [] });
+    }
+  });
+}
+
+test("finished pages keep only short hashes and the journal for 20000 files fits under one megabyte", async (t) => {
+  const { src, put, send, reserve, store } = await folders(t);
+  await reserve();
+  for (let i = 0; i < 20_000; i++) put(src, "home/document-" + i, String(i));
+  let cursor, written = 0;
+  do {
+    const page = await send({ cursor });
+    assert.equal(page.status, 200, page.text);
+    assert.equal(page.body.same, true, page.text);
+    assert.ok(page.body.written > 0);
+    written += page.body.written;
+    assert.ok(written <= 20_000);
+    const [journal] = await store.settings.all({ prefix: "archil.import-move." });
+    const text = JSON.stringify(journal.value);
+    assert.ok(!text.includes("home/") && !text.includes(".import-"));
+    assert.ok(Buffer.byteLength(text) < 1_000_000);
+    assert.equal(Object.keys(journal.value.held).length, written);
+    if (page.body.done) {
+      for (const [path, content] of Object.entries(journal.value.held)) {
+        assert.match(path, /^[0-9a-f]{16}$/);
+        assert.match(content, /^[0-9a-f]{16}$/);
+      }
+    }
+    cursor = page.body.next;
+  } while (cursor);
+  assert.equal(written, 20_000);
 });

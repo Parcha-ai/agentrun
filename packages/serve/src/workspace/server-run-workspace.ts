@@ -59,7 +59,7 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
-    ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string }) => listDeep.call(workspace, dir, options) }),
+    ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string; readonly shallow?: boolean }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
     ...(fileEntry === undefined ? {} : { fileEntry: (path: string) => fileEntry.call(workspace, path) }),
     grep: (pattern, options) => workspace.grep(pattern, options),

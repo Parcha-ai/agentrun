@@ -1,5 +1,5 @@
 // EXPERIMENTAL. The server keeps the move journal outside both agent folders.
-// Only a path and its observed content identity can authorize a retry.
+// Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
 import { createHash, randomUUID } from "node:crypto";
 import { ApiError } from "../errors.js";
 import type { Settings } from "../store/index.js";
@@ -52,7 +52,7 @@ type Import = {
 
 type Plan = [path: string, wanted: string, existing: string | null][];
 type Permit = [wanted: string, existing: string | null, temporary: string];
-type Journal = { held: Record<string, string>; pending: Record<string, Permit>; cleanup?: string[]; madeRoot?: boolean };
+type Journal = { held: Record<string, string>; pending?: Record<string, Permit>; cleanup?: string[] };
 type Report = {
   counts: Record<string, { count: number; bytes: number }>;
   programs: number;
@@ -68,6 +68,7 @@ type Report = {
 };
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const shortHash = (text: string) => hash(text).slice(0, 16);
 const unknown = () => new ApiError("upstream_failed", "The import result is not known. Try again with the same part and move.", { retryable: true });
 const unsupported = () => new ApiError("precondition_failed", "Import requires disk exec with two folder mounts.");
 const busy = () => new ApiError("upstream_failed", "The folder is in use, try again.", { retryable: true });
@@ -119,7 +120,7 @@ async function execute(job: Import, deadline: number, step: object, sourceOnly =
       },
     }));
   } catch (error) {
-    if (!sourceOnly && !("allow" in step) && /configured subdirectory does not exist/i.test(diskMessage(error))) {
+    if (!("allow" in step) && /configured subdirectory does not exist/i.test(diskMessage(error))) {
       throw new MissingMount();
     }
     diskFailure(error);
@@ -141,7 +142,7 @@ function empty(run_reason?: RunReason) {
   if (run_reason) left_out.unexportable = 1;
   return { counts: { folder: none, link: none, file: none }, programs: 0, left_out, same: !run_reason,
     different: [], extra: 0, overlap: { count: 0, same: !run_reason }, refused: { count: 0, paths: [] }, written: 0, done: true, next: null,
-    ...(run_reason ? { run_reason } : { closed: true }) };
+    ...(run_reason ? { run_reason } : {}) };
 }
 
 type Inventory = {
@@ -159,14 +160,13 @@ export async function copyAgentFolder(job: Import) {
   const previous = await settings.get(key) as Journal | undefined;
   if (job.close) {
     if (previous && !(await settings.removeIf(key, previous))) throw busy();
-    return empty();
+    return { ...empty(), closed: true };
   }
   const reason = await job.runReason();
   if (reason) return empty(reason);
 
-  const unfinished = { ...previous?.pending };
   const cleanup = new Set(previous?.cleanup);
-  for (const [path, [, , temp]] of Object.entries(unfinished)) {
+  for (const [path, [, , temp]] of Object.entries(previous?.pending ?? {})) {
     cleanup.add(path.slice(0, path.lastIndexOf("/") + 1) + temp);
   }
 
@@ -179,40 +179,44 @@ export async function copyAgentFolder(job: Import) {
   } catch (error) {
     if (!(error instanceof MissingMount)) throw error;
     missing = true;
-    inventory = await execute(job, deadline, read, true);
+    try {
+      inventory = await execute(job, deadline, read, true);
+    } catch (sourceError) {
+      if (sourceError instanceof MissingMount) return empty();
+      throw sourceError;
+    }
   }
   const { plan, last, more, failed, omitted } = inventory;
   if (!Array.isArray(plan)) throw unknown();
   const held = { ...previous?.held };
   const allow: Record<string, Permit> = {};
   for (const [path, wanted, old] of plan) {
-    const prior = unfinished[path];
-    if (prior && old === prior[0]) held[path] = old;
-    delete unfinished[path];
-    if (wanted === old || (old !== null && old !== held[path])) continue;
+    const prior = previous?.pending?.[path];
+    const pathHash = shortHash(path);
+    if (prior && old === prior[0]) held[pathHash] = shortHash(old);
+    if (wanted === old || (old !== null && shortHash(old) !== held[pathHash])) continue;
     allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
   }
 
   const changed = await job.runReason();
   if (changed) return empty(changed);
-  const pending = { held, pending: { ...unfinished, ...allow }, cleanup: [...cleanup], madeRoot: !!previous?.madeRoot };
+  const pending = { held, pending: allow, cleanup: [...cleanup] };
   if (!job.dry) {
     await job.reserve();
     if (missing) {
-      // Conditional empty directory marker. A concurrently created folder keeps its owner.
-      pending.madeRoot = await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
+      await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
     }
     if (!await settings.replaceManyIf([{ key, was: previous, value: pending }])) throw busy();
   }
 
   // Recheck both identities under the write hold and verify each installed file.
-  const step = { allow, cleanup: [...cleanup], last, more, failed, madeRoot: pending.madeRoot };
+  const step = { allow, cleanup: pending.cleanup, last, more, failed };
   const report = await execute(job, deadline, step, missing && job.dry) as Report;
   if (!Array.isArray(report.written) || typeof report.done !== "boolean") throw unknown();
   if (!job.dry) {
     const saved = { ...held };
-    for (const path of report.written) saved[path] = allow[path]![0];
-    if (!await settings.replaceIf(key, pending, { held: saved, pending: unfinished })) throw busy();
+    for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
+    if (!await settings.replaceIf(key, pending, { held: saved })) throw busy();
   }
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };

@@ -190,7 +190,7 @@ def install(path, s, wanted, temporary):
             os.unlink(tmp)
 
 if write:
-    if args["madeRoot"]:
+    if info(dst).st_uid == 0:
         os.chown(dst, uid, uid, follow_symlinks=False)
     for path in cleanup:
         if parents(dst, path):
@@ -223,19 +223,23 @@ if not apply:
             more = True
             break
         used += cost
-        last = encode(path)
         if s is None or isinstance(s, str) or kind(s) == "folder":
+            last = encode(path)
             continue
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining())
             wanted = fingerprint(src + "/" + path, s, True)
             plan.append([path, identity(wanted), identity(target(path))])
         except TimeoutError:
+            if plan or failed:
+                more = True
+                break
             failed[path] = "timeout"
         except OSError:
             failed[path] = "read"
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
+        last = encode(path)
     answer(plan=plan, last=last, more=more, failed=failed, omitted=left)
 
 refused, different, written, folders = {}, {}, [], {}
@@ -290,7 +294,7 @@ for path, s, both in inventory():
     if last != cursor and time.monotonic() >= deadline - 2:
         more = True
         break
-    last = encode(path)
+    previous, last = last, encode(path)
     if s == "invalid":
         refuse(path)
         continue
@@ -301,21 +305,26 @@ for path, s, both in inventory():
             extra += 1
         continue
     k = kind(s)
+    if path in args["failed"]:
+        refuse(path, args["failed"][path] == "timeout")
+    else:
+        before = overlap.copy()
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining())
+            copy(path, s)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            # A later file gets the full budget at the start of the next page.
+            if counts["file"]["count"] or counts["link"]["count"]:
+                last, more, overlap = previous, True, before
+                break
+            refuse(path, True)
+        except (OSError, subprocess.CalledProcessError):
+            refuse(path)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
     counts[k]["count"] += 1
     counts[k]["bytes"] += s.st_size if k != "folder" else 0
     programs += int(k == "file" and bool(s.st_mode & 0o111))
-    if path in args["failed"]:
-        refuse(path, args["failed"][path] == "timeout")
-        continue
-    try:
-        signal.setitimer(signal.ITIMER_REAL, remaining())
-        copy(path, s)
-    except (TimeoutError, subprocess.TimeoutExpired):
-        refuse(path, True)
-    except (OSError, subprocess.CalledProcessError):
-        refuse(path)
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
 
 else:
     last = args["last"]
