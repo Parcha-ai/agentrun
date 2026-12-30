@@ -75511,7 +75511,7 @@
                   "until": {
                     "type": "string",
                     "format": "date-time",
-                    "description": "When the hold lets the computer go if no call comes first. Absent once released."
+                    "description": "When the hold lets the computer go if no call comes first. On a computer held with no agent (POST /computers/held), its `limits.max_seconds`' time where that is sooner. Absent once released."
                   },
                   "why": {
                     "enum": [
@@ -77614,7 +77614,7 @@
                   "until": {
                     "type": "string",
                     "format": "date-time",
-                    "description": "When the hold lets the computer go if no call comes first. Absent once released."
+                    "description": "When the hold lets the computer go if no call comes first. On a computer held with no agent (POST /computers/held), its `limits.max_seconds`' time where that is sooner. Absent once released."
                   },
                   "why": {
                     "enum": [

@@ -33,6 +33,7 @@ const { CALL_KIND, PROTOCOL_METHODS } = await import("../dist/computer-channel.j
 const { keptChord } = await import("../dist/timeline/computer.js");
 const { callRecordOf, MAX_KEPT_NAME, MAX_RECORDED_CALLS, MAX_TARGET_NAME, recordedClient, recordingCalls, shownName, unrecorded } = await import("../dist/computer-calls.js");
 const { entriesOf } = await import("../dist/computer-commands.js");
+const { uuidv7, uuidv7Ms } = await import("../dist/ids.js");
 const { CapSpent, journalHeld, startWithinCap } = await import("../dist/runner/held-run.js");
 const { channelCallOf, runChannelCall } = await import("../dist/runner/computer-channel.js");
 const { computerHold } = await import("../dist/workspace/computer-hold.js");
@@ -865,6 +866,19 @@ test("the run read's computer field reads the run's journal at most once, and ne
   assert.deepEqual(await reads("web"), ["ready", 0], "handed back");
   await store.settings.put(browserHoldKey("web"), { session: "ar-web-2", at: new Date().toISOString(), epoch: 1 });
   assert.deepEqual((await runComputerRead(store, "web", { status: "completed" }, { context: ctx })).computer?.state, "ended", "an ended run's browser is no one's, whatever row is left");
+});
+
+test("the run read's computer.held.until is the limit's time for a computer held with no agent, and the hold's own for an agent's held run, whatever its labels say", async (t) => {
+  const { server: store } = await setup(t, { hold: null });
+  const first = uuidv7();
+  const labels = { "agentrun.computer.walk": first, "agentrun.computer.max_seconds": "60" };
+  const at = Date.now();
+  for (const [id, hold] of [["no-agent", { minutes: 30, agent: false }], ["with-agent", { minutes: 30 }]]) {
+    await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1", labels }, { body: { input: { content: "x" }, title: "x", place: { mode: "runner" }, hold } });
+  }
+  const until = async (id) => (await runComputerRead(store, id, { status: "running" }, { context: ctx, entries: async () => [{ kind: "computer.held", data: { state: "waiting", at, minutes: 30 } }] })).computer.held.until;
+  assert.equal(await until("no-agent"), new Date(uuidv7Ms(first) + 60_000).toISOString());
+  assert.equal(await until("with-agent"), new Date(at + 30 * 60_000).toISOString());
 });
 
 test("served: hold on a run's create, the run read's computer.held, and the three routes, each refusing in words where the run is not up", async (t) => {
