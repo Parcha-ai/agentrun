@@ -1761,6 +1761,52 @@ test("the history after an end this terminal drew: the result of a call it had d
   assert.deepEqual(callsIn(await shown()), ["t-seen", "t-seen done"], "nothing left to interrupt");
 });
 
+test("words this terminal drew after an end, whose copy the history is too short to hold: the same words from elsewhere later are drawn again", async (t) => {
+  const made = await sessionLost(t, endOf(1, "Done."));
+  const { run, hub, shim, drawn, type } = made;
+  const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+  const missed = [["user", "go on"], ["assistant", "Done."]];
+  run.now = endOf(1, "Done.", [...before, ...missed]);
+  run.leave();
+  await drawnAre(made, missed);
+  run.back();
+  hub.history = { history: [userSaid("run-1", "typed here"), modelSaid("a-2", "Third.")], open: false, truncated: true };
+  await type("typed-1", "typed here");
+  await until(() => !shim.ended);
+  hub.send({ message: userSaid("b-2", "go on") });
+  hub.send({ message: modelSaid("a-3", "Done.") });
+  const all = [...missed, ["assistant", "Third."], ...missed];
+  for (const late = Date.now() + 3_000; (await drawn()).length < all.length && Date.now() < late; ) await sleep(10);
+  assert.deepEqual(await drawn(), all);
+});
+
+for (const [what, talk, words, history] of [
+  ["a typed message whose copy alone is in it marks nothing", [["user", "go on"], ["assistant", "Done."]], "typed here", []],
+  ["a typed message in the words of a drawn one that is not in it marks nothing", [["user", "go on"], ["assistant", "Done."]], "go on", []],
+  ["a typed message after words that were never drawn does not take the mark over them", [["user", "go on"], ["assistant", "Done."]], "typed here", [userSaid("b-0", "go on"), modelSaid("a-0", "Done."), userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle.")]],
+  ["an answer drawn alone, its timeline not read, marks nothing", undefined, "typed here", [userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle."), modelSaid("a-2", "Done.")]],
+]) {
+  test(`the history after an end this terminal drew: ${what}, so what it never drew is shown`, async (t) => {
+    const made = await sessionLost(t, endOf(1, "Done."));
+    const { run, hub, shim, shown, drawn, type } = made;
+    const before = textsOf(hub.history.history.filter((message) => message.type === "user" && typeof message.message.content === "string"));
+    run.now = endOf(1, "Done.", talk && [...before, ...talk]);
+    run.leave();
+    const first = talk ?? [["assistant", "Done."]];
+    await drawnAre(made, first);
+    // Without a history of its own, the latest part alone: what was never drawn, then what is typed.
+    const never = history.length ? history : [userSaid("b-1", "from elsewhere"), modelSaid("a-1", "Middle.")];
+    run.back();
+    hub.history = { history: [...never, callOf("t-1"), resultOf("t-1"), userSaid("run-1", words)], open: false, truncated: true };
+    await type("typed-1", words);
+    await until(() => !shim.ended);
+    const all = [...first, ["user", "from elsewhere"], ["assistant", "Middle."]];
+    for (const late = Date.now() + 3_000; (await drawn()).filter(([, text]) => text).length < all.length && Date.now() < late; ) await sleep(10);
+    await sleep(50);
+    assert.deepEqual([(await drawn()).filter(([, text]) => text), callsIn(await shown())], [all, ["t-1", "t-1 done"]]);
+  });
+}
+
 test("the history after a question, of which nothing was drawn: its calls and words all come", async (t) => {
   const { run, shown, drawn, type } = await sessionLost(t, ASKS);
   run.leave();

@@ -527,15 +527,17 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // cut, typed here or not, would be drawn under that answer.
       let taken = [];
       let lastUser;
-      // Where words drawn after an end stand in it (`here` with no uuid: one typed alone marks nothing), the turns up to the
-      // last copy are drawn: of what is not yet served there, only the result of a call already drawn is shown.
+      // Where the talk drawn after an end stands in it, the turns up to its last copy are drawn: of what is not yet served
+      // there, only the result of a call already drawn is shown. Neither a typed message (it has a uuid) nor an answer drawn
+      // `alone` says that what came before it was drawn: a typed one only takes the mark on over what has no words. Typed
+      // ones are matched first: the same words are not the talk's.
       let copied = -1;
-      if (here.some((one) => !one.uuid)) {
-        const left = [...here];
-        for (const [at, message] of frame.history.entries()) {
-          const n = isObject(message) && !uuids.has(message.uuid) ? copyIn(left, message) : -1;
-          if (n >= 0) left.splice(n, 1), (copied = at);
-        }
+      const left = [...here].sort((a, b) => !a.uuid - !b.uuid);
+      for (const [at, message] of frame.history.entries()) {
+        const n = isObject(message) && !uuids.has(message.uuid) ? copyIn(left, message) : -1;
+        if (n < 0) continue;
+        const [one] = left.splice(n, 1);
+        if (one.uuid ? copied >= 0 && frame.history.slice(copied + 1, at).every((between) => !isObject(between) || !saidIn(between).text) : !one.alone) copied = at;
       }
       for (const [at, message] of frame.history.entries()) {
         const text = message?.type === "user" && !toolOutput(message);
@@ -553,6 +555,9 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         }
         serve(names ? { ...message, user_message_uuid: ids.at(-1), user_message_uuids: ids } : message);
       }
+      // Words drawn after an end and not in this history (the latest part alone) are in no later one: what comes with the same
+      // words is new.
+      here.splice(0, Infinity, ...here.filter((one) => one.uuid));
       // Of an answer cut with the line no more pieces come: it is in the history, or comes whole.
       written();
       if (frame.open === false && last !== "result") idle();
@@ -625,7 +630,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (type === "user") serve({ type, uuid, message: { role: type, content: text } }), above.push(uuid);
       else serve({ type, message: { id: randomUUID(), role: type, content: [{ type: "text", text }] }, uuid, user_message_uuids: [...above] });
     }
-    here.push(...before, ...missed);
+    // An answer the talk could not be placed for is drawn alone.
+    here.push(...before, ...(placed ? missed : missed.map((one) => ({ ...one, alone: true }))));
     if (words && (again || words !== away?.words)) note(`agentrun: ${words}`), idle();
     away = { ...now, end: now.end ?? away?.end, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
