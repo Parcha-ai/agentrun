@@ -58,6 +58,7 @@ export interface components {
           held_usd?: number;
           needs_usd?: number;
           fresh_needs_usd?: number;
+          work_needs_usd?: number;
           least_cap_usd?: number;
           suggested_cap_usd?: number;
           allowance?: {
@@ -1529,6 +1530,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2250,6 +2252,7 @@ export interface components {
       held_usd?: number;
       needs_usd?: number;
       fresh_needs_usd?: number;
+      work_needs_usd?: number;
       least_cap_usd?: number;
       suggested_cap_usd?: number;
       allowance?: {
@@ -2497,6 +2500,7 @@ export interface components {
     };
     computer_calls_dropped?: number;
     tool_input?: Record<string, unknown>;
+    tool_input_described?: true;
     tool_result_cut?: {
       kept: number;
       whole: number;
@@ -3610,6 +3614,16 @@ export interface operations {
       s3Url?: string;
       s3UrlFrom?: "region" | "given";
       image?: string;
+    };
+  };
+  deleteWorkspaceDisk: {
+    body: never;
+    answer: {
+      on: boolean;
+      workspace_disk: null;
+      removed: {
+        disk_id: string;
+      } | null;
     };
   };
   deleteWorkspaceDiskFile: {

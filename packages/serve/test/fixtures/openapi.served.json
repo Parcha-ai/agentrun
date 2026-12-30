@@ -108,6 +108,7 @@
         "POST /workspace/archil/test",
         "GET /workspace/disk",
         "POST /workspace/disk",
+        "DELETE /workspace/disk",
         "GET /workspace/disk/files",
         "GET /workspace/disk/files/{path}",
         "PUT /workspace/disk/files/{path}",
@@ -523,6 +524,7 @@
         "TimelineRow.media_job",
         "TimelineRow.computer_calls_dropped",
         "TimelineRow.tool_input",
+        "TimelineRow.tool_input_described",
         "TimelineRow.tool_result_cut",
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
@@ -1269,7 +1271,7 @@
           "agents"
         ],
         "summary": "Delete an agent another system owns, or purge an archived agent made here",
-        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
+        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. The agent's folder on its workspace's disk stays, unless the server is set to delete it (`AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1`). Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -20270,6 +20272,88 @@
           },
           "424": {
             "description": "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "delete": {
+        "x-agentrun-serve": "archil/1",
+        "operationId": "deleteWorkspaceDisk",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it",
+        "description": "Deletes the request's workspace's disk at Archil (DELETE /api/disks/{id}), with every file on it, and then forgets it; a request with no `AgentRun-Workspace` header deletes the server's own alone. A disk a cut-off create left under the workspace's name, with nothing stored, is found and deleted too. Refused with 412 precondition_failed, changing nothing: while the workspace has any agent (archived ones count), while a live run is on the disk, while a computer holds a folder of it, or in Mode 1 with a disk stored (with none stored, Mode 1 answers 200 with `on: false`). The disk is marked as being deleted before these are checked: meanwhile POST /workspace/disk is 412, its files are 503, and a run or pane on it is refused. 200 once Archil answers the disk is gone. 424 upstream_failed when Archil does not say who holds a folder (nothing is changed), or when the delete is sent and not confirmed: the disk then stays unused, and calling this again goes on from there. It answers within about 40 seconds: 503 unavailable, changing nothing, when another call for the workspace's disk is still running then.",
+        "responses": {
+          "200": {
+            "description": "The workspace's disk deleted, or none to delete. `removed` is always there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "on",
+                    "workspace_disk",
+                    "removed"
+                  ],
+                  "properties": {
+                    "on": {
+                      "type": "boolean",
+                      "description": "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here."
+                    },
+                    "workspace_disk": {
+                      "type": "null"
+                    },
+                    "removed": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "disk_id"
+                          ],
+                          "properties": {
+                            "disk_id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The disk deleted at Archil, or null when the workspace had none."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "424": {
+            "description": "`upstream_failed`: Archil did not answer who holds a folder, or did not confirm the delete (refused, or not reached).",
             "content": {
               "application/json": {
                 "schema": {
@@ -70927,6 +71011,11 @@
                                 "minimum": 0,
                                 "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                               },
+                              "work_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
+                              },
                               "least_cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
@@ -75553,6 +75642,11 @@
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                   },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -78368,6 +78462,11 @@
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
                   },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
+                  },
                   "least_cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -79618,6 +79717,11 @@
             "additionalProperties": true,
             "description": "On a `tool_use` row of a timeline read with `calls=whole` alone: the call's arguments as the agent sent them, each string through the run's redaction (a value this server holds, or text shaped like a key, reads `[redacted]`). Its names, values and brackets together are cut at 120000 characters, the bound `tool_result_text` has, in order, each name and value at least one character and each array or object its two brackets: the name or string that reaches it is cut there, a number, boolean or null that would pass it shows as `...`, an array or object then ends with one `...` (an item, or a `...` name), and a value past it shows as `...`. Its URLs keep their query values, as an approval's arguments do. Absent when the call's arguments are withheld whole, as they are when a held value is split across two of their strings, or across a property name and its value (the row's `tool_input_preview` then reads `[redacted]`), and absent otherwise.",
             "x-agentrun-serve": "callswhole/1"
+          },
+          "tool_input_described": {
+            "const": true,
+            "description": "On a `tool_use` row whose `tool_input_preview` is what the agent says of its call, the `description` it gave beside a `command` or `code`, and not the command or code: a client that shows it as the command would show words nobody ran. On `tool_use` rows alone. Never on a call of another's tool (an MCP server's), nor where a `description` stands without a command, as a ticket's text does, nor on a script's row once its preview names the tools it called, nor where the arguments are withheld whole. Without it nothing is said of where the preview comes from. The arguments themselves are in a `calls=whole` read.",
+            "x-agentrun-serve": "toolinputdescribed/1"
           },
           "tool_result_cut": {
             "type": "object",

@@ -875,6 +875,50 @@ test("a stop during the wait for a pause ends it at once and puts the row's own 
   assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waited stopped"]);
 });
 
+test("a wait cut after the row's own end is over leaves the box to the run's next claim for a whole keep more, and that claim takes the same box; one with no next claim is the janitor's after it", async t => {
+  const { account, one, deps, claim, kept, janitor } = await pausingBox(t);
+  const told = [];
+  for (const [epoch, minutes] of [[5, 26], [7, 55]]) {
+    const cut = new AbortController();
+    const next = assert.rejects(claim(epoch, { signal: cut.signal, onPauseWait: (waiting) => void told.push([epoch, waiting]) }));
+    await soon();
+    one.clock.now = T0 + minutes * MINUTE;
+    assert.deepEqual((await janitor()).ended, [], "held while the claim waits");
+    cut.abort(new Error("the runner stops"));
+    await next;
+    assert.deepEqual(await deps.store.settings.get(keptKeyOf("run-1")), { ...kept, until: T0 + minutes * MINUTE + KEEP_MS });
+    assert.deepEqual((await janitor()).ended, [], "nobody ends it before the next claim");
+    one.clock.now += 9 * MINUTE;
+  }
+  account.endPause(kept.id);
+  assert.equal((await claim(9, { onPauseWait: (waiting) => void told.push([9, waiting]) })).replaced, undefined);
+  assert.deepEqual(told, [[5, true], [5, false], [7, true], [7, false]], "told as each wait began and as it was over; a claim that waits for nothing tells nothing");
+  assert.equal(account.named("create").length, 1, "the same box: none made");
+  assert.deepEqual([account.named("delete"), account.named("stop")], [[], []]);
+
+  const left = await pausingBox(t);
+  const cut = new AbortController();
+  const next = assert.rejects(left.claim(5, { signal: cut.signal }));
+  await soon();
+  left.one.clock.now = T0 + 26 * MINUTE;
+  cut.abort(new Error("the runner stops"));
+  await next;
+  left.account.endPause(left.kept.id);
+  left.one.clock.now += KEEP_MS + 1;
+  assert.deepEqual((await left.janitor()).ended, [left.kept.name]);
+});
+
+test("the end of the wait for a pause is told before the box is sent anything", async t => {
+  const { account, claim, kept } = await pausingBox(t);
+  const seen = [];
+  const next = claim(5, { onPauseWait: (waiting) => void seen.push([waiting, account.named("resume").length]) });
+  await soon();
+  account.endPause(kept.id);
+  await next;
+  assert.deepEqual(seen, [[true, 0], [false, 0]]);
+  assert.equal(account.named("resume").length, 1);
+});
+
 test("a row whose claiming runner died while it waited is the janitor's again after 31 minutes: the box is not left standing", async t => {
   const { account, one, deps, kept, janitor } = await pausingBox(t);
   const { takeKept } = await import("../dist/workspace/computer-kept.js");

@@ -298,6 +298,10 @@ export interface ComputerForClaimDeps {
    *  a new one started in its place (computer-lost.ts lostRecreatedWords). The run's caller says it on the run's
    *  timeline. */
   readonly onComputerNote?: (words: string) => void;
+  /** Told as the claim begins to wait for the pause of the run's kept computer to end (true), and as that wait is over,
+   *  before the computer is sent anything (false). Meanwhile the claim holds nothing that is at work, so a runner that
+   *  drains hands the run on (LoopDeps.heldForClients). Absent: nothing is told. */
+  readonly onPauseWait?: (waiting: boolean) => void;
   /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
@@ -3213,7 +3217,15 @@ export async function computerForClaim(
       let overtaken = false;
       /** Whether this claim began to take the mark off its row (keptTaken). */
       let tookOff = false;
+      /** Told once each way (ComputerForClaimDeps.onPauseWait). */
+      let toldWait = false;
+      const tellWait = (waiting: boolean): void => {
+        if (toldWait === waiting) return;
+        toldWait = waiting;
+        deps.onPauseWait?.(waiting);
+      };
       const waited = (then: "same" | "new" | "stopped") => {
+        tellWait(false);
         if (pausedAt === undefined) return;
         (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(then === "new" ? { level: "warn" } : {}) }));
         pausedAt = undefined;
@@ -3274,7 +3286,9 @@ export async function computerForClaim(
           saidWaiting = waitingKept(settings, launch.runId, mark, fence).then((row) => void (taking = row), (error: unknown) => void (lost = error instanceof Fenced ? error : undefined));
           (deps.log ?? stderrLog)(logLine("paused_computer_wait", { run: launch.runId, provider: entry.id }));
           deps.onComputerNote?.(returningWords(record.kind));
+          tellWait(true);
         }, onWake: async () => {
+          tellWait(false);
           await saidWaiting;
           saidWaiting = undefined;
           if (!lost && taking) {
@@ -3377,7 +3391,11 @@ export async function computerForClaim(
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
-          await untakeKept(settings, launch.runId, taking, fence, ownUntil(record)).catch(() => false);
+          // One held past its own end while this claim took it (takeKept) has at least a whole keep from now, for the run's
+          // next claim: its own end may be long over.
+          const own = ownUntil(record);
+          const until = taking.taker === undefined ? own : await storeClock().then((at) => Math.max(own, at + KEEP_MS), () => own);
+          await untakeKept(settings, launch.runId, taking, fence, until).catch(() => false);
           // The row names this runner's listener now: let go, so its next claim is dialed and not this one.
           if (taking.from !== undefined) deps.dialHandover?.letGo(record.name);
           throw error;
