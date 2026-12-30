@@ -16,7 +16,7 @@ import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, 
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -820,6 +820,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           session.settled();
           // As settleOpenTurn: no client's turn starts under the carried message's id.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+        },
+        // A prompt submitted after the stop may still be waiting for its first placement.
+        get stopped() {
+          const state = drive.state();
+          return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {

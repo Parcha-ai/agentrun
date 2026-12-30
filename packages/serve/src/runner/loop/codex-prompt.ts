@@ -8,7 +8,7 @@ import { findData, type Gate } from "../loop.js";
  *  its command's take. Sends are serial. If the runner died in between, the sole prompt after that mark
  *  in the main session is this command's, even when Codex assigned its own id. An open session delivers
  *  pending prompts and checks its mirrored thread for placed ones on recover(). */
-export async function savedCodexPrompt(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context): Promise<number | undefined> {
+export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context): Promise<{ command: number; stopped: boolean } | undefined> {
   // Only an open turn can still deliver an answer. Before the first turn, the prompt also carries the
   // original input, so leave both lines to the normal first-input path.
   if (session.state !== "open_turn" || !session.holds || !root.some((entry) => entry.kind === KINDS.turnStart)) return;
@@ -32,5 +32,11 @@ export async function savedCodexPrompt(root: readonly EntryRecord[], key: string
     if (page.next === undefined || Number(page.items.at(-1)?.id) <= Number(mark.id)) break;
     cursor = page.next;
   }
-  if (prompt && session.holds(prompt)) return command;
+  if (!prompt) return;
+  // A placed message can still be held after its stop. A stop before the send mark belongs to an earlier turn.
+  if (session.stoppedUnread?.(prompt) || session.stoppedUnread?.() || session.stopped ||
+      root.slice(root.indexOf(mark) + 1).some((entry) => entry.kind === KINDS.turnEnd && (entry.data as { status?: string }).status === "interrupted")) {
+    return { command, stopped: true };
+  }
+  if (session.holds(prompt)) return { command, stopped: false };
 }

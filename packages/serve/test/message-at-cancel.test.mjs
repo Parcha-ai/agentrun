@@ -481,3 +481,44 @@ test("codex: the first input and the follow-up each appear once when another run
   const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
   assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Remember the word heron.", words]);
 });
+
+test("codex: a stopped follow-up stays stopped when another runner takes over", { timeout: 120_000 }, async (t) => {
+  const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
+  const loss = loseAtMessage(t);
+  const at = await running(t, "codex", { first: "answered", rounds: 2, harnessTable });
+  at.letGo();
+  await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the first answer");
+
+  // Hold the sender before it writes the follow-up. Stop the turn as a terminal does, then lose the runner
+  // once the session has recorded the stop and before the conversation has it.
+  const sent = Promise.withResolvers();
+  const lost = Promise.withResolvers();
+  t.mock.method(boundary, "sent", (session) => {
+    sent.resolve(session);
+    return lost.promise;
+  }, { times: 1 });
+  const words = "Also say the word crane.";
+  const message = await at.say(words, KEY_ONE);
+  const session = await sent.promise;
+  await at.request(2);
+  await loss.saved(2);
+  assert.equal(times(at.posts()[1], words), 1);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, "interrupted");
+  await session.stopCalls();
+  const { epoch } = await at.store.runs.get(at.id);
+  await at.crashRunner();
+  lost.reject(new Error("the runner died"));
+  at.letGo(2);
+
+  const run = await until(async () => {
+    const row = await at.store.runs.get(at.id);
+    return row.epoch > epoch && row.runner === null && row;
+  }, 60_000, "the next runner to finish");
+  assert.equal(at.posts().length, 2, "nothing asked after the stop");
+  assert.equal(run.state, "stopped");
+  const command = (await at.store.commands(at.id, 0)).find((one) => one.body.message_id === message);
+  assert.ok(command?.takenAt != null, "the stopped message is accounted for");
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  assert.equal(rows.filter((row) => row.kind === "user_message" && row.text === words).length, 1);
+});
