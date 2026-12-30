@@ -67,6 +67,8 @@ export interface ScreenRules {
   /** Its hub tells a question the session is held on (`question`, and `questions` on a history), and a client's turn
    *  names the one it answers (`question_asked_at`): Claude's. */
   readonly question?: true;
+  /** A history names the answers a person stopped (`stopped`): Claude's. */
+  readonly stopped?: true;
   /** A history says its conversation's model (pi's terminal UI shows it). */
   readonly model?: true;
   /** A message that holds a file's lines, each a string of its own, without them where the redactor would cut something
@@ -116,6 +118,7 @@ export const CLAUDE_SCREEN: ScreenRules = {
   frameMax: CLAUDE_FRAME_MAX,
   answer: "control_response",
   question: true,
+  stopped: true,
   take: (event, ack) => {
     if (event.type !== "user" && event.type !== "control_request") return typeof ack === "string" ? { refused: ack } : undefined;
     if (event.type === "user" && ack === undefined) return undefined;
@@ -168,6 +171,19 @@ const shown = (message: Frame, redact: (text: string) => string, kept: ReadonlyS
   return text !== undefined ? (JSON.parse(text) as Frame) : withheldMessage(message, redact, "[redacted]", kept);
 };
 
+/** A history's stopped answers, each rebuilt from its fields and redacted whole; one the redactor leaves no longer JSON has
+ *  its text withheld, or is dropped where its ids would carry a held value. */
+function stoppedShown(stopped: unknown, redact: (text: string) => string): Frame[] {
+  return (Array.isArray(stopped) ? stopped : []).filter(isObject).flatMap(({ id, text, steered }) => {
+    if (typeof id !== "string" || typeof text !== "string") return [];
+    const taken = Array.isArray(steered) ? { steered: steered.filter((one): one is string => typeof one === "string") } : {};
+    const whole = redactedWhole({ id, text, ...taken }, redact);
+    if (whole !== undefined) return [JSON.parse(whole) as Frame];
+    const bare = redactedWhole({ id, text: "[redacted]", ...taken }, redact);
+    return bare !== undefined ? [JSON.parse(bare) as Frame] : [];
+  });
+}
+
 /** A frame of the hub's as a client is sent it (its text), or undefined (dropped): a history, a message, or an ack,
  *  each rebuilt from its own fields and redacted (above), by `rules`. `withheld`: an answer's words in place of ones the
  *  redactor left no longer JSON. `held`: the values `redact` cuts, each covered also where a message says it over several
@@ -181,7 +197,8 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
-    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
+    const stopped = rules.stopped ? stoppedShown(frame.stopped, redact) : [];
+    const out = JSON.stringify({ history, ...(stopped.length > 0 ? { stopped } : {}), open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
     // would change it (a held value across two messages), never sent with one made by putting them side by side.
     try {

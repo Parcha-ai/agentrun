@@ -1081,6 +1081,79 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
   });
 }
 
+// An answer a person stops while it is written is not in Claude Code's transcript, so a history names it in a field of its
+// own, off the run's record.
+const STORY = "The keeper climbed the stairs at dusk.";
+
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a terminal that joins after a stopped answer is told it, under the message its turn began with; a turn stopped before a word, and one that ended whole, add none`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    // Enough past the story for the front to stream it while it holds back the tail for redaction.
+    const written = (which) => `${STORY} ${which}: the key is ${KEY}. ${"more ".repeat(200)}`;
+    const newest = (body) => JSON.stringify(body.messages.at(-1));
+    const gateway = await startFauxGateway({
+      hang: ({ body }) => newest(body).includes("think first"),
+      begin: ({ body }) => newest(body).includes("tell the story"),
+      text: ({ body }) => (newest(body).includes("tell the story") ? written(newest(body).includes("again") ? "two" : "one") : "Answered."),
+    });
+    t.after(() => gateway.close());
+    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: gateway.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
+    const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
+    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    const idle = () => until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 90_000);
+    const asked = (words) => until(() => gateway.requests.some(({ method, body }) => method === "POST" && newest(body).includes(words)), `the model asked ${words}`, 120_000);
+    const say = (words) => {
+      const uuid = randomUUID();
+      tui.send({ event: { type: "user", uuid, message: { role: "user", content: words } }, ack: uuid });
+      return uuid;
+    };
+    const answered = async (words) => {
+      const before = results(tui);
+      say(words);
+      await until(() => results(tui) > before, `${words} answered`, 120_000);
+      await idle();
+    };
+    const stopped = async (words, inTheMiddle) => {
+      const [before, live] = [results(tui), tui.got.filter((f) => f.live?.text).length];
+      const uuid = say(words);
+      await asked(words);
+      if (inTheMiddle) await until(() => tui.got.filter((f) => f.live?.text).length > live, "the answer as it is written", 60_000);
+      // Claude Code saves what it was sent a moment after it asks its model: a person's Esc comes later than that.
+      await until(() => writtenDown(store, id, words), "its message in the CLI's own record", 60_000);
+      const request_id = randomUUID();
+      tui.send({ event: { type: "control_request", request_id, request: { subtype: "interrupt" } } });
+      await until(() => results(tui) > before, "the stopped turn's end", 60_000);
+      await idle();
+      return uuid;
+    };
+    const joins = async () => {
+      const later = await attachClaude(t, url, token, id);
+      await until(() => later.got.some((f) => Array.isArray(f.history)), "its history");
+      await later.close();
+      return later.got.find((f) => Array.isArray(f.history));
+    };
+    const entry = (uuid, which) => ({ id: uuid, text: written(which).replace(KEY, "[redacted]") });
+
+    await answered("say hello");
+    assert.equal((await joins()).stopped, undefined, "nothing stopped yet");
+    const one = await stopped("tell the story", true);
+    const first = await joins();
+    assert.deepEqual(first.stopped, [entry(one, "one")]);
+    assert.ok(first.history.some((message) => message.type === "user" && message.uuid === one), "named as the history names it");
+    await stopped("think first", false);
+    assert.deepEqual((await joins()).stopped, [entry(one, "one")], "stopped before a word: none of its own");
+    const two = await stopped("tell the story again", true);
+    await answered("thank you");
+    const last = await joins();
+    assert.deepEqual(last.stopped, [entry(one, "one"), entry(two, "two")], "both, in order");
+    assert.ok(!JSON.stringify(last).includes(KEY), "a value the run holds is covered");
+    await tui.close();
+  });
+}
+
 // A question asked while the run's session is held open (a browser is up): no line closes, so the terminals are told it
 // by a frame of its own.
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;

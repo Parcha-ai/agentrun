@@ -56,24 +56,53 @@ function answerNote(entries: readonly Row[], answer: number, text: string, redac
   return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n<stopped-answer>\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
 }
 
-/** A CLI's stopped answer the model has not been told, over the record on the root's `entries`: what it had written
- *  since its last call or message in the newest turn that said or did anything, where a person's stop ended that turn.
- *  A turn with neither (a message stopped before the model was asked) leaves the one before it the newest. */
-export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
+/** A CLI's turns over the record on the root's `entries` that said or did anything, oldest first: `at`, the entry that says
+ *  how it ended; `after`, the end of the turn before it (0: none); `text`, where a person's stop ended it, what its model
+ *  had written since its last call or message, else none. A turn with neither (a message stopped before the model was
+ *  asked) is no turn here. */
+function workedTurns(entries: readonly Row[]): { readonly at: number; readonly after: number; readonly text: string }[] {
   let said = "";
   let worked = false;
-  let newest: { readonly at: number; readonly text: string } | undefined;
+  let after = 0;
+  const turns: { at: number; after: number; text: string }[] = [];
   for (const { id, kind, data } of entries) {
     const { role, text, byPerson } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown };
     if (kind === KINDS.message && role === "model") [said, worked] = [said + String(text ?? ""), true];
     else if (kind === KINDS.callStart || kind === KINDS.callEnd) [said, worked] = ["", true];
     else if (kind === KINDS.turnStart || kind === KINDS.message || kind === KINDS.input) said = "";
-    else if (kind === KINDS.turnEnd && worked && id !== undefined) {
-      newest = { at: id, text: byPerson === true ? said : "" };
-      [said, worked] = ["", false];
+    else if (kind === KINDS.turnEnd && id !== undefined) {
+      if (worked) {
+        turns.push({ at: id, after, text: byPerson === true ? said : "" });
+        [said, worked] = ["", false];
+      }
+      after = id;
     }
   }
+  return turns;
+}
+
+/** A CLI's stopped answer the model has not been told: that of the newest turn that said or did anything (workedTurns). */
+export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
+  const newest = workedTurns(entries).at(-1);
   return newest && answerNote(entries, newest.at, newest.text, redact);
+}
+
+/** Every answer a person stopped while a CLI wrote it, oldest first (workedTurns). */
+export const cliStoppedTurns = (entries: readonly Row[]) => workedTurns(entries).filter(({ text }) => text.trim() !== "");
+
+/** Each of `turns` with the submission it began with, by the session's own records (`sessions`: the entries of its
+ *  conversations): the first one placed, or carried again by a recovery, between the end of the turn before and its own.
+ *  A turn with none is left out. */
+export function openedBy<T extends { readonly at: number; readonly after: number }>(turns: readonly T[], sessions: readonly Row[]): (T & { readonly submission: string })[] {
+  const placed = sessions.flatMap(({ id, kind, data }) => {
+    const effect = (kind === "kernel.start" ? data : undefined) as { name?: unknown; input?: { ids?: readonly unknown[] } } | undefined;
+    const first = effect?.name === "place" || effect?.name === "covers" ? effect.input?.ids?.[0] : undefined;
+    return id !== undefined && typeof first === "string" ? [{ id, first }] : [];
+  }).sort((one, other) => one.id - other.id);
+  return turns.flatMap((turn) => {
+    const opener = placed.find(({ id }) => id > turn.after && id < turn.at);
+    return opener ? [{ ...turn, submission: opener.first }] : [];
+  });
 }
 
 /** pi's: its newest answer, where a stop cut it (pi keeps what was written and leaves it out of its next request). Asked

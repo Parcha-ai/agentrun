@@ -37,6 +37,7 @@ import { PI_SCREEN } from "./pi-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { MIN_SECRET } from "../redact/secrets.js";
+import type { SessionKeyData } from "./journal-kinds.js";
 import { coveredEdges, endsCut, FRAGMENT_MIN } from "./redact.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 import { unbegunMessages } from "./unbegun-messages.js";
@@ -75,6 +76,8 @@ export interface AttachDoor {
   submit(text: string, id: string, caller?: AttachCaller, again?: boolean, asked?: string | null): Promise<void>;
   /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
   question?(): Promise<HeldQuestion | undefined>;
+  /** The answers a person stopped (attachStopped), for a Claude client's history. */
+  stopped?(): Promise<readonly StoppedAnswer[]>;
   interrupt(named?: boolean): Promise<boolean | void>;
   /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
   stopWaiting?(id: string): Promise<boolean>;
@@ -345,7 +348,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
     const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
     return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
-  }, ...(given.question ? { question: () => given.question!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
+  }, ...(given.question ? { question: () => given.question!() } : {}), ...(given.stopped ? { stopped: () => given.stopped!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -691,7 +694,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), ...(opts.door.stopped ? { stopped: opts.door.stopped } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),
@@ -1250,6 +1253,34 @@ export async function attachQuestion(store: Store, sealKey: Buffer, runId: strin
   const { momentOverStore } = await import("../store-view.js");
   const moment = await momentOverStore(store, runId, { origin: "", serverSecrets: () => [], sealKey });
   return moment?.questionAskedAt !== undefined && moment.questionWords !== undefined ? { text: moment.questionWords, asked_at: moment.questionAskedAt } : undefined;
+}
+
+/** An answer a person stopped while it was written: the text, as the run's record has it, and the submission its turn
+ *  began with. */
+export interface StoppedAnswer {
+  readonly submission: string;
+  readonly text: string;
+}
+/** Every answer a person stopped in run `runId`, a CLI's, oldest first, off its journal. */
+export async function attachStopped(store: Store, runId: string): Promise<readonly StoppedAnswer[]> {
+  const [{ BACKGROUND_CONTEXT }, { ROOT_CONVERSATION_ID }, { cliStoppedTurns, openedBy }, { KINDS }] = await Promise.all([import("@earendil-works/chord/context"), import("@earendil-works/pi-durable"), import("./loop/computer-notes.js"), import("./journal-kinds.js")]);
+  const journal = store.readJournal(runId);
+  const entriesIn = async (conversationId: typeof ROOT_CONVERSATION_ID) => {
+    const entries = [];
+    for (let cursor: unknown = undefined; ; ) {
+      const page = await journal.scanEntries({ conversationId, order: "ascending" }, 500, cursor as never, BACKGROUND_CONTEXT);
+      entries.push(...page.items);
+      if (page.next === undefined) return entries;
+      cursor = page.next;
+    }
+  };
+  const root = await entriesIn(ROOT_CONVERSATION_ID);
+  const turns = cliStoppedTurns(root);
+  if (turns.length === 0) return [];
+  // The sessions' conversations alone: the root names each.
+  const sessions = root.flatMap((entry) => (entry.kind === KINDS.sessionKey ? [(entry.data as unknown as SessionKeyData).conversation] : []));
+  const records = await Promise.all(sessions.map((id) => entriesIn(id as unknown as typeof ROOT_CONVERSATION_ID)));
+  return openedBy(turns, records.flat()).map(({ submission, text }) => ({ submission, text }));
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is

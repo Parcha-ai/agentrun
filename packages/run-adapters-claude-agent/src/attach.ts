@@ -46,6 +46,9 @@ export interface AttachDoor {
   /** The question the run waits on now, and when it was asked; undefined when it waits on none. Absent: a client is told
    *  no question. */
   question?(): Promise<{ readonly text: string; readonly asked_at: string } | undefined>;
+  /** The answers a person stopped while they were written, oldest first, off the run's record: each one's text, and the
+   *  submission its turn began with. Absent, or a read that fails: a history names none. */
+  stopped?(): Promise<readonly { readonly submission: string; readonly text: string }[]>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
    *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
   interrupt(): Promise<boolean | void>;
@@ -102,6 +105,8 @@ export const HISTORY_MAX = 128 << 10;
 /** The longest tool result a history holds, in characters of its JSON: a longer one is said as its size (shortResults),
  *  never cut, so no piece of a value the host's redaction looks for is left. */
 export const HISTORY_RESULT_MAX = 4_000;
+/** How long a history waits for the run's record of its stopped answers: past it, it goes without them. */
+export const STOPPED_WAIT_MS = 5_000;
 /** How many of the ids sent live or taken by a client's turn the hub keeps, to refuse a client's turn under one of them
  *  (the journal has them a moment later). */
 const WIRE_KEPT = 4096;
@@ -256,6 +261,60 @@ function shortResults(message: Frame): Frame {
   if (!cut) return message;
   const { tool_use_result: _result, ...rest } = message;
   return { ...rest, message: { ...inner, content } };
+}
+
+/** A history's message with what places it in a turn: the submissions its line carries, and whether it was taken into a
+ *  turn that was running (a `queued_command`), so it began none. */
+interface Past {
+  message: Frame;
+  readonly submissions: readonly string[];
+  readonly taken: boolean;
+}
+
+/** An answer a person stopped, as a history names it: the message its turn began with, what was written and not sent whole,
+ *  and the messages taken into that turn, which stand above it. */
+export interface Stopped {
+  readonly id: unknown;
+  readonly text: string;
+  readonly steered?: readonly unknown[];
+}
+
+const blocksOf = (message: Frame): Frame[] => {
+  const content = (message.message as { content?: unknown } | undefined)?.content;
+  return Array.isArray(content) ? (content as Frame[]) : [];
+};
+
+/** `answers` as a history of `past` names them, by the index of the message each turn began with. One whose turn's message
+ *  is not there is left out. What the turn holds whole since its last call or message taken is no part of the stopped
+ *  text: it is drawn from its own message. */
+function stoppedIn(past: readonly Past[], answers: readonly { readonly submission: string; readonly text: string }[]): Map<number, Stopped[]> {
+  const out = new Map<number, Stopped[]>();
+  const calls = (message: Frame) => blocksOf(message).some((block) => block?.type === 'tool_use' || block?.type === 'tool_result');
+  for (const { submission, text } of answers) {
+    const at = past.findLastIndex((one) => one.submissions.includes(submission));
+    if (at < 0) continue;
+    const steered: unknown[] = [];
+    let whole: string[] = [];
+    for (let next = at + 1; next < past.length; next += 1) {
+      const { message, taken } = past[next]!;
+      if (taken) {
+        steered.push(message.uuid);
+        whole = [];
+      } else if (calls(message)) whole = [];
+      else if (message.type !== 'assistant') break;
+      if (message.type === 'assistant') {
+        // A call ends what was written before it, in its own message too.
+        for (const block of blocksOf(message)) {
+          if (block?.type === 'tool_use') whole = [];
+          else if (block?.type === 'text' && typeof block.text === 'string') whole.push(block.text);
+        }
+      }
+    }
+    let rest = text;
+    for (const one of whole) if (rest.startsWith(one)) rest = rest.slice(one.length);
+    if (rest.trim()) out.set(at, [...(out.get(at) ?? []), { id: past[at]!.message.uuid, text: rest, ...(steered.length > 0 ? { steered } : {}) }]);
+  }
+  return out;
 }
 
 /** A drive's message as a client is sent it, or undefined: the main thread's alone, as the history has it (a sub-agent's
@@ -585,7 +644,7 @@ export class ClaudeAttachHub implements AttachTap {
     // The latest messages sent live go too unless the history holds them: the journal may not have them yet.
     this.joining.set(client, this.recent.map((one) => ({ message: one.message })));
     this.doors.set(client, door);
-    void this.history().then(({ frame, had }) => {
+    void this.history(door).then(({ frame, had }) => {
       const kept = this.joining.get(client);
       this.joining.delete(client);
       if (!open || !kept) return;
@@ -631,24 +690,52 @@ export class ClaudeAttachHub implements AttachTap {
     };
   }
 
-  /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages. A read that fails is said in the frame:
-   *  the client is told, never shown an empty conversation as the run's. */
-  private async history(): Promise<{ frame: Frame; had: Set<unknown> }> {
+  /** The run's stopped answers as its door reads them, none where the read fails or takes too long. */
+  private async stoppedAnswers(door: AttachDoor): Promise<readonly { readonly submission: string; readonly text: string }[]> {
+    if (!door.stopped) return [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([door.stopped(), new Promise<never>((_resolve, reject) => (timer = setTimeout(() => reject(new Error('timed out')), STOPPED_WAIT_MS)))]);
+    } catch (error) {
+      this.source.log?.('claude attach: the stopped answers could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The conversation so far, the latest HISTORY_MAX bytes of it, whole messages, with the answers a person stopped in the
+   *  turns it shows. A read that fails is said in the frame: the client is told, never shown an empty conversation as the
+   *  run's. */
+  private async history(door: AttachDoor): Promise<{ frame: Frame; had: Set<unknown> }> {
     const open = this.source.open() && this.last !== 'result';
     try {
-      const { lines, submissionOf } = await this.source.history();
-      const messages = lines.map((line) => lineMessage(line, submissionOf)).filter((one): one is Frame => one !== undefined).map(shortResults);
+      const [{ lines, submissionOf }, answers] = await Promise.all([this.source.history(), this.stoppedAnswers(door)]);
+      const past = lines.flatMap((line): Past[] => {
+        const message = lineMessage(line, submissionOf);
+        if (!message) return [];
+        const queued = line.type === 'attachment' ? (line.attachment as { source_uuid?: string }).source_uuid : undefined;
+        const submissions = [queued ?? line.uuid, ...joinedUuids(line)].flatMap((uuid) => (uuid ? [submissionOf(uuid) ?? []].flat() : []));
+        return [{ message: shortResults(message), submissions, taken: queued !== undefined }];
+      });
+      const stopped = stoppedIn(past, answers);
       let bytes = 0;
-      let from = messages.length;
+      let from = past.length;
       while (from > 0) {
         const at = from - 1;
-        if (wireBytes(messages[at]) > HISTORY_MAX) messages[at] = shortLarge(messages[at]);
-        if ((bytes += wireBytes(messages[at])) > HISTORY_MAX) break;
+        const one = past[at]!;
+        if (wireBytes(one.message) > HISTORY_MAX) one.message = shortLarge(one.message);
+        // A stopped answer too long for a history is said as its size, never cut.
+        const under = stopped.get(at)?.map((answer) => (wireBytes(answer as unknown as Frame) > HISTORY_MAX ? { ...answer, text: omitted(answer.text.length) } : answer));
+        if (under) stopped.set(at, under);
+        if ((bytes += wireBytes(one.message) + (under ?? []).reduce((all, answer) => all + wireBytes(answer as unknown as Frame), 0)) > HISTORY_MAX) break;
         from = at;
       }
+      const messages = past.map((one) => one.message);
+      const named = [...stopped].filter(([at]) => at >= from).sort(([one], [other]) => one - other).flatMap(([, under]) => under);
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
       // `again`: a second sending of a turn is taken (the door's submit).
-      return { frame: { history: messages.slice(from), open, again: true, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
+      return { frame: { history: messages.slice(from), ...(named.length > 0 ? { stopped: named } : {}), open, again: true, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };
     } catch (error) {
       this.source.log?.('claude attach: the history could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return { frame: { history: [], open, error: "agentrun: the run's conversation could not be read: attach again" }, had: new Set() };

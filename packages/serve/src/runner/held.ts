@@ -35,7 +35,7 @@ import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { AttachCaller } from "../run-caller.js";
-import type { HeldQuestion } from "./codex-run-front.js";
+import type { HeldQuestion, StoppedAnswer } from "./codex-run-front.js";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
 export interface HeldMcpTool {
@@ -214,6 +214,8 @@ export interface Held {
   codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void>;
   /** The question the claim's run waits on (codex-run-front.ts attachQuestion), for a client of its held session. */
   codexAttachQuestion(): Promise<HeldQuestion | undefined>;
+  /** The answers a person stopped in the claim's run (codex-run-front.ts attachStopped), for a client of its held session. */
+  codexAttachStopped(): Promise<readonly StoppedAnswer[]>;
   /** A client's stop of its message that waits (Store.stopWaiting, on the claim's own run). */
   codexAttachStop(id: string): Promise<boolean>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts

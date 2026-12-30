@@ -567,6 +567,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     last = "starts";
     streamed({ type: "message_start", message: begun(randomUUID(), []) });
   };
+  // The messages whose turn this terminal saw end, or whose stopped answer it was given: a history names that answer again.
+  // `drewCut`: the answers drawn as stopped here since the last turn's end, as far as their pieces came.
+  const ended = new Set();
+  const drewCut = [];
+  /** What stands for a stopped answer: its text, and Claude Code's own words for the stop under it. */
+  const drawStopped = (content, names = {}) => {
+    push({ type: "assistant", message: begun(content.id, [{ type: "text", text: content.text }]), parent_tool_use_id: null, uuid: randomUUID(), ...names });
+    push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
+  };
   const written = () => {
     if (!writing) return;
     const { id, at, text, cut } = writing;
@@ -575,8 +584,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     streamed({ type: "message_stop" });
     if (!cut) return;
     // Stopped here, so the whole message never comes: what the person has read of it stays, as in a local session.
-    push({ type: "assistant", message: begun(id, [{ type: "text", text }]), parent_tool_use_id: null, uuid: randomUUID() });
-    push({ type: "user", message: { role: "user", content: [{ type: "text", text: STOPPED }] }, parent_tool_use_id: null, uuid: randomUUID() });
+    drewCut.push(text);
+    drawStopped({ id, text });
   };
   const write = ({ id, at, text }) => {
     if (typeof id !== "string" || !Number.isSafeInteger(at) || typeof text !== "string" || id === stoppedAt?.id) return;
@@ -708,6 +717,21 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (rest) push(rest, shown.type === "user" && !toolOutput(shown) ? "client" : "worker");
   };
 
+  /** A history's stopped answers this terminal may draw, by the index of the last message of each one's turn: the next
+   *  message of a person, or of the run's own, that was not taken into the turn ends it. */
+  const stoppedUnder = ({ history, stopped }) => {
+    const out = new Map();
+    for (const one of Array.isArray(stopped) ? stopped : []) {
+      if (!isObject(one) || typeof one.id !== "string" || typeof one.text !== "string" || !one.text.trim() || ended.has(one.id)) continue;
+      let at = history.findLastIndex((message) => message?.uuid === one.id);
+      if (at < 0) continue;
+      const begins = (message) => ((message?.type === "user" && !toolOutput(message)) || (message?.type === "system" && message.subtype === "informational")) && !one.steered?.includes(message.uuid);
+      while (at + 1 < history.length && !begins(history[at + 1])) at += 1;
+      out.set(at, [...(out.get(at) ?? []), one]);
+    }
+    return out;
+  };
+
   const onFrame = (data) => {
     let frame;
     try {
@@ -743,6 +767,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
         const [one] = left.splice(n, 1);
         if (one.uuid ? copied >= 0 && frame.history.slice(copied + 1, at).every((between) => !isObject(between) || !saidIn(between).text) : !one.alone) copied = at;
       }
+      const cutShort = stoppedUnder(frame);
+      if (cutShort.size > 0 && writing) {
+        // The stopped answer this terminal is still being given: the history has it whole, and it is drawn from there.
+        if ([...cutShort.values()].flat().some((one) => one.text.startsWith(writing.text))) writing.cut = false;
+        written();
+      }
       for (const [at, message] of frame.history.entries()) {
         const text = message?.type === "user" && !toolOutput(message);
         if (text) lastUser = message;
@@ -758,6 +788,20 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
           }
         }
         serve(names ? { ...message, user_message_uuid: ids.at(-1), user_message_uuids: ids } : message);
+        for (const one of cutShort.get(at) ?? []) {
+          ended.add(one.id);
+          // Drawn already: as stopped here, or as the run's answer after an end. With what follows its turn on the screen,
+          // it has no place left.
+          const drawn = drewCut.findIndex((had) => one.text.startsWith(had));
+          if (drawn >= 0) {
+            drewCut.splice(drawn, 1);
+            continue;
+          }
+          if (copyIn(here, { type: "assistant", message: { content: [{ type: "text", text: one.text }] } }) >= 0 || uuids.has(frame.history[at + 1]?.uuid)) continue;
+          const under = taken.splice(0);
+          drawStopped({ id: randomUUID(), text: one.text }, under.length > 0 ? { user_message_uuid: under.at(-1), user_message_uuids: under } : {});
+          known.push({ type: "assistant", text: one.text.trim() });
+        }
       }
       // Words drawn after an end and not in this history (the latest part alone) are in no later one: what comes with the same
       // words is new.
@@ -786,6 +830,11 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
       if (frame.message.type === "result") written(), (works = joined = false), escs.delete(stopping), (stopping = undefined), clearTimeout(nextLate);
+      // A turn that ends in front of this terminal: what a history says of its stop later is nothing new to it.
+      if (frame.message.type === "result") {
+        for (const id of uuids) if (!unbegun.has(id)) ended.add(id);
+        drewCut.length = 0;
+      }
       serve(frame.message, true);
       const { response } = frame.message;
       if (frame.message.type === "control_response" && escs.delete(response?.request_id)) {
