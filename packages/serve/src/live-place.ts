@@ -5,7 +5,8 @@
 // in the write that keeps them for the run (endLiveOfOther, store/): nobody can ask an agent where another person is. Nor
 // does it begin while such words wait to be read (waitsOfOther).
 // Nothing brings it back but another answer. No number of a place is in any word made here but the tool's.
-import { type Given, kindSpec, LIVE } from "./device-kinds/index.js";
+import { offersLive } from "./device-answers.js";
+import { type Given, kindSpec } from "./device-kinds/index.js";
 import { ago, isExact, OLD_MS, ONE_PLACE, SHARED } from "./device-kinds/location.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { type Ended, liveByKey, liveKey, liveOverKey } from "./store/live-place-keys.js";
@@ -37,7 +38,7 @@ const read = async ({ settings }: Settings, runId: string): Promise<Live | undef
 const sharers = async ({ settings }: Settings, runId: string): Promise<string[]> => ((await settings.get(liveByKey(runId))) as string[] | undefined) ?? [];
 
 /** Whether run `id` was started with a tool that reads a place as it changes. */
-export const takesLive = async (store: Pick<Store, "runs">, id: string): Promise<boolean> => readLaunchBody((await store.runs.launch(id)).body)?.deviceAnswers?.includes(LIVE) === true;
+export const takesLive = async (store: Pick<Store, "runs">, id: string): Promise<boolean> => offersLive(readLaunchBody((await store.runs.launch(id)).body));
 
 /** The rows with which the answer that gave `given` begins it for run `runId`, written by the message's own commit
  *  (CommandWrite.settings): no answer that is refused leaves one. That write is refused too once another message came since

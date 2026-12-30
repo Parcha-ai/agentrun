@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { givePlace, holdsPlace } from "../dist/given-place.js";
+import { givenUntold } from "../dist/given-untold.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -1362,10 +1363,10 @@ test("a place given to a worker stays with its team, a worker started later too,
 });
 
 /** Writes what lead `run`'s launch says it was offered, `undefined` for one from before launches said so. */
-async function offered(one, run, offers) {
+async function offered(one, run, offers, told) {
   const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
-  const { device_answers: _, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
-  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}) }), run);
+  const { device_answers: _, device_answers_told: _told, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}), ...(told ? { device_answers_told: told } : {}) }), run);
   await db.close();
 }
 
@@ -1376,6 +1377,13 @@ test("a worker is offered nothing that stays with a run unless its lead was, and
   assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
   await offered(one, one.lead, undefined);
   assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
+test("a worker whose own files end with it asks with the word on files where its lead's may stay, for the lead reads what it answers", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  await offered(one, one.lead, ["confirm"], ["location"]);
+  const { device_answers, device_answers_told } = (await one.store().runs.launch(await one.worker("told", "Hello.", { agentId: "w2" }))).body;
+  assert.deepEqual([device_answers, device_answers_told], [["confirm"], ["location"]]);
 });
 
 test("a lead offered nothing that stays with it is not moved to a computer that outlasts it once a worker was given a place; one whose team holds nothing moves", { timeout: 240_000 }, async (t) => {
@@ -1389,6 +1397,8 @@ test("a lead offered nothing that stays with it is not moved to a computer that 
   await one.is(asks);
   // As a lead started while the server offered no place has it: its workers were offered one after the setting changed.
   for (const run of [one.lead, free]) await offered(one, run, ["confirm"]);
+  // Given in the worker's question, by somebody who was not told of files: it counts at the claim of any other member too.
+  assert.deepEqual(await Promise.all([one.lead, asks, free].map((run) => givenUntold(one.store(), run))), [true, true, false]);
   const { deps, entry, revision } = agentOf({ computer: box });
   const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
   const move = async (id, to = next) => {
