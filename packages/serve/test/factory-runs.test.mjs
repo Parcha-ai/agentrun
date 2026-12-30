@@ -373,6 +373,60 @@ test("needs_person pages past nonmatches with tied starts and changing membershi
   for (const q of ["scope=active" + cursor, needs + "&status=failed", needs + "&archived=false"]) await assert.rejects(page(q), { code: "bad_request" });
 });
 
+test("needs_person reads one question beside 200 current stops, and rechecks stale stops", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  const keep = async (id, pending, until = null) => {
+    const item = { run_id: id, status: "input_required", state: pending.kind === "question" ? "waiting" : "idle", pending };
+    assert.ok(await store.runs.putListing(id, await store.runs.listMark(id), { item, status: item.status, cut: "", live: false, until, flags: 0 }));
+  };
+  await make(store, "ask", { state: "parked" });
+  await keep("ask", { kind: "question", question: "Which file?" });
+  clock.now++;
+  for (let i = 0; i < 200; i++) {
+    const id = "stop-" + i;
+    await make(store, id, { state: "stopped", outcome: "stopped" });
+    await keep(id, { kind: "stopped" });
+  }
+  const list = t.mock.method(store.runs, "list");
+  const read = t.mock.fn(async rows => (await store.runs.listings(rows.map(row => row.id))).map(row => row.listing.item));
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(needs), {}, read)), ["ask"]);
+  assert.equal((await Promise.all(list.mock.calls.map(call => call.result))).flat().length, 1);
+  assert.equal(read.mock.calls.flatMap(call => call.arguments[0]).length, 1);
+
+  await keep("stop-1", { kind: "stopped", reason: "login_required" });
+  await keep("stop-2", { kind: "stopped", broke_off: true });
+  await keep("stop-3", { kind: "stopped" }, clock.now);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-3", "stop-2", "stop-1", "ask"]);
+});
+
+test("needs_person stops after five reads and continues after the last candidate even on empty and short pages", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const matches = ["run-23", "run-08", "run-05", "run-01"];
+  for (let i = 1; i <= 40; i++) await make(store, "run-" + String(i).padStart(2, "0"), { state: "parked" });
+  const list = t.mock.method(store.runs, "list");
+  const pages = [];
+  let cursor = null;
+  do {
+    const before = list.mock.callCount();
+    const page = await factoryRunsPage(store, url(needs + "&limit=2" + (cursor ? "&cursor=" + cursor : "")), {}, async rows =>
+      rows.map(({ id }) => ({ run_id: id, status: matches.includes(id) ? "input_required" : "working", state: "waiting" })));
+    const rounds = list.mock.callCount() - before;
+    assert.ok(rounds <= 5, `read ${rounds} batches`);
+    pages.push(idsOf(page));
+    cursor = page.next_cursor;
+    if (pages.length <= 2) {
+      assert.equal(rounds, 5);
+      assert.ok(cursor);
+      const last = (await list.mock.calls.at(-1).result).at(-1);
+      assert.deepEqual(JSON.parse(Buffer.from(cursor.slice("factory.".length), "base64url")).before, { startedAt: last.startedAt, id: last.id });
+    }
+    assert.ok(pages.length <= 4, "the cursor makes progress");
+  } while (cursor);
+  assert.deepEqual(pages, [[], ["run-23"], ["run-08", "run-05"], ["run-01"]]);
+});
+
 test("needs_person reads only the missed wake's run among 200 completions", async (t) => {
   const { store, clock } = await storeOn(t);
   await agentWithRevision(store);

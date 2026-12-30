@@ -2397,8 +2397,15 @@ class SqliteStore implements Store, LeaseStore {
               const n = clock();
               const behind = listingBehind(n.sql);
               const targets = `SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers WHERE ${ownWake}`;
+              // A plain stop stays input_required indefinitely. Mirror interrupted() on current listings
+              // only. A stale listing may still name a stop the run has since left.
+              const listing = readableJson(d, "runs.listing");
+              const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
+              const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
+                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
               where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
-                OR (${activeRun} AND (list_status IN ('input_required', 'paused') OR ${behind.sql})))`);
+                OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
+                  OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
               params.push(...behind.params(n.params));
             }
           }

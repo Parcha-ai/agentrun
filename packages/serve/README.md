@@ -8650,7 +8650,8 @@ The visibility API accepts `scope=active`, `scope=review` and `scope=needs_perso
 route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
-Scope is filtered before pagination with `limit` and opaque `next_cursor` bound to scope, agent and revision.
+The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+a short or empty page. Cursors are bound to scope, agent and revision.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
 orders overlapping observations across scopes. A run's summary is built once per change of the run and

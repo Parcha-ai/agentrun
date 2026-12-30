@@ -11,6 +11,7 @@ import { ID } from "./validate.js";
 export type FactoryScope = NonNullable<Parameters<Store["runs"]["list"]>[0]["scope"]>;
 type Filters = { scope: FactoryScope; agent?: string; revision?: string };
 type Cursor = Filters & { version: 1; before: { startedAt: number; id: string } };
+const NEEDS_PERSON_BATCHES = 5;
 const badCursor = () => new ApiError("bad_request", "cursor is not a factory cursor for these filters");
 
 function cursorOf(text: string | null, filter: Filters): Cursor["before"] | undefined {
@@ -71,13 +72,14 @@ export async function factoryRunsPage(
   }
 
   // A wake can change without moving its run. Read it once for selection and display. Look ahead to the
-  // next match, advancing internally past nonmatches but giving the caller the last returned run's key.
+  // next match when possible. Leave that match for the next page, even in the final batch.
   const wake = cut && await pageWakes(store, cut);
   const unreadable: string[] = [];
   const runs: Record<string, unknown>[] = [];
   let next_cursor: string | null = null;
   let last: RunRow | undefined;
-  for (let after = before; ; ) {
+  let after = before;
+  for (let batch = 1; batch <= NEEDS_PERSON_BATCHES; batch++) {
     const rows = await list(after);
     const summaries = new Map((await summarize(rows)).map((run) => [run.run_id, run]));
     for (const row of rows) {
@@ -95,8 +97,10 @@ export async function factoryRunsPage(
       last = row;
     }
     if (next_cursor || rows.length <= limit) break;
-    const { startedAt, id } = rows.at(-1)!;
-    after = { startedAt, id };
+    // The whole batch was checked. Even an empty page must advance past every nonmatch we read.
+    const tail = rows.at(-1)!;
+    if (batch === NEEDS_PERSON_BATCHES) next_cursor = cursor(tail);
+    after = { startedAt: tail.startedAt, id: tail.id };
   }
   return { runs, next_cursor, scope, observed_at, ...(unreadable.length ? { wake_unreadable: unreadable } : {}) };
 }
