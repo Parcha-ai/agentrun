@@ -1408,6 +1408,8 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
+  /** The triggers of these agents (no more than a page of runs has), oldest first. */
+  ofAgents(agentIds: readonly string[]): Promise<TriggerRow[]>;
   /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */

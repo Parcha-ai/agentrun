@@ -674,6 +674,42 @@ test("one Agent Factory page builds no run's view once its runs' listings are ke
   }
 });
 
+test("a page of three agents' runs makes the same store calls, reads the same rows and shows the same wakes among one other agent's triggers and 47 others'", { timeout: 180_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const counts = storeCallsPerList(t);
+  const reads = {};
+  for (const others of [1, 47]) {
+    const { api, store, listingSettled } = await serve(t, { runner: false, listerIdleMs: Infinity });
+    const at = Date.parse("2036-01-01T00:00:00Z");
+    const past = Date.parse("2026-01-01T00:00:00Z");
+    const asleep = async (name, { missed = false, broke = false } = {}) => {
+      await store.agents.create({ id: name, name }, { id: `rev-${name}`, kind: "agentic", body: { instructions: "Answer." } });
+      await store.runs.create({ id: `run-${name}`, agentId: name, revisionId: `rev-${name}` });
+      const claim = await store.claim(`run-${name}`, "runner-a", { leaseMs: 60_000 });
+      await store.runs.update(claim, broke ? { state: "failed", endedAt: Date.now() } : { state: "ended", outcome: "completed", endedAt: Date.now() });
+      await store.triggers.create({
+        id: `wake-${name}`, agentId: name, name: "wake", enabled: !missed, source: { kind: "schedule", at: new Date(missed ? past : at).toISOString() },
+        target: wakeTarget(`run-${name}`, { by: "run", reason: "Check again." }), nextAt: missed ? null : at, catchupWindowS: 3600,
+      });
+      if (missed) await store.triggers.record(`wake-${name}`, [{ key: `fire-${name}`, by: "schedule", nominalAt: past, status: "skipped", reason: "not_ready" }]);
+    };
+    for (let n = 0; n < others; n++) await asleep(`other-${n}`);
+    await asleep("one");
+    await asleep("two", { missed: true });
+    await asleep("three", { broke: true });
+    await listingSettled();
+    const page = await api("GET", "/runs?limit=3");
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    const { calls, rows } = counts();
+    reads[others] = { calls, rows, shown: page.body.runs.map(({ run_id, wake, wake_missed, wake_held }) => ({ run_id, wake, wake_missed, wake_held })) };
+  }
+  assert.deepEqual(reads[47], reads[1]);
+  const [three, two, one] = reads[47].shown;
+  assert.deepEqual([one.run_id, two.run_id, three.run_id], ["run-one", "run-two", "run-three"]);
+  assert.equal(one.wake.at, "2036-01-01T00:00:00.000Z");
+  assert.equal(two.wake_missed.reason, "not_ready");
+});
+
 test("one missed wake costs the same list reads among one and 200 completed runs", async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const counts = storeCallsPerList(t);
