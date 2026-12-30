@@ -17,6 +17,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
   /** What a question may carry beside those where the server also takes this kind while the agent works (`live`): the
    *  tool's field, and as the served document says it in a question and in an answer. */
   readonly live?: { readonly tool: Json; readonly served: Json; readonly given: Json };
+  /** The answer is to the question's own words. One the person can't read whole, for it was covered, cut or run together
+   *  with another, goes out without `wants`, to be answered in words. */
+  readonly whole?: true;
   /** What the answer gives, as the served document says it. */
   readonly given: Json;
   /** The most characters a `given` has as JSON, where the kind needs more than GIVEN_MAX. */

@@ -177,11 +177,23 @@ final class Onboarding: NSObject, NSWindowDelegate {
 	let alertButton = NSButton(title: "Raise it now", target: nil, action: nil)
 	let agentState = NSTextField(labelWithString: "")
 	let agentButton = NSButton(title: "Remove", target: nil, action: nil)
-	let pairState = NSTextField(labelWithString: "")
+	let pairState = NSTextField(wrappingLabelWithString: "")
 	let serverField = NSTextField(string: "")
 	let codeField = NSTextField(string: "")
-	let pairButton = NSButton(title: "Pair", target: nil, action: nil)
+	let pairButton = NSButton(title: "Continue", target: nil, action: nil)
 	let laterButton = NSButton(title: "Not now", target: nil, action: nil)
+	/// Whose this computer becomes: asked between the code and the pairing, in place of the two fields.
+	let askWarning = NSTextField(wrappingLabelWithString: "")
+	let askQuestion = NSTextField(wrappingLabelWithString: "")
+	let addButton = NSButton(title: "Add this Mac", target: nil, action: nil)
+	let noButton = NSButton(title: "No", target: nil, action: nil)
+	lazy var entryTitle = label("Add this Mac: make a code on the server's Computers page, and enter the server's address and the code here (or run computerd pair SERVER CODE).", bold: true)
+	let entry = NSStackView()
+	let ask = NSStackView()
+	var asked: PairParams?
+	var added = false
+	/// Said in place of the state: what is under way, or why this Mac was not added.
+	var waiting: String?
 	var timer: Timer?
 	/// The person chose to pair later (Not now).
 	var pairingPutOff = false
@@ -230,19 +242,44 @@ final class Onboarding: NSObject, NSWindowDelegate {
 		let agentRow = NSStackView(views: [label("Background agent: runs Computerd at login."), agentState, agentButton])
 		agentRow.orientation = .horizontal
 		stack.addArrangedSubview(agentRow)
-		stack.addArrangedSubview(label("Pair with a server: open its console, ask for a pairing code, and enter both here (or run computerd pair SERVER CODE).", bold: true))
+		stack.addArrangedSubview(entryTitle)
 		serverField.placeholderString = "https://agentrun.example"
 		codeField.placeholderString = "K7PD-W3QX"
 		pairButton.target = self
 		pairButton.action = #selector(pair)
 		laterButton.target = self
 		laterButton.action = #selector(later)
-		let pairRow = NSStackView(views: [serverField, codeField, pairButton, laterButton])
-		pairRow.orientation = .horizontal
-		serverField.widthAnchor.constraint(equalToConstant: 260).isActive = true
+		for view in [serverField, codeField, pairButton, laterButton] { entry.addArrangedSubview(view) }
+		entry.orientation = .horizontal
 		codeField.widthAnchor.constraint(equalToConstant: 110).isActive = true
-		stack.addArrangedSubview(pairRow)
+		stack.addArrangedSubview(entry)
+		askWarning.textColor = .systemRed
+		askWarning.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+		askQuestion.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+		addButton.target = self
+		addButton.action = #selector(add)
+		noButton.target = self
+		noButton.action = #selector(dontAdd)
+		// Return says No, as nothing should be added by a key pressed too often.
+		noButton.keyEquivalent = "\r"
+		let answers = NSStackView(views: [addButton, noButton])
+		answers.orientation = .horizontal
+		for view in [askWarning, askQuestion, label(PairOwner.hint), answers] { ask.addArrangedSubview(view) }
+		ask.orientation = .vertical
+		ask.alignment = .leading
+		ask.isHidden = true
+		stack.addArrangedSubview(ask)
 		stack.addArrangedSubview(pairState)
+		// As wide as the window, its edges left free, and what room is left over stays under the last row.
+		for row in stack.arrangedSubviews { row.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true }
+		for view in [grantsState, grantsButton, alertState, alertButton, agentState, agentButton, codeField, pairButton, laterButton] as [NSView] {
+			view.setContentCompressionResistancePriority(.required, for: .horizontal)
+			view.setContentHuggingPriority(.required, for: .horizontal)
+		}
+		let rest = NSView()
+		rest.setContentHuggingPriority(.init(1), for: .vertical)
+		stack.addArrangedSubview(rest)
+		stack.distribution = .fill
 		window.contentView = stack
 	}
 
@@ -273,10 +310,15 @@ final class Onboarding: NSObject, NSWindowDelegate {
 		agentState.stringValue = Agent.state
 		agentButton.title = FileManager.default.fileExists(atPath: Agent.plistPath) ? "Remove" : "Install"
 		if app?.serving == true {
-			pairState.stringValue = app?.attachStatus ?? ""
+			let status = app?.attachStatus ?? "", settings = app?.stop.settings
+			added = settings != nil && !status.hasPrefix(AttachClient.over) && !status.hasPrefix("Not paired")
+			pairState.stringValue = settings.map { "This Mac works for \($0.worksFor)\n\(status)" } ?? ""
 		} else {
-			pairState.stringValue = AttachSettings.load().map { "Paired with \($0.server)" } ?? (pairingPutOff ? "Not paired: pair later from the menu bar item's Grants and Pairing…" : "Not paired")
+			added = AttachSettings.load() != nil
+			pairState.stringValue = AttachSettings.load().map { "This Mac works for \($0.worksFor)" } ?? (pairingPutOff ? "Not paired: pair later from the menu bar item's Grants and Pairing…" : "")
 		}
+		if let waiting { pairState.stringValue = waiting }
+		draw()
 		laterButton.isEnabled = !pairingPutOff && AttachSettings.load() == nil
 		if closeWhenDone && done && window.isVisible {
 			// A moment with every row ticked, then the window goes: on a desktop an agent uses, it would cover the
@@ -284,6 +326,14 @@ final class Onboarding: NSObject, NSWindowDelegate {
 			closeWhenDone = false
 			DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.window.close() }
 		}
+	}
+
+	/// The fields, or the question alone, or, once this Mac is added and nothing asks for it anew, only whom it works for.
+	func draw() {
+		ask.isHidden = asked == nil
+		entry.isHidden = asked != nil || added
+		entryTitle.isHidden = asked == nil && added
+		pairState.isHidden = asked != nil || pairState.stringValue.isEmpty
 	}
 
 	@objc func later() {
@@ -315,27 +365,53 @@ final class Onboarding: NSObject, NSWindowDelegate {
 		}
 	}
 
+	/// The code's owner first. The agent asks and pairs, as for the command line: it owns the keychain, and dials once paired.
 	@objc func pair() {
-		let server = serverField.stringValue.trimmingCharacters(in: .whitespaces)
-		let code = codeField.stringValue
+		let typed = PairParams(server: serverField.stringValue.trimmingCharacters(in: .whitespaces), code: codeField.stringValue)
+		call(Control.owner, typed, "Asking whose code this is…") { (whose: PairOwner) in
+			var next = typed
+			next.owner = whose.owner
+			self.show(whose, next)
+		}
+	}
+
+	func show(_ whose: PairOwner, _ params: PairParams) {
+		asked = params
+		askWarning.stringValue = whose.warning ?? ""
+		askWarning.isHidden = whose.warning == nil
+		askQuestion.stringValue = whose.question
+		draw()
+	}
+
+	@objc func dontAdd() {
+		asked = nil
+		draw()
+	}
+
+	@objc func add() {
+		guard let params = asked else { return }
+		dontAdd()
+		call(Control.pair, params, "Adding this Mac…") { (settings: AttachSettings) in
+			self.codeField.stringValue = ""
+			self.pairState.stringValue = "This Mac works for \(settings.worksFor)"
+		}
+	}
+
+	func call<Answer: Decodable & Sendable>(_ method: String, _ params: PairParams, _ meanwhile: String, then: @escaping @MainActor (Answer) -> Void) {
 		pairButton.isEnabled = false
-		pairState.stringValue = "Pairing…"
-		// The agent pairs, as for the command line: it owns the keychain, and dials once paired.
+		waiting = meanwhile
+		refresh()
 		Task.detached {
-			do {
-				let reply = try LocalCall.call(Control.pair, try Coders.json(PairParams(server: server, code: code)))
-				let settings = try Coders.decoder().decode(AttachSettings.self, from: try Coders.encode(reply))
-				await MainActor.run {
-					self.pairState.stringValue = "Paired with \(settings.server)"
-					self.pairButton.isEnabled = true
-					self.refresh()
+			let got = Result { try Coders.decoder().decode(Answer.self, from: Coders.encode(LocalCall.call(method, Coders.json(params)))) }
+			await MainActor.run {
+				self.pairButton.isEnabled = true
+				switch got {
+				case .success(let answer):
+					self.waiting = nil
+					then(answer)
+				case .failure(let error): self.waiting = "Not added: \((error as? RPCError)?.message ?? error.localizedDescription)"
 				}
-			} catch {
-				let words = (error as? RPCError)?.message ?? error.localizedDescription
-				await MainActor.run {
-					self.pairState.stringValue = "Not paired: \(words)"
-					self.pairButton.isEnabled = true
-				}
+				self.refresh()
 			}
 		}
 	}

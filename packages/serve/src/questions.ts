@@ -46,6 +46,17 @@ const record = (value: unknown): value is Fields => !!value && typeof value === 
 const invisible = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}]/gu;
 const clean = (value: unknown, lines = false) => typeof value === "string"
   ? value.replace(invisible, c => lines && /[\r\n]/.test(c) ? c : "") : "";
+const line = /[\t\v\f\r\n\u0085\u2028\u2029]/;
+/** `clean`, with what stood on two lines, or on both sides of a tab, kept apart: by a space, once in a row and at no end.
+ *  Text of several `lines` keeps its breaks, and only a tab between two words is a space there. What `redact` finds in the words run
+ *  together is returned that way, for it to cover: a value can have been written over two lines. So a reading that others
+ *  read `again` leaves the break, or the tab, as the sign of it. */
+function apart(value: unknown, redact: (s: string) => string, lines = false, again = false): string {
+  const run = clean(value, lines);
+  if (typeof value !== "string" || redact(run) !== run) return run;
+  if (lines) return value.split(/(?<=[^\r\n\t])\t+(?=[^\r\n\t])/).map(part => clean(part, true)).join(again ? "\t" : " ");
+  return value.replace(/[\s\u0085]+/g, gap => line.test(gap) ? "\n" : gap).split("\n").map(part => clean(part)).filter(Boolean).join(again ? "\n" : " ");
+}
 const length = (text = "") => [...text].length;
 const clip = (text: string, max: number) => [...text].slice(0, max).join("");
 // A replacement can expand a valid field. Both the input and the displayed text must fit.
@@ -60,7 +71,7 @@ function omit(option: Choice, key: "description" | "preview") {
   (option.left_out ??= []).push(key);
 }
 
-function choices(list: unknown, multi: boolean, redact: (s: string) => string): Choice[] | undefined {
+function choices(list: unknown, multi: boolean, redact: (s: string) => string, again: boolean): Choice[] | undefined {
   if (!Array.isArray(list)) return;
   const seen = new Set<string>();
   const options: Choice[] = [];
@@ -75,7 +86,7 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string): 
     for (const key of ["description", "preview"] as const) {
       if (item[key] === undefined) continue;
       const text = key === "preview" && multi ? undefined
-        : optionalText(clean(item[key], true), key === "description" ? 1000 : 8000, redact);
+        : optionalText(apart(item[key], redact, true, again), key === "description" ? 1000 : 8000, redact);
       if (text === undefined) omit(option, key);
       else option[key] = text;
     }
@@ -85,29 +96,31 @@ function choices(list: unknown, multi: boolean, redact: (s: string) => string): 
   return options.length >= 2 ? options : undefined;
 }
 
-/** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want. */
-export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly Offer[] = []): Question[] {
+/** Read the original arguments, including on harnesses that keep no result details. `kinds`: what a question may want.
+ *  `again`: what comes back is read here once more. */
+export function questionsOf(args: Fields, redact: (s: string) => string = s => s, kinds: readonly Offer[] = [], again = false): Question[] {
   const questions: Question[] = [];
   const list = Array.isArray(args.questions) ? args.questions : [];
   for (const item of [{ question: args.question }, ...list]) {
     if (!record(item)) continue;
-    const text = clean(item.question);
+    const text = apart(item.question, redact, false, again);
     if (!text.trim()) continue;
     const question = redact(text);
     if (questions.length === 4) {
       const last = questions[3]!;
       last.question = clip(last.question + "\n" + question, 2000);
+      if (last.wants && kindSpec(last.wants).whole) delete last.wants;
       continue;
     }
     const multiSelect = item.multiSelect === true;
-    const header = optionalText(clean(item.header), 60, redact);
+    const header = optionalText(apart(item.header, redact, false, again), 60, redact);
     const q: Question = { question: clip(question, 2000), multiSelect };
     if (header !== undefined) q.header = header;
     const options = length(text) <= 2000 && question === q.question && (item.multiSelect === undefined || typeof item.multiSelect === "boolean")
-      ? choices(item.options, multiSelect, redact) : undefined;
+      ? choices(item.options, multiSelect, redact, again) : undefined;
     if (options) q.options = options;
     else if (item.wants !== LIVE && kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, read = asksOf(kind, item, kinds, redact);
+      const kind = item.wants as DeviceKind, { whole } = kindSpec(kind), read = whole && q.question !== text ? undefined : asksOf(kind, item, kinds, redact);
       if (read) Object.assign(q, { wants: kind }, read);
     }
     questions.push(q);
@@ -136,7 +149,7 @@ export function prepareAsk(input: unknown, kinds: readonly Offer[] = []) {
   const list = Array.isArray(input.questions) ? input.questions : [];
   const questions = list.flatMap(item => {
     // One that can't be asked goes on with its `wants` alone, for execute to say so.
-    const read = questionsOf({ questions: [item] }, undefined, kinds);
+    const read = questionsOf({ questions: [item] }, undefined, kinds, true);
     return unaskable({ questions: [item] }, kinds) ? read.map(q => ({ ...q, wants: (item as Fields).wants as DeviceKind })) : read;
   });
   for (const q of questions) for (const option of q.options ?? []) {

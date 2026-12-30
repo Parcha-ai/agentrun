@@ -1155,6 +1155,9 @@ test("a stop or a cancel cuts an approved paid call in flight: monid is asked on
     assert.deepEqual(resumeRows(rows), [], `${end}: no resume`);
     assert.ok(!rows.some((row) => row.kind === "final_answer" && row.text === "Ran."), `${end}: the result never reached the model`);
     assert.match(rows.find((row) => row.kind === "tool_approval_requested")?.summary ?? "", new RegExp(`^Withdrawn when the run was ${said}`), end);
+    const own = rows.filter((row) => row.kind === "tool_use" || row.kind === "tool_result");
+    assert.ok(own.length > 0 && !own.some((row) => /^Not run/.test(row.summary ?? "")), `${end}: the call ran, so no row says it did not: ${JSON.stringify(own.map((row) => [row.kind, row.summary, row.tool_status, row.interrupted]))}`);
+    assert.equal(own.find((row) => row.kind === "tool_result")?.interrupted, true, `${end}: its result row reads interrupted`);
   }
 });
 

@@ -18,6 +18,9 @@ const beside = (name) => new URL(name, import.meta.url).href;
  *  stderr as its test fails. */
 export const reporterFlags = (output, results) => [`--test-reporter=${beside("./test-run-reporter.mjs")}?results=${encodeURIComponent(results)}`, `--test-reporter-destination=${output}`];
 
+/** node's flag that ends a test file still open `ms` after its last test, as a failure by its name. */
+export const leftOpenFlag = (ms) => `--import=${beside("./test-run-left-open.mjs")}?ms=${ms}`;
+
 /**
  * Runs `files` (paths from `root`, the package's folder) with node's `flags`. `folder` keeps the run's results.ndjson. The runner's own exit code, or 1 for a run that says it passed and
  * whose results are not whole: tests that may never have run are no pass.

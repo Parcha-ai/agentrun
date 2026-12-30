@@ -1070,10 +1070,15 @@ export function withApprovalRows(rows: readonly TimelineEvent[], asks: ReadonlyM
     const ran = answer?.decision === "allow" && result !== undefined;
     const outcome = answer?.decision === "deny" || ran;
     // An allowed call that ran reads as any call (its summary, its status), its result row saying too how it came to run;
-    // one a deny set since refused says so; any other only that it was held, or what came of its approval so far.
+    // one a deny set since refused says so, one a stop cut reads as cut; any other only that it was held, or what came of
+    // its approval so far.
     // Said once: a pass over its own output keeps the words it added.
     const said = ran ? `(${ranAs(answer!)})` : "";
+    // A person's stop or cancel withdraws the allow of a call it cuts: that call had begun, so it reads as any cut call. One
+    // the stop came before has a refusal for its result, and reads as not run.
+    const cut = withdrawn(answer) && answer!.superseded?.decision === "allow" && result?.interrupted === true;
     const own: TimelineEvent = ran ? (row.kind === "tool_result" && !row.summary?.endsWith(said) ? { ...row, summary: row.summary ? `${row.summary} ${said}` : said } : row)
+      : cut ? row
       : answer?.decision === "deny" && answer.by === "setting" ? { ...row, summary: DENIED_SINCE }
       : { ...row, summary: outcome ? HELD : callSays(answer), tool_status: null };
     // The approval row sits right below the call's own row, as the ask came at the call: above what came while it waited

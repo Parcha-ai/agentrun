@@ -47,6 +47,8 @@ import { emailError, emailText } from "../dist/email/answer.js";
 import { emailRegistrations } from "../dist/email/tools.js";
 import { WAKE_REASON_MAX, WAKES_MAX, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
+import { offloadRegistration } from "../dist/offload-tool.js";
+import { Behind, offloadText } from "../dist/workspace/offload-run.js";
 import { wakeRegistration } from "../dist/wake-tool.js";
 import { pullSource } from "../dist/wake-pull-request.js";
 import { connectionSource } from "../dist/wake-connection.js";
@@ -143,6 +145,10 @@ test("every host tool's largest result is within the host's result bound, which 
     return (await wakeCall({ triggers: { list: async () => rows, pending: async () => [], wakesAtHost: async () => [] }, runs: { workspace: async () => "org:one" } }, { runId: "run-1", agentId: "a" }, { action: "list" }, "call-1", 0)).output[0].text;
   })));
   keep("wake", ...wakes);
+  // offload: names past their cut for each reason a file stays behind and each note, and an output at its tail's most.
+  const behind = new Behind();
+  for (const why of ["one", "two", "three", "four", "five", "six", "seven", "eight"]) for (let i = 0; i < 100; i++) behind.add(`Left behind, ${why}`, `${i}${wide.repeat(4_000)}`);
+  for (const tail of [Buffer.alloc(24 * 1024, 0xff), Buffer.alloc(24 * 1024, "\n"), Buffer.alloc(24 * 1024, wide)]) keep("offload", offloadText("Exit code 1 after 3600 s.", behind, Array(4).fill(wide.repeat(20 * 200)), { bytes: tail, from: 1 }));
   // team: as many workers, agents, letters and files as there may be, each with the longest name, words and reasons past
   // every cut; a file's part; and the answer of a file that was saved.
   const long = "n".repeat(64);
@@ -309,7 +315,7 @@ test("every host tool's largest result is within the host's result bound, which 
   // client), carries the bound as its result size; the CLI takes one up to 500,000.
   // learned_workflow is the run's own tool, given beside the table's when its pin names a learned workflow.
   const learned = learnedWorkflowTool({ workflows: [{ name: "answer", description: "Answers a question", workflow: "{}" }], granted: [], env: {}, work, models: { getModel: () => undefined, getModels: () => [], completeSimple: async () => ({}) }, policy: () => "allow", denyFrom: () => "default" });
-  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, liveRegistration(), ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), teamRegistration(() => ws)];
+  const registrations = [...fileTools(), bashTool(), web.webFetchTool(process.env), search.webSearchTool(process.env), save.webSaveTool(() => saveWork, () => ({})), fal.falTool(() => ({ base: undefined, key: undefined, models: undefined, work: saveWork }), undefined), learned, askPerson, liveRegistration(), ...emailRegistrations({}), ...calendarRegistrations({}), wakeRegistration(), offloadRegistration(), teamRegistration(() => ws)];
   const endpoints = monidForClaim({ [MONID_ENDPOINT]: { description: "Enrich a person.", input: { type: "object", properties: {} }, usd: 0.003 } }, {}, () => ws).tools;
   const all = [...hostToolsOf(run, HOSTED, ctx, new Map(), registrations), ...endpoints];
   assert.deepEqual(all.map((tool) => tool.name).sort(), [...HOSTED, "monid__faux__person__enrich"].sort(), "every host tool, and a monid endpoint, under its wire name");

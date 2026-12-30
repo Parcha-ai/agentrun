@@ -2,15 +2,22 @@
 // leaves none: each pair in both orders, by a server's store and a runner's. A message that opens no turn leaves it. Every
 // place here is the Brandenburg Gate's.
 import assert from "node:assert/strict";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
+import { endsLive, liveFromKey, liveKey, liveOverKey } from "../dist/store/live-place-keys.js";
 import { endLive, liveRows, putLive } from "../dist/live-place.js";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
-import { CommandRaced, RunFinal } from "../dist/store/index.js";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { HOST_PHASE } from "../dist/timeline/index.js";
+import { CommandRaced, openStore, RunFinal } from "../dist/store/index.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
-import { client, onPostgres, schemaOf } from "./store-target.mjs";
+import { client, onPostgres, raw, schemaOf, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, answered, follow, serve } from "./support.mjs";
 
 const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(T0).toISOString(), live: true };
 
@@ -21,11 +28,12 @@ async function sides(t) {
   const { store: runner } = await storeOn(t, { file, role: "runner" });
   const begin = async (id, shares) => {
     await queued(server, id);
-    const journal = runner.journal(await runner.claim(id, "runner-a", { leaseMs: 30_000 }));
+    const claim = await runner.claim(id, "runner-a", { leaseMs: 30_000 });
+    const journal = runner.journal(claim);
     await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
     if (shares) for (const [key, value] of Object.entries(await liveRows(server, id, "ada", given, T0))) if (value) await server.settings.put(key, value);
     const over = await journal.mintId();
-    const entry = (kind) => commitWrites(journal, [{ type: "entry", value: { id: over, conversationId: 1, kind, data: {} } }], BACKGROUND_CONTEXT);
+    const entry = (kind, data = {}) => commitWrites(journal, [{ type: "entry", value: { id: over, conversationId: 1, kind, data } }], BACKGROUND_CONTEXT);
     const questionMark = await server.runs.listMark(id);
     const settings = await liveRows(server, id, "ada", given, T0);
     return {
@@ -43,11 +51,22 @@ async function sides(t) {
         return entry(KINDS.budget);
       },
       hold: () => entry(HOLD_TURN),
+      // A pause with nothing to do, which the run's own wakes may open.
+      idle: () => {
+        journal.stage({ run: { state: "parked", summary: IDLE_PAUSED_WORDS }, effect: over });
+        return entry(HOST_PHASE, { summary: IDLE_PAUSED_WORDS, at: T0, takesWakes: true });
+      },
+      // A park in words of its own, and one that the release writes.
+      park: (more) => {
+        journal.stage({ run: { state: "parked", summary: "Resting.", ...more }, effect: over });
+        return entry(HOST_PHASE, { summary: "Resting.", at: T0 });
+      },
+      release: (more) => runner.release(claim, { state: "parked", ...more }),
       why: () => server.settings.get(liveOverKey(id)),
       left: () => server.settings.get(liveKey(id)),
     };
   };
-  return { begin, server, runner, schema: schemaOf(file) };
+  return { begin, server, runner, file, schema: schemaOf(file) };
 }
 
 /** Both writes, the first asked first: on SQLite, which has one writer, the second once the first is done. */
@@ -139,6 +158,111 @@ test("an event that brings the run a message ends the shared place in the same w
   assert.equal(await send("k-none"), undefined);
   assert.ok(await run.left(), "one that is not delivered ends nothing");
   assert.equal((await send("k-1"))?.sent, true);
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+});
+
+test("a run that parks ends the shared place in that write, whatever its words, unless the park says that it goes on", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  for (const by of ["park", "release"]) {
+    const [rests, goesOn] = [await begin(`run-${by}`, true), await begin(`run-${by}-on`, true)];
+    const shared = await goesOn.left();
+    await rests[by]();
+    await goesOn[by]({ sharesOn: true });
+    for (const id of [`run-${by}`, `run-${by}-on`]) assert.equal((await server.runs.get(id)).state, "parked");
+    assert.deepEqual([await rests.left(), await rests.why()], [undefined, "other"], by);
+    assert.deepEqual([await goesOn.left(), await goesOn.why()], [shared, undefined], by);
+  }
+});
+
+test("the write that ends a shared place finds it by its key and touches no row where none is shared", { timeout: 60_000 }, async (t) => {
+  const { begin, server, file } = await sides(t);
+  const [plain, shares] = [await begin("run-plain", false), await begin("run-shares", true)];
+  const direct = await raw(file);
+  t.after(() => direct.close());
+  // Enough other rows that a scan of them all would cost more than the index.
+  await direct.exec(`WITH d(x) AS (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9))
+    INSERT INTO settings (key, value, updated_at) SELECT 'other:' || a.x || b.x || c.x || e.x, '1', 0 FROM d a, d b, d c, d e`);
+  await direct.exec("ANALYZE settings");
+  const rows = () => direct.all("SELECT * FROM settings ORDER BY key");
+  const before = await rows();
+  assert.ok(before.length > 10_000);
+
+  const [sql, ...params] = endsLive("run-plain", "other");
+  const plan = await direct.all(`EXPLAIN ${onPostgres ? "(ANALYZE, FORMAT JSON)" : "QUERY PLAN"} ${sql}`, ...params);
+  t.diagnostic(JSON.stringify({ dialect: direct.kind, plan }));
+  if (onPostgres) {
+    const nodes = [];
+    const visit = (node) => (nodes.push(node), node.Plans?.forEach(visit));
+    visit(plan[0]["QUERY PLAN"][0].Plan);
+    assert.ok(nodes.some((node) => node["Index Name"] === "settings_pkey"), "by the primary key");
+    assert.ok(nodes.every((node) => node["Node Type"] !== "Seq Scan" && node["Actual Rows"] === 0), "no scan of the table, no row read or written");
+  } else {
+    assert.deepEqual(plan.map((row) => row.detail), ["SEARCH settings USING INDEX sqlite_autoindex_settings_1 (key=?)"]);
+  }
+  assert.equal((await direct.run(sql, ...params)).changes, 0);
+
+  await plain.release();
+  assert.equal((await server.runs.get("run-plain")).state, "parked");
+  assert.deepEqual(await rows(), before, "a run that shares none parks and leaves every row as it was");
+  const [again, ...bound] = endsLive("run-shares", "other");
+  assert.equal((await direct.run(again, ...bound)).changes, 1, "where one is shared, that row alone");
+  assert.deepEqual([await shares.left(), await shares.why()], [undefined, "other"]);
+});
+
+test("shared, ended and shared again by the server's own routes, then parked by a release: the release lands, with one word on the end and no place", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const { api, store, data } = await serve(t, { faux: new URL("./fixtures/faux-live-place.mjs", import.meta.url).pathname, deviceAnswers: "location", liveLocation: "1" });
+  const runner = await openStore({ dataDir: data, role: "runner" });
+  try {
+    await answered(api("POST", "/agents", agent("guide", { tools: ["ask_person"] })), 201);
+    const steps = await mkdtemp(join(tmpdir(), "live-place-"));
+    const questions = [{ question: "Where are you?", wants: "location", live: true }];
+    const id = (await answered(api("POST", "/agents/guide/runs", { input: { content: JSON.stringify({ steps, questions }) } }), 202)).body.run_id;
+    const place = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: new Date(Date.now() - 60_000).toISOString() };
+    const share = async () => {
+      await follow(api, id, ["input_required", "failed"]);
+      const { pending } = (await api("GET", `/runs/${id}`)).body;
+      await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...place, live: true } }], question_asked_at: pending.asked_at }), 202);
+      // Taken up again: a runner has the run.
+      for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+        const row = await store.runs.get(id);
+        if (row.state === "running" && row.runner !== null) return row;
+        assert.ok(Date.now() < end, `the run works again: ${row.state}`);
+      }
+    };
+    const rows = () => Promise.all([liveKey(id), liveOverKey(id)].map((key) => store.settings.get(key)));
+    await share();
+    assert.equal((await api("DELETE", `/runs/${id}/location`)).status, 204);
+    assert.deepEqual(await rows(), [undefined, "stop"]);
+    await writeFile(`${steps}/1`, "ask live");
+    const { runner: name, epoch } = await share();
+    const [shared, why] = await rows();
+    assert.deepEqual([shared.point.latitude, why], [52.52, undefined], "a new sharing takes the word on the last one's end away");
+
+    await runner.release({ runId: id, runner: name, epoch }, { state: "parked" });
+    assert.equal((await store.runs.get(id)).state, "parked");
+    assert.deepEqual(await rows(), [undefined, "other"]);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("a pause with nothing to do ends the shared place, and a wake the run set itself, which opens it then, any that is there, each in its own write", { timeout: 60_000 }, async (t) => {
+  const { begin, server } = await sides(t);
+  const run = await begin("run-wake", true);
+  const { agentId } = await server.runs.get("run-wake");
+  await server.triggers.create({ id: "own", agentId, name: "own", enabled: true, source: { kind: "schedule", at: new Date(T0).toISOString() }, target: wakeTarget("run-wake", { by: "run", reason: "Look again." }), nextAt: T0, catchupWindowS: 3600 });
+  await server.triggers.record("own", [{ key: "k-1", by: "schedule", nominalAt: T0, status: "due", attrs: {} }]);
+  const send = () => server.triggers.message({ triggerId: "own", key: "k-1", atPause: true }, "run-wake", { kind: "steer", body: { text: "Go on.", answers: false } }, { max: 5, reason: "full" });
+  assert.ok((await send()).skipped);
+  const shared = await run.left();
+  assert.ok(shared, "one that waits behind the turn ends nothing");
+  await run.idle();
+  assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+  // Shared again, as a new sharing is written: without the word on why the last one ended.
+  await server.settings.remove(liveOverKey("run-wake"));
+  await server.settings.put(liveKey("run-wake"), shared);
+  assert.equal((await send()).sent, true);
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
 });
 

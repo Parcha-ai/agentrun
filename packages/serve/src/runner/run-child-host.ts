@@ -34,9 +34,10 @@ import { genAiTracing, type GenAiTracing, tracePosts } from "../otel/tracer.js";
 import { agentOfRun } from "../otel/genai.js";
 import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPublications, VIEWER_FD_ENV, type ViewerListener } from "../browser-live.js";
 import { CALENDAR_EVENTS } from "../calendar/names.js";
-import { hostKeyNow } from "../goal-says.js";
-import { goalWakeOf, needsOwnKey, serverWakeOf } from "../run-wakes.js";
 import { WAKE_TOOL } from "../wake-names.js";
+import { OFFLOAD_NEEDS_BASH, OFFLOAD_NOT_HERE, OFFLOAD_NOT_PAIRED, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
+import { offloadCheckOf } from "../offload-check.js";
+import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
 import { TEAM_TOOL } from "../team.js";
 import { grantedWithTeam } from "../team-stop.js";
@@ -56,7 +57,7 @@ import { grantedOf } from "../tools.js";
 import type { Revision } from "../agent-rows.js";
 import { runnableDecisionProvidersIn } from "../decisions.js";
 import { agentJevOff, DECISION_PROVIDER_KEYS, isUnavailable } from "../tool-plane.js";
-import { pageGuardFrom, resultGuardFrom, runGoesOn, runWakes, webJevOff } from "../env-switch.js";
+import { pageGuardFrom, resultGuardFrom, runWakes, webJevOff } from "../env-switch.js";
 import { learningEndOfRun, processRoomReads, type RoomReads } from "./learning-end.js";
 import { answersCutOf, CARRIED_NAMES_ENV, carriedNamesOf, cutCarriedWrites, cutDeep, headCut, type HeldRedact, mustHold, oneLine, type Redact, requestCut, runnerSecrets, SHOWN_HEAD_CHARS, stagedCut } from "./redact.js";
 import { answersUse, carriedUse, cutOffLoop, heldUse, markCarriedCut, warmRunCuts } from "./run-cut-pool.js";
@@ -70,7 +71,7 @@ import { absorbedProviders } from "../absorbed.js";
 import { journalEntries } from "./journal-reader.js";
 import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
-import { type HeldCallCheck, heldMcpGate } from "./held-mcp-gate.js";
+import { type HeldCallCheck, heldMcpGate, plainlyAllowed } from "./held-mcp-gate.js";
 import { decodedArguments, unshapedFields } from "./unshaped-input.js";
 import type { ComputeLedger } from "../compute-cost.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
@@ -82,7 +83,7 @@ import { childLearningOf } from "./child-learning.js";
 import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
-import { agentDirName, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -141,7 +142,7 @@ import { heldJev } from "./held-jev.js";
 import { needsOf } from "../run-secrets.js";
 import { bindJev, hostedJev } from "../jev-operator.js";
 import { webCheckFor } from "./web-check.js";
-import { emailModeOf, type EmailSendQuestion, emailSendOf, hooked, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion, wakeAskOf } from "../learning-judge.js";
+import { emailModeOf, type EmailSendQuestion, emailSendOf, readLearningJudge, servedCheckOf, type ServedItem, type ServedQuestion, toolCheckOf, type ToolCheckQuestion, wakeAskOf } from "../learning-judge.js";
 import { MEMORY_END_PCT, oomKills, processesOf, type RunProcesses, type TreeRow, treeRows, treeUnder } from "./memory-pressure.js";
 import { type RunCompiled, runCompiled } from "./run-compiled.js";
 import { RUN_COMPILED_ENV } from "./run-compiled-env.js";
@@ -882,9 +883,8 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
  *  wrote them, as a runner's own loop keeps them (every read that shows one cuts it as it is served, and the run's
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
- *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. `goesOn`: the
- *  server keeps the run going, so an end may carry a wake of it (goalWakeOf); any other is dropped, the end written. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>, goesOn = false) {
+ *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
   let staged: unknown;
   /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
    *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
@@ -911,9 +911,7 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // Cut by the runner's redactor and the run's carried cut both, off the event loop when it is large; the fenced
         // journal writes it as it comes (markCarriedCut). A cut refused (RunCutUnserved) is the stage's failure: nothing of
         // it is written, and the next commit fails with it.
-        const { wake: asked, ...rest } = args[0] as { readonly wake?: unknown };
-        const wake = asked === undefined ? undefined : goalWakeOf(asked, journal.runId, goesOn);
-        const given = wake ? { ...rest, wake } : rest;
+        const given = args[0];
         const patch = given as { run?: { state?: unknown }; also?: unknown } | undefined;
         if (patch?.run !== undefined || patch?.also !== undefined) ending = isFinalRunState(patch.run?.state);
         const run = carried();
@@ -1456,6 +1454,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
   let wakeLine: Promise<void> = Promise.resolve();
+  let claimedComputer: (ClaimComputer & { readonly offload?: OffloadComputers }) | undefined;
   let teamLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
     const args = dataOnly(input);
@@ -1869,15 +1868,31 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     personLocation: async () => {
       if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
-      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now());
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
+    },
+    offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
+    offloadCall: async (input, callId, signal) => {
+      if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
+      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
+      return accountCall(OFFLOAD_TOOL, input, callId, async (args) => {
+        const { offloadAsk, offloadRun } = await import("../workspace/offload-run.js");
+        const no = (words: string) => forModel(`${OFFLOAD_TOOL}: ${words}`, { isError: true });
+        const ask = offloadAsk(args);
+        if (typeof ask === "string") return no(ask);
+        // A command there is a command of the run's: only where its own shell runs any with no ask and no rule on them.
+        if (!mayUse("bash") || bashPolicyOf(revision.body.toolSettings) !== undefined || !(await plainlyAllowed(store, claim, revision, "bash"))) return no(OFFLOAD_NEEDS_BASH);
+        if (claimedComputer?.paired) return no(OFFLOAD_NOT_PAIRED);
+        // The run's own computer, whatever it is, by its protocol client and the run's folder there.
+        const own = claimedComputer?.computer;
+        if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");
+        const workspace = await store.runs.workspace(claim.runId);
+        const check = offloadCheckOf(store.settings, sealKey, deps.data, { run_id: claim.runId, ...(workspace ? { workspace } : {}), ...(launch.caller ? { caller: launch.caller } : {}), ...(typeof callId === "string" ? { call_id: callId } : {}) });
+        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
+        return forModel(said.text, said.isError ? { isError: true } : {});
+      });
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
     wakeStands: () => wakeLine.then(async () => runWakes(deps.env) && (await import("./wake-rows.js")).wakeStands(store, { runId: claim.runId, agentId: run.agentId }, Date.now())),
-    goalAside: async () => ({
-      ...(await (await import("./wake-rows.js")).goalAside(store, claim.runId, launch.goal?.byHost === true)),
-      ...(needsOwnKey((await store.runs.launch(claim.runId)).body, await store.commands(claim.runId, 0)) && !(await hooked(deps.store.settings)) ? { needsKey: true as const } : {}),
-    }),
-    hostKey: async () => hostKeyNow(launch.goal, await store.commands(claim.runId, 0)),
     install: async (name, signal) => {
       const harness = launch.harness ?? (revision.body as { harness?: string }).harness;
       const entry = harness === undefined ? undefined : harnessOf(deps.env, harness);
@@ -1938,6 +1953,9 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(folderFound ? { folderFound: true as const } : {}),
         } as never,
       );
+      // The second computers stay the runner's: the run's process is handed the claim's own computer without them.
+      claimedComputer = got ? { ...(got as ClaimComputer) } : undefined;
+      if (got) delete (got as { offload?: unknown }).offload;
       // The run's computer had by this runner (none included), its parts the computer.* marks inside it.
       stepMarks(claim.runId, log)("computer.claim", at);
       // A Mode 2 computer that mounts the run's folder holds the disk's write delegation: what the claim's MCP files then
@@ -3033,7 +3051,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit(), runGoesOn(deps.env) !== undefined));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit()));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {
@@ -3061,8 +3079,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
               case "closesUnder":
                 return (await loopDeps.closesUnder?.()) === true;
               case "closeToMessages":
-                // What the run's process asks for is no more than a wake of its own run (serverWakeOf): anything else is dropped.
-                return loopDeps.closeToMessages?.(serverWakeOf(args[0], claim.runId, runGoesOn(deps.env) !== undefined)) ?? true;
+                return loopDeps.closeToMessages?.() ?? true;
               case "refuse":
                 return loopDeps.refuse?.(Number(args[0]), String(args[1]));
               case "take":

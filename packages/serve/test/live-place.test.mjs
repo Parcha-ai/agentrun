@@ -12,7 +12,7 @@ import { liveLocationFrom } from "../dist/device-answers.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
-import { endLive, liveRows, liveWords, putLive, sendLive, sweepLive, takesLive } from "../dist/live-place.js";
+import { endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -825,6 +825,116 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
   await over(put({ at: at(5_000) }), "done");
   assert.equal(await kept(), undefined);
+});
+
+test("a server that does not offer it looks each minute for good: a place shared through another one after a look that found none goes too", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const stop = startLiveSweep(store, false);
+  // Longer than a look at a store with nothing in it takes.
+  const looked = () => new Promise((resolve) => setTimeout(resolve, 500));
+  await looked();
+  for (const run of ["run-beside", "run-later"]) {
+    await begin(store, run, "token:a", { ...gate(), live: true }, Date.now());
+    for (let look = 0; look < 2; look += 1) {
+      t.mock.timers.tick(60_000);
+      await looked();
+    }
+    assert.deepEqual(await store.settings.all({ prefix: liveKey("") }), [], run);
+  }
+  await stop();
+});
+
+test("a question asked while it was on, answered at a server on the same store that has it off, is one for a single place", { timeout: 120_000 }, async (t) => {
+  const { data, api, start, stop } = await setup(t);
+  const [run, sharing] = [await start(live), await start(live)];
+  for (const { id } of [run, sharing]) await follow(api, id, ["input_required"]);
+  const key = { "idempotency-key": "where-i-am" };
+  const share = { answers: [{ question: 0, given: { ...gate(), live: true } }], question_asked_at: (await sharing.view()).pending.asked_at };
+  const { body: taken } = await answered(api("POST", `/runs/${sharing.id}/messages`, share, key), 202);
+  await sharing.works();
+  assert.ok(await sharing.kept());
+  // On SQLite one server at a time holds the store.
+  await stop();
+  const off = await serve(t, { ...ON, liveLocation: undefined, data, runner: false });
+  const rows = async (id) => Promise.all([liveKey, liveByKey, liveOverKey].map((name) => off.store.settings.get(name(id))));
+  // A repeat of the answer the other one took is answered as before and begins nothing.
+  await until(async () => !(await rows(sharing.id))[0]);
+  const before = await rows(sharing.id);
+  assert.deepEqual((await answered(off.api("POST", `/runs/${sharing.id}/messages`, share, key), 202)).body, taken);
+  assert.deepEqual(await rows(sharing.id), before);
+  const { pending } = (await off.api("GET", `/runs/${run.id}`)).body;
+  assert.deepEqual(pending.questions, [{ question: live.question, multiSelect: false, wants: "location" }]);
+  const page = (await off.api("GET", `/runs/${run.id}/timeline`)).body.rows;
+  assert.deepEqual([page.some((row) => row.questions), page.some((row) => row.questions?.[0].live)], [true, false]);
+  const send = (given) => off.api("POST", `/runs/${run.id}/messages`, { answers: [{ question: 0, given }], question_asked_at: pending.asked_at });
+  const place = gate();
+  refused(await send({ ...place, live: true }), "answers[0].given", "not_allowed");
+  assert.deepEqual(await rows(run.id), [undefined, undefined, undefined]);
+  assert.equal((await off.api("GET", `/runs/${run.id}`)).body.pending.asked_at, pending.asked_at);
+  await answered(send(place), 202);
+  assert.deepEqual(await rows(run.id), [undefined, undefined, undefined]);
+});
+
+test("a server that does not offer it removes what is left: after a store that failed, and a point that came meanwhile", async (t) => {
+  const { store } = await serve(t, { ...ON, runner: false });
+  await begin(store, "run-left", "token:a", { ...gate(), live: true }, Date.now());
+  let looks = 0;
+  const all = async (of) => {
+    if ((looks += 1) === 1) throw new Error("the store is not there");
+    const rows = await store.settings.all(of);
+    // Beside the first pass that reads, a point changes the row it is about to remove.
+    if (looks === 2) await store.settings.put(liveKey("run-left"), { ...rows[0].value, put: 1 });
+    return rows;
+  };
+  const settings = { all, get: (key) => store.settings.get(key), removeIf: (...args) => store.settings.removeIf(...args) };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const stop = startLiveSweep({ settings, runs: store.runs }, false);
+  const passed = (n) => until(() => looks >= n);
+  await passed(1);
+  assert.ok(await store.settings.get(liveKey("run-left")), "the first pass failed");
+  t.mock.timers.tick(60_000);
+  await passed(2);
+  assert.ok(await store.settings.get(liveKey("run-left")), "the second one met a new point");
+  t.mock.timers.tick(60_000);
+  await until(async () => !(await store.settings.get(liveKey("run-left"))));
+  await stop();
+});
+
+test("a server that closes waits out a look for shared places that is under way, and looks no more", { timeout: 60_000 }, async (t) => {
+  const said = [];
+  let looking, letGo, closed;
+  const [looked, held, over] = [new Promise((resolve) => (looking = resolve)), new Promise((resolve) => (letGo = resolve)), new Promise((resolve) => (closed = resolve))];
+  const opened = async (options) => {
+    const store = await openStore(options);
+    const [all, close] = [store.settings.all.bind(store.settings), store.close.bind(store)];
+    store.settings.all = async (of) => {
+      if (of?.prefix !== liveKey("")) return all(of);
+      said.push("look");
+      const rows = await all(of);
+      looking();
+      await held;
+      said.push("looked");
+      return rows;
+    };
+    store.close = async () => {
+      said.push("closed");
+      closed();
+      return close();
+    };
+    return store;
+  };
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const server = await serve(t, { ...ON, runner: false, openStore: opened });
+  await looked;
+  const stopped = server.stop();
+  // A close that does not wait is there well before this.
+  await Promise.race([over, new Promise((resolve) => setTimeout(resolve, 2_000))]);
+  letGo();
+  await stopped;
+  t.mock.timers.tick(180_000);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(said, ["look", "looked", "closed"]);
 });
 
 test("another caller is told what one is told of a run there is none of", { timeout: 120_000 }, async (t) => {

@@ -48,16 +48,9 @@ export function stopHolds(commands: readonly { readonly kind: string; readonly r
  *  and the person may send it again. */
 export const WITHDRAWN_BY_STOP = "the run was stopped before this message was taken, so it did not run: send it again";
 
-/** The wake the server sets on a run whose goal is still open. */
-export type GoalWake = { readonly target: ReturnType<typeof import("../run-wakes.js").wakeTarget>; readonly nextAt: number };
-/** What a run's close does with the wake the server sets on it (closeToMessages `wake`): the one row, set or moved, or
- *  taken away (goal-row.ts). `nextAt`: ms, the same for the same answer, whichever claim writes it. `stays`: taken away
- *  alone, the run left open. */
-export type ServerWake = { readonly set: GoalWake } | { readonly clear: true; readonly stays?: true };
-/** How the server's message for a wake opens, the run's own and the server's (Wake.goal): the first sentences of run-wakes.ts
- *  WAKE_WORDS and GOAL_OPENS, which a run's process can't import here. */
+/** How the server's message for a wake opens: the first sentence of run-wakes.ts WAKE_WORDS, which a run's process can't
+ *  import here. */
 export const WAKE_OPENS = "You are awake again because of a wake you set yourself. ";
-export const GOAL_WAKE_OPENS = "The server woke you because the goal you were given is still open. ";
 
 /** Why a person's message is refused by a stop that came as the message was being sent (its intent mark is on the root, its
  *  row still untaken): the tool may already have it, so it is never run a second time. */
@@ -503,6 +496,9 @@ export function tombstoneMetrics(metrics: unknown, kept: PurgeKept): Record<stri
 /** What a runner may change on its run's row, under its claim. A final state with no `endedAt` is stamped now. */
 export interface RunPatch {
   readonly state?: RunState;
+  /** With `state` "parked": a place its person shares (live-place.ts) goes on. Said only by a park for that person's answer
+   *  (an approval, a question). Any other park ends it in its own write. */
+  readonly sharesOn?: true;
   readonly costUsd?: number | null;
   /** Whether `costUsd` is the most the run can have cost (stored as runs.cost_upper_bound, read back as
    *  RunRow.costAtMostUsd): read only with `costUsd`, which always writes it (absent: false). */
@@ -884,9 +880,6 @@ export interface Staged {
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
   readonly take?: readonly StagedTake[];
-  /** With `run`, a final patch: the wake that opens this end again, written once everything else of the commit has settled
-   *  the run, and only where it still stands failed or stopped by itself (goal-row.ts writeEndWake). */
-  readonly wake?: GoalWake;
 }
 
 /** A run's journal: pi-durable's Storage for the one run, every commit fenced by the claim, and stage() for what its next
@@ -1468,7 +1461,7 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
-  /** Whether the wake `id` may open run `runId` at its failed or broken-off end, or as it is paused idle (goal-row.ts opensAt): the opening write asks again. */
+  /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
@@ -2248,6 +2241,12 @@ export interface ComputerIntervals {
   /** The computer's row, made: a second call for the same provider and id changes nothing (a retried create answers the
    *  computer it made). */
   opened(row: Omit<ComputerIntervalRow, "kept" | "endedAt" | "bookedMs" | "connectedAt">): Promise<void>;
+  /** The row opened as `placeholder`, before a create whose computer had no id yet, is that of the computer it made:
+   *  `providerId`, with the figures its provider gave. Null: nothing was made, and the row goes. Only an open row with
+   *  nothing booked is changed; false where there is none. */
+  made?(provider: string, placeholder: string, providerId: string | null, figures?: Pick<ComputerIntervalRow, "gpuType" | "gpuCount" | "cpus" | "memoryMb" | "diskGb">): Promise<boolean>;
+  /** Every run's computers of `kind` with no end yet, by when each was made. */
+  openOf?(kind: string): Promise<ComputerIntervalRow[]>;
   /** A claim's connection to the computer stood at `at`: written only while none is, so a later one never moves it. A
    *  computer with no row, or with one of a build that did not keep it, is left as it is. */
   connected?(provider: string, providerId: string, at: number): Promise<void>;
@@ -2929,8 +2928,9 @@ export interface Store {
    *  `wakes: false` in the same write, so it never wakes the run to park again. The next claim takes the mark off.
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
    *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
-   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner). */
-  release(claim: Claim, options?: { state?: ReleasedState; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
+   *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner).
+   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again). */
+  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;
@@ -2968,10 +2968,9 @@ export interface Store {
   fenceMessage(runId: string, key: MutationKey): Promise<MutationResult | undefined>;
   /** Closes the run to messages that never open it again, under its claim, from its last turn to its end: `command` answers
    *  one with RunFinal from here on, so none is taken and then refused by the end. False, nothing written, when one waits
-   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). `wake`: settled in the same
-   *  write, on a run closed before too; one that `stays` closes nothing.
-   *  Fenced on a lost claim. */
-  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true; readonly wake?: ServerWake }): Promise<boolean>;
+   *  already: the loop takes it first. `now`: closed whatever waits (the end is being written). Fenced on a
+   *  lost claim. */
+  closeToMessages(claim: Pick<Claim, "runId" | "epoch">, options?: { readonly now?: true }): Promise<boolean>;
   mutationReceipt(key: MutationKey): Promise<MutationResult | undefined>;
   /** The run's commands with an id above `after`, in id order. */
   commands(runId: string, after: number): Promise<Command[]>;

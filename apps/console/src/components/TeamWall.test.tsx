@@ -9,7 +9,8 @@ import { LiveRun } from "./LiveRun";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | undefined;
-afterEach(async () => { await act(async () => root?.unmount()); root = undefined; document.body.replaceChildren(); });
+// The worker that was open is kept in the history's entry, and the next test's page would open on it.
+afterEach(async () => { await act(async () => root?.unmount()); root = undefined; document.body.replaceChildren(); history.replaceState(null, ""); });
 
 const t = madeTeam(Date.now());
 async function page(lead: Run, workers: Run[], over: Parameters<typeof madeClient>[3] = {}, runId = lead.run_id, rows?: Parameters<typeof madeClient>[2]) {
@@ -296,6 +297,45 @@ describe("the page of a run that leads a team", () => {
       await act(async () => root!.unmount()); document.body.replaceChildren();
     }
     expect(seen).toEqual([["large", 1, 1, true], ["middle", 2, 2, true], ["small", 4, 4, true]]);
+  });
+  it("takes no press on an answer for half a second after the answers moved, and leaves the keyboard's through", async () => {
+    let clock = 10_000;
+    const now = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const tap = (el: Element) => act(async () => { el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })); });
+    const approval = (id: string) => ({ ...t.working, status: "input_required", state: "waiting", pending: { kind: "approval", id, tool: "email_send", args_preview: "{}", requested_at: new Date().toISOString() } }) as unknown as Run;
+    let team: Run[] = [t.working, t.asks];
+    const listRuns = async (_n: number, _c: string | null, f: { archived?: boolean } = {}) => ({ runs: f.archived ? [] : team, next_cursor: null });
+    const sendMessage = vi.fn(async (..._: unknown[]) => ({ mode: "answer", message_id: "m" }));
+    const answerApproval = vi.fn(async (..._: unknown[]) => ({}));
+    try {
+      await page(t.lead, team, { listRuns, sendMessage, answerApproval });
+      expect((await tile("refund-copy")).previousElementSibling).toBeNull();
+      // The wall just opened: its answers have to stand first, too.
+      clock += 100;
+      await tap(button("Only the amount")!);
+      expect(sendMessage).not.toHaveBeenCalled();
+      clock += 500;
+      // Another worker asks meanwhile, which the read after this answer shows: its approval stands where the answers were.
+      team = [approval("a1"), t.asks];
+      await tap(button("Only the amount")!);
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      await until(() => button("Allow once"));
+      expect((await tile("cart-totals")).previousElementSibling).toBeNull();
+      await tap(button("Allow once")!);
+      clock += 499;
+      await tap(button("Allow once")!);
+      expect(answerApproval).not.toHaveBeenCalled();
+      clock += 1;
+      team = [approval("a2"), t.asks];
+      await tap(button("Allow once")!);
+      expect(answerApproval.mock.calls.map((c) => c.slice(1, 3))).toEqual([["a1", "allow"]]);
+      // Its next approval comes into the same place: the second press of a double one is not for it.
+      await until(() => button("Allow once"));
+      await tap(button("Allow once")!);
+      expect(answerApproval).toHaveBeenCalledTimes(1);
+      await press(button("Allow once")!);
+      expect(answerApproval.mock.calls.map((c) => c[1])).toEqual(["a1", "a2"]);
+    } finally { now.mockRestore(); }
   });
   it("asks once before it stops the whole team, also while the lead itself sleeps", async () => {
     const stop = vi.fn(async (_id: string) => ({}));

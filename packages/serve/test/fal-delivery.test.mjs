@@ -13,6 +13,7 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { FalDelivery } from "../dist/runner/fal-delivery.js";
 import { heldIn } from "../dist/computer-held.js";
 import { entriesOf } from "../dist/computer-commands.js";
+import { liveKey } from "../dist/store/live-place-keys.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { runUsageOverStore } from "../dist/run-usage.js";
@@ -170,6 +171,8 @@ async function job(t, ready, mode = "ok", child) {
   // in the store even if the runner's next periodic command poll is still a minute away.
   const missedWake = ["cancel-between", "cancel-result", "cancel-save"].includes(mode);
   if (missedWake) db.runners[0].watchCommands = () => () => {};
+  // A place shared with the run (live-place.ts): it goes on through a park the run goes on from by itself.
+  if (park) await db.server.settings.put(liveKey("run-1"), { by: "ada" });
   const start = (store, name) => startRunner({ store, createLoop, name, ...STEADY_LEASE, pollMs: 10, commandPollMs: missedWake ? 60_000 : 20 });
   const runner = start(db.runners[0], "runner-a");
   let successor;
@@ -220,6 +223,7 @@ async function job(t, ready, mode = "ok", child) {
     assert.equal(live.size, 0, "a parked run has released the session and its open key");
     assert.match(parked.summary, /collecting/i);
     assert.equal(parked.wakeAt, 610_000);
+    assert.ok(await db.server.settings.get(liveKey("run-1")), "still shared");
     assert.equal(parked.endedAt, null);
     await db.server.command("run-1", mode === "cancel" ? { kind: "cancel" } : { kind: "steer", body: { text: "Continue." } });
   }
