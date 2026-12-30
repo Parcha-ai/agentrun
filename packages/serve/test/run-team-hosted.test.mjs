@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
@@ -19,8 +20,8 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -95,7 +96,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
   /** What the lead's own wakes told the host, as one text. */
   const news = () => hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === lead).map((one) => one.input.content).join("\n");
-  return { api, call, clock, headers, hook, host, lead, listed, news, sent, store, take: (one, extra) => take(server, one, extra), tick, told, worker };
+  return { api, call, clock, data, dir, headers, hook, host, lead, listed, news, sent, server, store, take: (one, extra) => take(server, one, extra), tick, told, worker };
 }
 
 const sends = (value) => ({ "agentrun-browser-sends": value });
@@ -482,6 +483,305 @@ test("a start the host took is no run once its team was stopped", { timeout: 200
   const late = await at.take(at.sent(undefined)[0]);
   assert.match(late.body.error?.message ?? "", /its team was stopped|whose team was stopped/, JSON.stringify(late.body));
   assert.equal((await at.store.runs.list({ labels: { started_by: at.lead } })).length, 0);
+});
+
+/** A turn that stays at work until `file` is there. */
+const held = (file) => `Calls ${JSON.stringify([["team", { action: "list" }]])}\nHold until ${file}.`;
+/** A file a held turn waits for, written at the test's end at the latest: no turn waits for ever. */
+function gate(t, at, name) {
+  const file = join(at.dir, name);
+  const open = () => writeFile(file, "");
+  t.after(open);
+  return { file, open };
+}
+const rowOf = (at, name) => at.store.triggers.get(startRowId(at.lead, name));
+const offOf = async (at, name) => (await rowOf(at, name)).disabled?.reason;
+const restOf = async (at) => (await at.store.triggers.get(teamWakeId(at.lead))).disabled?.reason;
+/** How often the lead's wake holds the news that `run` ended. */
+const endsTold = async (at, run) => (await at.store.triggers.firings(teamWakeId(at.lead))).filter((one) => String(one.payload).includes(`Run ${run} ended`)).length;
+/** How many wakes told the lead's host that `run` ended (one the host has not brought is handed to it again, and a firing
+ *  loses its words once it is dropped). */
+const endsHanded = (at, run) => new Set(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(`Run ${run} ended`)).map((one) => one.firing_id)).size;
+const wakeFirings = async (at) => (await at.store.triggers.firings(teamWakeId(at.lead))).length;
+const runOf = (at, run) => at.store.runs.get(run);
+const stateIs = (at, run, state) => until(async () => (await runOf(at, run)).state === state, 60_000, `${run} is ${state}`);
+/** The person's own message to run `run`. */
+const write = async (at, run, content) => {
+  const sent = await at.api("POST", `/runs/${run}/messages`, { content });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+};
+const stopLead = async (at) => {
+  const stopped = await at.api("POST", `/runs/${at.lead}/stop`);
+  assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
+};
+/** A worker at work, until its gate opens. */
+const atWork = async (t, at, name) => {
+  const until_ = gate(t, at, name);
+  const run = await at.worker(name, held(until_.file));
+  await follow(at.api, run, ["working"], { deadlineMs: 60_000 });
+  return { run, open: until_.open };
+};
+/** Its person writes to stopped worker `run`, which is then at work until the gate opens. */
+const again = async (t, at, run, name) => {
+  const next = gate(t, at, `${name}.again`);
+  await write(at, run, held(next.file));
+  await follow(at.api, run, ["working"], { deadlineMs: 60_000 });
+  return next;
+};
+/** Time enough for a run's end to have been told to the lead, had it been news. */
+const settled = async (at) => {
+  for (let n = 0; n < 3; n++) (await sleep(1_000), await at.tick());
+};
+
+for (const how of ["at work", "at rest"]) {
+  test(`a lead stopped ${how}: a worker its person writes to is stopped no longer, and its end wakes no lead`, { timeout: 200_000 }, async (t) => {
+    const at = await hosted(t);
+    const a = await atWork(t, at, "a");
+    if (how === "at work") {
+      const turn = gate(t, at, "lead");
+      await write(at, at.lead, held(turn.file));
+      await follow(at.api, at.lead, ["working"], { deadlineMs: 60_000 });
+    }
+    await stopLead(at);
+    await stateIs(at, a.run, "stopped");
+    await stateIs(at, at.lead, how === "at work" ? "stopped" : "ended");
+    assert.equal(await offOf(at, "a"), TEAM_STOPPED);
+    assert.equal(await restOf(at), WAKE_RESTS);
+    const lead = await runOf(at, at.lead);
+
+    const next = await again(t, at, a.run, "a");
+    assert.equal(await offOf(at, "a"), undefined, "off the mark as it opens, not at its end");
+    await until(async () => (await at.listed("a")).state === "working", 60_000, "list says it works");
+    await next.open();
+    await stateIs(at, a.run, "ended");
+    await settled(at);
+    assert.equal((await at.listed("a")).state, "ended: completed");
+    assert.equal(await endsTold(at, a.run), 0);
+    assert.equal(await restOf(at), WAKE_RESTS, "the lead is as its person left it");
+    const after = await runOf(at, at.lead);
+    assert.deepEqual([after.state, after.epoch], [lead.state, lead.epoch]);
+  });
+}
+
+test("a lead started again hears of its restarted worker's end once and writes to it, not to the one that stayed stopped; stopped once more, it stops both", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t);
+  const c = await at.worker("c");
+  await follow(at.api, c, ["completed"], { deadlineMs: 60_000 });
+  await until(async () => (await at.tick(), endsHanded(at, c) === 1), 60_000, "c's end told");
+  const a = await atWork(t, at, "a");
+  const b = await atWork(t, at, "b");
+  await stopLead(at);
+  for (const { run } of [a, b]) await stateIs(at, run, "stopped");
+  const next = await again(t, at, a.run, "a");
+
+  await write(at, at.lead, "Calls []");
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  assert.equal(await restOf(at), undefined, "its wake takes news again");
+  assert.equal(await endsTold(at, a.run), 0, "it has not ended");
+  await next.open();
+  await until(async () => (await at.tick(), at.news().includes(`Run ${a.run} ended: completed.`)), 60_000, "its end is told");
+  await settled(at);
+  assert.deepEqual([endsHanded(at, a.run), endsHanded(at, b.run), endsHanded(at, c), await wakeFirings(at)], [1, 0, 1, 2], "each end once, none again");
+  assert.equal((await at.listed("a")).state, "ended: completed");
+  assert.equal((await at.call({ action: "read", name: "a" })).name, "a");
+
+  const last = gate(t, at, "a.last");
+  assert.deepEqual(await at.call({ action: "message", name: "a", content: `Go on.\n${held(last.file)}` }), { sent: "a" });
+  assert.match(await at.call({ action: "message", name: "b", content: "You too." }), /that worker was stopped/);
+  await until(async () => (await at.tick(), (await at.told(a.run)).some((text) => text.includes("Go on."))), 60_000, "a reads it");
+  await follow(at.api, a.run, ["working"], { deadlineMs: 60_000 });
+  assert.equal((await runOf(at, b.run)).state, "stopped");
+
+  await stopLead(at);
+  await stateIs(at, a.run, "stopped");
+  for (const name of ["a", "b", "c"]) assert.equal(await offOf(at, name), TEAM_STOPPED, name);
+  assert.equal(await restOf(at), WAKE_RESTS);
+  await settled(at);
+  assert.deepEqual([endsHanded(at, a.run), await wakeFirings(at)], [1, 2], "the stop is no news");
+});
+
+test("a worker's start row stands as before the stop once its person writes: turned off or removed stays so, and its end is told", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await atWork(t, at, "a");
+  const b = await atWork(t, at, "b");
+  assert.ok((await at.api("DELETE", `/triggers/${startRowId(at.lead, "a")}`)).status < 300);
+  await at.store.triggers.update(startRowId(at.lead, "b"), { disabled: { at: new Date().toISOString(), reason: OFF_BY_PERSON } });
+  // The lead's own stop of one worker leaves the same mark, and the lead goes on.
+  for (const name of ["a", "b"]) assert.deepEqual(await at.call({ action: "stop", name }), { stopped: name });
+  for (const [{ run }, name, before] of [[a, "a", REMOVED_BY_PERSON], [b, "b", OFF_BY_PERSON]]) {
+    await stateIs(at, run, "stopped");
+    assert.equal(await offOf(at, name), TEAM_STOPPED);
+    const next = await again(t, at, run, name);
+    assert.equal(await offOf(at, name), before);
+    await next.open();
+    await until(async () => (await at.tick(), (await endsTold(at, run)) === 1), 60_000, `${name}'s end is told`);
+    assert.equal((await rowOf(at, name)).enabled, false);
+  }
+});
+
+test("a person's message that is there as the stop ends the turn, or comes while the stop is on its way, takes the mark off too", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await atWork(t, at, "a");
+  const b = await atWork(t, at, "b");
+  // With no runner there, the stop and both messages wait for the next one.
+  await at.server.closeRunner();
+  const first = gate(t, at, "a.again");
+  const second = gate(t, at, "b.again");
+  await write(at, a.run, held(first.file));
+  await stopLead(at);
+  assert.equal(await offOf(at, "a"), TEAM_STOPPED, "written before the stop");
+  await write(at, b.run, held(second.file));
+  assert.equal(await offOf(at, "b"), undefined, "written after it: at once");
+  const close = await startInProcessRunner(at.data, { faux: FAUX_TEAM, childRuns: {}, mcpOwn: at.server.own, serverFacts: at.server.serverFacts });
+  t.after(close);
+  await until(async () => (await offOf(at, "a")) === undefined, 60_000, "off as the run goes on");
+  for (const { run } of [a, b]) await follow(at.api, run, ["working"], { deadlineMs: 60_000 });
+  await write(at, at.lead, "Calls []");
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  for (const name of ["a", "b"]) assert.deepEqual(await at.call({ action: "message", name, content: "One more thing." }), { sent: name });
+  await Promise.all([first.open(), second.open()]);
+  for (const { run } of [a, b]) await until(async () => (await at.tick(), (await endsTold(at, run)) > 0), 60_000, "its end is told");
+});
+
+/** A database that refuses one kind of write, as a server that ended before it: `what` of `table` where `when`. */
+async function refusing(at, what, table, when) {
+  const db = await raw(join(at.data, "store.sqlite"));
+  if (db.kind === "postgres") {
+    await db.exec("CREATE FUNCTION refuse_a_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'the server ended here'; END $$");
+    await db.exec(`CREATE TRIGGER refuse_a_write BEFORE ${what} ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION refuse_a_write()`);
+  } else await db.exec(`CREATE TRIGGER refuse_a_write BEFORE ${what} ON ${table} WHEN ${when} BEGIN SELECT RAISE(ABORT, 'the server ended here'); END`);
+  return async () => {
+    await db.exec(db.kind === "postgres" ? `DROP TRIGGER refuse_a_write ON ${table}; DROP FUNCTION refuse_a_write()` : "DROP TRIGGER refuse_a_write");
+    await db.close();
+  };
+}
+
+test("a server that ends between the message and the mark leaves the worker stopped and no message", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await atWork(t, at, "a");
+  await stopLead(at);
+  await stateIs(at, a.run, "stopped");
+  const whole = async () => [await offOf(at, "a"), await restOf(at), (await runOf(at, a.run)).state, (await at.store.commands(a.run, 0)).length];
+  const before = await whole();
+  assert.deepEqual(before.slice(0, 3), [TEAM_STOPPED, WAKE_RESTS, "stopped"]);
+  for (const [what, table, when] of [
+    ["INSERT", "commands", "NEW.kind = 'steer'"],
+    ["UPDATE", "triggers", "OLD.disabled IS NOT NULL AND NEW.disabled IS NULL"],
+  ]) {
+    const mend = await refusing(at, what, table, when);
+    const sent = await at.api("POST", `/runs/${a.run}/messages`, { content: "Go on." });
+    assert.ok(sent.status >= 500, `${table}: ${JSON.stringify(sent.body)}`);
+    await mend();
+    assert.deepEqual(await whole(), before, `${what} on ${table} refused`);
+  }
+  const next = await again(t, at, a.run, "a");
+  assert.equal(await offOf(at, "a"), undefined);
+  await next.open();
+});
+
+test("only a person's message takes the mark off: a trigger's, a wake's, the lead's and another worker's are refused", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t, { tools: ["wake", "ask_person"] });
+  // A cap of its own, without which no trigger may message it.
+  const capped = async (name, content) => {
+    assert.equal((await at.call({ action: "start", agent_id: "w1", name, content, max_cost_usd: 5 })).name, name);
+    return until(async () => (await at.tick(), (await at.store.runs.list({ labels: { started_by: at.lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+  };
+  const turn = gate(t, at, "a");
+  const a = await capped("a", `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 86_400 }]])}\nHold until ${turn.file}.`);
+  await until(async () => (await at.store.triggers.list("w1")).some((row) => row.target.wake && row.target.run_id === a), 60_000, "its wake is set");
+  // A trigger of the person's that messages it, written to the store: this server's API makes none.
+  const poke = `trg_${randomBytes(12).toString("hex")}`;
+  await at.store.triggers.create({ id: poke, agentId: "w1", name: "poke", enabled: false, source: { kind: "schedule", at: new Date().toISOString() }, target: { kind: "message_run", run_id: a, input: { content: "A trigger's words." } }, nextAt: null, catchupWindowS: 3600 });
+  const b = await atWork(t, at, "b");
+  await stopLead(at);
+  for (const run of [a, b.run]) await stateIs(at, run, "stopped");
+  const next = await again(t, at, b.run, "b");
+  const untouched = async (who) => assert.deepEqual([await offOf(at, "a"), (await runOf(at, a)).state], [TEAM_STOPPED, "stopped"], who);
+
+  assert.match(await at.call({ action: "message", name: "a", content: "The lead's words." }), /that worker was stopped/);
+  assert.match(await at.call({ action: "message", to: "a", content: "Another worker's words." }, b.run), /that worker was stopped/);
+  await untouched("the team's messages");
+  // The wake the stop put to rest, set again as one left behind would be.
+  const wake = (await at.store.triggers.list("w1")).find((row) => row.target.wake && row.target.run_id === a);
+  await at.store.triggers.update(wake.id, { enabled: true, disabled: null, nextAt: Math.ceil(Date.now() / 1000) * 1000 });
+  await at.store.triggers.update(poke, { enabled: true, nextAt: Math.ceil(Date.now() / 1000) * 1000 });
+  await until(async () => (await at.tick(), (await at.store.triggers.firings(wake.id)).some((one) => one.status === "skipped")), 60_000, "the wake's is skipped");
+  // The trigger's is handed to the server's host, which brings it: the server does not take it.
+  const brought = () => at.host.taken.find(([kind]) => kind === "message");
+  await until(async () => (await at.tick(), brought() !== undefined), 60_000, "the trigger's is brought");
+  assert.ok(brought()[1] >= 400, JSON.stringify(brought()));
+  await untouched("a trigger's and a wake's");
+
+  // As the store takes them, where a stop came between the check above and the write: a row that names its writer is no
+  // person's, whichever door it takes.
+  const origin = { kind: "trigger", trigger_id: poke, source: "schedule", owner: false };
+  await at.store.runs.reopen(a, { kind: "steer", body: { text: "A trigger's words.", answers: false, origin } });
+  assert.equal(await offOf(at, "a"), TEAM_STOPPED);
+  await at.store.command(a, { kind: "steer", body: { text: "A trigger's words.", answers: false, origin } });
+  assert.equal(await offOf(at, "a"), TEAM_STOPPED);
+  await next.open();
+});
+
+test("a trigger's message that opens a lead stopped at rest, and a restarted worker's message to another, leave the lead's wake at rest", { timeout: 300_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await atWork(t, at, "a");
+  const b = await atWork(t, at, "b");
+  await stopLead(at);
+  for (const { run } of [a, b]) await stateIs(at, run, "stopped");
+  assert.equal(await restOf(at), WAKE_RESTS);
+  const origin = { kind: "trigger", trigger_id: startRowId(at.lead, "a"), source: "schedule", owner: false };
+  await at.store.runs.reopen(at.lead, { kind: "steer", body: { text: "A trigger's words.", answers: false, origin } });
+  assert.equal(await restOf(at), WAKE_RESTS);
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+
+  const first = await again(t, at, a.run, "a");
+  const second = await again(t, at, b.run, "b");
+  assert.deepEqual(await at.call({ action: "message", to: "b", content: "Mine is ready." }, a.run), { sent: "b" });
+  assert.equal(await restOf(at), WAKE_RESTS);
+  await Promise.all([first.open(), second.open()]);
+  for (const { run } of [a, b]) await stateIs(at, run, "ended");
+  await settled(at);
+  assert.deepEqual([await endsTold(at, a.run), await endsTold(at, b.run)], [0, 0]);
+});
+
+test("a restarted worker spends under its own cap and counts once under its lead's, and one at its cap spends no more", { timeout: 300_000 }, async (t) => {
+  // Made-up prices: a turn of 1000 tokens in and 100 out costs $1.20.
+  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 1_000, output: 100 } });
+  t.after(() => gateway.close());
+  const at = await hosted(t, { faux: null, env: { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "1000,2000" }, starts: { model_key: "not-a-secret" } });
+  const start = async (name, max_cost_usd) => at.call({ action: "start", agent_id: "w1", name, content: "Hello.", max_cost_usd }, at.lead, 20);
+  const runNamed = (name) => until(async () => (await at.tick(), (await at.store.runs.list({ labels: { started_by: at.lead } })).find((one) => one.labels.worker === name)?.id), 60_000, `worker ${name}`);
+  const costOf = async (run) => (await at.api("GET", `/runs/${run}`)).body.cost;
+  const spentByEnded = async () => Number(/ended ones spent \$([0-9.]+)/.exec(await start("too-much", 100))[1]);
+
+  assert.equal((await start("a", 6)).name, "a");
+  const a = await runNamed("a");
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  // One whose cap is below what its next step needs: paused at its limit, nothing spent.
+  assert.equal((await start("small", 1)).name, "small");
+  const small = await runNamed("small");
+  const pausedAtCap = () => until(async () => (await at.api("GET", `/runs/${small}`)).body.pending?.kind === "budget", 60_000, "small is paused at its cap");
+  await pausedAtCap();
+  await stopLead(at);
+  await stateIs(at, small, "stopped");
+  const once = (await costOf(a)).usd;
+  assert.equal(once, 1.2);
+  assert.equal(await spentByEnded(), once);
+
+  const sent = await at.api("POST", `/runs/${a}/messages`, { content: "Go on.", model_key: "not-a-secret" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  await until(async () => (await costOf(a)).usd > once && (await runOf(at, a)).state === "ended", 60_000, "it spent more");
+  const cost = await costOf(a);
+  assert.equal(cost.cap_usd, 6, "its own cap still");
+  assert.deepEqual([cost.usd, await spentByEnded()], [2.4, 2.4], "all it spent, once");
+
+  // The one at its cap, as any run at it: its person's message is taken, and the run stands at the cap with no model call.
+  const calls = gateway.requests.length;
+  const full = await at.api("POST", `/runs/${small}/messages`, { content: "Go on.", model_key: "not-a-secret" });
+  assert.equal(full.status, 202, JSON.stringify(full.body));
+  await pausedAtCap();
+  assert.equal(await offOf(at, "small"), undefined);
+  assert.deepEqual([(await costOf(small)).usd, (await costOf(small)).cap_usd, gateway.requests.length], [0, 1, calls]);
 });
 
 test("a start the host makes carries its agent's own cap as the host set it, and counts as that", { timeout: 200_000 }, async (t) => {
