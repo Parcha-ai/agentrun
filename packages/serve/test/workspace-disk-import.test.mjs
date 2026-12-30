@@ -1,18 +1,15 @@
-// An agent's folder copied from another disk onto the workspace's own (POST /v2/workspace/disk/import,
-// workspace/disk-import.ts): every file at any depth, dot-names too, a large one in parts; each file's size, etag and MD5
-// on both sides; of runs/ only the listed runs' folders; the disk read from never written; the refusals, provenance among
-// them (the listed runs the agent's, in this workspace or none, on the disk; no run of the agent another workspace's);
-// and the agent id reserved for a reference, which two imports at once share and the reference's first run takes.
-// Then the copy itself over stub disks: every write under the agent's folder, the read-back, a short read, an abort.
-// Over the fake control plane and fake disks.
+// Workspace disk import through the operator route and local exec mounts.
+import { join } from "node:path";
+import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstatSync, chmodSync, mkdirSync, writeFileSync, utimesSync, statSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { agentDiskKey, launchDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
-import { copyAgentFolder, importAgentKey, readOnly } from "../dist/workspace/disk-import.js";
+import { importAgentKey } from "../dist/workspace/disk-import.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { ImportDisk, localOwner } from "./fixtures/import-disk.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const KEY = "fake-archil-account-key-0007";
@@ -32,7 +29,7 @@ async function setup(t, { archil = true } = {}) {
   const made = [];
   const makeDisk = (options) => {
     made.push({ disk: options.disk, region: options.region });
-    if (!disks.has(options.disk)) disks.set(options.disk, Object.assign(new FakeArchilDisk(), { id: options.disk }));
+    if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
   const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"],
@@ -57,7 +54,16 @@ async function setup(t, { archil = true } = {}) {
     await runOn(disk, id, revisionId, ran);
     return id;
   };
-  const runOn = (disk, agentId, revisionId, ran) => server.store.runs.create({ id: `run-${randomUUID()}`, agentId, revisionId, ...(ran === null ? {} : { workspace: ran }) }, { body: { input: { content: "Hi" }, archil_disk: { disk_id: disk, kind: "launch", region: REGION } } });
+  const runOn = async (disk, agentId, revisionId, ran, withheld = false) => {
+    const id = `run-${randomUUID()}`;
+    await server.store.runs.create({ id, agentId, revisionId, ...(ran === null ? {} : { workspace: ran }) },
+      { body: { place: { mode: "runner" }, input: { content: "Hi" }, archil_disk: { disk_id: disk, kind: "launch", region: REGION } } });
+    const claim = await server.store.claim(id, "runner", { leaseMs: 60_000 });
+    if (withheld === "working") return id;
+    if (withheld) await server.store.runs.update(claim, { signInHanded: ["a".repeat(64)] });
+    await server.store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+    return id;
+  };
   const source = (id = SOURCE) => {
     if (!disks.has(id)) makeDisk({ disk: id, region: REGION });
     return disks.get(id);
@@ -67,7 +73,7 @@ async function setup(t, { archil = true } = {}) {
   /** An import; with no `runs`, it lists the agent's runs on the disk (else its runs, else one no agent has). */
   const importInto = async (workspace, body, options = {}) => {
     const runs = body.runs ?? [(await runsOf(body.from_agent_id, body.from_disk)), (await runsOf(body.from_agent_id))].find((ids) => ids.length) ?? ["run-none"];
-    return send("POST", "/v2/workspace/disk/import", { workspace, body: { ...body, runs }, ...options });
+    return send("POST", "/v2/workspace/disk/import", { workspace, body: { part: "home", move_id: "move", ...body, runs }, ...options });
   };
   return { ...server, disks, made, send, diskOf, agentWithRunOn, runOn, runsOf, source, importInto };
 }
@@ -75,7 +81,7 @@ async function setup(t, { archil = true } = {}) {
 /** The source disk's files and the calls that change a disk, to compare before and after. */
 const snapshot = (disk) => ({ files: [...disk.files.entries()].map(([key, bytes]) => [key, md5(bytes)]).sort(), writes: disk.calls.filter((call) => WRITES.has(call.op)).length });
 
-test("an agent's folder is copied whole onto the workspace's disk, each file with its size, etag and MD5 on both sides; the disk read from is untouched", { timeout: 120_000 }, async (t) => {
+test("each part copies only its own files including a large file and leaves the old disk untouched", { timeout: 120_000 }, async (t) => {
   const env = await setup(t);
   const target = await env.diskOf(W1);
   const old = await env.agentWithRunOn(SOURCE, undefined);
@@ -97,29 +103,46 @@ test("an agent's folder is copied whole onto the workspace's disk, each file wit
   await disk.putObject("desk/AGENTS.md", Buffer.from("not an agent's\n"));
   const before = snapshot(disk);
 
-  const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "billing" } });
-  assert.equal(reply.status, 200, reply.text);
-  assert.deepEqual(snapshot(disk), before, "nothing written to the disk read from");
-  assert.equal(reply.body.disk_id, target);
-  assert.deepEqual(reply.body.not_copied, [{ path: "notes.md", reason: "not under home/, workspace/ or a listed run" }, { path: "runs/run-unlisted/work/x.txt", reason: "not a listed run" }]);
-  assert.deepEqual(reply.body.files.map((file) => file.path).sort(), Object.keys(files).sort());
+  const body = { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "billing" } };
   const to = env.disks.get(target);
-  for (const file of reply.body.files) {
-    const bytes = files[file.path];
-    assert.deepEqual(file, { path: file.path, size: bytes.length, source_etag: md5(bytes), md5: md5(bytes), written: { size: bytes.length, etag: md5(bytes), md5: md5(bytes) } }, file.path);
-    assert.ok(Buffer.from(to.files.get(`${agentFolderKey(reply.body.agent_id)}/${file.path}`)).equals(bytes), file.path);
+  for (const part of ["home", "workspace", "run"]) {
+    const request = { ...body, part, ...(part === "run" ? { run_id: run } : {}) };
+    const reply = await env.importInto(W1, request);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.disk_id, target);
+    assert.equal(reply.body.done, true);
+    assert.equal(reply.body.same, true);
+    const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+    for (const [path, bytes] of Object.entries(files)) {
+      if (path.startsWith(part + "/") || (part === "run" && path.startsWith("runs/"))) {
+        assert.ok(readFileSync(join(dest, path)).equals(bytes), path);
+      } else if (part === "home") assert.equal(existsSync(join(dest, path)), false);
+    }
+    assert.equal(existsSync(join(dest, "notes.md")), false);
+    assert.equal(existsSync(join(dest, "runs/run-unlisted")), false);
+    assert.equal(reply.body.left_out["notes.md"], 1);
+    assert.equal(reply.body.left_out.unlisted, 1);
+    const again = await env.importInto(W1, request);
+    assert.equal(again.status, 200, again.text);
+    assert.equal(again.body.agent_id, reply.body.agent_id);
+    assert.equal(again.body.same, true);
+    assert.equal(again.body.written, 0);
+    assert.deepEqual(snapshot(disk), before);
+    for (const req of to.requests) {
+      if (!req.disks.target) {
+        assert.deepEqual(req.disks, { source: { disk: SOURCE, subdirectory: agentFolderKey(old), readOnly: true } });
+        continue;
+      }
+      assert.deepEqual(req.disks, {
+        source: { disk: SOURCE, subdirectory: agentFolderKey(old), readOnly: true },
+        target: { disk: target, subdirectory: agentFolderKey(reply.body.agent_id), readOnly: false, queueMs: 10000 },
+      });
+      assert.ok(!JSON.stringify(req).includes(KEY) && !JSON.stringify(req).includes("://"));
+    }
   }
-  assert.ok(to.calls.some((call) => call.op === "completeUpload" && call.parts === 2), "the large file in two parts");
-  assert.deepEqual([...env.made.filter((one) => one.disk === SOURCE).map((one) => one.region)].at(-1), REGION);
+  assert.ok(to.requests.length);
   const doc = (await env.send("GET", "/v2/openapi.json", { workspace: W1 })).body;
   assert.ok(doc.paths["/workspace/disk/import"].post, "documented");
-
-  // Again: the same agent, the same files, the source still untouched.
-  const again = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "billing" } });
-  assert.equal(again.status, 200, again.text);
-  assert.equal(again.body.agent_id, reply.body.agent_id);
-  assert.deepEqual(again.body.files, reply.body.files);
-  assert.deepEqual(snapshot(disk), before);
 });
 
 test("an import is refused unless it is the server's token in a workspace, from a disk one of the agent's runs used that is no workspace's own and no other workspace's, for an agent of no workspace or this one", { timeout: 120_000 }, async (t) => {
@@ -169,7 +192,7 @@ test("an import is refused unless it is the server's token in a workspace, from 
   // The same request, allowed, copies.
   const allowed = await env.importInto(W1, body);
   assert.equal(allowed.status, 200, allowed.text);
-  assert.deepEqual(allowed.body.files.map((file) => file.path), ["home/AGENTS.md"]);
+  assert.equal(readFileSync(join(to.root, agentFolderKey(allowed.body.agent_id), "home/AGENTS.md"), "utf8"), old + "\n");
 });
 
 test("two imports of one reference at once copy to one agent id, and the reference's first run takes it", { timeout: 120_000 }, async (t) => {
@@ -281,13 +304,19 @@ test("the runs listed must be the agent's, in this workspace or none, on the dis
   await filed(disk("c2"), unscoped);
   const vouched = await env.importInto(W1, await body("c2", unscoped));
   assert.equal(vouched.status, 200, vouched.text);
-  assert.deepEqual(vouched.body.files.map((file) => file.path), ["home/AGENTS.md", `runs/${unscopedRun}/work/out.txt`]);
+  assert.equal(vouched.body.same, true);
+  const vouchedRun = await env.importInto(W1, { ...await body("c2", unscoped), part: "run", run_id: unscopedRun });
+  assert.equal(vouchedRun.body.same, true, vouchedRun.text);
+  assert.equal(readFileSync(join(to.root, agentFolderKey(vouched.body.agent_id), `runs/${unscopedRun}/work/out.txt`), "utf8"), unscopedRun + "\n");
   await ownedBy(disk("c7"), W1);
   const ours = await env.agentWithRunOn(disk("c7"), undefined, W1);
   await filed(disk("c7"), ours);
   const allowed = await env.importInto(W1, await body("c7", ours));
   assert.equal(allowed.status, 200, allowed.text);
-  assert.deepEqual(allowed.body.files.map((file) => file.path), ["home/AGENTS.md", `runs/${(await env.runsOf(ours))[0]}/work/out.txt`]);
+  assert.equal(allowed.body.same, true);
+  const allowedRun = await env.importInto(W1, { ...await body("c7", ours), part: "run", run_id: (await env.runsOf(ours))[0] });
+  assert.equal(allowedRun.body.same, true, allowedRun.text);
+  assert.equal(readFileSync(join(to.root, agentFolderKey(allowed.body.agent_id), `runs/${(await env.runsOf(ours))[0]}/work/out.txt`), "utf8"), (await env.runsOf(ours))[0] + "\n");
 });
 
 test("in Mode 1 an import is 412 before any disk is opened or any id reserved", { timeout: 60_000 }, async (t) => {
@@ -316,163 +345,445 @@ test("two workspaces importing one reference at once: one copies, the reservatio
   const loser = winner === W1 ? W2 : W1;
   assert.equal((await env.store.settings.get(importAgentKey("crm:agent:contested"))).workspace, winner);
   assert.deepEqual([...env.disks.get(into[loser]).files.keys()].sort(), before[loser]);
+  assert.deepEqual(env.disks.get(into[loser]).requests, []);
 });
 
-test("a link in the agent's folder is named in not_copied and its target never read", { timeout: 60_000 }, async (t) => {
+async function folders(t, agentId = randomUUID()) {
   const env = await setup(t);
-  await env.diskOf(W1);
+  const to = env.disks.get(await env.diskOf(W1));
   const old = await env.agentWithRunOn(SOURCE, undefined);
-  const disk = env.source();
-  await disk.putObject(`${agentFolderKey(old)}/home/a.txt`, Buffer.from("a"));
-  await disk.putObject("desk/notes.txt", Buffer.from("not the agent's\n"));
-  disk.links.set(`${agentFolderKey(old)}/home/escape`, "../../../desk/notes.txt");
-  const before = snapshot(disk);
-  const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "linked" } });
+  const [run] = await env.runsOf(old);
+  const ref = "crm:agent:move";
+  const reserve = () => env.store.settings.put(importAgentKey(ref), { agentId, workspace: W1 });
+  const src = join(env.source().root, agentFolderKey(old));
+  const dest = join(to.root, agentFolderKey(agentId));
+  const put = (root, path, content) => {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), content);
+  };
+  const send = (options) => env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "move" }, ...options });
+  return { ...env, old, to, run, ref, reserve, src, dest, put, send };
+}
+
+test("links, executable modes, times, empty folders and unusual names survive and the run user can edit the files", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/bin/a\nb", "private contents");
+  chmodSync(join(src, "home/bin/a\nb"), 0o6750);
+  utimesSync(join(src, "home/bin/a\nb"), 100000, 100000);
+  mkdirSync(join(src, "home/empty"), { mode: 0o700 });
+  const targets = ["bin/a\nb", "missing", "/absent", "../../outside"];
+  for (const [i, target] of targets.entries()) symlinkSync(target, join(src, "home/link" + i));
+  const reply = await send({});
   assert.equal(reply.status, 200, reply.text);
-  assert.deepEqual(reply.body.files.map((file) => file.path), ["home/a.txt"]);
-  assert.deepEqual(reply.body.not_copied.map((file) => file.path), ["home/escape"]);
-  assert.deepEqual(snapshot(disk), before);
-  assert.ok(!disk.calls.some((call) => call.op === "getRangeStream" && call.key === "desk/notes.txt"), "the link's target is never read");
+  assert.equal(reply.body.same, true);
+  assert.equal(reply.body.counts.link.count, targets.length);
+  assert.equal(reply.body.programs, 1);
+  assert.ok(!reply.text.includes("private contents"));
+  for (const [i, target] of targets.entries()) assert.equal(readlinkSync(join(dest, "home/link" + i)), target);
+  const path = join(dest, "home/bin/a\nb");
+  assert.equal(statSync(path).mode & 0o7777, 0o750);
+  assert.equal(statSync(path).mtimeMs, 100000000);
+  assert.equal(statSync(path).uid, localOwner);
+  assert.equal(statSync(join(dest, "home/empty")).mode & 0o777, 0o700);
+  assert.deepEqual(readdirSync(join(dest, "home/empty")), []);
+  assert.equal(readFileSync(path, "utf8"), "private contents");
+  writeFileSync(path, "edited");
+  writeFileSync(join(dest, "home/empty/new"), "ok");
 });
 
-test("a file the destination refuses is named in not_copied with nothing left at its path, and the rest are copied", { timeout: 60_000 }, async (t) => {
-  const env = await setup(t);
-  const target = await env.diskOf(W1);
-  const old = await env.agentWithRunOn(SOURCE, undefined);
-  const disk = env.source();
-  await disk.putObject(`${agentFolderKey(old)}/home/ok.txt`, Buffer.from("ok"));
-  await disk.putObject(`${agentFolderKey(old)}/workspace/sub/blocked.txt`, Buffer.from("blocked"));
-  const external = { source: "crm", kind: "agent", id: "blocked" };
-  const first = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external });
-  assert.equal(first.status, 200, first.text);
-  const to = env.disks.get(target);
-  const folder = agentFolderKey(first.body.agent_id);
-  await to.deleteObject(`${folder}/workspace/sub/blocked.txt`);
-  const release = to.delegate(`${folder}/workspace/sub`);
-  const again = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external });
-  release();
-  assert.equal(again.status, 200, again.text);
-  assert.deepEqual(again.body.files.map((file) => file.path), ["home/ok.txt"]);
-  assert.deepEqual(again.body.not_copied.map((file) => file.path), ["workspace/sub/blocked.txt"]);
-  assert.equal(to.files.has(`${folder}/workspace/sub/blocked.txt`), false);
+test("dry checks SHA-256 and conflicts without reserving or writing, same bytes stay in place", async (t) => {
+  const { store, ref, src, dest, put, send, reserve } = await folders(t);
+  put(src, "home/a", "aaa");
+  const dry = await send({ dry: true });
+  assert.equal(dry.status, 200, dry.text);
+  assert.equal(await store.settings.get(importAgentKey(ref)), undefined);
+  assert.equal(dry.body.counts.file.bytes, 3);
+  assert.deepEqual(dry.body.overlap, { count: 0, same: true });
+  await reserve();
+  put(dest, "home/a", "aaa");
+  put(dest, "home/extra", "other");
+  const inode = lstatSync(join(dest, "home/a")).ino;
+  for (let n = 0; n < 23; n++) {
+    put(src, "home/b\n" + n, "first");
+    put(dest, "home/b\n" + n, "other");
+  }
+  for (const preview of [true, false]) {
+    const reply = await send({ dry: preview });
+    assert.equal(reply.body.same, false, reply.text);
+    assert.equal(reply.body.extra, 1);
+    assert.deepEqual(reply.body.overlap, { count: 25, same: false });
+    assert.equal(reply.body.refused.count, 23);
+    assert.equal(reply.body.refused.paths.length, 20);
+    assert.equal(reply.body.different.length, 20);
+    assert.match(reply.body.refused.paths[0], /^"home\/b\\n/);
+    assert.equal(lstatSync(join(dest, "home/a")).ino, inode);
+    assert.equal(readFileSync(join(dest, "home/b\n0"), "utf8"), "other");
+  }
+  put(src, "home/a", "bbb");
+  assert.equal((await send({})).body.refused.count, 24, "a match never authorizes replacement");
 });
 
-// The copy over stub disks (copyAgentFolder).
-
-const FROM = "0f0e0d0c-0000-4000-8000-00000000000a";
-const TO = "0f0e0d0c-0000-4000-8000-00000000000b";
-const RUNS = new Set(["run-1"]);
-
-/** A list-and-read disk whose listing gives `entries` ([key, bytes]) as they are, whatever the prefix. */
-const listing = (entries) => ({
-  id: "dsk-0000000000000f01",
-  calls: [],
-  async listPage(prefix) { this.calls.push({ op: "listPage", prefix }); return { objects: entries.map(([key, bytes]) => ({ key, size: bytes.length })), commonPrefixes: [] }; },
-  async *getRangeStream(key) {
-    this.calls.push({ op: "getRangeStream", key });
-    const bytes = entries.find(([one]) => one === key)[1];
-    for (let at = 0; at < bytes.length; at += 1 << 20) yield bytes.subarray(at, at + (1 << 20));
-  },
+test("a target link on the way or in place of a file is never followed", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/sub/a", "new");
+  put(src, "home/b", "new");
+  put(to.root, "outside/b", "old");
+  mkdirSync(join(dest, "home"), { recursive: true });
+  symlinkSync(join(to.root, "outside"), join(dest, "home/sub"));
+  symlinkSync(join(to.root, "outside/b"), join(dest, "home/b"));
+  const reply = await send({});
+  assert.equal(reply.body.same, false, reply.text);
+  assert.ok(reply.body.refused.count >= 2);
+  assert.deepEqual(readdirSync(join(to.root, "outside")), ["b"]);
+  assert.equal(readFileSync(join(to.root, "outside/b"), "utf8"), "old");
+  assert.ok(lstatSync(join(dest, "home/b")).isSymbolicLink());
 });
 
-/** A disk that keeps what is written, and lists and reads it back (read back through `change`). */
-const keeping = (change = (bytes) => bytes) => {
-  const files = new Map();
-  return {
-    files, calls: [], parts: [], failPart: undefined,
-    async putObject(key, body) { this.calls.push({ op: "putObject", key }); files.set(key, Buffer.from(body)); },
-    async createUpload(key) { this.calls.push({ op: "createUpload", key }); return "upload-1"; },
-    async uploadPart(key, id, n, body) {
-      this.calls.push({ op: "uploadPart", key, n });
-      if (this.failPart === n) throw new Error("part refused");
-      this.parts.push(Buffer.from(body));
-      return { partNumber: n, etag: `e${n}` };
-    },
-    async completeUpload(key) { this.calls.push({ op: "completeUpload", key }); files.set(key, Buffer.concat(this.parts)); },
-    async abortUpload(key, id) { this.calls.push({ op: "abortUpload", key, id }); },
-    async listPage(prefix) { return { objects: [...files].filter(([key]) => key.startsWith(prefix)).map(([key, bytes]) => ({ key, size: bytes.length, etag: md5(bytes) })), commonPrefixes: [] }; },
-    async *getRangeStream(key) { yield change(files.get(key)); },
+test("a lost write answer, changed source, retry, outside edits and closing the move", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/file", "first");
+  const exec = to.importExec.bind(to);
+  to.importExec = async (req) => {
+    const answer = await exec(req);
+    return existsSync(join(dest, "home/file")) ? { exitCode: 0, stdout: "", stderr: "" } : answer;
   };
-};
-
-test("the disk read from is seen through a view that can list and read and nothing else", () => {
-  const view = readOnly(new FakeArchilDisk());
-  assert.deepEqual(Object.keys(view).sort(), ["getRangeStream", "id", "listPage"]);
-  for (const name of WRITES) assert.equal(view[name], undefined, name);
-  assert.equal(Object.getPrototypeOf(view), Object.prototype);
+  const cut = await send({});
+  assert.equal(cut.status, 424, cut.text);
+  assert.match(cut.body.error.message, /not known/);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "first");
+  to.importExec = exec;
+  put(src, "home/file", "other");
+  assert.equal((await send({ move_id: "another" })).body.refused.count, 1);
+  assert.equal((await send({})).body.same, true);
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "other");
+  put(dest, "home/file", "third");
+  assert.equal((await send({})).body.refused.count, 1);
+  put(dest, "home/file", "other");
+  assert.equal((await send({ close: true })).body.done, true);
+  put(src, "home/file", "first");
+  assert.equal((await send({})).body.refused.count, 1);
 });
 
-test("every write stays under the destination agent's folder: a listed key outside the source folder, or with a '..', '.' or empty segment, is not copied", async () => {
-  const source = `${agentFolderKey(FROM)}/`, folder = `${agentFolderKey(TO)}/`;
-  const from = listing([
-    [`${source}home/ok.txt`, Buffer.from("ok")],
-    [`${source}../../desk/AGENTS.md`, Buffer.from("planted")],
-    [`${source}home/./b.txt`, Buffer.from("dot")],
-    [`${source}home//b.txt`, Buffer.from("empty")],
-    ["agents/someone-else/x.txt", Buffer.from("other")],
-  ]);
-  const to = keeping();
-  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
-  assert.deepEqual([...to.files.keys()], [`${folder}home/ok.txt`]);
-  assert.deepEqual(answer.files.map((file) => file.path), ["home/ok.txt"]);
-  assert.deepEqual(answer.not_copied, [
-    { path: "../../desk/AGENTS.md", reason: "outside the agent's folder" },
-    { path: "home/./b.txt", reason: "outside the agent's folder" },
-    { path: "home//b.txt", reason: "outside the agent's folder" },
-    { path: "agents/someone-else/x.txt", reason: "outside the agent's folder" },
-  ]);
-  assert.ok(!from.calls.some((call) => call.op === "getRangeStream" && call.key !== `${source}home/ok.txt`), "no refused key is read");
+test("the allow list counts special files, home logins, run siblings and runs withheld by export", async (t) => {
+  const { src, dest, put, send, reserve, run, store } = await folders(t);
+  await reserve();
+  const left = ["source-control", "exec-out", "source-snapshots", "recordings", ".model-logins", "new-kind"];
+  for (const path of left) put(src, `runs/${run}/${path}/a`, "held");
+  put(src, `runs/${run}/work/ok`, "ok");
+  for (const path of [".codex/auth.json", ".claude/.credentials.json", ".claude.json", ".config/cursor/auth.json"]) put(src, "home/" + path, "held");
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("mkfifo", [join(src, "home/pipe")]);
+  execFileSync("python3", ["-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(src, "home/s")]);
+  const home = await send({});
+  assert.equal(home.body.left_out.sign_in, 4, home.text);
+  assert.equal(home.body.left_out.pipe, 1);
+  assert.equal(home.body.left_out.socket, 1);
+  assert.equal(existsSync(join(dest, "home/.codex/auth.json")), false);
+  const request = { part: "run", run_id: run };
+  const preview = await send({ ...request, dry: true });
+  for (const kind of left) assert.equal(preview.body.left_out[kind], 1, kind);
+  assert.equal(existsSync(join(dest, "runs")), false);
+  await store.settings.put("run_holds_place:" + run, true);
+  const held = (await send(request)).body;
+  assert.equal(held.left_out.unexportable, 1);
+  assert.equal(held.same, false);
+  assert.deepEqual(held.run_reason, { kind: "for_good", reason: "holds_place" });
+  assert.equal(existsSync(join(dest, "runs")), false);
+  assert.equal((await send({ ...request, run_id: "stranger" })).status, 422);
 });
 
-test("a multipart write that fails part-way is aborted on the destination and never completed; the source is only listed and read", async () => {
-  const source = `${agentFolderKey(FROM)}/`;
-  const from = listing([[`${source}home/big.bin`, randomBytes(16 * 1024 * 1024 * 2 + 10)], [`${source}home/small.txt`, Buffer.from("s")]]);
-  const to = keeping();
-  to.failPart = 2;
-  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
-  assert.deepEqual(answer.not_copied.map((file) => file.path), ["home/big.bin"]);
-  assert.deepEqual(answer.files.map((file) => file.path), ["home/small.txt"]);
-  assert.ok(to.calls.some((call) => call.op === "abortUpload" && call.id === "upload-1"), "aborted");
-  assert.ok(!to.calls.some((call) => call.op === "completeUpload"), "never completed");
-  assert.deepEqual([...new Set(from.calls.map((call) => call.op))].sort(), ["getRangeStream", "listPage"]);
-  assert.equal(to.files.has(`${agentFolderKey(TO)}/home/big.bin`), false);
+test("different regions and providers without two mounts refuse before a write", async (t) => {
+  const { send, to, store, ref } = await folders(t);
+  assert.equal((await send({ from_region: "gcp-us-central1" })).status, 412);
+  to.importExec = undefined;
+  assert.equal((await send({})).status, 412);
+  assert.equal(await store.settings.get(importAgentKey(ref)), undefined);
+  assert.deepEqual(to.requests, []);
 });
 
-test("the destination's MD5 is of the bytes read back, not of the bytes sent", async () => {
-  const bytes = Buffer.from("the bytes sent\n");
-  const flipped = (body) => Buffer.from(body.map((byte) => byte ^ 1));
-  const answer = await copyAgentFolder(listing([[`${agentFolderKey(FROM)}/home/f.txt`, bytes]]), FROM, keeping(flipped), TO, RUNS);
-  assert.equal(answer.files.length, 1);
-  assert.equal(answer.files[0].md5, md5(bytes));
-  assert.equal(answer.files[0].written.md5, md5(flipped(bytes)));
+test("an unfinished earlier folder and an unreadable export check both leave the run out", async (t) => {
+  const { send, run, store, to, reserve, runOn } = await folders(t);
+  await reserve();
+  const part = { part: "run", run_id: run };
+  await store.settings.put("run_folder_from:" + run, { done: false });
+  const saving = (await send(part)).body;
+  assert.equal(saving.left_out.unexportable, 1);
+  assert.equal(saving.same, false);
+  assert.deepEqual(saving.run_reason, { kind: "for_now", reason: "saving" });
+  await store.settings.remove("run_folder_from:" + run);
+  const { agentId, revisionId } = await store.runs.get(run);
+  const unreadable = await runOn(SOURCE, agentId, revisionId, W1, true);
+  const withheld = (await send({ part: "run", run_id: unreadable })).body;
+  assert.equal(withheld.left_out.unexportable, 1);
+  assert.equal(withheld.same, false);
+  assert.deepEqual(withheld.run_reason, { kind: "for_now", reason: "unreadable" });
+  const working = await runOn(SOURCE, agentId, revisionId, W1, "working");
+  const active = (await send({ part: "run", run_id: working })).body;
+  assert.equal(active.same, false);
+  assert.deepEqual(active.run_reason, { kind: "for_now", reason: "working" });
+  assert.deepEqual(to.requests, []);
 });
 
-test("a source that streams fewer bytes than it listed is not copied, and nothing is left at its path", async () => {
-  const from = {
-    id: "dsk-0000000000000f02",
-    async listPage() { return { objects: [{ key: `${agentFolderKey(FROM)}/home/short.txt`, size: 100 }], commonPrefixes: [] }; },
-    async *getRangeStream() { yield Buffer.from("forty bytes of the hundred it listed...."); },
+test("a cut leaves a journaled temporary file, removed on retry without disturbing a neighbour", async (t) => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/file", "whole");
+  put(dest, "home/.import-keep", "other");
+  const exec = to.importExec.bind(to);
+  let temporary;
+  to.importExec = async (request) => {
+    if (!to.requests.length) return exec(request);
+    const [row] = await store.settings.all({ prefix: "archil.import-move." });
+    const [digest, old, name] = row.value.pending["home/file"];
+    assert.equal(digest, "file:" + createHash("sha256").update("whole").digest("hex"));
+    assert.equal(old, null);
+    temporary = "home/" + name;
+    put(dest, temporary, "wh");
+    return { exitCode: 137, stdout: "{", stderr: "cut" };
   };
-  const to = keeping();
-  const answer = await copyAgentFolder(from, FROM, to, TO, RUNS);
-  assert.deepEqual(answer.files, []);
-  assert.deepEqual(answer.not_copied.map((file) => file.path), ["home/short.txt"]);
-  assert.equal(to.files.size, 0);
+  const cut = await send({});
+  assert.equal(cut.status, 424);
+  assert.ok(temporary);
+  assert.equal(existsSync(join(dest, "home/file")), false);
+  assert.equal(readFileSync(join(dest, temporary), "utf8"), "wh");
+  put(src, "home/file", "changed");
+  to.importExec = exec;
+  const retry = await send({});
+  assert.equal(retry.body.same, true, retry.text);
+  assert.equal(existsSync(join(dest, temporary)), false);
+  assert.equal(readFileSync(join(dest, "home/.import-keep"), "utf8"), "other");
+  assert.equal(readFileSync(join(dest, "home/file"), "utf8"), "changed");
+  await send({ close: true });
+  assert.deepEqual(await store.settings.all({ prefix: "archil.import-move." }), []);
 });
 
-test("of runs/, only the folders of the runs listed are copied; home/ and workspace/ are, and nothing else", async () => {
-  const source = `${agentFolderKey(FROM)}/`;
-  const keys = ["home/h.txt", "workspace/repo/w.txt", "runs/run-1/work/a.txt", "runs/run-2/work/b.txt", "runs/run-1", "runs/run-10/work/c.txt", "home", "learning/note.md", "AGENTS.md"];
-  const to = keeping();
-  const answer = await copyAgentFolder(listing(keys.map((key) => [`${source}${key}`, Buffer.from(key)])), FROM, to, TO, RUNS);
-  assert.deepEqual(answer.files.map((file) => file.path), ["home/h.txt", "workspace/repo/w.txt", "runs/run-1/work/a.txt"]);
-  assert.deepEqual(answer.not_copied, [
-    { path: "runs/run-2/work/b.txt", reason: "not a listed run" },
-    { path: "runs/run-1", reason: "not a listed run" },
-    { path: "runs/run-10/work/c.txt", reason: "not a listed run" },
-    { path: "home", reason: "not under home/, workspace/ or a listed run" },
-    { path: "learning/note.md", reason: "not under home/, workspace/ or a listed run" },
-    { path: "AGENTS.md", reason: "not under home/, workspace/ or a listed run" },
-  ]);
-  assert.deepEqual([...to.files.keys()].sort(), answer.files.map((file) => `${agentFolderKey(TO)}/${file.path}`).sort());
+test("continuations finish the selected part and recheck a destination changed after planning", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  mkdirSync(dest, { recursive: true });
+  for (let i = 0; i < 600; i++) put(src, "workspace/file-" + i, "payload");
+  const exec = to.importExec.bind(to);
+  to.importExec = async (request) => {
+    if (to.requests.length === 1) put(dest, "workspace/file-0", "outside");
+    return exec(request);
+  };
+  let page = await send({ part: "workspace" });
+  assert.equal(page.body.done, false, page.text);
+  assert.equal(typeof page.body.next, "string");
+  assert.match(page.body.next, /^workspace\/file-/);
+  assert.ok(page.body.counts.file.count > 64);
+  assert.equal(page.body.refused.count, 1);
+  assert.equal(page.body.same, false);
+  assert.equal(readFileSync(join(dest, "workspace/file-0"), "utf8"), "outside");
+  while (!page.body.done) {
+    const cursor = page.body.next;
+    page = await send({ part: "workspace", cursor });
+    assert.equal(page.body.same, true, page.text);
+    assert.ok(page.body.done || page.body.next > cursor);
+  }
+  assert.equal(readdirSync(join(dest, "workspace")).length, 600);
+  for (const request of to.requests) assert.ok(Buffer.byteLength(request.command) < 80_000);
+});
+
+test("preview of an absent destination is empty and creates no folder or journal", async (t) => {
+  const { src, dest, put, send, reserve, to, store } = await folders(t);
+  await reserve();
+  put(src, "home/entry", "one");
+  const preview = await send({ dry: true });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.body.overlap.count, 0);
+  assert.equal(preview.body.counts.file.count, 1);
+  assert.equal(preview.body.written, 0);
+  assert.equal(existsSync(dest), false);
+  assert.equal(to.requests.at(-1).disks.target, undefined);
+  assert.deepEqual(await store.settings.all({ prefix: "archil.import-move." }), []);
+});
+
+test("the server creates an empty folder marker and the write hands only that root to the run user", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/entry", "one");
+  const trace = join(to.root, "root-owner");
+  to.beforeRun = (command) => command.replace("import base64,", `import sys
+def record(event, args):
+    if event == "os.chown" and args[0] == "${dest}":
+        with open("${trace}", "a") as out:
+            print(*args[1:3], file=out)
+sys.addaudithook(record)
+import base64,`);
+  const reply = await send({});
+  assert.equal(reply.status, 200, reply.text);
+  assert.ok(to.calls.some(({ key, size }) => key === agentFolderKey(reply.body.agent_id) + "/" && size === 0));
+  assert.equal(statSync(dest).mode & 0o777, 0o755);
+  assert.equal(statSync(dest).uid, localOwner);
+  assert.equal(readFileSync(join(dest, "home/entry"), "utf8"), "one");
+  assert.equal((await send({ move_id: "second" })).status, 200);
+  assert.equal(readFileSync(trace, "utf8").trim(), localOwner + " " + localOwner);
+});
+
+test("only the engine locations are excluded, including coding program sign-ins in home", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  const keep = [".env", "a.pem", "b.key", ".npmrc", ".netrc", ".ssh/config", ".aws/credentials",
+    "app/auth.json", "app/.credentials.json", "app/.claude.json", ".codex/other", "auth.json"];
+  for (const name of keep) put(src, "home/" + name, "keep");
+  put(src, "home/.model-logins/one", "omit");
+  put(src, "source-snapshots/one", "omit");
+  const home = await send({});
+  assert.equal(home.body.left_out[".model-logins"], 1);
+  assert.equal(home.body.left_out["source-snapshots"], 1);
+  assert.equal(existsSync(join(dest, "home/.model-logins")), false);
+  for (const name of keep) assert.equal(readFileSync(join(dest, "home", name), "utf8"), "keep");
+  const names = ["recordings", "source-control", "exec-out", "source-snapshots"];
+  for (const name of names) put(src, "workspace/project/" + name + "/a.wav", "audio");
+  assert.equal((await send({ part: "workspace" })).body.same, true);
+  for (const name of names) assert.equal(readFileSync(join(dest, "workspace/project", name, "a.wav"), "utf8"), "audio");
+});
+
+test("a path cursor skips previous subtrees even after earlier entries change", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  for (const path of ["before/added", "middle/a", "middle/c", "next/a"]) put(src, "workspace/" + path, "x");
+  to.beforeRun = (command) => command.replace("import base64,", `import sys
+def guard(event, args):
+    if event == "os.listdir" and args[0].endswith("/before"):
+        raise RuntimeError()
+sys.addaudithook(guard)
+import base64,`);
+  const page = await send({ part: "workspace", cursor: "workspace/middle/b" });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.counts.file.count, 2);
+  assert.equal(existsSync(join(dest, "workspace/before")), false);
+  assert.equal(existsSync(join(dest, "workspace/middle/a")), false);
+  assert.equal(readFileSync(join(dest, "workspace/middle/c"), "utf8"), "x");
+  assert.equal(readFileSync(join(dest, "workspace/next/a"), "utf8"), "x");
+});
+
+test("a failed file and an expired copy are refused individually while later files land", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  for (const path of ["bad", "large", "ok"]) put(src, "home/" + path, "abc");
+  to.beforeRun = (command) => command.replace("import base64,", `import subprocess
+run = subprocess.run
+def limited(argv, **kwargs):
+    if argv[-2].endswith("/bad"):
+        raise subprocess.CalledProcessError(1, "cp")
+    if argv[-2].endswith("/large"):
+        assert 0 < kwargs["timeout"] < 120
+        raise subprocess.TimeoutExpired("cp", kwargs["timeout"])
+    return run(argv, **kwargs)
+subprocess.run = limited
+import base64,`);
+  const page = await send({});
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.done, true);
+  assert.equal(page.body.same, false);
+  assert.equal(page.body.refused.count, 2);
+  assert.match(page.body.refused.paths[0], /home\/bad/);
+  assert.match(page.body.refused.paths[1], /home\/large.*this file is too large to move in one call/);
+  assert.deepEqual(readdirSync(join(dest, "home")), ["ok"]);
+});
+
+test("invalid UTF-8 filenames are refused before the SQLite or Postgres move journal stores a path", async (t) => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve, store } = await folders(t);
+  await reserve();
+  put(src, "home/ok", "x");
+  writeFileSync(Buffer.concat([Buffer.from(join(src, "home/old-")), Buffer.from([255])]), "y");
+  const page = await send({});
+  assert.equal(page.status, 200, page.text);
+  assert.equal(page.body.refused.count, 1);
+  assert.match(page.body.refused.paths[0], /old-/);
+  assert.equal(page.body.same, false);
+  assert.deepEqual(readdirSync(join(dest, "home")), ["ok"]);
+  const [journal] = await store.settings.all({ prefix: "archil.import-move." });
+  assert.deepEqual(Object.keys(journal.value.held), ["home/ok"]);
+  assert.ok(!JSON.stringify(journal.value).includes("old-"));
+});
+
+test("an active agent wake is counted separately and removed folders are permanent omissions", async (t) => {
+  const { store, send, src, put, old, run } = await folders(t);
+  put(src, "home/a", "x");
+  const nextAt = Date.now() + 3_600_000;
+  await store.triggers.create({ id: "later", agentId: old, name: "Later", enabled: true,
+    source: { kind: "schedule", at: new Date(nextAt).toISOString() }, nextAt, catchupWindowS: null,
+    target: { kind: "message_run", run_id: run, input: { content: "Wake." }, wake: { by: "run", reason: "Check." } } });
+  assert.equal((await send({ dry: true })).body.left_out.wake_set, 1);
+  await store.settings.put("run_folder_going:" + run, true);
+  const gone = await send({ part: "run", run_id: run });
+  assert.equal(gone.body.same, false);
+  assert.equal(gone.body.left_out.wake_set, 1);
+  assert.deepEqual(gone.body.run_reason, { kind: "for_good", reason: "removed" });
+});
+
+test("a busy delegation, other disk failures and explicitly unsupported exec have distinct answers", async (t) => {
+  const { to, send, dest, reserve } = await folders(t);
+  await reserve();
+  for (const [message, status, words] of [
+    ["queued for the root delegation", 424, /in use, try again/i],
+    ["another failure", 424, /try again/i],
+    ["exec temporarily not available", 424, /try again/i],
+    ["multiple mounts are not supported", 412, /two folder mounts/i],
+  ]) {
+    to.importExec = async () => { throw Object.assign(new Error(message), { status: 400 }); };
+    const reply = await send({});
+    assert.equal(reply.status, status, reply.text);
+    assert.match(reply.body.error.message, words);
+    assert.equal(existsSync(dest), false);
+  }
+});
+
+test("closing a move acknowledges each source and clears only that source's journal", async (t) => {
+  const { src, put, send, reserve, store, agentWithRunOn, source } = await folders(t);
+  await reserve();
+  put(src, "home/a", "one");
+  const second = await agentWithRunOn(SOURCE, undefined);
+  await source().putObject(agentFolderKey(second) + "/home/b", Buffer.from("two"));
+  const journals = () => store.settings.all({ prefix: "archil.import-move." });
+  assert.equal((await send({})).body.same, true);
+  assert.equal((await send({ from_agent_id: second })).body.same, true);
+  assert.equal((await journals()).length, 2);
+  assert.equal((await send({ close: true, part: undefined })).body.closed, true);
+  assert.equal((await journals()).length, 1);
+  assert.equal((await send({ close: true, from_agent_id: second })).body.closed, true);
+  assert.equal((await journals()).length, 0);
+});
+
+test("record and verify the caller's workspace import answers", async (t) => {
+  const { src, dest, put, send, reserve, store, run } = await folders(t, "import-target");
+  await reserve();
+  const request = async (body) => {
+    const reply = await send(body);
+    assert.equal(reply.status, 200, reply.text);
+    return reply.body;
+  };
+  put(src, "home/file", "one");
+  const dry = await request({ dry: true });
+  assert.equal(dry.written, 0);
+  assert.equal(dry.counts.file.count, 1);
+  for (let i = 0; i < 250; i++) put(src, "workspace/item-" + String(i).padStart(3, "0"), "x");
+  const page = await request({ part: "workspace" });
+  assert.equal(page.done, false);
+  assert.match(page.next, /^workspace\/item-/);
+  put(dest, "home/file", "two");
+  const refused = await request({ part: "home" });
+  assert.deepEqual(refused.refused, { count: 1, paths: ['"home/file"'] });
+  await store.settings.put("run_holds_place:" + run, true);
+  const unavailable = await request({ part: "run", run_id: run });
+  assert.equal(unavailable.same, false);
+  assert.equal(unavailable.overlap.same, false);
+  assert.equal(unavailable.run_reason.kind, "for_good");
+  const last = await request({ part: "workspace", cursor: page.next });
+  assert.equal(last.done, true);
+  assert.equal(last.next, null);
+  assert.equal(page.written + last.written, 250);
+  const close = await request({ close: true, part: undefined });
+  assert.equal(close.closed, true);
+  const record = { dry, page, refused, unavailable, last, close };
+  const fixture = new URL("./imr-answers.json", import.meta.url);
+  if (process.env.WRITE_IMPORT_ANSWERS === "1") writeFileSync(fixture, JSON.stringify(record, null, 2) + "\n");
+  assert.deepEqual(record, JSON.parse(readFileSync(fixture, "utf8")));
 });

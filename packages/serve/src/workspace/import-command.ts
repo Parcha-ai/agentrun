@@ -1,0 +1,348 @@
+// Both passes run with only the source and destination agent folders mounted.
+// The destination mount is held exclusively for the entire check, copy and read-back.
+import { deflateSync } from "node:zlib";
+import { ARCHIL_TOOL_UID } from "@parcha/agentrun-computer";
+import { quote } from "./archil-exec.js";
+
+export function importCommand(input: object): string {
+  const encoded = deflateSync(JSON.stringify(input)).toString("base64");
+  return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program)} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
+}
+
+const program = String.raw`
+import base64, bisect, collections, hashlib, json, os, signal, stat, subprocess, sys, time, zlib
+
+src, dst = "/mnt/archil/source", "/mnt/archil/target"
+uid = int(sys.argv[1])
+args = json.loads(zlib.decompress(base64.b64decode(sys.argv[2])))
+part, cursor = args["part"], args["cursor"]
+apply = "allow" in args
+write = apply and not args["dry"]
+assert not (write and args["sourceOnly"])
+def decode(path):
+    return os.fsdecode(bytes.fromhex(path[6:])) if path.startswith("bytes:") else path
+
+def encode(path):
+    try:
+        path.encode("utf8")
+        return path
+    except UnicodeEncodeError:
+        return "bytes:" + os.fsencode(path).hex()
+
+after = decode(cursor).split("/") if cursor else []
+left = collections.Counter()
+cleanup = set(args["cleanup"])
+counts = {k: dict(count=0, bytes=0) for k in ("file", "link", "folder")}
+start = time.monotonic()
+seconds = min(args["budget"] / 1000, args["until"] / 1000 - time.time())
+deadline = start + (seconds if apply else min(35, seconds / 2)) - 1
+
+def expire(signum, frame):
+    raise TimeoutError()
+
+signal.signal(signal.SIGALRM, expire)
+
+def remaining():
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError()
+    return seconds
+
+def answer(**fields):
+    print(json.dumps(dict(fields, marker=args["marker"]), ensure_ascii=True))
+    sys.exit(0)
+
+def info(path):
+    try:
+        return os.lstat(path)
+    except FileNotFoundError:
+        return None
+
+def kind(s):
+    for test, name in [(stat.S_ISDIR, "folder"), (stat.S_ISREG, "file"),
+                       (stat.S_ISLNK, "link"), (stat.S_ISFIFO, "pipe"), (stat.S_ISSOCK, "socket")]:
+        if test(s.st_mode):
+            return name
+    return "device"
+
+mounts = [src] if args["sourceOnly"] else [src, dst]
+if os.geteuid() not in (0, uid) or any(not info(root) or kind(info(root)) != "folder" for root in mounts):
+    sys.exit(1)
+
+# No lookup below a non-directory, including the fixed components of a run part.
+def parents(root, path, create=False):
+    for name in path.split("/")[:-1]:
+        root += "/" + name
+        s = info(root)
+        if s is None:
+            if not create:
+                return True
+            os.mkdir(root, 0o755)
+            os.chown(root, uid, uid)
+        elif kind(s) != "folder":
+            return False
+    return True
+
+def names(path):
+    s = info(path)
+    return sorted(os.listdir(path)) if s and kind(s) == "folder" else []
+
+logins = {"home/.codex/auth.json", "home/.claude/.credentials.json",
+          "home/.claude.json", "home/.config/cursor/auth.json"}
+
+def walk(root, path, select):
+    parts = path.split("/")
+    ancestor = parts == after[:len(parts)]
+    if not ancestor and parts < after:
+        return
+    if encode(path) != path:
+        if parts > after:
+            yield path, "invalid"
+        return
+    if select and (path in logins or path == "home/.model-logins"):
+        if parts > after:
+            yield path, "sign_in" if path in logins else ".model-logins"
+        return
+    full = root + "/" + path
+    try:
+        s = info(full)
+        if not s:
+            return
+        children = names(full) if kind(s) == "folder" else []
+    except OSError:
+        if parts > after:
+            yield path, "invalid"
+        return
+    if parts > after:
+        yield path, kind(s) if select and kind(s) not in counts else s
+    # Only the ancestors of the cursor need a lookup among earlier names.
+    first = bisect.bisect_left(children, after[len(parts)]) if ancestor and len(parts) < len(after) else 0
+    for name in children[first:]:
+        child = path + "/" + name
+        if select or child not in cleanup:
+            yield from walk(root, child, select)
+
+# Merge in component order. A path occupies one position whether missing or installed.
+def inventory():
+    source = walk(src, part, True) if parents(src, part) else iter(())
+    target = walk(dst, part, False) if not args["sourceOnly"] and parents(dst, part) else iter(())
+    a, b = next(source, None), next(target, None)
+    while a or b:
+        if not a or (b and b[0].split("/") < a[0].split("/")):
+            yield b[0], None, True
+            b = next(target, None)
+        else:
+            both = b and a[0] == b[0]
+            yield a[0], a[1], both
+            if both:
+                b = next(target, None)
+            a = next(source, None)
+
+def fingerprint(full, s, source=False):
+    if not s:
+        return None
+    k = kind(s)
+    mode = stat.S_IMODE(s.st_mode) & (0o1777 if source else 0o7777)
+    h = hashlib.sha256()
+    if k == "link":
+        h.update(os.fsencode(os.readlink(full)))
+    if k == "file":
+        with os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(chunk)
+    size = s.st_size if k in ("file", "link") else 0
+    return [k, mode, size, h.hexdigest()]
+
+def target(path):
+    if args["sourceOnly"]:
+        return None
+    if not parents(dst, path):
+        return ["blocked", 0, 0, ""]
+    full = dst + "/" + path
+    return fingerprint(full, info(full))
+
+def identity(f):
+    return f[0] + ":" + f[3] if f else None
+
+def metadata(path, s):
+    os.chown(path, uid, uid, follow_symlinks=False)
+    if not stat.S_ISLNK(s.st_mode):
+        os.chmod(path, stat.S_IMODE(s.st_mode) & 0o1777)
+    os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns), follow_symlinks=False)
+
+def install(path, s, wanted, temporary):
+    if not parents(dst, path, True):
+        return False
+    source, final = src + "/" + path, dst + "/" + path
+    tmp = os.path.dirname(final) + "/" + temporary
+    if info(tmp):
+        return False
+    try:
+        subprocess.run(["cp", "-a", "--no-preserve=ownership,mode,xattr", "--", source, tmp],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=remaining())
+        metadata(tmp, s)
+        if fingerprint(tmp, info(tmp)) != wanted:
+            return False
+        os.replace(tmp, final)
+        return True
+    finally:
+        if info(tmp):
+            os.unlink(tmp)
+
+if write:
+    if args["madeRoot"]:
+        os.chown(dst, uid, uid, follow_symlinks=False)
+    for path in cleanup:
+        if parents(dst, path):
+            tmp = dst + "/" + path
+            s = info(tmp)
+            if s and kind(s) in ("file", "link"):
+                os.unlink(tmp)
+
+if not apply and not cursor:
+    for name in names(src):
+        if name not in ("home", "workspace", "runs"):
+            left[encode(name)] += 1
+    listed = set(args["runs"])
+    for run in names(src + "/runs"):
+        if hashlib.sha256(os.fsencode(run)).hexdigest()[:24] not in listed:
+            left["unlisted"] += 1
+    if part.startswith("runs/") and parents(src, part):
+        for name in names(src + "/" + os.path.dirname(part)):
+            if name != "work":
+                left[encode(name)] += 1
+
+# Budget the uncompressed JSON of the write command, including prior temporary
+# names, cursor, each path, both identities and its staging name.
+if not apply:
+    plan, failed, last, more = [], {}, None, False
+    used = len(json.dumps([part, cursor, args["cleanup"]]))
+    for path, s, both in inventory():
+        cost = len(json.dumps(path)) + 208
+        if last is not None and (used + cost > 42000 or time.monotonic() >= deadline - 1):
+            more = True
+            break
+        used += cost
+        last = encode(path)
+        if s is None or isinstance(s, str) or kind(s) == "folder":
+            continue
+        try:
+            signal.setitimer(signal.ITIMER_REAL, remaining())
+            wanted = fingerprint(src + "/" + path, s, True)
+            plan.append([path, identity(wanted), identity(target(path))])
+        except TimeoutError:
+            failed[path] = "timeout"
+        except OSError:
+            failed[path] = "read"
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    answer(plan=plan, last=last, more=more, failed=failed, omitted=left)
+
+refused, different, written, folders = {}, {}, [], {}
+programs, extra = 0, 0
+overlap = dict(count=0, same=True)
+limit = decode(args["last"]).split("/") if args["last"] else []
+last, more = cursor, args["more"]
+
+def refuse(path, timed_out=False):
+    message = json.dumps(path)
+    if timed_out:
+        message += " this file is too large to move in one call"
+    refused[path] = message
+    different[path] = True
+
+def copy(path, s):
+    full = src + "/" + path
+    wanted = fingerprint(full, s, True)
+    old = target(path)
+    if old and old[0] != "blocked":
+        overlap["count"] += 1
+        overlap["same"] &= old == wanted
+    if wanted[0] == "folder":
+        if old and old[0] != "folder":
+            refuse(path)
+            return
+        if write:
+            if not parents(dst, path, True):
+                refuse(path)
+                return
+            if not old:
+                os.mkdir(dst + "/" + path)
+            folders[path] = s
+            return
+    elif identity(old) != identity(wanted):
+        permit = args["allow"].get(path)
+        if not permit or permit[:2] != [identity(wanted), identity(old)]:
+            refuse(path)
+            return
+        if write:
+            if not install(path, s, wanted, permit[2]):
+                refuse(path)
+                return
+            written.append(path)
+    if fingerprint(full, info(full), True) != target(path):
+        different[path] = True
+
+for path, s, both in inventory():
+    if path.split("/") > limit:
+        last = args["last"]
+        break
+    if last != cursor and time.monotonic() >= deadline - 2:
+        more = True
+        break
+    last = encode(path)
+    if s == "invalid":
+        refuse(path)
+        continue
+    if s is None or isinstance(s, str):
+        if s:
+            left[s] += 1
+        if both:
+            extra += 1
+        continue
+    k = kind(s)
+    counts[k]["count"] += 1
+    counts[k]["bytes"] += s.st_size if k != "folder" else 0
+    programs += int(k == "file" and bool(s.st_mode & 0o111))
+    if path in args["failed"]:
+        refuse(path, args["failed"][path] == "timeout")
+        continue
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining())
+        copy(path, s)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        refuse(path, True)
+    except (OSError, subprocess.CalledProcessError):
+        refuse(path)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+else:
+    last = args["last"]
+
+# A later page can change a parent folder's time.
+if write and cursor:
+    for path in written + list(folders):
+        parent = os.path.dirname(path)
+        if parent.startswith(part) and parent not in folders and parents(src, parent):
+            s = info(src + "/" + parent)
+            if s and kind(s) == "folder":
+                folders[parent] = s
+
+for path in sorted(folders, key=lambda p: p.count("/"), reverse=True):
+    try:
+        actual = target(path)
+        if not actual or actual[0] != "folder":
+            refuse(path)
+            continue
+        metadata(dst + "/" + path, folders[path])
+        if fingerprint(src + "/" + path, info(src + "/" + path), True) != target(path):
+            different[path] = True
+    except OSError:
+        refuse(path)
+
+answer(counts=counts, programs=programs, left_out=left, same=not different,
+       extra=extra, overlap=overlap, different=[json.dumps(p) for p in list(different)[:20]],
+       written=written, refused=dict(count=len(refused), paths=list(refused.values())[:20]),
+       done=not more, next=last if more else None)
+`;

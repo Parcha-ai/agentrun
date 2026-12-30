@@ -1,0 +1,220 @@
+{
+  "dry": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "file": {
+        "count": 1,
+        "bytes": 3
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "folder": {
+        "count": 1,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": false,
+    "different": [
+      "\"home\"",
+      "\"home/file\""
+    ],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 0,
+    "done": true,
+    "next": null
+  },
+  "page": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "file": {
+        "count": 183,
+        "bytes": 183
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "folder": {
+        "count": 1,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": true,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 183,
+    "done": false,
+    "next": "workspace/item-182"
+  },
+  "refused": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "file": {
+        "count": 1,
+        "bytes": 3
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "folder": {
+        "count": 1,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": false,
+    "different": [
+      "\"home/file\""
+    ],
+    "extra": 0,
+    "overlap": {
+      "count": 2,
+      "same": false
+    },
+    "refused": {
+      "count": 1,
+      "paths": [
+        "\"home/file\""
+      ]
+    },
+    "written": 0,
+    "done": true,
+    "next": null
+  },
+  "unavailable": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "folder": {
+        "count": 0,
+        "bytes": 0
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "file": {
+        "count": 0,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {
+      "unexportable": 1
+    },
+    "same": false,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": false
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 0,
+    "done": true,
+    "next": null,
+    "run_reason": {
+      "kind": "for_good",
+      "reason": "holds_place"
+    }
+  },
+  "last": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "file": {
+        "count": 67,
+        "bytes": 67
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "folder": {
+        "count": 0,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": true,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 67,
+    "done": true,
+    "next": null
+  },
+  "close": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "folder": {
+        "count": 0,
+        "bytes": 0
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "file": {
+        "count": 0,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": true,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 0,
+    "done": true,
+    "next": null,
+    "closed": true
+  }
+}
