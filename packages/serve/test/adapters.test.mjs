@@ -299,11 +299,11 @@ test("demo: run from npx, a missing OpenCode says the npx line that starts this 
   const needs = { model: { provider: "openai", modelId: "gpt-6-luna" }, models: { getModel: () => undefined } };
   const store = `${HOME_DIR}/store`;
   const reason = await adapters.opencodeOf({ AGENTRUN_SERVE_DATA: store }, needs, absent, true).then(() => assert.fail("refused"), (error) => (assert.ok(error instanceof HarnessUnavailable, String(error)), error.message));
-  assert.ok(reason.endsWith(`; restart AgentRun with it: npx -p @parcha/agentrun-serve@${SERVE} -p opencode-ai@1.19.5 agentrun-serve --data ${store}`), reason);
+  assert.ok(reason.endsWith(`; restart AgentRun with it: npx -p @parcha/agentrun-serve@${SERVE} -p opencode-ai@1.19.6 agentrun-serve --data ${store}`), reason);
 });
 
 test("demo: a server started by npx @parcha/agentrun hints that same command, one line for an OpenCode user: the server at its version and OpenCode beside it, on ~/.agentrun", () => {
-  const sdk = "opencode-ai@1.19.5";
+  const sdk = "opencode-ai@1.19.6";
   const env = home({ AGENTRUN_NPX_PACKAGE: "@parcha/agentrun@0.3.0", AGENTRUN_SERVE_DATA: `${HOME_DIR}/.agentrun` });
   assert.equal(adapters.npxLine?.(sdk, env, none), `npx -p @parcha/agentrun@0.3.0 -p @parcha/agentrun-serve@${SERVE} -p ${sdk} agentrun --data ${HOME_DIR}/.agentrun`);
   // A Codex beside the server (an older install) is never kept: Codex installs itself into the data.
@@ -320,7 +320,7 @@ test("demo: a server started by npx @parcha/agentrun hints that same command, on
 // npx @parcha/agentrun keeps its data in ~/.agentrun and hands it to the server as --data; agentrun-serve's own default
 // is ~/.local/share/agentrun/agents. A hint names the store whenever the command it names would not open it by default.
 test("the hinted command opens the store this server has: npx @parcha/agentrun's line always names it; agentrun-serve's names any but its own default", () => {
-  const sdk = "opencode-ai@1.19.5";
+  const sdk = "opencode-ai@1.19.6";
   const npx = (env) => adapters.npxLine?.(sdk, { AGENTRUN_NPX_PACKAGE: "@parcha/agentrun@0.3.0", ...env }, none);
   const serve = (env) => adapters.npxLine?.(sdk, env, none);
   const agentrun = `npx -p @parcha/agentrun@0.3.0 -p @parcha/agentrun-serve@${SERVE} -p ${sdk} agentrun`;
@@ -345,7 +345,7 @@ test("the hinted command opens the store this server has: npx @parcha/agentrun's
 // The server records what it was started with (AGENTRUN_SERVE_PORT, the port when one was named; AGENTRUN_SERVE_OPEN, 1
 // with --open, 0 without); a flag the person did not give is never added.
 test("the hinted command keeps how AgentRun was started: npx's -y, the --port named, and --no-open; none added when not given", () => {
-  const spec = "opencode-ai@1.19.5";
+  const spec = "opencode-ai@1.19.6";
   const door = { AGENTRUN_NPX_PACKAGE: "@parcha/agentrun@0.3.0", AGENTRUN_SERVE_DATA: `${HOME_DIR}/.agentrun` };
   const pkgs = `-p @parcha/agentrun@0.3.0 -p @parcha/agentrun-serve@${SERVE} -p ${spec}`;
   // npx @parcha/agentrun: --open unless --no-open (its start.mjs), so the server's 0 is the person's --no-open.
