@@ -32,7 +32,8 @@ type row struct {
 
 // secure is whether a row's value must not be read: it says it is a password, or it takes text and does not say it is
 // not one. The program (0.87.0) sends is_password when it is true, and when it is false only for an Edit control: of every
-// other type, a combo box, a custom field or a grid's cell that is no password says nothing, so each counts as one.
+// other type, a combo box or a custom field that is no password says nothing, so each counts as one. A Document and a
+// grid's cell (DataItem) say nothing either, and are read: see takesText.
 func (r *row) secure() bool {
 	if r.Password != nil {
 		return *r.Password
@@ -40,13 +41,15 @@ func (r *row) secure() bool {
 	return r.takesText()
 }
 
-// takesText is whether a row holds typed text. A Document is left out, or no text could be read in a word processor; so
-// are the types whose value is a state, a number or an address, and the ones that only show words.
+// takesText is whether a row is a field that counts as a password unless it says it is none. A Document is left out, or no
+// text could be read in a word processor, and a DataItem, or no cell could be read in a spreadsheet: each of the two is
+// one only when it says so. That is the row alone, so the Edit a cell opens while it is typed into is judged as any Edit.
+// Left out too are the types whose value is a state, a number or an address, and the ones that only show words.
 func (r *row) takesText() bool {
 	switch r.Role {
 	case "Edit", "ComboBox":
 		return true
-	case "Document", "CheckBox", "RadioButton", "Slider", "Spinner", "ScrollBar", "ProgressBar", "Button", "SplitButton",
+	case "Document", "DataItem", "CheckBox", "RadioButton", "Slider", "Spinner", "ScrollBar", "ProgressBar", "Button", "SplitButton",
 		"Hyperlink", "Image", "Text", "ToolTip":
 		return false
 	case "Custom":

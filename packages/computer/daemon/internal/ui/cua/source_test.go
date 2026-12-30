@@ -682,7 +682,8 @@ func TestAPasswordsValueNeverLeavesTheSource(t *testing.T) {
 	}
 }
 
-// The program says "no password" of Edit controls alone, so what takes text and does not say so is taken for one.
+// The program says "no password" of Edit controls alone, so what takes text and does not say so is taken for one. A
+// Document and a grid's cell are read unless they say they are passwords.
 func TestAFieldThatDoesNotSayCountsAsAPassword(t *testing.T) {
 	no := obj{"is_password": false}
 	for name, row := range map[string]struct {
@@ -698,7 +699,8 @@ func TestAFieldThatDoesNotSayCountsAsAPassword(t *testing.T) {
 		"a custom field with text alone":       {"Custom", []string{"text"}, nil, true},
 		"a custom field with no pattern":       {"Custom", []string{"invoke"}, nil, true},
 		"a group that takes a value":           {"Group", []string{"set_value"}, nil, true},
-		"a grid cell that takes a value":       {"DataItem", []string{"select", "set_value"}, nil, true},
+		"a grid cell that does not say":        {"DataItem", []string{"select", "set_value"}, nil, false},
+		"a grid cell that says it is one":      {"DataItem", []string{"select", "set_value"}, obj{"is_password": true}, true},
 		"an Edit that says it is none":         {"Edit", []string{"set_value"}, no, false},
 		"a combo box that says it is none":     {"ComboBox", []string{"set_value"}, no, false},
 		"a check box":                          {"CheckBox", []string{"toggle", "set_value"}, obj{"selected": false}, false},
@@ -779,6 +781,28 @@ func TestNothingInsideAPasswordFieldIsRead(t *testing.T) {
 		if !named(seen, "PIN") || strings.Contains(asJSON(seen), "hunter") {
 			t.Errorf("%s: %s", name, asJSON(seen.Nodes))
 		}
+	}
+}
+
+// A cell is read, and narrowly: the field it opens while it is typed into is an Edit, judged as any Edit.
+func TestAnEditInsideACellThatDoesNotSayStaysShut(t *testing.T) {
+	r := newRig(t)
+	const cell, editor = 7, 9
+	r.fake.locked(func() {
+		tree := r.fake.trees[1001]
+		tree.elements[cell]["value"] = "4200"
+		tree.elements = append(tree.elements,
+			el("Edit", "Cell editor", 0, 200, []string{"set_value", "text"}, obj{"parent_index": cell, "depth": 3, "value": "hunter2"}),
+			el("Text", "hunter3", 0, 200, []string{"text"}, obj{"parent_index": editor, "depth": 4}))
+		tree.observations = append(tree.observations, obj{"role": "Text", "depth": 4, "label": "hunter4", "parent_index": editor})
+	})
+	seen := r.observe(`{"full":true}`)
+	if got := node(t, seen, "A1"); got.Value == nil || *got.Value != "4200" || slices.Contains(got.Flags, "secure") {
+		t.Errorf("the cell is read: %s", asJSON(got))
+	}
+	edit := node(t, seen, "Cell editor")
+	if edit.Parent != node(t, seen, "A1").Ref || edit.Value != nil || !slices.Contains(edit.Flags, "secure") || strings.Contains(asJSON(seen), "hunter") {
+		t.Errorf("the field inside it is shut: %s", asJSON(seen.Nodes))
 	}
 }
 
