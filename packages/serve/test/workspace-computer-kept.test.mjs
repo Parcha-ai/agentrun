@@ -821,7 +821,7 @@ for (const minutes of [6, 12, 29]) test(`a pause that ends ${minutes} minutes in
   assert.equal(account.records.get(kept.id).status, "running");
   assert.equal(account.fake.rootRuns.filter(({ verb }) => verb === "revoke").length, 0, "its hold on the folder never forced off");
   assert.deepEqual(waitsOf(lines), ["paused_computer_wait", "paused_computer_waiting", "paused_computer_waited same"]);
-  assert.match(lines.find((line) => line.includes("paused_computer_waited")), / last=pausing/, "what the wait's last read said");
+  assert.match(lines.find((line) => line.includes("paused_computer_waited")), / last=paused/, "what the wait's last read said");
   const seconds = Number(/ seconds=(\d+)/.exec(lines.find((line) => line.includes("paused_computer_waited")))[1]);
   assert.ok(seconds >= minutes * 60 && seconds < minutes * 60 + 30, `${seconds} s said`);
 });

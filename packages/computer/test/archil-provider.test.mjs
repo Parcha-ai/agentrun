@@ -767,6 +767,7 @@ test("a pause that outlasts its request is read again and counts as parked; atta
 	assert.ok(reads.length > 0 && reads.every((last) => last === "pausing"), `each read that did not end the wait is told: ${reads}`);
 	vendor.endPause(computer.id);
 	assert.equal(made(await back).id, computer.id);
+	assert.equal(reads.at(-1), "paused", "the read that ends the wait is told too");
 	assert.deepEqual(said, ["pausing"]);
 	assert.equal(vendor.records.get(computer.id).status, "running");
 	made(await provider.release(computer, "delete"));
@@ -784,7 +785,7 @@ test("a read that fails while a pause goes on is told by its code, and the wait 
 	for (const until = Date.now() + 20_000; !reads.includes("pausing") && Date.now() < until; ) await delay(20);
 	vendor.endPause(computer.id);
 	assert.equal(made(await back).id, computer.id);
-	assert.deepEqual([...new Set(reads)], ["limit", "pausing"], "the failed reads by their code alone, then the pause again");
+	assert.deepEqual([...new Set(reads)], ["limit", "pausing", "paused"], "the failed reads by their code alone, then the pause again, then its end");
 	made(await provider.release(computer, "delete"));
 });
 

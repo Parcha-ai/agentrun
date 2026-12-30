@@ -3590,8 +3590,14 @@ export class HostedProvider implements ComputerProvider {
 				told?.(read.error.code);
 				continue;
 			}
-			if (read.value === undefined) return this.#fail("not_found", `${name} was gone after its pause`);
-			if (!read.value.parking) return ok(read.value);
+			if (read.value === undefined) {
+				told?.("not_found");
+				return this.#fail("not_found", `${name} was gone after its pause`);
+			}
+			if (!read.value.parking) {
+				told?.("paused");
+				return ok(read.value);
+			}
 			told?.("pausing");
 		}
 	}

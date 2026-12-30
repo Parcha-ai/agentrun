@@ -3163,7 +3163,7 @@ export async function computerForClaim(
           deps.onComputerNote?.(returningWords(record.kind));
         }, onParkingRead: (last) => {
           lastRead = last;
-          const seconds = Math.round((Date.now() - pausedAt!) / 1000);
+          const seconds = Math.floor((Date.now() - pausedAt!) / 1000);
           if (toldLong || seconds < LONG_PAUSE_SECONDS) return;
           toldLong = true;
           (deps.log ?? stderrLog)(logLine("paused_computer_waiting", { run: launch.runId, provider: entry.id, seconds, last, level: "warn" }));
