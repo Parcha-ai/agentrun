@@ -16,6 +16,14 @@ test('a message sent with a note is shown as the person sent it, and one sent wi
   assert.deepEqual(shown([{ type: 'text', text: NOTE }, image, { type: 'text', text: 'What is it?' }]), [image, { type: 'text', text: 'What is it?' }], 'its image stays');
 });
 
+test("the harness's own account of an interruption, sent before a message, is not shown", () => {
+  for (const about of ['the turn before this one:\n[Recovery] Your previous turn was interrupted.', 'the sub-agents you started earlier:\nThese were interrupted before they finished.']) {
+    const own = { type: 'text', text: `<system-reminder>The harness, not the user, adds this about ${about}</system-reminder>` };
+    assert.equal(shown([own, { type: 'text', text: 'Hello.' }]), 'Hello.');
+    assert.equal(shown([own, { type: 'text', text: NOTE }, { type: 'text', text: 'Hello.' }]), 'Hello.', "with a host's note beside it");
+  }
+});
+
 test("a person's own words are never taken for a note: only a whole block that begins as one is", () => {
   for (const said of [`About this: ${NOTE}`, '<system-reminder>mine</system-reminder>']) assert.deepEqual(withoutHostNotes([{ type: 'text', text: said }]), [{ type: 'text', text: said }]);
   assert.equal(withoutHostNotes(NOTE), NOTE, 'nor a message that is only text');

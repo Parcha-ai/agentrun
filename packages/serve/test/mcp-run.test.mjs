@@ -399,9 +399,9 @@ test("claude-agent: a run killed mid-call resumes with the call reported interru
   const { rows, last } = await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   assert.equal(last.status, "completed", JSON.stringify(rows.filter((row) => row.kind === "error" || row.kind.startsWith("tool"))));
   assert.equal(calls(fake, "slow_write").length, 1, "the call was never sent again");
-  // The resumed session's model is told the call was cut and not run again, in the harness's recovery note.
+  // The resumed session's model is told the call was cut and not run again, in the harness's note with the message.
   const resumed = anthropic.messages().filter((request) => request.tools.includes("mcp__hands__mcp__fake__slow_write")).slice(1);
-  assert.ok(resumed.some((request) => /interrupted[\s\S]*none was run again[\s\S]*mcp__fake__slow_write/.test(JSON.stringify(request.body.system ?? ""))), "the recovery note names the interrupted call");
+  assert.ok(resumed.some((request) => /interrupted[\s\S]*none was run again[\s\S]*mcp__fake__slow_write/.test(JSON.stringify(request.body.messages ?? []))), "the recovery note names the interrupted call");
   // After the cut, its row stays, once, and its result reads interrupted.
   const tools = rows.filter((row) => row.kind.startsWith("tool") && isCall(row));
   assert.equal(tools.filter((row) => row.kind === "tool_use").length, 1, JSON.stringify(tools));
