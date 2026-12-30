@@ -24,6 +24,7 @@ const { CODEMODE } = await import("../dist/runner/meta-tools.js");
 const { fillerTools, suiteTools } = await import("../dist/runner/conformance/harness.js");
 const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
 const { deniedText } = await import("../dist/tool-gate.js");
+const { CALL_TOOLS } = await import("../dist/tools.js");
 const { recordedClient } = await import("../dist/computer-calls.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
@@ -552,6 +553,8 @@ return { notes, is: typeof tools.person_location, listed: ALL_TOOLS.map((one) =>
   ]);
   assert.deepEqual([results[4][0], results[4][1], /"name":"read_notes"/.test(results[4][2]), results[4][2].includes("person_location")], ["tools_search", "success", true, false], results[4][2]);
   assert.deepEqual(ran, ["person_location", "read_notes", "read_notes"]);
+  // Nor can a learned workflow's step name it.
+  assert.ok(!CALL_TOOLS.includes("person_location"));
   assert.doesNotMatch(JSON.stringify(rows), /52\.51/);
 });
 
