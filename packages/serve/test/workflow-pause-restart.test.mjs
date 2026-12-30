@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
 
 const { RUNNER_LEASE_MS, RUNNER_POLL_MS } = await import("../dist/runner/runner.js");
@@ -128,6 +129,7 @@ async function control(api, asked) {
 }
 
 test("a workflow run paused mid-map, its server stopped and a new one started on its data: it reads paused, and resumed it completes, nothing sent twice", { timeout: 420_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { docs, hold, env, asked, data } = await fixture();
   withEnv(t, env, KEYS);
   const first = await serve(t, { data, documents: docs, fauxJev: FAUX_DECISIONS });
@@ -177,6 +179,7 @@ async function cli(t, { data, docs, env }) {
 }
 
 test("a workflow run paused mid-map whose server is killed: a new server on its data reads it paused, and resumed it completes, nothing sent twice", { timeout: 420_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { docs, hold, env, asked, data } = await fixture();
   const first = await cli(t, { data, docs, env });
   const made = await first.api("POST", "/agents", flowAgent("judged", flow, { tools: ["pdf_pages"] }));

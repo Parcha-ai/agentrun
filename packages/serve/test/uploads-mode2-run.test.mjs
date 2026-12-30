@@ -17,6 +17,7 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { agent, answerFlow, client, FAUX, flowAgent, follow, startInProcessRunner, startServe, whenFree, withEnv, writableTree } from "./support.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -399,6 +400,7 @@ async function workflowReadsItsFiles(t, { parks = false, ...more } = {}) {
 }
 
 test("Mode 2: a workflow agent's start again from what its run recorded (its input, its file_ids, its cap) is placed and completes, never refused 422", { timeout: 180_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { api, store, disks, runId } = await workflowReadsItsFiles(t);
   const recorded = (await api("GET", `/runs/${runId}`)).body;
   assert.ok(recorded.file_ids?.length === 1, `the run's read serves the file_ids it was started with: ${JSON.stringify(recorded.file_ids)}`);
@@ -424,6 +426,7 @@ test("Mode 2: a workflow agent's start again from what its run recorded (its inp
 });
 
 test("Mode 2: a workflow agent's run that names file_ids has them placed in its folder at its start and reads them there: its pages are its files, the page its decision saw answers 200, and nothing is minted", { timeout: 180_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { api, upload, store, disks } = await workflowReadsItsFiles(t);
   // From the other start too: an inline workflow agent's run with file_ids is placed, never refused.
   const file = await upload("docs/plan.md", Buffer.from("# Plan\n\nStep one.\n"));
@@ -436,12 +439,14 @@ test("Mode 2: a workflow agent's run that names file_ids has them placed in its 
 });
 
 test("Mode 2: a workflow run in a process of its own reads its files through its runner's Workspace of its folder, draws its pages there, and mints nothing", { timeout: 180_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const lines = [];
   await workflowReadsItsFiles(t, { childRuns: { log: (line) => void lines.push(line) } });
   assert.ok(lines.some((line) => /child\.spawn/.test(line)), `the run's claim ran in a process of its own: ${lines.slice(0, 20).join("\n")}`);
 });
 
 test("Mode 2: a workflow run in a process of its own, parked at its decision after drawing its page and raised, goes on in its folder on the disk and finds its page", { timeout: 180_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const lines = [];
   await workflowReadsItsFiles(t, { parks: true, childRuns: { log: (line) => void lines.push(line) } });
   assert.ok(lines.filter((line) => /child\.spawn/.test(line)).length >= 2, `each claim ran in a process of its own: ${lines.filter((line) => /child\./.test(line)).slice(0, 20).join("\n")}`);
