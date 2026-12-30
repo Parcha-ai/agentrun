@@ -18,6 +18,7 @@ const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { DATA_ENV } = await import("../dist/server-fs.js");
+const { message } = await import("../dist/runs-over-store.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { askPerson } = await import("../dist/tools.js");
 const { viewOverStore } = await import("../dist/store-view.js");
@@ -62,7 +63,12 @@ askPerson.execute = async (args, ...rest) => {
 };
 /** Until the program's own transcript, kept with the run, names `path`: a call it had not written yet as its runner was
  *  lost is none the next claim knows of. */
-const kept = (run, path) => until(async () => JSON.stringify(await run.recordOf()).includes(path), `the call on ${path} kept`);
+/** The call on `path` is in the record, and in Pi's its result too: Pi keeps the call with the model's answer, before it runs. */
+const kept = (run, path) => until(async () => {
+  const record = await run.recordOf();
+  const made = record.filter((one) => one.kind === "pi.assistant").flatMap((one) => (one.model ?? []).flatMap((said) => (Array.isArray(said.content) ? said.content : []))).find((one) => one.type === "toolCall" && one.arguments?.path === path);
+  return made ? record.some((one) => one.kind === "pi.tool-result" && JSON.stringify(one).includes(`"${made.id}"`)) : JSON.stringify(record).includes(path);
+}, `the call on ${path} kept`);
 const late = (name) => {
   const one = { calls: 0 };
   one.gone = new Promise((resolve) => (one.end = resolve));
@@ -87,6 +93,16 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
       lost();
     }
     return result;
+  };
+} });
+
+/** `journal`, its reads without the entries of `kind`. */
+const leavingOut = (journal, kind) => new Proxy(journal, { get(target, property) {
+  const value = Reflect.get(target, property, target);
+  if (property !== "scanEntries") return typeof value === "function" ? value.bind(target) : value;
+  return async (...args) => {
+    const page = await value.apply(target, args);
+    return { ...page, items: page.items.filter((one) => one.kind !== kind) };
   };
 } });
 
@@ -157,8 +173,8 @@ test("a failed removal reports the late file after later cleanups run", async (t
  *  `older`: the first runner's record names no request for its calls, as an earlier version's does not, and that runner is
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
- *  while `here.now`. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied } = {}) {
+ *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -201,6 +217,10 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
         await (held = late());
         return plainRows(...args);
       };
+    }
+    if (unread && n === 0) {
+      const plainJournal = store.journal.bind(store);
+      store.journal = (claim) => leavingOut(plainJournal(claim), unread);
     }
     if (older && n === 0) {
       const plainJournal = store.journal.bind(store);
@@ -328,6 +348,13 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
+    // The message as the API's route takes it while an approval waits.
+    messageAtApproval: async (text) => {
+      const ask = (await recordOf()).findLast((one) => one.kind === "agentrun.ask");
+      const said = await message(server, { id: RUN, agentId: "agent-2", kind: "agentic", cancelled: false, terminal: false, working: false, waitsOnPerson: true, waitingApprovalId: ask.data.callId }, text);
+      assert.equal(said.mode, "answer");
+      await server.flush?.();
+    },
     decide: async (kind) => {
       const ask = (await recordOf()).findLast((one) => one.kind === "agentrun.ask");
       await command(kind, { approval: ask.data.callId });
@@ -994,5 +1021,77 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a turn a pers
     assert.deepEqual([after.state, after.words.at(-1), run.ran, after.calls], ["ended", 1, ["read-1.md"], ["read:success"]]);
     assert.equal((await run.recordOf()).filter((one) => one.kind === "agentrun.ask").length, 0, "nobody was asked");
     if (says) assert.equal(told(run, NOT_RUN), 1);
+  });
+});
+
+// The round's second call reaches its gate's answer only once the run has parked on the first: it has not asked, nor begun.
+const STOPPED_NOT_RUN = "Not run: the run was stopped while it waited";
+const behindThePark = (round) => {
+  let come = 0;
+  const wait = async (server) => {
+    if (++come === 2) await until(async () => (await server.runs.get(RUN)).state === "parked", "the run parked on the first call");
+  };
+  return { round, held: { write: wait, read: wait }, approval: true, stopped: true, parkSiblingsMs: 1_000 };
+};
+const asks = async (run) => (await run.recordOf()).filter((one) => one.kind === "agentrun.ask").length;
+describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }, () => {
+  const open_ = (t, { round, ...given }, more = {}) => open(t, "pi", round, { ...given, ...more });
+  for (const [name, round] of [["that needs approval", ["write-1", "write-2"]], ["that needs none", ["write-1", "read-1"]]]) for (const where of ["", ", on another runner"]) test(`one ${name}: answered as not run with the next message${where}`, { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(round), { lose: where !== "" });
+    assert.equal((await run.look("asked")).pending, "approval");
+    assert.equal(await asks(run), 1, "the first call alone has asked");
+    await run.stop();
+    await run.look("stopped");
+    if (where) await run.loseRunner();
+    await run.reopen();
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
+    assert.ok(after.calls.length === 2 && after.calls.every((one) => one.endsWith(":failed")), `shown as not done: ${after.calls}`);
+    assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  test("a call of the turn after it is asked about, and runs once approved", { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { then: ["write-3"] });
+    await run.look("asked");
+    await run.stop();
+    await run.look("stopped");
+    await run.reopen();
+    const asked = await run.look("the next turn's call");
+    assert.deepEqual([asked.state, asked.pending, run.ran, await asks(run)], ["parked", "approval", [], 2]);
+    await run.decide("approve");
+    const after = await run.look("approved");
+    assert.deepEqual([after.state, run.ran], ["ended", ["write-3.md"]]);
+  });
+  for (const where of ["", ", on another runner"]) test(`with no stop, a call held while the run parks asks, and runs once approved${where}`, { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: where !== "" });
+    await run.look("asked");
+    if (where) await run.loseRunner();
+    await run.decide("approve");
+    assert.equal((await run.look("the second call")).pending, "approval");
+    await run.decide("approve");
+    const after = await run.look("both approved");
+    assert.deepEqual([after.state, [...run.ran].sort(), after.calls], ["ended", ["write-1.md", "write-2.md"], [WROTE, WROTE]]);
+  });
+  for (const how of ["approve", "deny", "a message", "a message over the API"]) test(`an approval that stands for it, then ${how}: the call is answered as not run`, { timeout: 120_000 }, async (t) => {
+    // A runner that does not read the stop asks about the call: what an earlier version's record can hold.
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { unread: "agentrun.end", lose: true });
+    await run.look("asked");
+    await run.stop();
+    await run.look("stopped");
+    await run.reopen();
+    assert.deepEqual([(await run.look("asked again")).pending, await asks(run)], ["approval", 2]);
+    await run.loseRunner();
+    if (how === "a message") await run.answer("m-2", "And this.");
+    else if (how === "a message over the API") await run.messageAtApproval("And this.");
+    else await run.decide(how);
+    const after = await run.look(how);
+    assert.deepEqual([after.state, run.ran, after.calls], ["ended", [], ["write:failed", "write:failed"]]);
+    const answer = (await run.recordOf()).findLast((one) => one.kind === "agentrun.answer").data;
+    // A person's own no stands, a message over the API among them (runs-over-store.ts message): its words reach the model.
+    const no = how === "deny" || how === "a message over the API";
+    assert.deepEqual([answer.approved, answer.decision, answer.superseded?.decision], [false, no ? "deny" : "withdrawn", how === "approve" ? "allow" : undefined]);
+    if (how === "a message over the API") assert.deepEqual([answer.by, answer.note], ["message", "And this."]);
+    if (how.startsWith("a message")) assert.equal(told(run, "And this."), 1, "the message is said to the model once");
+    if (how === "a message over the API") assert.equal(told(run, "It was not run: nothing was sent and nothing was charged. Reason: And this."), 1);
+    else assert.ok(told(run, no ? "The user denied this write call. It was not run" : STOPPED_NOT_RUN) >= 1);
   });
 });
