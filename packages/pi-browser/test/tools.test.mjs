@@ -2555,6 +2555,15 @@ test("screenshot under a host's limit: a browser that answers with a picture of 
   }
 });
 
+test("a rule on pictures is not given beside a screenshot of the host's own, which nothing would hold to it", () => {
+  const backend = new FakeBackend();
+  const options = { provider: () => backend.provider, driver: fakeDriver(backend), evidence: { file: async () => null } };
+  const own = { screenshot: async () => ({ content: [{ type: "text", text: "mine" }] }) };
+  for (const pictures of [PICTURES, { refused: "No pictures here." }]) assert.throws(() => createBrowserExtension({ ...options, pictures, tools: own }), /pictures .* can't be given with tools\.screenshot/);
+  createBrowserExtension({ ...options, tools: own });
+  createBrowserExtension({ ...options, pictures: PICTURES, tools: { browser_read: own.screenshot } });
+});
+
 test("screenshot save_as with a backslash is refused before any browser call, so a folder the run's gate reads by '/' cannot be reached another way", async (t) => {
   const { around, workspace } = saveRig(t);
   const asks = ["stripe\\pages\\shot.png", "stripe/pages\\shot.png", "..\\escape.png"];

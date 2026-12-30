@@ -215,6 +215,21 @@ test("under a host's limit what the browser answers is measured, never believed:
   }
 });
 
+test("a host's byte limit is the picture's own bytes, whatever they come to in base64: one of just that many passes, one byte more does not", async () => {
+  for (const maxBytes of [1000, 1001, 1002]) for (const budget of [shown, saved]) {
+    const taken = async (size) => {
+      const bytes = png(10, 10, size - png(10, 10).length);
+      assert.equal(bytes.length, size);
+      return captureWithinBudget(async () => ({ data: bytes.toString("base64"), mimeType: "image/png" }), { type: "png" }, { ...budget, pictures: { ...PICTURES, maxBytes } }).catch((e) => e);
+    };
+    const fits = await taken(maxBytes);
+    assert.equal(fits.adjusted, null, `${maxBytes} bytes under a limit of ${maxBytes}: ${fits}`);
+    const over = await taken(maxBytes + 1);
+    assert.ok(over instanceof ScreenshotBudgetError, `${maxBytes + 1} bytes under a limit of ${maxBytes}`);
+    assert.match(over.message, new RegExp(`1280x720 px or ${maxBytes} bytes`));
+  }
+});
+
 test("a capture's type and bytes are the ones its header was read from, not what the browser called them", async () => {
   const bytes = jpeg(640, 480);
   const shot = await captureWithinBudget(async () => ({ data: `${bytes.toString("base64").replace(/=+$/, "")}\n====AAAA`, mimeType: "image/svg+xml" }), {}, shown);

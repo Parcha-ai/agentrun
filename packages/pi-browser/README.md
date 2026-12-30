@@ -403,7 +403,8 @@ await browser.reconcile(harness, () => true, context);   // settles what a dead 
   answers every `screenshot` with those words, before any browser call, and the prompt sends the model to none.
   `{ maxWidthPx, maxHeightPx, maxBytes }` asks for every capture within it, tiles included, and passes a picture on (shown,
   filed or saved) only when its own bytes are a PNG or JPEG whose header says a size within the limit. Nothing here decodes a
-  picture to know that. Absent, the package's own size limits hold.
+  picture to know that. It can't be given with a `tools.screenshot` of your own, which would take the place of the one that
+  holds it. Absent, the package's own size limits hold.
 - `signIns`: `true` when the plane's sessions open on the agent's saved sign-ins (your kept profile or context). `run`'s
   description then tells the model the browser keeps them, for a page behind a sign-in; without it, it says only that the
   browser keeps cookies across pages. Absent, it is whether a `sessionVault` is given.

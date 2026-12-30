@@ -113,11 +113,13 @@ const boxOf = (maxEdgePx: number, limit?: PictureLimit) => ({ width: Math.min(ma
  */
 export async function captureWithinBudget(capture: Capture, requested: ScreenshotOptions, budget: CaptureBudget = SHOWN): Promise<BudgetedScreenshot> {
   const box = boxOf(budget.maxEdgePx, budget.pictures);
-  const maxBase64Bytes = Math.min(budget.maxBase64Bytes, budget.pictures ? 4 * Math.floor(budget.pictures.maxBytes / 3) : Number.POSITIVE_INFINITY);
+  const { maxBase64Bytes } = budget;
+  const maxBytes = budget.pictures?.maxBytes ?? Number.POSITIVE_INFINITY;
   const ceiling = requested.type === "png" ? 40 : (requested.quality ?? 40);
   // The clip and the scale asked are kept on every capture; a retake only scales further down.
   const clip = { ...(requested.clip ? { clip: requested.clip } : {}), ...(requested.pageClip ? { pageClip: requested.pageClip } : {}), ...(requested.scale === undefined ? {} : { scale: requested.scale }) };
   const within = box.width === box.height ? `${box.width} px on its long edge` : `${box.width}x${box.height} px`;
+  const weight = 4 * Math.ceil(maxBytes / 3) <= maxBase64Bytes && Number.isFinite(maxBytes) ? `${maxBytes} bytes` : `${maxBase64Bytes} base64 bytes`;
   let taken = 0;
   const take = async (options: ScreenshotOptions) => {
     taken += 1;
@@ -128,8 +130,8 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
     const data = bytes.toString("base64");
     const why = size === null ? "unreadable" as const
       : size.width > box.width || size.height > box.height ? "long_edge" as const
-      : data.length > maxBase64Bytes ? "base64_bytes" as const : null;
-    return { data, size, why, options };
+      : data.length > maxBase64Bytes || bytes.length > maxBytes ? "base64_bytes" as const : null;
+    return { data, size, why, options, bytes: bytes.length };
   };
   const fit = (size: ImageSize) => Math.min(box.width / size.width, box.height / size.height);
   const keepPng = requested.type === "png" && !Number.isFinite(budget.maxBase64Bytes);
@@ -145,7 +147,7 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
   }
   while (shot.why !== null) {
     if (shot.why === "unreadable" || !shot.size) throw new ScreenshotBudgetError("The browser's capture is not a PNG or JPEG whose size can be read, and a viewport JPEG retake is not either.");
-    if (taken >= MAX_CAPTURES) throw new ScreenshotBudgetError(`No capture fits ${within} and ${maxBase64Bytes} base64 bytes after ${taken} captures; the last was ${shot.size.width}x${shot.size.height}.`);
+    if (taken >= MAX_CAPTURES) throw new ScreenshotBudgetError(`No capture fits ${within} and ${weight} after ${taken} captures; the last was ${shot.size.width}x${shot.size.height}.`);
     const { options, size } = shot;
     const scale = options.scale ?? 1;
     let next: ScreenshotOptions;
@@ -155,14 +157,14 @@ export async function captureWithinBudget(capture: Capture, requested: Screensho
       const quality = options.type === "png" ? undefined : options.quality ?? 40;
       const lower = keepPng ? undefined : QUALITIES.map((q) => Math.min(ceiling, q)).find((q) => quality === undefined || q < quality);
       // Its bytes go roughly with its area: a scale that takes them to nine tenths of the budget.
-      const smaller = scale * Math.min(0.9, 0.9 * Math.sqrt(maxBase64Bytes / shot.data.length));
+      const smaller = scale * Math.min(0.9, 0.9 * Math.sqrt(Math.min(maxBase64Bytes / shot.data.length, maxBytes / shot.bytes)));
       next = lower !== undefined ? { ...options, type: "jpeg", quality: lower } : { ...options, scale: smaller };
     }
     shot = await take(next);
     // A driver that does not take the scale asked (Stagehand's, past one image pixel per CSS pixel): a full page is the
     // viewport instead, and anything else is as small as this browser makes it.
     if ((next.scale ?? 1) < scale && shot.size && Math.max(shot.size.width, shot.size.height) >= Math.max(size.width, size.height)) {
-      if (!options.fullPage) throw new ScreenshotBudgetError(`The browser does not take this capture smaller than ${shot.size.width}x${shot.size.height}, which is over ${within} or ${maxBase64Bytes} base64 bytes.`);
+      if (!options.fullPage) throw new ScreenshotBudgetError(`The browser does not take this capture smaller than ${shot.size.width}x${shot.size.height}, which is over ${within} or ${weight}.`);
       shot = await take(viewport(options));
     }
   }

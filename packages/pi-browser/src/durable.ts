@@ -85,7 +85,8 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
   section?: { addendum?: string };
   /** What the browser's screenshots may be, for a host that does not trust what answers for the browser: `refused`, in the
    *  words the model reads, or a limit in pixels and bytes. Each capture is checked against it by its own header, without
-   *  decoding it, before it is shown, filed or saved (core/images.ts PictureRule). Absent: the package's own size limits. */
+   *  decoding it, before it is shown, filed or saved (core/images.ts PictureRule). It throws beside a `screenshot` in
+   *  `tools`, which nothing here would hold to it. Absent: the package's own size limits. */
   pictures?: PictureRule;
   decisions?: Decisions;
   /** How long a create may still land at the provider after its caller stopped waiting; default 60 s. */
@@ -1059,6 +1060,8 @@ function endingOf(harness: Harness): Custody<PageDriver>["ending"] {
 }
 
 export function createBrowserExtension<D extends PageDriver>(options: BrowserExtensionOptions<D>): BrowserExtensionHandle {
+  // A screenshot of the host's own takes the place of the one that holds the rule.
+  if (options.pictures && options.tools?.screenshot) throw new Error("createBrowserExtension: pictures is held by the package's own screenshot, so it can't be given with tools.screenshot");
   const name = options.name ?? "browser";
   // Secrets the package itself comes to hold (a vault's provider context id): registered as they are seen, so no output can carry one.
   const tracked = new Set<string>();
