@@ -1,7 +1,7 @@
 // A run's file read as text under the run's cut: the one step the served cut read (run-reads-over-store.ts cutRunFile) and
 // a lead's read of its worker's file (runner/team-rows.ts) share. Apart from run-file-cut.ts, which the cut worker loads.
 
-import { censusCut, censusDigest, endedFor } from "./run-census.js";
+import { censusCut, censusDigest } from "./run-census.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
 import type { Store } from "./store/index.js";
@@ -19,7 +19,7 @@ export type FileUnderCut = { readonly text: string; readonly cut: boolean } | { 
  *  erased what the run's caller handed it, the run's census says where those sat (run-census.ts censusCut): a file still
  *  as counted is cut there too, and any other is withheld, as every file is under an unreadable cut. `cutText` cuts the
  *  text of the values and at the census's spans. */
-export async function fileUnderCut(store: Pick<Store, "runs"> & Partial<Pick<Store, "settings">>, runId: string, file: { readonly rel: string; readonly bytes: Uint8Array }, sealKey: Buffer | undefined, readCut: () => Promise<RunCut>, cutText: (text: string, values: readonly string[], held?: readonly (readonly [number, number])[]) => string | Promise<string>): Promise<FileUnderCut> {
+export async function fileUnderCut(store: Pick<Store, "runs">, runId: string, file: { readonly rel: string; readonly bytes: Uint8Array }, sealKey: Buffer | undefined, readCut: () => Promise<RunCut>, cutText: (text: string, values: readonly string[], held?: readonly (readonly [number, number])[]) => string | Promise<string>): Promise<FileUnderCut> {
   let text: string;
   try {
     // A byte order mark is kept as the character it is: the text is the file's bytes, as the census counted them.
@@ -36,7 +36,7 @@ export async function fileUnderCut(store: Pick<Store, "runs"> & Partial<Pick<Sto
     // answer and the cut read again after it (underCut) builds it anew.
     const census = await store.runs.launchWithCensus(runId).then((row) => row.census, () => null);
     if (census === null || censusDigest(census) !== cut.censusDigest) return { withheld: WITHHELD_UNCOUNTED };
-    const held = censusCut(census, file.rel, file.bytes, text, sealKey, await endedFor(store, runId, census));
+    const held = censusCut(census, file.rel, file.bytes, text, sealKey);
     if (held === "unreadable") return { withheld: WITHHELD_UNCOUNTED };
     return shown(held === "whole" ? "[redacted]" : await cutText(text, cut.values, held));
   });
