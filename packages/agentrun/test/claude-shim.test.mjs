@@ -248,17 +248,28 @@ test("a history the run could not read: the shim never starts on an empty conver
   assert.match(page.data[0].payload.content, /only the latest part/);
 });
 
-test("display renames: each host tool to the TUI's native call and the input fields it reads, an unknown one to a line of text; others untouched", () => {
+test("display renames: each host tool to the TUI's native call and the input fields it reads, an unknown one to a line of text and its call; others untouched", () => {
   const tools = new Map();
-  const call = (name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: `toolu_${name}`, name, input }] } }, tools).message.content[0];
+  const blocks = (name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: `toolu_${name}`, name, input }] } }, tools).message.content;
+  const call = (name, input) => blocks(name, input)[0];
   assert.deepEqual(call("mcp__hands__bash", { command: "npm test" }), { type: "tool_use", id: "toolu_mcp__hands__bash", name: "Bash", input: { command: "npm test" } });
   assert.deepEqual(call("mcp__hands__read", { path: "a.ts" }).input, { path: "a.ts", file_path: "a.ts" });
   assert.equal(call("mcp__hands__write", { path: "b.md", content: "x" }).name, "Write");
   assert.deepEqual(call("mcp__hands__edit", { path: "a.ts", edits: [{ oldText: "a", newText: "b" }, { oldText: "c", newText: "d" }] }).input, { file_path: "a.ts", old_string: "a\nc", new_string: "b\nd" }, "only the fields Edit knows: the TUI draws nothing for a call with another");
   assert.deepEqual(call("mcp__hands__web_fetch", { url: "https://example.org" }), { type: "tool_use", id: "toolu_mcp__hands__web_fetch", name: "WebFetch", input: { prompt: "", url: "https://example.org" } });
+  assert.equal(call("mcp__hands__web_search", { query: "direct", queries: ["a"], objective: "b" }).input.query, "direct");
+  assert.equal(call("mcp__hands__web_search", { queries: ["one", "two"], objective: "b" }).input.query, "one, two");
+  assert.equal(call("mcp__hands__web_search", { objective: "only objective" }).input.query, "only objective");
   for (const [host, native] of [["glob", "Glob"], ["grep", "Grep"], ["web_search", "WebSearch"]]) assert.equal(call(`mcp__hands__${host}`, {}).name, native);
-  assert.deepEqual(call("mcp__hands__browser_click", { ref: "e12", why: 1 }), { type: "text", text: 'browser_click(ref: "e12", why: 1)' });
-  assert.deepEqual(call("mcp__hands__toString", {}), { type: "text", text: "toString()" });
+  assert.deepEqual(blocks("mcp__hands__browser_click", { ref: "e12", why: 1 }), [
+    { type: "text", text: 'browser_click(ref: "e12", why: 1)' },
+    { type: "tool_use", id: "toolu_mcp__hands__browser_click", name: "browser_click", input: { ref: "e12", why: 1 } },
+  ]);
+  assert.deepEqual(blocks("mcp__hands__toString", {}), [
+    { type: "text", text: "toString()" },
+    { type: "tool_use", id: "toolu_mcp__hands__toString", name: "toString", input: {} },
+  ]);
+  assert.match(call("mcp__hands__web_save", { url: `https://example.org/${"a".repeat(220)}` }).text, /^web_save\(.{200}…\)$/);
   assert.deepEqual(call("mcp__other__bash", { command: "x" }).name, "mcp__other__bash");
   const result = (id, is_error = false) => shownAs({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: [{ type: "text", text: "out" }] }] }, tool_use_result: [{ type: "text", text: "out" }] }, tools).tool_use_result;
   assert.deepEqual(result("toolu_mcp__hands__bash"), { stdout: "out", stderr: "", interrupted: false });
@@ -328,11 +339,94 @@ test("display of an edit: the run's hunks make the TUI's own edit result; withou
     answer("e", { content, _meta: { "other/key": hunks } }),
     // Hunks the server's redaction withheld in their shape: no line of them says what it did.
     answer("e", { content, _meta: { "agentrun/editHunks": [{ ...hunks[0], lines: ["[redacted]"] }] } }),
-    answer("w", sent),
     answer("o", sent),
     answer("unknown", sent),
   ]) assert.equal(shownAs(unchanged, tools), unchanged);
+  assert.deepEqual(shownAs(answer("w", sent), tools).tool_use_result, { type: "create", filePath: "b.md", content: "x", structuredPatch: [], originalFile: null });
   assert.deepEqual(shownAs(answer("b", sent), tools).tool_use_result, { stdout: content[0].text, stderr: "", interrupted: false });
+});
+
+test("display of results: Write, WebFetch, WebSearch, ok: false errors, and messages with several results", () => {
+  const tools = new Map();
+  const call = (id, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } }, tools);
+  call("w", "mcp__hands__write", { path: "notes.txt", content: "one\ntwo\nthree\n" });
+  call("w_bad", "mcp__hands__write", { path: "notes.txt", content: 42 });
+  call("f", "mcp__hands__web_fetch", { url: "https://example.org/start" });
+  call("s", "mcp__hands__web_search", { queries: ["alpha", "beta"] });
+  call("save", "mcp__hands__web_save", { url: "https://example.org/file.bin" });
+  call("b", "mcp__hands__bash", { command: "echo fail" });
+  call("r", "mcp__hands__read", { path: "status.json" });
+  const msg = (id, text, is_error = false) => ({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: [{ type: "text", text }] }] } });
+
+  // A written file.
+  assert.deepEqual(shownAs(msg("w", "Wrote 14 bytes to notes.txt"), tools).tool_use_result, {
+    type: "create", filePath: "notes.txt", content: "one\ntwo\nthree\n", structuredPatch: [], originalFile: null,
+  });
+  // A written file whose call failed, or whose content is no string: unchanged.
+  const writeFailed = msg("w", "Permission denied", true);
+  assert.equal(shownAs(writeFailed, tools), writeFailed);
+  const writeNonString = msg("w_bad", "Wrote");
+  assert.equal(shownAs(writeNonString, tools), writeNonString);
+
+  // A page that came.
+  assert.deepEqual(shownAs(msg("f", JSON.stringify({ ok: true, status: 200, url: "https://example.org/final", text: "hello world" })), tools).tool_use_result, {
+    bytes: 11, code: 200, codeText: "OK", result: "", durationMs: 0, url: "https://example.org/final",
+  });
+  // A page refused.
+  const refused = shownAs(msg("f", JSON.stringify({ ok: false, refused: "private address" })), tools);
+  assert.equal(refused.message.content[0].is_error, true);
+  assert.equal(refused.message.content[0].content, "private address");
+  assert.equal(refused.tool_use_result, undefined);
+  // A page that answered 404 with a line of words after the JSON.
+  assert.deepEqual(shownAs(msg("f", `${JSON.stringify({ ok: true, status: 404, url: "https://example.org/missing", text: "gone" })}\nCharacters 0-4 of 4.`), tools).tool_use_result, {
+    bytes: 4, code: 404, codeText: "Not Found", result: "", durationMs: 0, url: "https://example.org/missing",
+  });
+
+  // A search.
+  const searchJson = JSON.stringify({ results: [{ title: "First", url: "https://a.test", snippet: "ignored" }, { title: "Second", url: "https://b.test" }] });
+  assert.deepEqual(shownAs(msg("s", `${searchJson}\nCite the URL of each result.`), tools).tool_use_result, {
+    query: "alpha, beta",
+    results: [{ tool_use_id: "s", content: [{ title: "First", url: "https://a.test" }, { title: "Second", url: "https://b.test" }] }],
+    durationSeconds: 0,
+    searchCount: 1,
+  });
+
+  // ok: false from a tool without a native name (error, else "failed").
+  const saveErr = shownAs(msg("save", JSON.stringify({ ok: false, error: "disk full" })), tools);
+  assert.equal(saveErr.message.content[0].is_error, true);
+  assert.equal(saveErr.message.content[0].content, "disk full");
+  const saveBare = shownAs(msg("save", JSON.stringify({ ok: false })), tools);
+  assert.equal(saveBare.message.content[0].is_error, true);
+  assert.equal(saveBare.message.content[0].content, "failed");
+
+  // An answer that is no JSON: unchanged.
+  const plainFetch = msg("f", "plain text");
+  assert.equal(shownAs(plainFetch, tools), plainFetch);
+  const plainSearch = msg("s", "plain text");
+  assert.equal(shownAs(plainSearch, tools), plainSearch);
+
+  // A Bash result whose output is {"ok":false}: its own drawing, no error; Read unchanged.
+  const bashJson = shownAs(msg("b", '{"ok":false}'), tools);
+  assert.equal(bashJson.message.content[0].is_error, false);
+  assert.deepEqual(bashJson.tool_use_result, { stdout: '{"ok":false}', stderr: "", interrupted: false });
+  const readJson = msg("r", '{"ok":false}');
+  assert.equal(shownAs(readJson, tools), readJson);
+
+  // Two results in one message: step 4 applies to each, steps 2 and 3 do not set tool_use_result.
+  const two = {
+    type: "user",
+    message: {
+      content: [
+        { type: "tool_result", tool_use_id: "w", is_error: false, content: [{ type: "text", text: "Wrote" }] },
+        { type: "tool_result", tool_use_id: "save", is_error: false, content: [{ type: "text", text: JSON.stringify({ ok: false, error: "no space" }) }] },
+      ],
+    },
+  };
+  const shownTwo = shownAs(two, tools);
+  assert.equal(shownTwo.tool_use_result, undefined);
+  assert.deepEqual(shownTwo.message.content[0], two.message.content[0]);
+  assert.equal(shownTwo.message.content[1].is_error, true);
+  assert.equal(shownTwo.message.content[1].content, "no space");
 });
 
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
