@@ -1480,6 +1480,10 @@ export interface Triggers {
   /** The firings of runs' own wakes (of run `runId`, when given) a launch hook's host took and has not delivered, its window
    *  open or past, the soonest to close first. */
   wakesAtHost(runId?: string): Promise<FiringRow[]>;
+  /** Accepted team starts and messages whose windows still need a look, soonest deadline first. */
+  teamAtHost(): Promise<FiringRow[]>;
+  /** The lead's news was recorded or suppressed. Leave the host's receipt intact. */
+  teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
   /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may

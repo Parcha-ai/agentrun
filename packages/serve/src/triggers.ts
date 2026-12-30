@@ -1384,6 +1384,19 @@ export class Triggers {
       // One its host's start is writing is that start's until it ends, as in arm (startHold arms again if it wrote no run).
       // A wake its host has not delivered in its window is due again, its host asked about it by the same key.
       if (((await this.wakesAtHost())[0]?.startBy ?? Infinity) < now) await this.store.triggers.wakesBack(now);
+      for (const { triggerId, key, startBy } of await this.teamAtHost()) {
+        if (startBy === null || startBy >= now) break;
+        const trigger = await this.find(triggerId);
+        // A start can write its run before linking the firing. A delivery or a longer start window may also
+        // have replaced the receipt since the scan.
+        if (trigger && offReason(trigger.disabled) !== TEAM_STOPPED &&
+            (await this.store.triggers.firing(triggerId, key))?.startBy === startBy &&
+            (trigger.target.kind !== "start_run" || !(await this.deps.runOf(key)))) {
+          await this.teamNews(trigger, key);
+        }
+        // Mark only after recording. A crash or another server repeats the same wake key.
+        await this.store.triggers.teamWindowSeen(triggerId, key, startBy);
+      }
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
       for (const firing of pending) {
@@ -2847,6 +2860,8 @@ export class Triggers {
       // On a server that wakes no run, what has come may be a wake it leaves.
       if (!this.deps.wakes && soonest <= this.clock.now()) soonest = (await this.dueBy(DATE_MAX_MS, 1))[0]?.nextAt ?? Infinity;
       const atHost = await this.wakesAtHost();
+      const [team] = await this.teamAtHost();
+      if (team?.startBy != null) soonest = Math.min(soonest, team.startBy + 1);
       const pending = await this.store.triggers.pending();
       const asleep = await this.asleep(pending);
       // Read while a tick was at work, or before a later arm: no time is kept or forgotten by what may be old.
@@ -2897,6 +2912,10 @@ export class Triggers {
   /** The wakes a host took and has not delivered: none on a server that wakes no run, or hands none over. */
   private async wakesAtHost(): Promise<FiringRow[]> {
     return this.deps.wakes && this.deps.launchHook ? this.store.triggers.wakesAtHost() : [];
+  }
+
+  private async teamAtHost(): Promise<FiringRow[]> {
+    return this.deps.wakes && this.deps.launchHook ? this.store.triggers.teamAtHost() : [];
   }
 
   /** The wakes `firings` may be of, on a server that wakes no run. None on one that does. */
