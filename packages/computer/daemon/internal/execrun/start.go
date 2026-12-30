@@ -154,13 +154,21 @@ func EndAll(slack time.Duration) {
 	}
 }
 
+// Allow a busy machine the same 30 seconds as a display launch, just for the guard's first report.
+const startReportWait = 30 * time.Second
+
 // Start starts p under a guard of its own (guard.go), with stdin (nil is /dev/null), stdout and stderr, and returns once
 // the program has started. The caller closes its own copies of the three files. A program that cannot start is an
 // error of the protocol's kinds; once EndAll has begun, every start is refused as unsupported. Should ctx end before the
 // guard reports the program's pid (its exec may hang on a stalled filesystem), the guard and everything under it are
 // killed and reaped: a cancel is an aborted error, a deadline that passed a *startTimedOut. With a holder's ctx
-// (WithHolder) the program is that holder's.
+// (WithHolder) the program is that holder's. A silent guard is ended with its program after startReportWait.
 func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Guarded, error) {
+	return start(ctx, p, stdin, stdout, stderr, startReportWait)
+}
+
+// Run supplies its own deadline for the entire command, including startup, and passes zero for reportWait.
+func start(ctx context.Context, p Program, stdin, stdout, stderr *os.File, reportWait time.Duration) (*Guarded, error) {
 	if !admit() {
 		return nil, rpc.Errorf(rpc.KindUnsupported, "the computer is shutting down: it starts no program now")
 	}
@@ -239,6 +247,10 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 		g.Close()
 		return nil, fmt.Errorf("cannot hand %s to its guard: %w", p.Argv[0], err)
 	}
+	var silent <-chan time.Time
+	if reportWait > 0 {
+		silent = time.After(reportWait)
+	}
 	select {
 	case <-started:
 		if afterStarted != nil {
@@ -246,6 +258,13 @@ func Start(ctx context.Context, p Program, stdin, stdout, stderr *os.File) (*Gua
 		}
 		return g, nil
 	case <-g.done:
+	case <-silent:
+		err := killGuard(g)
+		g.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, rpc.Errorf(rpc.KindTimeout, "the guard did not report the program's start within %v", reportWait)
 	case <-ctx.Done():
 		err := killGuard(g)
 		g.Close()
