@@ -805,6 +805,9 @@ export interface AdapterFacts {
    *  holds the turn, and only its model calls again (a CLI). Absent: a restart reruns a replay-safe call, by the
    *  kernel's rule. */
   readonly rerunsStarted?: false;
+  /** An answer a stop cuts while it is written is not in its conversation afterwards: a host tells the model what it had
+   *  written. Absent: it keeps the cut answer, or nothing says it drops it. */
+  readonly dropsCutAnswer?: true;
   /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
   readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own
