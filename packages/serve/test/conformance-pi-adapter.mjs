@@ -107,7 +107,7 @@ export function hostTools(tools) {
  *  (runner.kill() stops nothing), so that session's model proxy keeps listening; a test file closes these at its end. */
 export const openSessions = new Set();
 export async function closeOpenSessions() {
-  for (const session of [...openSessions]) await session.close().catch(() => undefined);
+  await Promise.all([...openSessions].map((session) => session.close().catch(() => undefined)));
 }
 
 /** `adapter` with each session it opens tracked in openSessions until closed. */

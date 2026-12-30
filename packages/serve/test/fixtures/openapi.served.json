@@ -44070,10 +44070,54 @@
                                 }
                               },
                               {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": [
+                                  "at",
+                                  "reason",
+                                  "detail"
+                                ],
+                                "properties": {
+                                  "at": {
+                                    "type": "string",
+                                    "format": "date-time"
+                                  },
+                                  "reason": {
+                                    "const": "team_stopped"
+                                  },
+                                  "detail": {
+                                    "type": "string"
+                                  },
+                                  "before": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": [
+                                      "at",
+                                      "reason"
+                                    ],
+                                    "properties": {
+                                      "at": {
+                                        "type": "string",
+                                        "format": "date-time"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "not": {
+                                          "const": "team_stopped"
+                                        }
+                                      },
+                                      "detail": {
+                                        "type": "string"
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              {
                                 "type": "null"
                               }
                             ],
-                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
+                            "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). When a worker or its team is stopped (`team_stopped`), `before` keeps the earlier reason if the trigger was already off. A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                           },
                           "next_at": {
                             "type": [
@@ -46592,10 +46636,54 @@
                           }
                         },
                         {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "team_stopped"
+                            },
+                            "detail": {
+                              "type": "string"
+                            },
+                            "before": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "at",
+                                "reason"
+                              ],
+                              "properties": {
+                                "at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "not": {
+                                    "const": "team_stopped"
+                                  }
+                                },
+                                "detail": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). When a worker or its team is stopped (`team_stopped`), `before` keeps the earlier reason if the trigger was already off. A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -48089,10 +48177,54 @@
                           }
                         },
                         {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "team_stopped"
+                            },
+                            "detail": {
+                              "type": "string"
+                            },
+                            "before": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "at",
+                                "reason"
+                              ],
+                              "properties": {
+                                "at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "not": {
+                                    "const": "team_stopped"
+                                  }
+                                },
+                                "detail": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). When a worker or its team is stopped (`team_stopped`), `before` keeps the earlier reason if the trigger was already off. A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [
@@ -50593,10 +50725,54 @@
                           }
                         },
                         {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "at",
+                            "reason",
+                            "detail"
+                          ],
+                          "properties": {
+                            "at": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "reason": {
+                              "const": "team_stopped"
+                            },
+                            "detail": {
+                              "type": "string"
+                            },
+                            "before": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "at",
+                                "reason"
+                              ],
+                              "properties": {
+                                "at": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "reason": {
+                                  "type": "string",
+                                  "not": {
+                                    "const": "team_stopped"
+                                  }
+                                },
+                                "detail": {
+                                  "type": "string"
+                                }
+                              }
+                            }
+                          }
+                        },
+                        {
                           "type": "null"
                         }
                       ],
-                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
+                      "description": "Why it is off, when the server turned it off: `agent_archived`, the agent it runs as was archived (turning it on is 409 agent_archived until the agent is unarchived); `auto_paused`, 5 failed firings in a row (turned on again in the console, or by PATCH /triggers/{trigger_id} with `{\"enabled\": true}`); `connection_lost`, the connection it needs went (GitHub disconnected here, or the App's installation deleted or suspended on GitHub); `sign_in_refused`, an email trigger's mail server refused the sign-in 3 times in a row (fix the account in Settings → Email, then turn it on); `source_unreadable`, its cron line or zone no longer reads here (a newer cron library or time zone data refuses it) or its every_s is out of range (a hand edit of its row), found at a start or when it came due, and only this trigger is turned off, or every feed a feed trigger reads has stopped (a 410, or a 404 three checks running, each), which turning it on again reads from the start (edit its urls first). When a worker or its team is stopped (`team_stopped`), `before` keeps the earlier reason if the trigger was already off. A firing its host was too busy to take is not counted toward auto-pause. Null once it is on again, which for `source_unreadable` takes a new source."
                     },
                     "next_at": {
                       "type": [

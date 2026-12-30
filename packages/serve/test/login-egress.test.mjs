@@ -267,21 +267,35 @@ test("the real jail holds each login's network here", { skip: !real && "AGENTRUN
  *  exact form: a CLI that setpriv starts without the jail counts as one outside it. */
 const startsJail = (argv, jail) => argv[0].endsWith("/setpriv") && ["--no-new-privs", "--", jail, "pane", "--network-only"].every((word, i) => argv[i + 1] === word);
 
+/** Each process appServers read, by its number and start, with the parent it had. */
+const parents = new Map();
+
 /** The CLIs on this machine whose environment names `folder`, each as the command lines from it up to the first that is no
  *  copy of it: Codex's app-servers, or those `isCli` says of a command line. A child one has just forked is one until it
- *  starts its own program. */
+ *  starts its own program. A process gets another parent only as its own ends, so one that outlives its parent for a moment
+ *  is read under the parent it was seen with; one never seen with another is read under the one it has. */
 function appServers(folder, isCli = (argv) => argv.includes("app-server")) {
   const read = (pid, file) => { try { return readFileSync(`/proc/${pid}/${file}`, "utf8"); } catch { return ""; } };
-  const line = (pid) => read(pid, "cmdline");
   const isServer = (pid, argv) => argv[0] !== real && !startsJail(argv, real) && isCli(argv) && read(pid, "environ").includes(folder);
-  const parentOf = (pid) => { const stat = read(pid, "stat"); return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]; };
+  const stat = (pid) => { const text = read(pid, "stat"); const fields = text.slice(text.lastIndexOf(")") + 2).split(" "); return { up: fields[1], started: fields[19] }; };
+  // Its command line is read once: a forked child may start its own program at any moment.
+  const processOf = (pid) => { const line = read(pid, "cmdline"); const server = isServer(pid, line.split("\0")); return { pid, line, server, started: server ? stat(pid).started : undefined }; };
+  const parentOf = ({ pid, started }) => {
+    const key = `${pid} ${started}`;
+    const [before, now] = [parents.get(key), stat(pid)];
+    if (now.started !== started || !now.up || (before && before.pid !== now.up)) return before;
+    const parent = processOf(now.up);
+    if (!parent.line) return before ?? parent;
+    parents.set(key, parent);
+    return parent;
+  };
   return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).flatMap((pid) => {
-    const own = line(pid); // Read once: a forked child may start its own program at any moment.
-    if (!isServer(pid, own.split("\0"))) return [];
-    const chain = [own];
-    for (let up = parentOf(pid); up; up = parentOf(up)) {
-      chain.push(line(up));
-      if (chain.at(-1) !== own || !isServer(up, own.split("\0"))) return [chain.map((one) => one.split("\0"))];
+    const own = processOf(pid);
+    if (!own.server) return [];
+    const chain = [own.line];
+    for (let up = parentOf(own); up; up = parentOf(up)) {
+      chain.push(up.line);
+      if (up.line !== own.line || !up.server) return [chain.map((one) => one.split("\0"))];
     }
     return []; // It ended while it was read.
   });
@@ -303,6 +317,31 @@ test("only setpriv's start of the jail is left out of the look for Codex: one th
   for (const until = Date.now() + 10_000; !seen.length && Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 20))) seen = appServers(folder);
   assert.ok(seen.length > 0, "it is seen");
   assert.notEqual(seen[0].at(-1)[1], "pane", JSON.stringify(seen[0]));
+});
+
+test("a CLI that outlives its parent is read under the parent it was seen with; one first seen after that, under the one it has", { skip: !existsSync("/proc/self/stat") && "no /proc here", timeout: 60_000 }, async (t) => {
+  /** A stand-in with Codex's words, its number told by the parent that started it in the background. */
+  const standIn = async () => {
+    const folder = mkdtempSync(join(tmpdir(), "outlives-"));
+    const parent = spawn("/bin/sh", ["-c", `/bin/sh -c 'while [ -e "$CODEX_HOME" ]; do sleep 0.1; done; :' codex app-server & echo $!; wait; :`, "its-parent"], { env: { PATH: process.env.PATH, CODEX_HOME: folder }, stdio: ["ignore", "pipe", "ignore"] });
+    t.after(() => { parent.kill("SIGKILL"); rmSync(folder, { recursive: true, force: true }); });
+    const pid = String((await once(parent.stdout, "data"))[0]).trim();
+    const endParent = async () => { const ended = once(parent, "exit"); parent.kill("SIGKILL"); await ended; };
+    const seen = async () => {
+      for (const until = Date.now() + 10_000; Date.now() < until; await new Promise((resolve) => setTimeout(resolve, 20))) {
+        const chains = appServers(folder).filter((chain) => chain[0].includes("codex"));
+        if (chains.length > 0) return chains[0].at(-1);
+      }
+      assert.fail(`the stand-in ${pid} is seen`);
+    };
+    return { endParent, seen };
+  };
+  const [known, unknown] = [await standIn(), await standIn()];
+  const parent = await known.seen();
+  assert.ok(parent.includes("its-parent"), JSON.stringify(parent));
+  await Promise.all([known.endParent(), unknown.endParent()]);
+  assert.deepEqual(await known.seen(), parent);
+  assert.ok(!(await unknown.seen()).includes("its-parent"), "nothing is said of a parent nobody saw");
 });
 
 const noHeldCodex = (!real && "AGENTRUN_SCRIPT_JAIL_PATH names no jail") || (!findCodex() && "no pinned Codex here");

@@ -109,7 +109,7 @@ test("later", (t) => t.todo("planted-todo"));`,
   assert.doesNotMatch(kept, /planted/);
   const rows = kept.trimEnd().split("\n").map((line) => JSON.parse(line)).filter(({ type }) => type !== "end");
   assert.deepEqual(rows.map(({ type, name, skip, todo }) => [type, name, skip, todo]), [["fail", "fails", undefined, undefined], ["pass", "skips", true, undefined], ["pass", "later", undefined, true]]);
-  assert.deepEqual([...new Set(rows.flatMap(Object.keys))].sort(), ["failure", "file", "line", "ms", "name", "of", "skip", "todo", "type"]);
+  assert.deepEqual([...new Set(rows.flatMap(Object.keys))].sort(), ["failure", "file", "line", "ms", "name", "nesting", "of", "skip", "todo", "type"]);
 });
 
 test("suites, subtests, skipped and todo tests are a whole run", { timeout: 60_000 }, async (t) => {

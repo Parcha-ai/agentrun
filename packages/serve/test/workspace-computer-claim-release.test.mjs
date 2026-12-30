@@ -118,13 +118,14 @@ test("two reservations share one write and release waits for it before taking th
   assert.deepEqual(c.events, [...reserved, ["drop", true], ...done]);
 });
 
-test("a successor's row survives release of the original reservation", async (t) => {
+test("a successor's row and its computer survive release of the original reservation", async (t) => {
   const c = await desktop(t);
   assert.equal(await c.keepRow(), true);
   const next = { ...row, epoch: 4 };
   await c.store.settings.put(key, next);
   await c.release();
-  assert.deepEqual(c.events, [...reserved, ["drop", false], ...done]);
+  // The computer is the successor's by now: this release ends its own view, connection and time, and deletes nothing.
+  assert.deepEqual(c.events, [...reserved, ["drop", false], ...closed, ["meter stopped"]]);
   assert.deepEqual(await c.read(), next);
 });
 
