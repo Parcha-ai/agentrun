@@ -25,7 +25,11 @@ stand-in session with the CLI's own recorded output:
   given after Esc either, until the turn ends or the stop is refused, nor while an answer is being written. A call that
   waits for the person while it runs (the browser's hand-over) is part of its turn.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
-  shim renames the run's tools for display only. The journal and the console keep their real names.
+  shim renames the run's tools for display only. For Write, WebFetch and WebSearch it also builds the native
+  `tool_use_result` so the terminal draws the written lines, the page's size and status, and the search summary. Tools
+  with no native name keep their line of text followed by the call under the run's name, and any host tool's answer
+  (other than Bash and Read) whose first line is a JSON object with `ok: false` is drawn as an error under it. The
+  journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
   back under the client's own id, live and in the history.
 - A message with a picture or a file, or too large for the run's connection (1 MiB), is refused in words by the shim
@@ -57,9 +61,13 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   joins in its middle is sent it whole. Never a call's input or the model's thinking as it is written, never a
   system message of the CLI's (it names the runner's folders and config; that it summarised the conversation, or
   could not, is said in a notice of the harness's own words), never a sub-agent's message: the sub-agents
-  at work are in the list of tasks, beside the background commands. A turn that ends with no
+  at work are in the list of tasks, beside the background commands. Every joined terminal gets one notice when a
+  background sub-agent finishes, fails or is stopped. The terminal shows a foreground agent's end under its call.
+  A turn that ends with no
   result from the CLI (a stop, a CLI that could not be started again, a turn that failed before its first message)
   ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
+  Stopping a turn also stops agents still working, including those started earlier. The list clears those agents
+  before the result, then one notice names up to five and counts the rest. Ask the agent to resume any you still want.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
@@ -73,9 +81,11 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   A stop asks the model for no turn: it is told once, beside the person's next message, that they stopped the command, or
   reads it in the answer of its own background tools before that. The stop is on the run's record, so a later claim says
   the same. When the command ended by itself first (or ended with a code of its own after the signal), the model is told
-  that end as any other, and the terminal reads that it had ended already. A sub-agent in the same list, and any id the
-  run has no command under, is refused in one sentence. With a door that has no `stopTask`, the terminal is told to ask
-  the agent.
+  that end as any other, and the terminal reads that it had ended already. For a command the run does not know, the
+  terminal gets a refusal. With no `stopTask` on the door it is told to ask the agent to stop the command.
+  On a sub-agent in the same list, `x` sends its id to the active CLI through the SDK's `stopTask`, even with no
+  command stop on the door. Only a currently listed agent can be stopped this way. The terminal gets an answer
+  once the CLI accepts the stop, or the error if it fails. The main conversation can go on.
 - **Other control requests.** `get_context_usage` with no `detail` is answered with what the run's CLI says of its
   context (a summary that asks no model), or between turns with what it last said: how full it is, by kind; no names of
   files, tools or servers. Before the first turn, after a stopped one and on a new runner it says to ask again after the

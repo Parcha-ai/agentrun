@@ -7,12 +7,20 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { duplexPair, PassThrough } from "node:stream";
 import { after, test } from "node:test";
+import { inspect } from "node:util";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { DaemonClient, readBackOf, syncingClient } from "@parcha/agentrun-computer";
+import { boundTo } from "@parcha/agentrun-kernel/process";
 import { claimCutClient } from "../dist/computer-calls.js";
+import { redactedAnswer } from "../dist/key-refusal.js";
 import { bookedIn, inToolCall } from "../dist/paid-calls.js";
-import { attachedWorkspace, checkReadBack, COMPUTER_CHUNK, localWorkspace, NO_COMPUTER } from "../dist/workspace/index.js";
+import { Channel } from "../dist/runner/run-channel.js";
+import { registerRunErrors } from "../dist/runner/run-errors.js";
+import { attachedWorkspace, checkReadBack, COMPUTER_CHUNK, localWorkspace, NO_COMPUTER, WorkspaceError } from "../dist/workspace/index.js";
+import { answerText, piExecutor } from "../dist/workspace/executors.js";
+import { bashTool, piEnv } from "../dist/workspace/pi-env.js";
 import { earlyAnswers } from "../dist/workspace/synced-folder.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
@@ -361,13 +369,13 @@ test("attached: a command past its limit answers soon after it, with every byte 
   assert.equal(after, 0, "nothing is given to onOutput after the answer");
 });
 
-test("attached: a command that ended within its limit still waits for the folder's sync, however long after the limit, and keeps its exit code", { timeout: 60_000 }, async (t) => {
-  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000, onlyWait: true });
+test("attached: a command that ended within its limit waits past it for the folder's sync, and keeps its exit code", { timeout: 60_000 }, async (t) => {
+  const { computer, workspace } = await syncedSlowly(t, { syncMs: 4_000, onlyWait: true });
   computer.overrides["process.list"] = () => ({ processes: [{ id: "p1", startedAt: 1_000, endedAt: 1_100 }], truncated: false, next: 0 });
   const from = Date.now();
   const done = await workspace.exec(["bash", "-c", "printf out; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
   assert.deepEqual([done.stdout.toString(), done.code, done.signal, done.timedOut], ["out", 3, null, false]);
-  assert.ok(Date.now() - from >= 7_000, "it answered once the folder was synced");
+  assert.ok(Date.now() - from >= 4_000, "it answered once the folder was synced");
 });
 
 const END_NOT_CONFIRMED = "The command passed its limit and was told to stop; the computer has not confirmed that it ended or that its files were saved.";
@@ -433,7 +441,7 @@ test("attached: a command past its limit whose page asked at the deadline never 
 });
 
 test("attached: a command that ended within its limit, its folder's sync open past it: its exit code and no note", { timeout: 60_000 }, async (t) => {
-  const { computer, workspace } = await syncedSlowly(t, { syncMs: 7_000, onlyWait: true });
+  const { computer, workspace } = await syncedSlowly(t, { syncMs: 4_000, onlyWait: true });
   computer.overrides["process.list"] = listedWith(1_100);
   const done = await workspace.exec(["bash", "-c", "printf out; exit 3"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
   assert.deepEqual([done.stdout.toString(), done.code, done.signal, done.timedOut, done.truncated, "note" in done], ["out", 3, null, false, false, false]);
@@ -532,32 +540,61 @@ test("attached, a copied folder: the sync behind the answer fails: one log line 
   assert.deepEqual(rejected, []);
 });
 
-test("attached, a folder that is not a copy: a command past its limit answers only after its end and the folder's sync, with no note", { timeout: 60_000 }, async () => {
+/** A mounted folder's workspace, attached as archil.ts attaches one: `sync` answers each save its computer's client asks. */
+async function mounted(sync) {
   const { root, base, computer } = await attached();
   realProcesses(computer, root);
+  const lines = [];
+  const client = syncingClient(computer.client, sync);
+  return { computer, lines, workspace: attachedWorkspace(base, { ...computer, client }, { synced: async () => true, late: { runId: "run-1", log: (line) => lines.push(line) } }) };
+}
+const saved = { ok: true, value: undefined };
+/** A save that does not answer while the row runs, but the start's. */
+const standsStill = ({ why }) => (why === "process.start" ? Promise.resolve(saved) : new Promise(() => {}));
+
+test("attached, a mounted folder: a command past its limit answers soon after it with what it wrote, though the save behind its KILL never answers", { timeout: 60_000 }, async () => {
+  const { computer, workspace } = await mounted(standsStill);
   computer.overrides["process.list"] = listedWith(2_100);
-  let synced = 0;
-  const client = syncingClient(computer.client, async ({ why }) => {
-    if (why === "process.wait") await pause(8_000), synced = Date.now();
-    return { ok: true, value: undefined };
-  });
-  // As archil.ts attaches a mounted folder: no option but `synced`.
-  const from = Date.now();
-  const done = await attachedWorkspace(base, { ...computer, client }, { synced: async () => true }).exec(["bash", "-c", "printf out; exec sleep 14"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 });
-  assert.ok(synced > 0 && Date.now() - from >= 9_000, `answered ${Date.now() - from} ms after the start, before the sync ended`);
-  assert.deepEqual([done.stdout.toString(), done.code, done.signal, done.timedOut, done.truncated, "note" in done], ["out", null, "SIGKILL", true, false, false]);
+  const late = await answeredSoon(workspace, ["bash", "-c", "printf out; exec sleep 14"]);
+  assert.deepEqual([late.stdout.toString(), late.code, late.signal, late.timedOut, late.note], ["out", null, "SIGKILL", true, SAVE_NOT_CONFIRMED]);
+  assert.ok(computer.calls.some(([method, params]) => method === "process.signal" && params.signal === "KILL"), "the program was sent KILL");
 });
 
-test("attached, a folder that is not a copy: the sync after a command past its limit fails: its caller is told", { timeout: 60_000 }, async () => {
-  const { root, base, computer } = await attached();
-  realProcesses(computer, root);
-  computer.overrides["process.list"] = listedWith(2_100);
-  const client = syncingClient(computer.client, async ({ why }) => {
-    if (why === "process.start" || why === "process.signal") return { ok: true, value: undefined };
-    await pause(6_500);
+test("attached, a mounted folder: a command its computer never says ended answers soon after its limit, whatever became of its KILL", { timeout: 60_000 }, async () => {
+  const { computer, workspace } = await mounted(async () => saved);
+  computer.overrides["process.signal"] = () => new Promise(() => {});
+  computer.overrides["process.list"] = listedWith(null);
+  const late = await answeredSoon(workspace, ["bash", "-c", "printf out; exec sleep 14"]);
+  assert.deepEqual([late.stdout.toString(), late.code, late.signal, late.timedOut, late.note], ["out", null, null, true, END_NOT_CONFIRMED]);
+});
+
+for (const [folder, over] of [["mounted", () => mounted(standsStill)], ["copied", (t) => syncedSlowly(t, { syncMs: 30_000 })]]) {
+  test(`attached, a ${folder} folder: a command that ended within its limit, its save still open past it: its exit code and all it wrote, and that its files are not confirmed saved`, { timeout: 60_000 }, async (t) => {
+    const { computer, workspace } = await over(t);
+    computer.overrides["process.list"] = () => ({ processes: [{ id: "p1", startedAt: 1_000, endedAt: 1_100, exitCode: 3, signal: null }], truncated: false, next: 0 });
+    const done = await answeredSoon(workspace, ["bash", "-c", "printf out; printf err >&2; exit 3"]);
+    assert.deepEqual([done.stdout.toString(), done.stderr, done.code, done.signal, done.timedOut, done.truncated, done.note], ["out", "err", 3, null, false, false, SAVE_NOT_CONFIRMED]);
+  });
+}
+
+test("attached, a mounted folder: the save behind an answer that fails is one log line with the run's id and its code", { timeout: 60_000 }, async () => {
+  const { computer, lines, workspace } = await mounted(async ({ why }) => {
+    if (why === "process.start") return saved;
+    await new Promise((resolve) => setTimeout(resolve, 8_000));
     return { ok: false, error: { code: "unavailable", message: "the folder's service did not answer" } };
   });
-  await refused(attachedWorkspace(base, { ...computer, client }, { synced: async () => true }).exec(["bash", "-c", "printf out; exec sleep 14"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 }), "UNAVAILABLE", /could not be made durable: the folder's service did not answer/);
+  computer.overrides["process.list"] = listedWith(2_100);
+  const late = await answeredSoon(workspace, ["bash", "-c", "printf out; exec sleep 14"]);
+  assert.equal(late.note, SAVE_NOT_CONFIRMED);
+  for (const by = Date.now() + 20_000; lines.length === 0 && Date.now() < by;) await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], NOT_SYNCED);
+});
+
+test("attached, a mounted folder: a save that fails before the answer goes out is told to the command's caller", { timeout: 60_000 }, async () => {
+  const { computer, workspace } = await mounted(async ({ why }) => (why === "process.start" || why === "process.signal" ? saved : { ok: false, error: { code: "unavailable", message: "the folder's service did not answer" } }));
+  computer.overrides["process.list"] = listedWith(2_100);
+  await refused(workspace.exec(["bash", "-c", "printf out; exec sleep 14"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 1_000 }), "UNAVAILABLE", /could not be made durable: the folder's service did not answer/);
 });
 
 /** A computer that starts a program and says nothing of it any more, but that it is still running: `waits` has the
@@ -601,6 +638,24 @@ test("attached, a copied folder: the wait behind the answer ends 2 minutes after
   assert.equal(NOT_SYNCED.exec(lines[0])?.[1], "timeout", lines[0]);
   assert.equal(waits.length, 1, "and is not made again");
   assert.deepEqual(rejected, []);
+});
+
+test("attached with no log named, as a machine's own disk is: a failure behind an answer is one line on the runner's own log, with the computer's id", async (t) => {
+  const { computer } = endless();
+  const said = [];
+  t.mock.method(console, "error", (line) => void said.push(String(line)));
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const running = attachedWorkspace({}, computer, { root: "/repo" }).exec(["sleep", "300"], { env: {}, timeoutMs: 1_000 });
+  await settle();
+  t.mock.timers.tick(1_000);
+  await settle();
+  t.mock.timers.tick(5_000);
+  assert.equal((await running).note, END_NOT_CONFIRMED);
+  await settle();
+  t.mock.timers.tick(120_000);
+  await settle();
+  assert.deepEqual(said.map((line) => line.replace(/^.*event=/, "event=")), ["event=command_end_sync_failed computer=computer-1 code=timeout level=warn"]);
 });
 
 test("attached, a copied folder: a sync of over 2 minutes behind a command that ended is waited for: no line, and the run's end is told of the wait", async (t) => {
@@ -846,13 +901,13 @@ test("attached, a copied folder: after an early answer, a start the computer ref
   assert.equal(killed(computer), false);
 });
 
-test("attached, a folder that is not a copy: no call asks to be told early, and an append to a kept output waits", { timeout: 60_000 }, async () => {
+test("attached, a folder that is not a copy: only a command's read of its output asks to be told early, for its last page, and an append to a kept output waits", { timeout: 60_000 }, async () => {
   const { root, base, computer } = await attached();
   realProcesses(computer, root);
   const options = [];
   let save;
   const client = { ...computer.client, call: async (method, params, asked) => {
-    options.push(asked);
+    options.push([method, asked]);
     const answer = await computer.client.call(method, params);
     if (method === "files.write") await new Promise((resolve) => { save = resolve; });
     return answer;
@@ -863,7 +918,10 @@ test("attached, a folder that is not a copy: no call asks to be told early, and 
   assert.equal(await over(append), false);
   save();
   await append;
-  assert.ok(options.length > 2 && options.every((asked) => asked === undefined));
+  const asks = (key) => [...new Set(options.filter(([, asked]) => asked !== undefined && key in asked).map(([method]) => method))];
+  assert.ok(options.length > 2);
+  assert.deepEqual(asks("landed"), ["process.read"]);
+  assert.ok(options.every(([, asked]) => asked === undefined || Object.keys(asked).every((key) => ["keepAnswer", "landed", "saveFailed"].includes(key))));
 });
 
 test("attached: at the deadline, or an abort, exec sends KILL to the process and returns: timedOut, or an AbortError", async () => {
@@ -1105,4 +1163,205 @@ test("attached: writeNew makes a file only where nothing is, by a temporary file
   assert.equal(readFileSync(join(root, "notes/raced.md"), "utf8"), "theirs", "and kept, never replaced");
   assert.ok(lstatSync(join(root, "notes/raced.md")).isFile());
   assert.deepEqual(readdirSync(join(root, "notes")).filter((name) => name.endsWith(".tmp")), [], "no temporary file is left");
+});
+
+// A command whose folder is not saved after it (the computer module's syncingClient fails the call): the call still
+// fails, and hands on what the command printed and how it ended.
+const SAVED = async () => ({ ok: true, value: undefined });
+const NOT_SAVED = async () => ({ ok: false, error: { code: "refused", message: "the disk is full" } });
+/** NOT_SAVED for every call but the start, as where the folder stops being saveable while the program runs. */
+const NOT_SAVED_AFTER_START = async (asked) => (asked.why === "process.start" ? SAVED() : NOT_SAVED());
+const notDurable = (method) => `".": ${method} ran, but the run's folder could not be made durable: the disk is full`;
+/** A computer running real programs, its folder saved by `sync`: attached as a mounted folder is, or as a copied one.
+ *  `asked`: the call that asked each save. */
+async function saving(sync, { copy = false } = {}) {
+  const { root, base, computer } = await attached();
+  realProcesses(computer, root);
+  const asked = [];
+  const synced = { ...computer, client: syncingClient(computer.client, (by) => (asked.push(by.why), sync(by))) };
+  return { computer, asked, workspace: copy ? copiedTo(base, synced) : attachedWorkspace(base, synced, { synced: async () => true }) };
+}
+const sh = (workspace, script, more = {}) => workspace.exec(["bash", "-c", script], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 5_000, ...more });
+const rejection = (promise) => promise.then(() => assert.fail("the call succeeded"), (error) => error);
+const endOf = ({ stdout, stderr, code, signal, timedOut, truncated }) => ({ stdout: Buffer.from(stdout).toString(), stderr, code, signal, timedOut, truncated });
+
+test("attached: a command whose folder is not saved still fails, in the same words, with what it printed and its exit code", async () => {
+  for (const [exit, copy] of [[0, false], [1, false], [0, true], [1, true]]) {
+    const what = `exit ${exit}${copy ? ", a copied folder" : ""}`;
+    const { computer, workspace, asked } = await saving(NOT_SAVED, { copy });
+    const chunks = [];
+    const error = await rejection(sh(workspace, `echo out; echo err >&2; exit ${exit}`, { onOutput: ({ data }) => chunks.push(Buffer.from(data).toString()) }));
+    assert.deepEqual([error.name, error.code, error.message], ["WorkspaceError", "UNAVAILABLE", notDurable("process.start")], what);
+    assert.deepEqual(endOf(error.ran), { stdout: "out\n", stderr: "err\n", code: exit, signal: null, timedOut: false, truncated: false }, what);
+    assert.deepEqual(chunks.sort(), ["err\n", "out\n"], `${what}: the output went to onOutput, as a good call's does`);
+    assert.ok(Object.keys(error).includes("ran"), "a field of its own: only those cross the run's channel");
+    assert.equal(computer.methods().filter((method) => method === "process.start").length, 1, `${what}: run once`);
+    assert.ok(!computer.methods().includes("process.signal"), `${what}: a program that ends by itself is sent nothing`);
+    assert.deepEqual(asked, ["process.start"], `${what}: after the failed save none is made again`);
+  }
+});
+
+test("attached: a command whose folder stops being saved after its start: the words of the read that saw its end, its output whole and its exit code", async () => {
+  const { workspace, asked } = await saving(NOT_SAVED_AFTER_START);
+  const error = await rejection(sh(workspace, "printf one; sleep 0.3; printf two; exit 3"));
+  assert.deepEqual([error.code, error.message], ["UNAVAILABLE", notDurable("process.read")]);
+  assert.ok(!asked.includes("process.wait"), `the exit code is asked with no save: ${asked}`);
+  assert.deepEqual(endOf(error.ran), { stdout: "onetwo", stderr: "", code: 3, signal: null, timedOut: false, truncated: false });
+});
+
+test("attached: a command whose save fails waits for no other: one that never answers holds nothing back", async () => {
+  let failed = false;
+  const { workspace } = await saving(async (by) => {
+    if (by.why === "process.start") return SAVED();
+    if (failed) return new Promise(() => {});
+    failed = true;
+    return NOT_SAVED();
+  });
+  const error = await rejection(sh(workspace, "printf out; exit 3"));
+  assert.equal(error.message, notDurable("process.read"));
+  assert.deepEqual([Buffer.from(error.ran.stdout).toString(), error.ran.code], ["out", 3]);
+});
+
+test("attached: a command whose folder is not saved and that passes its limit: stopped, and said with what it printed", async () => {
+  const { workspace } = await saving(NOT_SAVED);
+  const error = await rejection(sh(workspace, "printf out; exec sleep 14", { timeoutMs: 500 }));
+  assert.equal(error.message, notDurable("process.start"));
+  assert.deepEqual(endOf(error.ran), { stdout: "out", stderr: "", code: null, signal: "SIGKILL", timedOut: true, truncated: false });
+});
+
+test("attached: only the save of the exit's own step fails: the exit code from that step's answer", async () => {
+  const { workspace } = await saving(async (asked) => (asked.why === "process.wait" ? NOT_SAVED() : SAVED()));
+  const error = await rejection(sh(workspace, "printf out; exit 3"));
+  assert.equal(error.message, notDurable("process.wait"));
+  assert.deepEqual([Buffer.from(error.ran.stdout).toString(), error.ran.code], ["out", 3]);
+});
+
+test("attached: a command whose folder is not saved and that was never seen to end: the save's words alone", async () => {
+  const { computer, workspace } = await saving(NOT_SAVED);
+  computer.overrides["process.read"] = () => { throw Object.assign(new Error("the connection ended"), { code: "gone" }); };
+  const error = await rejection(sh(workspace, "printf out; exec sleep 14"));
+  assert.deepEqual([error.message, error.ran], [notDurable("process.start"), undefined]);
+});
+
+test("bash: a save that fails as not_found runs the command once, never again with sh", async () => {
+  const { computer, workspace } = await saving(async () => ({ ok: false, error: { code: "not_found", message: "no sync server" } }));
+  const said = await bashSays(workspace, "echo once");
+  assert.equal(said.output, "once\n");
+  assert.equal(computer.methods().filter((method) => method === "process.start").length, 1);
+});
+
+/** One bash call of pi's tool on `workspace`, as the model reads it. */
+async function bashSays(workspace, command, timeout) {
+  const env = piEnv(workspace, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 10 });
+  const answer = await piExecutor(bashTool(), env, BACKGROUND_CONTEXT)({ command, ...(timeout ? { timeout } : {}) }, {});
+  return { isError: answer.isError === true, text: answerText(answer), output: answer.text, error: answer.error };
+}
+
+test("bash: a command whose folder is not saved reads its output, its exit code and the save's words; a long output is shortened and the words stay whole", async () => {
+  const words = notDurable("process.start").slice('".": '.length);
+  for (const code of [0, 1]) {
+    const { workspace } = await saving(NOT_SAVED);
+    const said = await bashSays(workspace, `echo printed; exit ${code}`);
+    assert.equal(said.isError, true);
+    assert.equal(said.output, "printed\n");
+    assert.ok(said.error.includes(words) && said.error.endsWith(`\nCommand exited with code ${code}.`), said.error);
+  }
+  const long = "seq 1 100000";
+  const good = await bashSays((await saving(SAVED)).workspace, long);
+  const failed = await bashSays((await saving(NOT_SAVED)).workspace, long);
+  assert.equal(failed.output, good.output, "shortened as a good call's output is");
+  assert.ok(failed.output.startsWith("[earlier output omitted]") && failed.output.includes("\n100000\n"), failed.output.slice(0, 100));
+  assert.ok(failed.error.includes(words), failed.error);
+  assert.match(failed.text, /Full output: \/workspace\/\.agentrun\/output\/[0-9a-f]{16}\.log/);
+  // As the bridged harnesses bound a whole answer for a small model: bash keeps its end.
+  const bounded = boundTo(failed.text, 2_000, { error: true, end: true });
+  assert.ok(bounded.truncated && bounded.text.includes(words) && bounded.text.includes("Command exited with code 0."), bounded.text);
+});
+
+test("bash: a secret a command printed is cut from a failed save's answer as from a good call's", async () => {
+  const secret = "held-value-0123456789abcdef";
+  for (const sync of [SAVED, NOT_SAVED]) {
+    const said = await bashSays((await saving(sync)).workspace, `echo token ${secret}`);
+    const shown = redactedAnswer(said.text, [secret]);
+    assert.ok(shown.includes("token [redacted]") && !shown.includes(secret), shown);
+    assert.ok(!said.error?.includes(secret), "the output is in no other part of the answer than a good call's");
+  }
+});
+
+test("bash: a command past its limit whose folder is not saved: the save's words, then that it passed its limit", async () => {
+  const said = await bashSays((await saving(NOT_SAVED)).workspace, "printf out; exec sleep 14", 1);
+  assert.equal(said.output, "out");
+  assert.ok(said.error.includes("could not be made durable: the disk is full\nThe command ran past its limit of 1 seconds."), said.error);
+});
+
+test("attached: a command whose save is good answers as it ended; one whose save left a file unsaved keeps its answer and a note", async () => {
+  const good = await sh((await saving(SAVED)).workspace, "echo out; exit 1");
+  assert.deepEqual([endOf(good), "note" in good], [{ stdout: "out\n", stderr: "", code: 1, signal: null, timedOut: false, truncated: false }, false]);
+  const unsaved = async () => ({ ok: false, error: { code: "refused", message: "big.bin was not saved", unsaved: { paths: ["big.bin"] } } });
+  const noted = await sh((await saving(unsaved)).workspace, "echo out");
+  assert.deepEqual([Buffer.from(noted.stdout).toString(), noted.code, noted.note], ["out\n", 0, "big.bin was not saved"]);
+});
+
+test("attached: a file write whose save fails answers as before, and so does a program with input, at its start", async () => {
+  const { computer, workspace } = await saving(NOT_SAVED);
+  const wrote = await rejection(workspace.write("a.md", "x"));
+  assert.match(wrote.message, /files\.(write|move) ran, but the run's folder could not be made durable: the disk is full/);
+  assert.equal(wrote.ran, undefined);
+  computer.clear();
+  // A program that ends by itself: nothing here reads its input or ends it.
+  const fed = await rejection(sh(workspace, "exit 0", { stdin: Buffer.from("in") }));
+  assert.deepEqual([fed.message, fed.ran], [notDurable("process.start"), undefined]);
+  assert.deepEqual(computer.methods(), ["process.start"], "nothing more is asked of it");
+});
+
+test("attached: a caller that stopped waiting for a command whose save then fails hears what it did before: the save's words", async () => {
+  const stop = new AbortController();
+  const { workspace } = await saving(NOT_SAVED_AFTER_START);
+  const error = await rejection(sh(workspace, "printf out; exec sleep 14", { signal: stop.signal, onOutput: () => stop.abort() }));
+  assert.deepEqual([error.code, error.message], ["UNAVAILABLE", notDurable("process.read")]);
+});
+
+test("attached: the output a failed save's error carries is in no print of it, nor of the ExecutionError around it, also after the run's channel", async (t) => {
+  // Made up for this test. Its forms as a print would show it: as text, and as a Buffer's or a byte array's bytes.
+  const MADE_UP = "made-up-secret-7f3a9c";
+  const bytes = [...Buffer.from(MADE_UP)];
+  const forms = [MADE_UP, bytes.map((byte) => byte.toString(16).padStart(2, "0")).join(""), bytes.join(",")];
+  const unshown = (error, options, what) => {
+    const printed = inspect(error, { depth: 10, ...options });
+    assert.ok(!forms.some((form) => printed.replace(/\s/g, "").includes(form)), `${what} shows the output:\n${printed}`);
+    assert.match(printed, /could not be made durable[^]*code: 'UNAVAILABLE'/, `${what} still says what failed`);
+  };
+  const command = `printf ${MADE_UP}; printf ${MADE_UP} >&2; exit 3`;
+  const { workspace } = await saving(NOT_SAVED);
+  const around = async (over) => {
+    const env = piEnv(over, { cwd: "/workspace", env: { PATH: "/usr/bin:/bin" }, defaultTimeoutS: 10 });
+    const result = await env.exec(command, {}, BACKGROUND_CONTEXT);
+    assert.deepEqual([result.ok, result.error.name, result.error.cause instanceof WorkspaceError], [false, "ExecutionError", true]);
+    return result.error;
+  };
+
+  const raised = await rejection(sh(workspace, command));
+  assert.equal(raised.ran.stderr, MADE_UP);
+  const wrapped = await around(workspace);
+  // Without the error's own print too, as Node's report of a crash prints it.
+  for (const customInspect of [true, false]) {
+    unshown(raised, { customInspect }, "the error");
+    unshown(wrapped, { customInspect }, "the ExecutionError around it");
+  }
+
+  registerRunErrors();
+  const [one, other] = duplexPair();
+  const runner = new Channel(one);
+  const child = new Channel(other);
+  t.after(() => (runner.close(), child.close()));
+  runner.expose("files", (method, args) => workspace[method](...args));
+  const files = child.remote("files");
+  const crossed = await rejection(sh(files, command));
+  assert.ok(crossed instanceof WorkspaceError, String(crossed));
+  assert.deepEqual([crossed.ran.stderr, crossed.ran.code, Buffer.from(crossed.ran.stdout).toString()], [MADE_UP, 3, MADE_UP]);
+  const rewrapped = await around({ ...workspace, exec: (argv, options) => files.exec(argv, options) });
+  for (const customInspect of [true, false]) {
+    unshown(crossed, { customInspect }, "the error across the channel");
+    unshown(rewrapped, { customInspect }, "the ExecutionError around it, across the channel");
+  }
 });

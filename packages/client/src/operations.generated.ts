@@ -57,6 +57,7 @@ export type Agent = {
         held_usd?: number;
         needs_usd?: number;
         fresh_needs_usd?: number;
+        work_needs_usd?: number;
         least_cap_usd?: number;
         suggested_cap_usd?: number;
         allowance?: {
@@ -360,6 +361,9 @@ export type DefinitionInput = {
       permission?: "allow" | "ask" | "deny";
       agents?: Array<string>;
     };
+    offload?: {
+      permission?: "allow" | "ask" | "deny";
+    };
     browser?: {
       provider?: "auto" | "browserbase" | "kernel" | "chrome";
       permission?: "allow" | "deny";
@@ -543,7 +547,6 @@ export type RunSummary = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -748,6 +751,7 @@ export type RunSummary = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -835,6 +839,10 @@ export type Cost = {
     }>;
     rates?: Record<string, number>;
   };
+  allowances_used?: Array<{
+    provider: string;
+    usd: number | null;
+  }>;
   unknown?: "booking_unread" | "job_unsplit";
   repair?: "pending" | "gave_up";
   cut_at_end?: number;
@@ -1130,7 +1138,6 @@ export type Run = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1265,6 +1272,7 @@ export type Run = {
     held_usd?: number;
     needs_usd?: number;
     fresh_needs_usd?: number;
+    work_needs_usd?: number;
     least_cap_usd?: number;
     suggested_cap_usd?: number;
     allowance?: {
@@ -1522,10 +1530,6 @@ export type RunCreateInline = {
     connection_id: string;
     generation: number;
   };
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   cap_pricing?: "expected";
   ceiling_usd?: number;
   on_model_key_spent?: "wait" | "fail";
@@ -1595,10 +1599,6 @@ export type MessageCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "steer" | "answer" | "follow_up";
@@ -1638,10 +1638,6 @@ export type QuestionAnswerCreate = {
   max_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
-  };
   follow_up_after?: string;
   resolve_only?: true;
   expect_mode?: "answer";
@@ -1728,10 +1724,6 @@ export type RunCreate = {
     provider: "claude" | "chatgpt" | "opencode";
     connection_id: string;
     generation: number;
-  };
-  goal?: {
-    host_key?: boolean;
-    by_host?: boolean;
   };
   cap_pricing?: "expected";
   ceiling_usd?: number;
@@ -2017,6 +2009,7 @@ export type Capabilities = {
     limits: boolean;
     ceiling?: boolean;
     pane_ceiling?: boolean;
+    allowances_used?: boolean;
     rates?: boolean;
     cap_pricing?: boolean;
     raises?: boolean;
@@ -2274,7 +2267,6 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
-  run_goes_on?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -4704,6 +4696,15 @@ export type UploadFileResponse = File;
 export interface ReadWorkspaceDiskFileParams {
   download?: 0 | 1;
 }
+
+/** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+export type DeleteWorkspaceDiskResponse = {
+  on: boolean;
+  workspace_disk: null;
+  removed: {
+    disk_id: string;
+  } | null;
+};
 
 /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
 export type GetWorkspaceDiskResponse = {
@@ -7672,7 +7673,6 @@ export type StartRunResponse = {
 /** End the current turn (POST /runs/{run_id}/stop). */
 export interface StopRunParams {
   last_message_id?: string;
-  by_host?: boolean;
   "Idempotency-Key"?: string;
 }
 export type StopRunResponse = StopResult;
@@ -8805,6 +8805,9 @@ export type PutToolSettingsBody = {
     permission?: "allow" | "ask" | "deny";
   };
   team?: {
+    permission?: "allow" | "ask" | "deny";
+  };
+  offload?: {
     permission?: "allow" | "ask" | "deny";
   };
   browser?: {
@@ -10486,6 +10489,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listFiles: {"method":"GET","path":"/files","pathParams":[],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   uploadFile: {"method":"PUT","path":"/files/{file_id}","pathParams":["file_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/octet-stream"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readWorkspaceDiskFile: {"method":"GET","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":["download"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
+  deleteWorkspaceDisk: {"method":"DELETE","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getWorkspaceDisk: {"method":"GET","path":"/workspace/disk","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listWorkspaceDiskFiles: {"method":"GET","path":"/workspace/disk/files","pathParams":[],"multiSegment":[],"query":["under"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteWorkspaceDiskFile: {"method":"DELETE","path":"/workspace/disk/files/{path}","pathParams":["path"],"multiSegment":["path"],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
@@ -10622,7 +10626,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","by_host"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTimeline: {"method":"GET","path":"/runs/{run_id}/timeline","pathParams":["run_id"],"multiSegment":[],"query":["after","wait_ms","limit","calls"],"headers":["Last-Event-ID"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunTrace: {"method":"GET","path":"/runs/{run_id}/trace","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10834,6 +10838,8 @@ export function resources(call: Call) {
     fs: {
       /** EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path}). */
       cat: <S extends boolean = false>(path: string, params?: ReadWorkspaceDiskFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readWorkspaceDiskFile", [path], undefined, params, options),
+      /** EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk). */
+      deleteDisk: (options?: RequestOptions): Promise<DeleteWorkspaceDiskResponse> => call("deleteWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk). */
       disk: (options?: RequestOptions): Promise<GetWorkspaceDiskResponse> => call("getWorkspaceDisk", [], undefined, undefined, options),
       /** EXPERIMENTAL: files on the workspace's own disk (GET /workspace/disk/files). */
@@ -11103,7 +11109,7 @@ export function resources(call: Call) {
       /** Start a held run's agent (POST /runs/{run_id}/start). */
       startHeld: (runId: string, body?: StartRunBody, options?: RequestOptions): Promise<StartRunResponse> => call("startRun", [runId], body, undefined, options),
       /** End the current turn (POST /runs/{run_id}/stop). Its second argument may be the options, as it was before it took parameters. */
-      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","by_host","Idempotency-Key"])),
+      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
       /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
       takeOverRunComputer: (runId: string, body?: TakeOverRunComputerBody, options?: RequestOptions): Promise<TakeOverRunComputerResponse> => call("takeOverRunComputer", [runId], body, undefined, options),
       /** The run's timeline, as a page or a stream (GET /runs/{run_id}/timeline). */

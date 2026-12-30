@@ -31,7 +31,7 @@ export type NeedsYouProps = {
   learning?: readonly { agent_id: string; name: string; pending: number }[];
   agentName: (id: string) => string;
   /** Sends an answer to the run; resolves with the refusal to show, or null once it went. */
-  onAnswer: (runId: string, text: string) => Promise<string | null>;
+  onAnswer: (runId: string, text: string, askedAt?: string) => Promise<string | null>;
   /** Answers a run's tool call that waits for the owner's approval (`pending.id`); resolves with the refusal to show, in
    *  words, or null once it went. Without it, an approval links to its run. */
   onApprove?: (runId: string, approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) => Promise<string | null>;
@@ -213,7 +213,7 @@ function Asked({ run, agentName, at, onAnswer }: { run: Run; agentName: string; 
     const answer = text.trim();
     if (!answer || busy) return;
     setBusy(true); setProblem(null);
-    const p = await onAnswer(run.run_id, answer);
+    const p = await onAnswer(run.run_id, answer, pending?.asked_at);
     setBusy(false);
     if (p) setProblem(p); else setSent(answer);
   };

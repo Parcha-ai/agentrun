@@ -108,6 +108,7 @@
         "POST /workspace/archil/test",
         "GET /workspace/disk",
         "POST /workspace/disk",
+        "DELETE /workspace/disk",
         "GET /workspace/disk/files",
         "GET /workspace/disk/files/{path}",
         "PUT /workspace/disk/files/{path}",
@@ -333,7 +334,6 @@
         "MessageCreate.max_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
-        "MessageCreate.goal",
         "MessageCreate.follow_up_after",
         "MessageCreate.resolve_only",
         "MessageCreate.expect_mode",
@@ -354,6 +354,7 @@
         "Cost.credits_charged",
         "Cost.credits_held",
         "Cost.limits",
+        "Cost.allowances_used",
         "Cost.unknown",
         "Cost.repair",
         "Cost.cut_at_end",
@@ -380,7 +381,6 @@
         "RunCreate.egress",
         "RunCreate.computer",
         "RunCreate.model_access",
-        "RunCreate.goal",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
         "RunCreate.on_model_key_spent",
@@ -441,7 +441,6 @@
         "Run.idle_paused",
         "Run.takes_wakes",
         "Run.wake",
-        "Run.goes_on",
         "Run.wake_missed",
         "Run.team",
         "Run.waiting",
@@ -475,7 +474,6 @@
         "RunSummary.agent_name",
         "RunSummary.idle_paused",
         "RunSummary.wake",
-        "RunSummary.goes_on",
         "RunSummary.wake_missed",
         "RunSummary.team",
         "RunSummary.computer",
@@ -606,7 +604,6 @@
         "Features.learning",
         "Features.caller",
         "Features.caller_revoke",
-        "Features.run_goes_on",
         "Features.model_key_spent_wait",
         "Features.replay_only",
         "Features.tool_quotas",
@@ -667,6 +664,7 @@
         "Features.messages.expect_mode",
         "Features.timeline.live_workflow_rows",
         "Capabilities.budgets.pane_ceiling",
+        "Capabilities.budgets.allowances_used",
         "Capabilities.budgets.rates",
         "Cost.limits.rates",
         "RunCreate.limits.rates",
@@ -1272,7 +1270,7 @@
           "agents"
         ],
         "summary": "Delete an agent another system owns, or purge an archived agent made here",
-        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
+        "description": "An agent made here, once archived (`POST /agents/{agent_id}/archive`), is purged by the rule `DELETE /runs/{run_id}` purges a run by: its revisions' content (instructions, skills, notes), its name and description, its learning, its triggers, its saved sign-ins, its own computer, disk and folders go, and each of its runs is purged (a tombstone, its cost kept, its `GET /runs/{run_id}/usage` answered as it read at the purge). An uploaded package (`upload:<name>`, `POST /templates/import` with `files`) it was applied from goes in the same write when no other agent here, archived or not, was applied from it; a package imported from GitHub stays. The agent's row stays as its tombstone: every route of it answers `410 purged` with `details` {agent_id, archived_at, purged_at}, and no list shows it. What its runs cost stays in `/usage` and `/stats`. `204` when it is purged; a second `DELETE` is `204` too. An agent made here that is not archived is `409 agent_not_archived`, nothing purged; `409 run_not_final` while a run of it is live (`details.runs`), nothing purged; `503 unavailable` as below, the next `DELETE` finishing it. Purging one agent touches no other. Deleting or purging takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token: any other console session is `403 forbidden`.\n\nAn agent made by an inline run (`POST /runs` with `external`) is deleted whole, archived or not: its runs and everything kept of them (journals, launch records, messages, files), its triggers, its learning, its saved sign-ins, its own computer and disk, its revisions and the agent. A run whose launch named an Archil disk (`archil_disk`, the caller's) has its own folder there deleted; the disk and everything else on it are kept, and a disk Archil says is gone has nothing left to delete. The agent's folder on its workspace's disk stays, unless the server is set to delete it (`AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS=1`). Shared things (MCP servers, keys, computers) are kept. In order: the agent refuses new runs (a mark in the store that outlives a restart: a run, an inline run, a trigger's firing, an SDK run or a message that would open one of its runs again is `409 agent_not_runnable`, as is a new trigger of it, off too, a trigger moved to it or turned on, and a write to its home or learning), and its runs still going are cancelled and waited for; then its learning (its saves, its promotions, grades and audits); then the rest. `204` when it is gone; a second `DELETE` is `404`. `409 runs_in_flight` (a run did not end in time, or only its application ends it) and `409 learning_busy` (learning work in flight; each names what in `details.runs`) leave the agent refusing runs, as does `503 unavailable` while something it owns elsewhere is not deleted there yet: a trigger's registration upstream (Composio), a saved sign-in at its vendor, its own computer at its provider, its Archil disk (Archil failing or not reached, a run of another agent on it, or Archil off on this server), or a run's folder on a disk its launch named (Archil failing, a computer still holding the folder, or Archil off), or a trigger that reached the agent after its triggers were removed. Each is deleted there before the record here that names it, so none is left behind: send the `DELETE` again, which also finishes a delete that stopped part way.",
         "parameters": [
           {
             "$ref": "#/components/parameters/AgentId"
@@ -2300,15 +2298,6 @@
             "schema": {
               "type": "string",
               "minLength": 1
-            }
-          },
-          {
-            "name": "by_host",
-            "in": "query",
-            "required": false,
-            "description": "`true`: the run's host stops it by its own decision, no person. The run stops as it does for a person, and its goal stays, for a server that keeps runs going. Absent or `false`: a person's stop, which ends the goal. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first.",
-            "schema": {
-              "type": "boolean"
             }
           }
         ],
@@ -8006,7 +7995,7 @@
                               "estimate",
                               "unpriced"
                             ],
-                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
+                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, or it is a second computer's time the run never booked, all in `unheld_quantity`: at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
                           },
                           "provider_micros": {
                             "type": [
@@ -8322,7 +8311,7 @@
                               "estimate",
                               "unpriced"
                             ],
-                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
+                            "description": "How `usd` was reached. On `tokens`, as the run's `cost.basis` is, over the line's requests alone: `reported` when every request priced had its gateway's or provider's own figure, `estimate` when any was priced from a price table, `unpriced` when none was priced. On `tools`, `reported` when every charge with a figure is the provider's own (monid's answer says what it charged), `estimate` when any is a price this server holds (an MCP tool's saved price, Parallel's, a Parallel decision's list price), `unpriced` when none has a figure. On `browser_time`, `estimate` when any charge has a figure (the provider's price per hour on this server's clock, never its invoice), else `unpriced`. On `compute_time`, `estimate` when the run's ledger booked any of it at the operator's price (or its provider bills nothing, or it is a second computer's time the run never booked, all in `unheld_quantity`: at $0), else `unpriced` (no price set for the resource, or its figure unknown): its time ran outside the run's cap, and `usd` is null."
                           },
                           "attempt": {
                             "type": [
@@ -8678,7 +8667,7 @@
                               "string",
                               "null"
                             ],
-                            "description": "`sandbox`, `desktop` or `phone`. Null when not known."
+                            "description": "`sandbox`, `desktop` or `phone`; `offload` for a second computer the run took for one heavy command, whose `provider_id` starts with `making:` until its provider named it. Null when not known."
                           },
                           "gpu": {
                             "type": [
@@ -20282,6 +20271,88 @@
           },
           "424": {
             "description": "`upstream_failed`: Archil did not make or lay out the disk (refused, or not reached); what was made is kept.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "customer"
+      },
+      "delete": {
+        "x-agentrun-serve": "archil/1",
+        "operationId": "deleteWorkspaceDisk",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it",
+        "description": "Deletes the request's workspace's disk at Archil (DELETE /api/disks/{id}), with every file on it, and then forgets it; a request with no `AgentRun-Workspace` header deletes the server's own alone. A disk a cut-off create left under the workspace's name, with nothing stored, is found and deleted too. Refused with 412 precondition_failed, changing nothing: while the workspace has any agent (archived ones count), while a live run is on the disk, while a computer holds a folder of it, or in Mode 1 with a disk stored (with none stored, Mode 1 answers 200 with `on: false`). The disk is marked as being deleted before these are checked: meanwhile POST /workspace/disk is 412, its files are 503, and a run or pane on it is refused. 200 once Archil answers the disk is gone. 424 upstream_failed when Archil does not say who holds a folder (nothing is changed), or when the delete is sent and not confirmed: the disk then stays unused, and calling this again goes on from there. It answers within about 40 seconds: 503 unavailable, changing nothing, when another call for the workspace's disk is still running then.",
+        "responses": {
+          "200": {
+            "description": "The workspace's disk deleted, or none to delete. `removed` is always there.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "on",
+                    "workspace_disk",
+                    "removed"
+                  ],
+                  "properties": {
+                    "on": {
+                      "type": "boolean",
+                      "description": "Whether this server is in Archil mode (Mode 2). Off, no workspace has a disk here."
+                    },
+                    "workspace_disk": {
+                      "type": "null"
+                    },
+                    "removed": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "required": [
+                            "disk_id"
+                          ],
+                          "properties": {
+                            "disk_id": {
+                              "type": "string"
+                            }
+                          }
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The disk deleted at Archil, or null when the workspace had none."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "424": {
+            "description": "`upstream_failed`: Archil did not answer who holds a folder, or did not confirm the delete (refused, or not reached).",
             "content": {
               "application/json": {
                 "schema": {
@@ -33634,6 +33705,7 @@
                           "calendar_events",
                           "wake",
                           "team",
+                          "offload",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -33882,6 +33954,7 @@
                         "calendar_events",
                         "wake",
                         "team",
+                        "offload",
                         "browser",
                         "subagent",
                         "pdf_pages",
@@ -34147,6 +34220,20 @@
                     }
                   },
                   "team": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "permission": {
+                        "enum": [
+                          "allow",
+                          "ask",
+                          "deny"
+                        ],
+                        "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
+                      }
+                    }
+                  },
+                  "offload": {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
@@ -34430,6 +34517,7 @@
                           "calendar_events",
                           "wake",
                           "team",
+                          "offload",
                           "browser",
                           "subagent",
                           "pdf_pages",
@@ -41438,7 +41526,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when it ends (completed, failed or cancelled), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page, and `goes_on: true` when the server will wake the run again by itself, its goal still open; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when its turn is over (completed, failed or cancelled; the run may go on afterwards, with a message or a wake of its own, and its next end sends another), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -52921,7 +53009,7 @@
                                 "enum": [
                                   "read-only"
                                 ],
-                                "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                                "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                               },
                               "fal": {
                                 "type": "object",
@@ -53840,7 +53928,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -54711,7 +54799,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -55808,7 +55896,7 @@
                               "enum": [
                                 "read-only"
                               ],
-                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                              "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                             },
                             "fal": {
                               "type": "object",
@@ -66579,6 +66667,11 @@
                 "description": "Whether a pane can start with `ceiling_usd` beside `max_cost_usd` and take raises up to that ceiling. Earlier servers can advertise `budgets.ceiling` for other runs while refusing the field on panes. The pane experiment must also be enabled.",
                 "x-agentrun-serve": "pane-ceiling/1"
               },
+              "allowances_used": {
+                "type": "boolean",
+                "description": "Whether a run's read says what each of its allowances has paid so far (`cost.allowances_used`). Absent on an earlier server, whose read never says it.",
+                "x-agentrun-serve": "allowancesused/1"
+              },
               "rates": {
                 "type": "boolean",
                 "description": "Whether a run's start (POST /agents/{agent_id}/runs, POST /runs, a trigger's target) takes `limits.rates`: the host's multiplier for each provider's charges, so the run's cap and allowances are the host's dollars and every charge draws them at its provider's rate. Absent on a server that does not; send `limits.rates` only to one whose value is true.",
@@ -68144,11 +68237,6 @@
             "description": "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.",
             "x-agentrun-serve": "caller/1"
           },
-          "run_goes_on": {
-            "type": "boolean",
-            "description": "Whether a run's start, a message and PATCH /runs/{run_id} take `goal` (RunCreate `goal`). Absent on an earlier server, which refuses the field (422).",
-            "x-agentrun-serve": "rungoeson/1"
-          },
           "model_key_spent_wait": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).",
@@ -69579,6 +69667,7 @@
                     "calendar_events",
                     "wake",
                     "team",
+                    "offload",
                     "browser",
                     "subagent",
                     "pdf_pages",
@@ -69656,7 +69745,7 @@
                     "enum": [
                       "read-only"
                     ],
-                    "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with one N,Mp range, cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, an unquoted glob, or a path outside the folder or on the never-open list. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
+                    "description": "An agent's own setting on bash only, never the server's. read-only: the tool gate reads each shell call's command before it runs or anyone is asked, and refuses, in words the model reads, one that could write, run code or read outside the run's folder: a program outside its read list (git's read subcommands, grep, sed -n with line ranges (N,Mp, Np, N,$p, several joined by ;), cat, head, tail, wc, ls, find without -exec and the like), redirection other than 2>/dev/null and 2>&1, $ and backticks, subshells, ||, a lone &, a pipe into anything but a filter, a glob that is unquoted or not where a pattern is read (a grep pattern or --include/--exclude value, find -name/-iname/-path, git's paths after --), or a path outside the folder or on the never-open list. After a cd, a line joined by ; must hold from every folder it could be in. bash_background and bash_input are refused under it. A policy adds to bash's permission and is never one: approvals `never` lifts none of it, and an approved call is decided again before it runs."
                   }
                 }
               },
@@ -69948,6 +70037,20 @@
                     },
                     "description": "An agent's own setting on team only, never the server's or a run's: the ids of the agents its runs may start, with AGENTRUN_RUN_TEAMS on. Each is another agent of the same workspace, never itself. A start is refused when that agent's revision grants anything this one's run lacks: a tool, an MCP server, another computer, a weaker approval, a sign-in. Left out: its runs start none.",
                     "x-agentrun-serve": "runteams/1"
+                  }
+                }
+              },
+              "offload": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "permission": {
+                    "enum": [
+                      "allow",
+                      "ask",
+                      "deny"
+                    ],
+                    "description": "What the tool gate does with each call a model makes: allow runs it; ask parks the run until the owner answers (POST /runs/{run_id}/approvals/{approval_id}); deny refuses it at once, and the model reads why. The owner's defaults: allow for this server's tools, ask for a catalog tool (mcp:<server>/<tool>, monid:<provider>/<endpoint>). ask is offered for the tools whose approved call the kernel runs itself (read, write, edit, bash, web_fetch, web_search, learned_workflow) and for catalog tools. On Archil, grep follows read's setting. Any other tool is allow or deny."
                   }
                 }
               },
@@ -70906,6 +71009,11 @@
                                 "type": "number",
                                 "minimum": 0,
                                 "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                              },
+                              "work_needs_usd": {
+                                "type": "number",
+                                "minimum": 0,
+                                "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
                               },
                               "least_cap_usd": {
                                 "type": "number",
@@ -72307,22 +72415,6 @@
             "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
           },
-          "goal": {
-            "type": "object",
-            "additionalProperties": false,
-            "x-agentrun-serve": "rungoeson/1",
-            "properties": {
-              "host_key": {
-                "type": "boolean",
-                "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
-              },
-              "by_host": {
-                "type": "boolean",
-                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
-              }
-            },
-            "description": "What the run's host says of it, for a server that keeps runs going. On a start. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
-          },
           "cap_pricing": {
             "enum": [
               "expected"
@@ -73168,8 +73260,35 @@
                 "x-agentrun-serve": "rates/1"
               }
             },
-            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each has used is not said here. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
+            "description": "The budgets `cap_usd` is split into, as the run's start named them and its newest raise its runner took left them (`allowances` always sent, `[]` for none). Absent on a run started without them. What each allowance has paid is `allowances_used`. Each provider's allowance is enforced beside `cap_usd`; the split of the rest between `time_usd` and `other_usd` is not (`capabilities.budgets.allowances` true, `capabilities.budgets.limits` false).",
             "x-agentrun-serve": "budgets/1"
+          },
+          "allowances_used": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "provider",
+                "usd"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string",
+                  "description": "The allowance's provider, as `limits.allowances` names it."
+                },
+                "usd": {
+                  "type": [
+                    "number",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "description": "What the allowance has paid so far, in the dollars of `limits` (each charge at its provider's rate where the run has `rates`), never more than the allowance: what its provider charged past it drew the rest of the cap. Null while it is not known, never 0 for that."
+                }
+              }
+            },
+            "description": "What each of `limits.allowances` has paid so far, one entry for each, in their order: every charge of the run counts as `cap_usd` counts it, its learning turn's among them, so it can be more than the job's `usd` and the run's usage lines give. While the run works, a request still out counts at the most it may cost, and a computer's or browser's time once it is booked; once the run has ended, an allowance such time is still to be booked of is null until it is. Sent with `limits`: absent on a run without them, and on an earlier server (`capabilities.budgets.allowances_used`).",
+            "x-agentrun-serve": "allowancesused/1"
           },
           "unknown": {
             "type": "string",
@@ -74649,11 +74768,6 @@
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
             "x-agentrun-serve": "runwake/1"
           },
-          "goes_on": {
-            "const": true,
-            "description": "On a run that ended a turn while its goal is still open: the server wakes it again by itself, and `wake` says when. This is not the run's last end, whatever its status: a run that ended without this field is over. Absent once a person stops or cancels the run or takes the wake away, and on a server without AGENTRUN_RUN_WAKES=1.",
-            "x-agentrun-serve": "runwake/4"
-          },
           "wake_missed": {
             "type": "object",
             "additionalProperties": false,
@@ -75526,6 +75640,11 @@
                     "type": "number",
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",
@@ -77037,11 +77156,6 @@
             "description": "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
             "x-agentrun-serve": "runwake/1"
           },
-          "goes_on": {
-            "const": true,
-            "description": "On a run that ended a turn while its goal is still open: the server wakes it again by itself, and `wake` says when. This is not the run's last end, whatever its status: a run that ended without this field is over. Absent once a person stops or cancels the run or takes the wake away, and on a server without AGENTRUN_RUN_WAKES=1.",
-            "x-agentrun-serve": "runwake/4"
-          },
           "wake_missed": {
             "type": "object",
             "additionalProperties": false,
@@ -78346,6 +78460,11 @@
                     "type": "number",
                     "minimum": 0,
                     "description": "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call."
+                  },
+                  "work_needs_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",
@@ -79948,22 +80067,6 @@
             "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.",
             "x-agentrun-serve": "messagequestion/1"
           },
-          "goal": {
-            "type": "object",
-            "additionalProperties": false,
-            "x-agentrun-serve": "rungoeson/1",
-            "properties": {
-              "host_key": {
-                "type": "boolean",
-                "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
-              },
-              "by_host": {
-                "type": "boolean",
-                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
-              }
-            },
-            "description": "What the run's host says of it, for a server that keeps runs going. `host_key` is about the `model_key` this message brings: one that comes without its word is the person's own, and a message that brings none changes nothing. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
-          },
           "follow_up_after": {
             "type": "string",
             "description": "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn.",
@@ -81486,22 +81589,6 @@
             },
             "description": "`host_login`: the run's model requests go on a model login its host supplies, never on a model key: the host names its connection and the generation it holds it at, and the server keeps no credential. On `claude` the run's model is pinned to Anthropic's own Claude model (`anthropic/claude-...`; a gateway's Claude model is pinned to Anthropic's own id), so no request of it goes to the model gateway. On `chatgpt` its agent names a ChatGPT plan's model (`chatgpt/<model-id>`), and every request goes to OpenAI on the login: never to the model gateway, on a key, or on this server's own ChatGPT sign-in, which the run does not need. On `opencode` its agent names one of the OpenCode Go plan's models this server lists (`opencode-go/<model-id>`; naming none runs `opencode-go/glm-5.3`), and every request goes to OpenCode Go on the login alone. Only a server token may send it; any other credential is 403 `forbidden` with `details.reason` `model_access_server_token`. Only on a server with a launch hook whose runs are each a user of their own (`capabilities.features.model_login`); on another, 422. While a runner of an earlier build is there, which would run it on a key or (`chatgpt`, `opencode`) could not run it, a start with it is 503 `unavailable` (retryable) and nothing is written; so it is on a server with no runner of its own while a live runner has not said that its runs are each a user of their own (`details.reason` `model_login_isolation`); and so it is while the network of the login's CLI (Claude Code, Codex on `chatgpt`, or OpenCode on `opencode`) can't be held as `AGENTRUN_LOGIN_EGRESS` asks (`details.reason` `model_login_egress`). A `chatgpt` or `opencode` run already started waits the same way: while a runner that can't run it is there, a message to it, a raise of its cap, an approval's answer and an attach that wakes it are 503 `unavailable` (retryable) and write nothing, and a tool setting that would answer its waiting call leaves it waiting; a stop or a cancel is always taken. A model key the run's model would otherwise need here is not asked: the login is its route. Each refusal is a field issue at `model_access`, before anything is written, with its own `code`: `model_access_invalid` (the shape), `model_login_unsupported` (no launch hook), `model_login_isolation` (runs not each a user of their own), `model_access_model_key` (with a `model_key`, which would otherwise win; a message to the run that hands one is refused with the same code at `model_key`, unless it moves the run to that key: MessageCreate `model_access`), `model_access_harness` (a harness other than the login's: claude-agent for `claude`, codex for `chatgpt`, opencode for `opencode`), `model_access_model` (a model other than the login's: Anthropic's own Claude, `chatgpt/<model-id>`, or a listed `opencode-go/<model-id>`), `model_access_mode` (a workflow, a pane, a held computer, a trigger's run, a native or media run), `model_access_learning` (any `learning`, or an agent that learns), `model_access_subagents` (`subagents` not `{\"enabled\": false}`) and `model_access_paid_tool` (the fal tool). Its web tools (`web_search`, `web_fetch`, `browser`) are taken with Jev's ranking and picking off, whatever the agent's tool settings say (Run `web_ranking`); the server's safety check of what they read still runs, on the server's key, billed to no run. A runner checks the same again at its claim and fails the run (error code `claim-refused`, failure cause `refused`) on any of them, or where it can't hold that network (code `model_login_egress`), or (failure cause `harness_signin`) where it has no way to fetch the login from its host: such a run is refused at its claim, never run on a key. Kept for the run: every turn and claim of it, until a message moves the run to a model key (MessageCreate `model_access`). Absent: the run's model goes on a key, as ever.",
             "x-agentrun-serve": "modellogin/1"
-          },
-          "goal": {
-            "type": "object",
-            "additionalProperties": false,
-            "x-agentrun-serve": "rungoeson/1",
-            "properties": {
-              "host_key": {
-                "type": "boolean",
-                "description": "Whether the `model_key` beside it is one the host made for its own model gateway. `true`: the server may ask another model over it whether the run's goal is reached, within the run's cap. Absent or `false`: the key is the person's own, and no model but the run's is asked. 422 without a `model_key` on a message."
-              },
-              "by_host": {
-                "type": "boolean",
-                "description": "Whether the words beside it, the run's input or this message, are the host's own and no person's. `true`: the run reads them as any others, and they are no part of its goal. Absent or `false`: a person's."
-              }
-            },
-            "description": "What the run's host says of it, for a server that keeps runs going. On a start. Taken from a server token without AgentRun-Caller alone (403 `forbidden` otherwise). Check `capabilities.features.run_goes_on` first."
           },
           "cap_pricing": {
             "enum": [

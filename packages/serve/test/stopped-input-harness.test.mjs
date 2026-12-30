@@ -127,12 +127,14 @@ const ask = async (t, store, harness, body, stop) => (await open(t, store, harne
  *  share the harness's policy names, never past the one before. */
 const readOf = (harness, before, tokens) => Math.min(before, Math.floor(harness.share * tokens));
 
-// `usd`, `bookedUsd` and the holds for these bytes, and the follow-up's input: its bound beside what it bills. Codex's
-// follow-up carries the request before it whole, so its bound is what that one billed and what it adds.
+// `usd`, `bookedUsd` and the holds for these bytes, and the follow-up's input: its bound beside what it bills. Each
+// follow-up carries the request before it whole, so its bound is what that one billed and what it adds, not its bytes,
+// though a new process sends it: Grok's 2,750 billed and 3,914 bytes added; Muse's 1,958 billed, 2,928 bytes added and
+// the local count's 272 of margin.
 const FIGURES = {
   codex: { first: [0.005488, 0.005488], stop: [null, 0.021178], holds: [0.339302, 0.330888], input: { bound: 5_444, billed: 2_925 } },
-  grok: { first: [0.0065, 0.0065], stop: [null, 0.037314], holds: [1.299198, 1.307024], input: { bound: 13_512, billed: 3_660 } },
-  muse: { first: [0.004916, 0.004916], stop: [null, 0.03298], holds: [1.296836, 1.30269], input: { bound: 11_345, billed: 2_638 } },
+  grok: { first: [0.0065, 0.0065], stop: [null, 0.023618], holds: [1.299198, 1.293328], input: { bound: 6_664, billed: 3_660 } },
+  muse: { first: [0.004916, 0.004916], stop: [null, 0.020606], holds: [1.296836, 1.290316], input: { bound: 5_158, billed: 2_638 } },
 };
 
 for (const [name, harness] of Object.entries(HARNESSES)) {

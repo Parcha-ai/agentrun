@@ -179,9 +179,6 @@ import { createLister, listerTimesOf, listingKeepOf } from "./run-listing.js";
 import { heldWaitRereadMsOf } from "./held-waits.js";
 import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
-import { goalHostOnly, goalIssues } from "./goal-says.js";
-import { goalTold } from "./goal-told.js";
-import { goesOn } from "./run-wake-view.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
@@ -366,7 +363,7 @@ import { calendarRoute } from "./calendar/routes.js";
 import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
-import { type WorkspaceDisk, workspaceDiskOf } from "./workspace/workspace-disk.js";
+import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
 import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
@@ -384,7 +381,7 @@ import { agentComputerOf, agentComputerView, agentDirName, agentFolder, claimKin
 import { keyReader } from "./key-meta.js";
 import { redacted } from "./key-refusal.js";
 import { serveFile } from "./serve-file.js";
-import { BODY_FIELDS, hasExactFields, RUN_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, hasExactFields, PASSED_OVER, RUN_FIELDS } from "./body-fields.js";
 
 /** Why a grade with words is refused from any caller but a server token on a run that is its host's to drive: its feedback
  *  round would reopen the run for another turn on them (runner/feedback-round.ts). */
@@ -1246,8 +1243,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A run's start takes `on_model_key_spent: "wait"` (RunCreate): such a run waits, `pending` kind model_key_spent,
        *  when the model gateway refuses its own key for a spent budget. */
       model_key_spent_wait: true,
-      /** A run's start and a message take `goal`, and a stop `by_host` (goal-says.ts): whose the model key and the words are. */
-      run_goes_on: true,
       /** /settings/webhook: one URL POSTed, signed by the Standard Webhooks spec, when a run needs its person and when it
        *  ends (webhooks.ts); its secret kept sealed under the same seal key. */
       // Always sealed: the server starts with its seal key (seal-key.ts bootSealKey), so nothing is kept in the clear.
@@ -1287,7 +1282,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -2543,7 +2538,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const agents = {
     get: (id: string) => getAgent(store, id),
     // A scoped request (workspace-scope.ts) lists its workspace's agents alone, and stamps the ones it makes.
-    list: (options: { archived?: boolean } = {}) => listAgents(store, { ...options, ...scopeOf() }),
+    list: (options: { archived?: boolean | "any" } = {}) => listAgents(store, { ...options, ...scopeOf() }),
     create: (body: DefinitionBody, check?: SaveCheck, fresh?: { place: RevisionPlace; tools: readonly string[] }, template?: TemplatePackage, receipt?: MutationKey) =>
       createAgent(store, body, { ...(check ? { check } : {}), ...(fresh ? { fresh } : {}), ...(template ? { template } : {}), ...(receipt ? { receipt } : {}), ...scopeOf() }),
     revision: (agentId: string, revisionId: string) => agentRevision(store, agentId, revisionId),
@@ -2864,6 +2859,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       const settings = await loadArchilSettings(store, process.env);
       if (!settings) return undefined;
       const disk = await workspaceDiskForAgent(agentId, settings.region);
+      if (disk?.removing) throw new ApiError("agent_not_runnable", workspaceDiskDeletingWords(disk.diskId));
       const missing = panePlacementRefusal(disk, archilEnv);
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
@@ -3289,7 +3285,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // (startServe's `store`).
     store: options.store ?? store,
     clock: options.triggerClock,
-    goalOf: (runId) => goalTold(store, runId, BACKGROUND_CONTEXT),
     onStore: turnOn("trigger", "the trigger"),
     ...(options.publicUrl ? { publicUrl: options.publicUrl.replace(/\/+$/, "") } : {}),
     adapters,
@@ -3621,6 +3616,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     removeDisk: async (agentId) => {
       // The disk stored on the agent, read whatever the Archil settings are now: with Archil off the route below removes
       // nothing, and the agent's row going would leave its disk at Archil with nothing here to reach it.
+      // Its folder on its workspace's disk goes first where the server is set to delete it, and the disk itself stays.
+      await notYetWith(() => archil.removeAgentFolder(agentId), ["unavailable", "upstream_failed"]);
       const stored = await store.settings.get(agentDiskKey(agentId));
       if (!isObject(stored) || typeof stored.diskId !== "string" || !ARCHIL_DISK_ID.test(stored.diskId)) return;
       if (!(await archil.agentView(agentId)).on) throw new ApiError("unavailable", `The agent ${agentId}'s Archil disk ${stored.diskId} is not deleted yet: Archil is off on this server, so it can't be deleted there. Turn Archil on again (PUT /v2/workspace/archil). ${AGAIN}`, { retry_after_ms: 5_000 });
@@ -3640,7 +3637,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         ? await runDiskKept(store, runId, launch)
         : launch?.archilDisk ?? (alone ? await runDiskKept(store, runId) : undefined);
       if (disk && (alone || disk.kind !== "agent")) {
-        await notYetWith(() => archil.removeRunFolder(agentId, runId, disk, disk.kind), ["unavailable", "upstream_failed"], again);
+        // With its agent, everything of the agent goes from a workspace's disk one of its runs used, which may be another
+        // than the disk of the agent's workspace now. A server not set to delete agents' folders deletes the run's own alone.
+        await notYetWith(async () => {
+          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
+        }, ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
@@ -4240,7 +4241,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
-    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4300,7 +4300,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   /** A run create's body as POST /agents/{id}/runs checks it before it reads the agent: each field issue. */
   function runBodyIssues(body: Json): InputIssue[] {
-    const issues = unknownFields(body, RUN_FIELDS);
+    const issues = unknownFields(body, [...RUN_FIELDS, ...PASSED_OVER]);
     if (body.media_program !== undefined && !mediaLaunch(body.media_program)) {
       issues.push({ field: "media_program", reason: "wrong_type", message: "Use version 1, language javascript or python, and nonempty code up to 64 KiB." });
     }
@@ -4331,8 +4331,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
-    // Whose its cap and its model key are; who may say it is the route's check (runStartBody).
-    issues.push(...goalIssues(body.goal, true));
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));
     if (body.raises !== undefined && body.raises !== "never") issues.push({ field: "raises", reason: "not_an_option", message: `raises is "never": the run's host never raises its budget while it is paused at its cap, so a paid tool call its cap refuses answers the agent and the run goes on. Absent: such a call pauses the run for a raise.` });
     if (body.on_model_key_spent !== undefined && body.on_model_key_spent !== "wait" && body.on_model_key_spent !== "fail") issues.push({ field: "on_model_key_spent", reason: "not_an_option", message: `on_model_key_spent is "wait" or "fail" (the default): what the run does when the model gateway refuses its own model_key for a spent budget.` });
@@ -4808,13 +4806,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       authFailed(`/v2${path}`, "approve_without_session");
       throw new ApiError("forbidden", owner ? "Answering a tool call's approval takes the owner's password sign-in in the console, never a token." : "Answering a tool call's approval takes the owner's password sign-in, and this server has no accounts (AGENTRUN_ACCOUNTS=0).");
     }
-    // Purging a run or an agent, deleting another system's agent, or resetting an agent's learning cannot be undone: the
+    // Purging a run or an agent, deleting another system's agent or a workspace's disk, or resetting an agent's learning cannot be undone: the
     // owner's session or the API token. A console session counts as the owner's only where it does for a secret
     // (secret-writes.ts: accounts off on a loopback-bound server); bound off loopback with accounts off, whoever opened the
     // console is no owner. With no credential at all it is 401, as every route is.
-    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
+    if ((found.name === "deleteRun" || found.name === "deleteAgent" || found.name === "deleteAgentLearning" || found.name === "deleteWorkspaceDisk") && byConsoleSession(req) && !writesSecretsAllowed(req, { accounts: owner !== undefined, loopbackBound: boundLoopback })) {
       authFailed(`/v2${path}`, "delete_without_owner");
-      throw new ApiError("forbidden", "Deleting a run or an agent, or resetting an agent's learning, takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token.");
+      throw new ApiError("forbidden", "Deleting a run, an agent or a workspace's disk, or resetting an agent's learning, takes the owner's session (the password sign-in, or the console on a server bound to loopback) or the API token.");
     }
     // Saving, replacing or removing a secret (secret-writes.ts): the one check. Who may is mayWriteSecrets' alone (the
     // owner's session); which writes are secret is each plane's registered predicate, read from the body, so a token's
@@ -5262,7 +5260,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await workspaceDisks.settings(req, res, found.name);
       }
       case "getWorkspaceDisk":
-      case "ensureWorkspaceDisk": {
+      case "ensureWorkspaceDisk":
+      case "deleteWorkspaceDisk": {
         return await workspaceDisks.workspaceDisk(req, res, found.name);
       }
       case "listWorkspaceDiskFiles": {
@@ -5944,7 +5943,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
-    ...(runWakes(env) ? { goesOn: (run) => goesOn(store, run) } : {}),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
   const usageFeed = options.usageAdapters && !options.shareHost

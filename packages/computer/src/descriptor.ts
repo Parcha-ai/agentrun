@@ -219,6 +219,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * most sets it. Where that box is not available, a server gives such an agent no other box in its place.
 	 */
 	readonly defaultBox?: true;
+	/** A server makes a run's second computer, for one heavy command, on it (Modal's): one provider at most sets it. */
+	readonly secondComputer?: true;
 	/** create() takes a ledger the server keeps for it, as `options[ledger.option]`. A phone provider can name
 	 * the server setting for a one-session plan so the router checks this ledger before a start. */
 	readonly ledger?: { readonly option: string; readonly sessionLimitEnv?: string };

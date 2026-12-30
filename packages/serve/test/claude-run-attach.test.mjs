@@ -14,10 +14,11 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
-import { goingOn, wakeAtPause, wakesStanding } from "./goes-on-support.mjs";
+import { wakeAtPause } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -1065,11 +1066,13 @@ test("the runner's own words reach a client as a notice, live and in the history
 
 test("a request the run's cap refused is shown to a Claude terminal as a pause with no figure, live and in the history; the model's own text is left alone", () => {
   const redact = (text) => text;
-  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: "API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90" }] } };
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: `API Error: 400 refused before it was sent: spend_cap_reached (out of budget): Not sent: this run has spent $0.39 of its $0.53 cap. Raise the cap to at least $0.90${CAP_FINAL}` }] } };
   const model = { type: "assistant", uuid: "a2", message: { model: "m", role: "assistant", content: [{ type: "text", text: "I mention spend_cap_reached and $0.39." }] } };
   const text = (out) => JSON.parse(out).message?.message?.content[0].text ?? JSON.parse(out).history.map((one) => one.message.content[0].text);
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "Paused at the run's cap.");
   const forGood = { ...refusal, message: { ...refusal.message, content: [{ type: "text", text: "API Error: 400 spend_cap_reached: Not sent: the next model request's model has no price here, so the run's cap of $0.53 cannot be kept: the run is out of budget." }] } };
+  const final = { ...forGood, message: { ...forGood.message, content: [{ type: "text", text: `${forGood.message.content[0].text}${CAP_FINAL}` }] } };
+  assert.equal(text(claudeFrameOut({ message: final }, redact, "w")), "The run's cap stopped this request.");
   assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
 });
@@ -1083,6 +1086,15 @@ test("a request refused because the run parked is shown to a Claude terminal as 
   assert.equal(text(claudeFrameOut({ message: refusal }, redact, "w")), "The run paused before this request was sent.");
   assert.equal(text(claudeFrameOut({ message: model }, redact, "w")), words);
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["The run paused before this request was sent.", words]);
+});
+
+test("a run stopped for good for another reason than its cap is shown to a Claude terminal as stopped, never the cap's doing, live and in the history", () => {
+  const redact = (text) => text;
+  const words = `API Error: 400 refused before it was sent: computer_unavailable: the run's computer could not be started${CAP_FINAL}`;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const said = "The run stopped before this request was sent.";
+  assert.equal(JSON.parse(claudeFrameOut({ message: refusal }, redact, "w")).message.message.content[0].text, said);
+  assert.deepEqual(JSON.parse(claudeFrameOut({ history: [refusal], open: false }, redact, "w")).history.map((one) => one.message.content[0].text), [said]);
 });
 
 // A held run with nothing to do pauses (idle-pause.ts), on Claude Code's TUI as on Codex's. Its bound shortened.
@@ -1217,35 +1229,14 @@ test("a message after an Esc and a pause runs once on claude-agent, and the stop
   assert.ok(!sent.includes("hang here") || sent.includes("was stopped before any work on it began"), sent);
 });
 
-// AGENTRUN_RUN_GOES_ON: only a turn that broke off by itself opens the run again, never one its person's Esc ended.
-test("a claude-agent run the server keeps going, its turn ended by an Esc: no reader is asked, no wake is set, and the server's that stood is gone", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  let standing;
-  const { run, requests } = await claudePausedAfterEsc(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } }, async (held) => { standing = await wakesStanding(held, "claude", held.id); });
-  // At the press already, not only at the end: a turn can take long to stop, and its runner can be lost before it has, and
-  // a wake still standing then would bring back a run its person has just stopped.
-  assert.deepEqual(wakes.filter((wake) => wake !== undefined), [{ clear: true, stays: true }, { clear: true }], "taken away as it is pressed, and again by the turn's end; none is set");
-  assert.equal(run.fake.messages().length, requests);
-  await standing.gone();
-});
-
-test("a claude-agent run the server keeps going, stopped right after its first message: the model is not asked, no wake is set, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  goingOn(t);
-  const wakes = [];
-  const run = await idleClaude(t, {}, { tools: ["wake"], watchRunnerStore: (store) => {
-    const close = store.closeToMessages.bind(store);
-    store.closeToMessages = (claim, options) => (wakes.push(options?.wake), close(claim, options));
-  } });
+test("a claude-agent run with the tool wake, stopped right after its first message: the model is not asked, and the next message is sent with the stopped words", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const run = await idleClaude(t, {}, { tools: ["wake"] });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "hang here");
   tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
   await run.paused();
   assert.equal(run.fake.messages().length, 0, "the model is not asked");
-  assert.deepEqual(wakes.filter((wake) => wake?.set), [], "no wake is set");
   assert.equal((await run.api("POST", `/runs/${run.id}/messages`, { content: "after esc" })).status, 202);
   await until(() => run.askedWith("after esc") === 1, "the next message on the model", 120_000);
   await run.paused();
@@ -1518,7 +1509,7 @@ for (const late of [false, true]) {
 }
 
 for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) test(`a claude-agent run paused idle after ${stopped ? `an Esc${lost ? " whose runner was lost" : ""}: its own wake waits for the person's next turn, and comes once after it` : "a turn that completed: its own wake opens it, one turn"}`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" }, ["AGENTRUN_RUN_GOES_ON"]);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const run = await idleClaude(t, {}, { tools: ["wake"], childRuns: {} });
   const tui = await attachClaude(t, run.url, run.token, run.id);
   run.send(tui, "set a wake");

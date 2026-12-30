@@ -355,7 +355,7 @@ function SessionRow({ card, group, link }: { card: FactoryCard; group: Group; li
   // A child whose parent is a row of this same state sits under it, set in; one whose parent is elsewhere is a row like
   // any other. Either way it names its parent.
   const nested = card.parentLabel !== undefined && group.cards.some((each) => each.id === card.runId && each.parentLabel === undefined);
-  // The group says the state: the source's own word for it follows only when it says more ("Queued", "Input required").
+  // The group says the state: the source's own word for it follows only when it says more ("Queued", "Resting").
   const said = card.stateLabel.toLowerCase() !== group.label.toLowerCase();
   const activity = validTime(card.activityAt) ? <time dateTime={card.activityAt}>{when(card.activityAt)}</time> : null;
   const repository = card.githubLinks.length > 0 ? <GithubLinks links={card.githubLinks} /> : card.repo;

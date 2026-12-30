@@ -803,6 +803,12 @@ export interface ComputerProvider {
 	 */
 	release(ref: ComputerRef, how: ReleaseHow, context?: ReleaseContext): Promise<Result<void>>;
 	/**
+	 * Deletes a run's computer whose id alone is known, once the machine's own labels are read and carry every one of
+	 * `labels` (RUN_LABEL among them): any other machine is refused and left as it is. ok is proof that it is gone: none
+	 * found twice running, before or after the delete. None found once and then one there is no answer: code not_ready.
+	 */
+	releaseById?(id: string, labels: Record<string, string>, context?: CallContext): Promise<Result<void>>;
+	/**
 	 * Sets the deadline to now + ttlMs: never earlier than the current deadline, never past created + maxLifetimeMs. A
 	 * ttlMs that would move it earlier, or past that cap, is refused in words with the deadline unchanged: an extend
 	 * never shortens a computer's life, and the cap counts from create, not from each call. It moves the vendor's timer,

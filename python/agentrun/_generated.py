@@ -149,6 +149,7 @@ __all__ = [
     "ConnectNativeResponseNativeSelector",
     "ConnectorsResource",
     "Cost",
+    "CostAllowancesUsedItem",
     "CostLearningSpend",
     "CostLearningSpendLinesItem",
     "CostLimits",
@@ -305,6 +306,7 @@ __all__ = [
     "DefinitionInputToolSettingsFal",
     "DefinitionInputToolSettingsJev",
     "DefinitionInputToolSettingsLlm",
+    "DefinitionInputToolSettingsOffload",
     "DefinitionInputToolSettingsOpenrouter",
     "DefinitionInputToolSettingsParallel",
     "DefinitionInputToolSettingsPdfPages",
@@ -345,6 +347,7 @@ __all__ = [
     "DefinitionToolSettingsFal",
     "DefinitionToolSettingsJev",
     "DefinitionToolSettingsLlm",
+    "DefinitionToolSettingsOffload",
     "DefinitionToolSettingsOpenrouter",
     "DefinitionToolSettingsParallel",
     "DefinitionToolSettingsPdfPages",
@@ -371,6 +374,8 @@ __all__ = [
     "DeleteTriggerResponseComposio",
     "DeleteWorkspaceArchilResponse",
     "DeleteWorkspaceArchilResponseSecret",
+    "DeleteWorkspaceDiskResponse",
+    "DeleteWorkspaceDiskResponseRemoved",
     "DiscardSuggestionResponse",
     "DiscardSuggestionResponseAgent",
     "DiscardSuggestionResponseAgentInputsItem",
@@ -1161,7 +1166,6 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
-    "MessageCreateGoal",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1230,6 +1234,7 @@ __all__ = [
     "PutToolSettingsBodyFal",
     "PutToolSettingsBodyJev",
     "PutToolSettingsBodyLlm",
+    "PutToolSettingsBodyOffload",
     "PutToolSettingsBodyOpenrouter",
     "PutToolSettingsBodyParallel",
     "PutToolSettingsBodyPdfPages",
@@ -1252,7 +1257,6 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
-    "QuestionAnswerCreateGoal",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
@@ -1353,12 +1357,10 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
-    "RunCreateGoal",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
-    "RunCreateInlineGoal",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
     "RunCreateInlineLimitsAllowancesItem",
@@ -2162,6 +2164,7 @@ class DefinitionToolSettings(TypedDict, total=False):
     calendar_events: DefinitionToolSettingsCalendarEvents
     wake: DefinitionToolSettingsWake
     team: DefinitionToolSettingsTeam
+    offload: DefinitionToolSettingsOffload
     browser: DefinitionToolSettingsBrowser
     subagent: DefinitionToolSettingsSubagent
     pdf_pages: DefinitionToolSettingsPdfPages
@@ -2251,6 +2254,10 @@ class DefinitionToolSettingsWake(TypedDict, total=False):
 class DefinitionToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionToolSettingsBrowser(TypedDict, total=False):
@@ -2441,6 +2448,7 @@ class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: AgentRunsTopPending3Allowance
@@ -2861,6 +2869,7 @@ class DefinitionInputToolSettings(TypedDict, total=False):
     calendar_events: DefinitionInputToolSettingsCalendarEvents
     wake: DefinitionInputToolSettingsWake
     team: DefinitionInputToolSettingsTeam
+    offload: DefinitionInputToolSettingsOffload
     browser: DefinitionInputToolSettingsBrowser
     subagent: DefinitionInputToolSettingsSubagent
     pdf_pages: DefinitionInputToolSettingsPdfPages
@@ -2950,6 +2959,10 @@ class DefinitionInputToolSettingsWake(TypedDict, total=False):
 class DefinitionInputToolSettingsTeam(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
     agents: list[str]
+
+
+class DefinitionInputToolSettingsOffload(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
 
 
 class DefinitionInputToolSettingsBrowser(TypedDict, total=False):
@@ -3268,6 +3281,7 @@ class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, 
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: GetAgentResponseRunsTopPending3Allowance
@@ -4376,7 +4390,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
-    goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
     team: RunSummaryTeam
     computer: RunSummaryComputer
@@ -4419,6 +4432,7 @@ class Cost(_CostRequired, total=False):
     credits_charged: int
     credits_held: int
     limits: CostLimits
+    allowances_used: list[CostAllowancesUsedItem]
     unknown: Literal["booking_unread", "job_unsplit"]
     repair: Literal["pending", "gave_up"]
     cut_at_end: int
@@ -4449,6 +4463,11 @@ class CostLimits(_CostLimitsRequired, total=False):
 class CostLimitsAllowancesItem(TypedDict):
     provider: str
     usd: float
+
+
+class CostAllowancesUsedItem(TypedDict):
+    provider: str
+    usd: float | None
 
 
 class _CostTokensRequired(TypedDict):
@@ -4827,6 +4846,7 @@ class RunSummaryPending3(_RunSummaryPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunSummaryPending3Allowance
@@ -6886,6 +6906,16 @@ class ListFilesResponse(TypedDict):
 UploadFileResponse: TypeAlias = "File"
 
 
+class DeleteWorkspaceDiskResponse(TypedDict):
+    on: bool
+    workspace_disk: None
+    removed: DeleteWorkspaceDiskResponseRemoved | None
+
+
+class DeleteWorkspaceDiskResponseRemoved(TypedDict):
+    disk_id: str
+
+
 class GetWorkspaceDiskResponse(TypedDict):
     on: bool
     workspace_disk: GetWorkspaceDiskResponseWorkspaceDisk | None
@@ -8426,7 +8456,6 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     takes_wakes: Literal[True]
     wake: RunWake
-    goes_on: Literal[True]
     wake_missed: RunWakeMissed
     team: RunTeam
     waiting: RunWaiting
@@ -8891,6 +8920,7 @@ class RunPending3(_RunPending3Required, total=False):
     held_usd: float
     needs_usd: float
     fresh_needs_usd: float
+    work_needs_usd: float
     least_cap_usd: float
     suggested_cap_usd: float
     allowance: RunPending3Allowance
@@ -10907,7 +10937,6 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateInlineComputer
     model_access: RunCreateInlineModelAccess
-    goal: RunCreateInlineGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -10983,11 +11012,6 @@ class RunCreateInlineModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateInlineGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11491,7 +11515,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     max_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
-    goal: MessageCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["steer", "answer", "follow_up"]
@@ -11505,11 +11528,6 @@ class MessageCreate(_MessageCreateRequired, total=False):
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
     keys: dict[str, str]
-
-
-class MessageCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class MessageCreateModelAccess1(TypedDict):
@@ -11541,7 +11559,6 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
     after_message_id: str | None
-    goal: QuestionAnswerCreateGoal
     follow_up_after: str
     resolve_only: Literal[True]
     expect_mode: Literal["answer"]
@@ -11564,11 +11581,6 @@ class QuestionAnswerCreateAnswersItem(_QuestionAnswerCreateAnswersItemRequired, 
     picked: list[str]
     text: str
     note: str
-
-
-class QuestionAnswerCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class QuestionAnswerCreateModelAccess1(TypedDict):
@@ -11722,7 +11734,6 @@ class RunCreate(_RunCreateRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateComputer
     model_access: RunCreateModelAccess
-    goal: RunCreateGoal
     cap_pricing: Literal["expected"]
     ceiling_usd: float
     on_model_key_spent: Literal["wait", "fail"]
@@ -11793,11 +11804,6 @@ class RunCreateModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
-
-
-class RunCreateGoal(TypedDict, total=False):
-    host_key: bool
-    by_host: bool
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -12571,7 +12577,6 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
-    run_goes_on: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool
@@ -12878,6 +12883,7 @@ class _CapabilitiesBudgetsRequired(TypedDict):
 class CapabilitiesBudgets(_CapabilitiesBudgetsRequired, total=False):
     ceiling: bool
     pane_ceiling: bool
+    allowances_used: bool
     rates: bool
     cap_pricing: bool
     raises: bool
@@ -14198,6 +14204,7 @@ class PutToolSettingsBody(TypedDict, total=False):
     calendar_events: PutToolSettingsBodyCalendarEvents
     wake: PutToolSettingsBodyWake
     team: PutToolSettingsBodyTeam
+    offload: PutToolSettingsBodyOffload
     browser: PutToolSettingsBodyBrowser
     subagent: PutToolSettingsBodySubagent
     pdf_pages: PutToolSettingsBodyPdfPages
@@ -14277,6 +14284,10 @@ class PutToolSettingsBodyWake(TypedDict, total=False):
 
 
 class PutToolSettingsBodyTeam(TypedDict, total=False):
+    permission: Literal["allow", "ask", "deny"]
+
+
+class PutToolSettingsBodyOffload(TypedDict, total=False):
     permission: Literal["allow", "ask", "deny"]
 
 
@@ -16844,6 +16855,7 @@ OPERATIONS: dict[str, Operation] = {
     "listFiles": Operation(method="GET", path="/files", path_params=(), multi_segment=(), query=("limit", "cursor"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "uploadFile": Operation(method="PUT", path="/files/{file_id}", path_params=("file_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/octet-stream",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readWorkspaceDiskFile": Operation(method="GET", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=("download",), headers=(), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
+    "deleteWorkspaceDisk": Operation(method="DELETE", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getWorkspaceDisk": Operation(method="GET", path="/workspace/disk", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listWorkspaceDiskFiles": Operation(method="GET", path="/workspace/disk/files", path_params=(), multi_segment=(), query=("under",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "deleteWorkspaceDiskFile": Operation(method="DELETE", path="/workspace/disk/files/{path}", path_params=("path",), multi_segment=("path",), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
@@ -16980,7 +16992,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "by_host"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getTimeline": Operation(method="GET", path="/runs/{run_id}/timeline", path_params=("run_id",), multi_segment=(), query=("after", "wait_ms", "limit", "calls"), headers=("Last-Event-ID",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunTrace": Operation(method="GET", path="/runs/{run_id}/trace", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17336,6 +17348,10 @@ class FsResource(Group):
     def cat(self, path: str, *, download: Literal[0, 1] | None = None, stream: bool = False, timeout: float | None = None) -> bytes | StreamedResponse:
         """EXPERIMENTAL: one file of the workspace's own disk, raw (GET /workspace/disk/files/{path})."""
         return self._call("readWorkspaceDiskFile", (path,), None, {"download": download}, timeout=timeout, stream=stream)
+
+    def delete_disk(self, *, timeout: float | None = None) -> DeleteWorkspaceDiskResponse:
+        """EXPERIMENTAL: delete the workspace's own Archil disk, and everything on it (DELETE /workspace/disk)."""
+        return self._call("deleteWorkspaceDisk", (), None, None, timeout=timeout)
 
     def disk(self, *, timeout: float | None = None) -> GetWorkspaceDiskResponse:
         """EXPERIMENTAL: the workspace's own Archil disk, once it is made (GET /workspace/disk)."""
@@ -17885,9 +17901,9 @@ class RunsResource(Group):
         """Start a held run's agent (POST /runs/{run_id}/start)."""
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
-    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, by_host: bool | None = None, timeout: float | None = None) -> StopRunResponse:
+    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopRunResponse:
         """End the current turn (POST /runs/{run_id}/stop)."""
-        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "by_host": by_host}, timeout=timeout)
+        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
         """Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over)."""

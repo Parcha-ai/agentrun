@@ -23,11 +23,11 @@ import { channelsOver } from "../channel-outbox.js";
 import { watchCommandsAt, wakeCommands } from "../command-wake.js";
 import { randomUUID } from "node:crypto";
 import { advanceUsageControl, consumeUsageEndCut, readUsageCut, readUsageHead } from "../usage-snapshots.js";
-import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict } from "../store.js";
+import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.js";
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { endMarks, holdGoalRow, opensAt, pauseOpens, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
+import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1534,7 +1534,7 @@ class SqliteStore implements Store, LeaseStore {
         return row && revisionOf(row);
       },
       list: async ({ archived = false, purged = false, workspace } = {}) =>
-        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE archived_at IS ${archived ? "NOT NULL" : "NULL"}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
+        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE ${archived === "any" ? "1 = 1" : `archived_at IS ${archived ? "NOT NULL" : "NULL"}`}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
       workspace: async (id) => {
         const row = await db.get<{ workspace: string | null }>("SELECT workspace FROM agents WHERE id = ?", id);
         return row && row.workspace;
@@ -1889,7 +1889,7 @@ class SqliteStore implements Store, LeaseStore {
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE ${triggerId === undefined ? "" : "trigger_id = ? AND "}(status = 'due' OR (status = 'failed' AND (notified IS NULL OR notified = 0))) ORDER BY at, ${d.firingOrder}`,
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
-      opensEnd: async (id, runId) => (await opensAt(db, id, runId)) !== undefined,
+      opensEnd: async (id, runId) => opensAt(db, id, runId),
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
@@ -1931,7 +1931,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
-          if (firing.atPause && (await opensAt(tx, triggerId, runId)) === undefined) return { skipped: WAKE_BEHIND_TURN };
+          if (firing.atPause && !(await opensAt(tx, triggerId, runId))) return { skipped: WAKE_BEHIND_TURN };
           if (neverReopens(command.kind, command.body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
           if (!row) throw new RunFinal(runId);
@@ -2849,9 +2849,8 @@ class SqliteStore implements Store, LeaseStore {
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
-          // But a goal's wake opens the one failed or broken-off end it names.
-          const failedAt = firing?.completedOnly ? await opensAt(tx, firing.triggerId, runId) : undefined;
-          if (firing?.completedOnly && failedAt === undefined && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
+          // But a wake of the run's own opens a turn that broke off.
+          if (firing?.completedOnly && !(await opensAt(tx, firing.triggerId, runId)) && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
           if (revision) {
             const now = await tx.get<{ revision_id: string; agent_id: string }>("SELECT revision_id, agent_id FROM runs WHERE id = ? AND state = 'ended'", runId);
             if (!now) throw new RunFinal(runId);
@@ -2887,7 +2886,7 @@ class SqliteStore implements Store, LeaseStore {
             acknowledgement = turn.acknowledge(cut);
           }
           const end = relaunch && await tx.get<{ epoch: number; ended_at: number | null }>("SELECT epoch, ended_at FROM runs WHERE id = ?", runId);
-          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch, failedAt });
+          const reopened = await transitionRunIn(tx, { kind: "reopen", runId, endedAt, epoch });
           if (reopened === 0) throw new RunFinal(runId);
           if (revision && revision.to !== revision.from) await tx.run("UPDATE runs SET revision_id = ? WHERE id = ?", revision.to, runId);
           if (relaunch && end) await rewriteLaunch(tx, runId, (launch) => relaunch(launch, { epoch: Number(end.epoch), endedAt: Number(end.ended_at), now: now() }));
@@ -3734,6 +3733,25 @@ class SqliteStore implements Store, LeaseStore {
           params: [row.provider, row.providerId, row.runId, row.kind, row.gpuType, row.gpuCount, row.cpus, row.memoryMb, row.diskGb, row.startedAt],
         }]);
       },
+      made: async (provider, placeholder, providerId, figures) => {
+        if (providerId !== null) {
+          const set = figures ? ", gpu_type = ?, gpu_count = ?, cpus = ?, memory_mb = ?, disk_gb = ?" : "";
+          const [made] = await db.write([{
+            sql: `UPDATE computer_intervals SET provider_id = ?${set} WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0`,
+            params: [providerId, ...(figures ? [figures.gpuType, figures.gpuCount, figures.cpus, figures.memoryMb, figures.diskGb] : []), provider, placeholder],
+          }]);
+          return (made?.changes ?? 0) === 1;
+        }
+        const gone = await db.transaction(async tx => {
+          const row = await tx.get<{ run_id: string }>("DELETE FROM computer_intervals WHERE provider = ? AND provider_id = ? AND ended_at IS NULL AND booked_ms = 0 RETURNING run_id", provider, placeholder);
+          if (row) await requireTimeSample(tx, d, row.run_id, "compute_time", now());
+          return row;
+        }, { full: true });
+        if (gone) await this.#sampleReleased(gone.run_id);
+        return gone !== undefined;
+      },
+      openOf: async (kind) =>
+        (await db.all<ComputerIntervalRecord>("SELECT run_id, provider, provider_id, kind, gpu_type, gpu_count, cpus, memory_mb, disk_gb, started_at, kept, ended_at, booked_ms, connected_at FROM computer_intervals WHERE ended_at IS NULL AND kind = ? ORDER BY started_at, provider, provider_id", kind)).map(intervalOf),
       connected: async (provider, providerId, at) => {
         await db.write([{ sql: "UPDATE computer_intervals SET connected_at = ? WHERE provider = ? AND provider_id = ? AND connected_at = 0", params: [at, provider, providerId] }]);
       },
@@ -4691,22 +4709,16 @@ class SqliteStore implements Store, LeaseStore {
     }, { full: true });
   }
 
-  async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now, wake }: { readonly now?: true; readonly wake?: ServerWake } = {}): Promise<boolean> {
+  async closeToMessages(claim: Pick<Claim, "runId" | "epoch">, { now }: { readonly now?: true } = {}): Promise<boolean> {
     const { runId, epoch } = claim;
     return this.#db.transaction(async (tx) => {
-      if (wake) await holdGoalRow(tx, tx.dialect, runId);
       await lockCommandsOf(tx, runId);
       await this.#holdRun(tx, runId);
       const at = this.#now();
       const fence = claimFence(claim, storeNow(tx.dialect, () => at));
       if ((await tx.get(`SELECT 1 AS held FROM runs WHERE ${fence.where}`, ...fence.params)) === undefined) throw new Fenced(runId, epoch);
-      if (wake && "clear" in wake && wake.stays) {
-        await writeGoalRow(tx, runId, wake, at);
-        return true;
-      }
       const closed = await isClosing(tx, runId);
       if (!closed && !now && (await messageWaits(tx, runId))) return false;
-      if (wake) await writeGoalRow(tx, runId, wake, at);
       if (!closed) await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at) VALUES (?, ?, ?, ?, ?)", runId, CLOSING, json({ epoch }), at, at);
       return true;
     });
