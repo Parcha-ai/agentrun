@@ -2872,6 +2872,8 @@ export async function computerForClaim(
     // a run that may make none.
     const releaseAt = stepNow();
     let pausing = false;
+    /** One was still being paused as a computer made here took the folder by force: true from then on, for a second start too. */
+    let unsaved = false;
     const releasedOlder = !keptUnsure && (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...asking, pausing: () => (pausing = true) }, runs)).length > 0;
     stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
     const replaced = releasedOlder || journalSays || pausing ? { kind: "sandbox" as const, ...folderAfter("sandbox", lazy.folder) } : undefined;
@@ -2893,7 +2895,6 @@ export async function computerForClaim(
           const mount = await lazy.mount();
           let fresh: ProviderComputer;
           let spec: ComputerSpec;
-          let unsaved = false;
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys, volumes })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
@@ -2905,7 +2906,7 @@ export async function computerForClaim(
             throw await lazy.failure(error);
           }
           const { os, osVersion, arch } = fresh.hello;
-          deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(replaced ? { replaced: unsaved ? { ...replaced, unsaved: true } : replaced } : {}) });
+          deps.onConnected?.({ provider: entry.label, kind: "sandbox", hello: { os, ...(osVersion ? { osVersion } : {}), arch }, ...(unsaved ? { replaced: { kind: "sandbox", ...folderAfter("sandbox", lazy.folder), ...replaced, unsaved: true } } : replaced ? { replaced } : {}) });
           // The provider's read of it, begun by its create, answered before any file of the run's goes in (the set-up's
           // read-back is then answered from it): a failure is the set-up's own.
           const refused = await fresh.stands?.(signal);

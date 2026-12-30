@@ -246,9 +246,14 @@ test("archilMount: each mount by force is told, with the older computers still b
 });
 
 test("archilMount: a read of the holds that never answers keeps the force waiting 3 s at most", async (t) => {
-	const real = globalThis.AbortSignal.timeout;
 	const bounds = [];
-	t.mock.method(AbortSignal, "timeout", (ms) => (bounds.push(ms), real.call(AbortSignal, 20)));
+	t.mock.method(AbortSignal, "timeout", (ms) => {
+		bounds.push(ms);
+		// A timer of its own, which keeps the test's process alive until it fires: the real one's doesn't.
+		const over = new AbortController();
+		setTimeout(() => over.abort(new DOMException("over", "TimeoutError")), 20);
+		return over.signal;
+	});
 	const told = [];
 	const done = await archilMount({ root: fakeRoot(), mount: MOUNT, releaseOlder: async () => ok({ released: [], kept: [], unproven: [], parking: [{ id: "old", name: "old" }] }), timeoutMs: 1000, forced: { held: () => new Promise(() => {}), told: (said) => told.push(said) } });
 	assert.deepEqual(done, ok(undefined));

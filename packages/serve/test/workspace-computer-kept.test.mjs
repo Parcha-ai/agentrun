@@ -842,6 +842,22 @@ test("a pause that never ends: after 30 minutes the claim goes on on a new box, 
   assert.deepEqual((await janitor()).ended, [kept.name]);
 });
 
+test("a computer made at the run's first call, beside an older one the claim's first look didn't show: the ready line says what may be missing", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  await deps.store.settings.remove(keptKeyOf("run-1"));
+  // Listed only from the new one's start on, still being paused then.
+  const old = account.records.get(kept.id);
+  account.records.delete(kept.id);
+  const lines = [];
+  const ready = [];
+  const box = await claim(5, { startNow: false, hadComputer: async () => false, log: (line) => void lines.push(line),
+    onStarting: () => void account.records.set(kept.id, old), onConnected: ({ replaced }) => void ready.push(replaced) });
+  assert.equal(box.replaced, undefined, "the claim saw none");
+  await bookedIn({ call: "toolu_0", pause: async () => {} }, () => box.computer.lazy.make()).catch(() => undefined);
+  assert.deepEqual(ready, [{ kind: "sandbox", folder: "archil", unsaved: true }]);
+  assert.equal(lines.filter((line) => line.includes("event=archil_forced_mount") && line.includes(`pausing=${kept.name}`)).length, 1);
+});
+
 test("a stop during the wait for a pause ends it at once and puts the row's own end back", async t => {
   const { account, deps, claim, kept } = await pausingBox(t);
   const cut = new AbortController();
