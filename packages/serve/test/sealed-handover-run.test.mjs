@@ -60,7 +60,7 @@ test("a replaced runner counts a served run's sealed reasoning at its answer's o
     AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: "openai/gpt-6.1-sol",
-    AGENT_MODEL_API_KEY: "not-a-secret-gateway",
+    AGENT_MODEL_API_KEY: "not-a-secret",
     AGENT_MODEL_PRICE: "1,2,0.5",
   });
   const { api, data } = await serve(t, { faux: undefined, runner: false });
