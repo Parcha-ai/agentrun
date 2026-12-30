@@ -297,9 +297,10 @@ function editArgsDiff(args, expanded) {
       append(removed, "- ");
       append(added, "+ ");
     } else {
-      // A replacement can end mid-line. Keep a shared last line as context when another line follows it.
-      const suffix = before && after && (!before.endsWith("\n") || !after.endsWith("\n")) ? "\n" : "";
-      const { diff } = P.generateDiffString(before + suffix, after + suffix);
+      // A replacement can end mid-line: end the side that does, so a shared last line stays context. A lone line break
+      // added or taken away at the end is the whole change, so it shows as an empty line.
+      const [was, now] = [before, after].map((text) => text && !text.endsWith("\n") ? `${text}\n` : text);
+      const { diff } = was === now ? P.generateDiffString(`${before}\n`, `${after}\n`) : P.generateDiffString(was, now);
       if (!diff) continue;
       if (total) append([""]);
       append(diff.split("\n").map((line) => line.replace(/^([+-\s])\s*\d*\s/, "$1 ")));

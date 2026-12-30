@@ -734,6 +734,17 @@ test("adding a last line keeps the preceding line as context", () => {
   assert.deepEqual(drawnEdit({ oldText: "import a", newText: "import a\nimport b" }), ["edit example.txt", "import a", "+ import b"]);
 });
 
+test("a line added after a line break takes no empty line away", () => {
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\nbar", newText: "foo\n" }] }), ["edit example.txt", "foo", "- bar"]);
+});
+
+test("a line break alone added or taken away at the end still shows", () => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  assert.deepEqual(shown("foo", "foo\n"), ["edit example.txt", "foo", "+"]);
+  assert.deepEqual(shown("foo\n", "foo"), ["edit example.txt", "foo", "-"]);
+});
+
 test("removing the last line keeps the preceding line as context", () => {
   assert.deepEqual(drawnEdit({ old_text: "import a\nimport b", new_text: "import a" }), ["edit example.txt", "import a", "- import b"]);
 });
