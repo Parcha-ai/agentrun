@@ -140,6 +140,9 @@ type CutContext = CallContext & { readonly flattened?: true };
 function runOf(view: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const run: Record<string, unknown> = {};
   for (const field of SHARE_RUN_FIELDS) if (Object.hasOwn(view, field)) run[field] = view[field];
+  // A run of an earlier version may say why its goal was open: no part of a share.
+  const review = view.review as { kind?: unknown } | null | undefined;
+  if (review?.kind === "goal_open") run.review = { ...review, reason: "The goal is still open, and the run waits for you: write to it to go on." };
   const imported = view.imported_from as { source?: unknown } | null | undefined;
   run.imported_from = imported && typeof imported.source === "string" ? { source: imported.source } : null;
   return run;
