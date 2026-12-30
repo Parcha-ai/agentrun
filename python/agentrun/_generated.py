@@ -4376,7 +4376,6 @@ class RunSummary(_RunSummaryRequired, total=False):
     agent_name: str
     idle_paused: Literal[True]
     wake: RunSummaryWake
-    goes_on: Literal[True]
     wake_missed: RunSummaryWakeMissed
     team: RunSummaryTeam
     computer: RunSummaryComputer
@@ -8426,7 +8425,6 @@ class Run(_RunRequired, total=False):
     idle_paused: Literal[True]
     takes_wakes: Literal[True]
     wake: RunWake
-    goes_on: Literal[True]
     wake_missed: RunWakeMissed
     team: RunTeam
     waiting: RunWaiting
