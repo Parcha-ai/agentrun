@@ -243,7 +243,11 @@ describe("the page of a run that leads a team", () => {
     expect(location.hash).toBe("#/runs/lead");
     await act(async () => { history.forward(); });
     await until(beside);
-    await press(button("Team", beside()!)!);
+    // Pressed twice before the browser has gone back, it is still one step: a second one would leave the run.
+    const back = vi.spyOn(history, "back"), team = button("Team", beside()!)!;
+    await act(async () => { team.click(); team.click(); });
+    expect(back).toHaveBeenCalledTimes(1);
+    back.mockRestore();
     await until(() => !(history.state as { worker?: unknown } | null)?.worker);
     expect(beside()).toBeNull();
   });

@@ -291,19 +291,22 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
 }
 
 /** The worker open beside the wall. It has a history entry of its own at the same address, so the browser's Back closes it
- *  before it leaves the run; another one opened meanwhile takes that entry over. */
+ *  before it leaves the run; another one opened meanwhile takes that entry over. The page is made anew for each run (its
+ *  `key`), so the address it opened at stays its own. */
 function useOpenWorker(): [string | null, (id: string | null) => void] {
   const held = () => { const id = (history.state as { worker?: unknown } | null)?.worker; return typeof id === "string" ? id : null; };
   const [worker, setWorker] = useState(held);
+  // Set from a close until the browser has gone back: a second press meanwhile would leave the run.
+  const closing = useRef(false);
   useEffect(() => {
     const here = location.hash;
-    const moved = () => { if (location.hash === here) setWorker(held()); };
+    const moved = () => { closing.current = false; if (location.hash === here) setWorker(held()); };
     window.addEventListener("popstate", moved);
     return () => window.removeEventListener("popstate", moved);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
   return [worker, (id) => {
     const open = held();
-    if (id === null) { if (open !== null) history.back(); } else if (open === null) openHere({ worker: id }); else history.replaceState({ ...(history.state ?? {}), worker: id }, "");
+    if (id === null) { if (open !== null && !closing.current) { closing.current = true; history.back(); } } else if (open === null) openHere({ worker: id }); else history.replaceState({ ...(history.state ?? {}), worker: id }, "");
     setWorker(id);
   }];
 }
