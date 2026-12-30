@@ -14,7 +14,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { CAP_FINAL } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_FINAL, KEY_RAISE_AWAITED } from "@parcha/agentrun-kernel/kernel/cap";
 import { WebSocket, WebSocketServer } from "ws";
 import { ClaudeAttachHub, CLAUDE_ATTACH_NOT_OFFERED } from "@parcha/agentrun-harness-claude";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
@@ -1266,6 +1266,15 @@ test("a request the run's cap refused is shown to a Claude terminal as a pause w
   assert.equal(text(claudeFrameOut({ message: final }, redact, "w")), "The run's cap stopped this request.");
   assert.equal(text(claudeFrameOut({ message: forGood }, redact, "w")), "The run's cap stopped this request.", "no pause is said where none waits");
   assert.deepEqual(text(claudeFrameOut({ history: [refusal, model], open: false }, redact, "w")), ["Paused at the run's cap.", "I mention spend_cap_reached and $0.39."]);
+});
+
+test("a run waiting for its host to raise its model key is shown to a Claude terminal as paused until then, live and in the history", () => {
+  const redact = (text) => text;
+  const words = `API Error: 400 refused before it was sent: The run's budget for model requests ($1) has $0 left, less than one more request on m needs. ${KEY_RAISE_AWAITED}${CAP_FINAL}`;
+  const refusal = { type: "assistant", uuid: "a1", message: { model: "<synthetic>", role: "assistant", content: [{ type: "text", text: words }] } };
+  const said = "Paused until its host raises the run's budgets.";
+  assert.equal(JSON.parse(claudeFrameOut({ message: refusal }, redact, "w")).message.message.content[0].text, said);
+  assert.equal(JSON.parse(claudeFrameOut({ history: [refusal], open: false }, redact, "w")).history[0].message.content[0].text, said);
 });
 
 test("a request refused because the run parked is shown to a Claude terminal as a pause that names no reason, live and in the history; the model's own text is left alone", () => {
