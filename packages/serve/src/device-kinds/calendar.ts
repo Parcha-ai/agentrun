@@ -88,6 +88,7 @@ const oneLine = (value: unknown): string | undefined => {
 export const calendar_entry: DeviceKindSpec<EntryAsks> = {
   tool: "calendar_entry proposes one entry for their calendar: set title, start and end, and place if there is one. They see it, may change it, and add it themselves; you learn that it was added, not what they changed. "
     + "Use it once a time is settled, never to ask whether a time suits them. "
+    + "If they named the day without its date, like tomorrow or Friday, put the weekday and the date into your question, like \"Thursday, 31 December\": they read that before the entry. "
     + "Write start and end as the person's own clock shows them, without an offset: 12:30 is T12:30:00, also when you have the time from their free times. Give an offset only for a time you know in another zone; never guess theirs.",
   asks: {
     needs: `calendar_entry needs a title of one line, ${MOST} characters at most, and start and end by the person's own clock, like 2027-01-04T12:30:00, or both with an offset for a time in another zone, the end not before the start; with all_day two days.`,
