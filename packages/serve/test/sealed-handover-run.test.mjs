@@ -3,12 +3,14 @@
 // serves of the run. The stand-in for Codex's app-server, a gateway on loopback, no network.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
-import { agent, follow, journalOf, scratch, serve, startInProcessRunner } from "./support.mjs";
+import { agent, builtConsole, follow, journalOf, scratch, serve, startInProcessRunner } from "./support.mjs";
 
 const SEALED = randomBytes(30_000).toString("base64");
 const HASH = createHash("sha256").update(SEALED).digest("base64");
@@ -29,6 +31,19 @@ async function gateway(t) {
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
   return { seen, origin: `http://127.0.0.1:${server.address().port}` };
+}
+
+/** A share host, on a built console's share page as Vite builds it: its port, and a token of this test's own. */
+async function shareHost(t) {
+  const console = await builtConsole(t);
+  await writeFile(join(console, "share.html"), '<!doctype html><html lang="en"><head><title>Shared run</title></head><body><div id="root"></div></body></html>\n');
+  const token = `share-test-${randomBytes(20).toString("hex")}`;
+  const { port } = await serve(t, { runner: false, shareHost: true, tokens: [{ id: "alice", token }], publicUrl: "https://agentrun.example", console });
+  const send = async (path, init = {}) => {
+    const answer = await fetch(`http://127.0.0.1:${port}${path}`, init);
+    return { status: answer.status, text: await answer.text() };
+  };
+  return { send, token };
 }
 
 test("a replaced runner counts a served run's sealed reasoning at its answer's output, and serves none of its hashes", { timeout: 180_000 }, async (t) => {
@@ -85,4 +100,20 @@ test("a replaced runner counts a served run's sealed reasoning at its answer's o
     assert.ok(!text.includes(HASH) && !text.includes(JSON.stringify(HASH).slice(1, -1)), path);
   }
   assert.ok(!logged.join("\n").includes(HASH), "nor any log line");
+
+  // The run's exported record, published: the shared run's page and the bundle it draws.
+  const exported = await api("GET", `/runs/${id}/export`);
+  assert.equal(exported.status, 200);
+  const record = typeof exported.body === "string" ? exported.body : JSON.stringify(exported.body);
+  assert.match(record, /Codex answered\./, "it is this run's record");
+  const host = await shareHost(t);
+  const published = await host.send("/r/v2/shares", { method: "POST", headers: { authorization: `Bearer ${host.token}`, "content-type": "application/json" }, body: record });
+  assert.equal(published.status, 201, published.text);
+  const share = JSON.parse(published.text).id;
+  for (const path of [`/r/${share}`, `/r/${share}/bundle.json`]) {
+    const answer = await host.send(path);
+    assert.equal(answer.status, 200, `${path}: ${answer.text.slice(0, 300)}`);
+    if (path.endsWith(".json")) assert.match(answer.text, /Codex answered\./);
+    assert.ok(!answer.text.includes(HASH) && !answer.text.includes(JSON.stringify(HASH).slice(1, -1)), path);
+  }
 });

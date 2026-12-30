@@ -1,5 +1,5 @@
 ---
-packages: @parcha/agentrun-kernel
+packages: @parcha/agentrun-kernel, @parcha/agentrun-serve
 kind: fix
 ---
-A replaced runner counts a run's earlier thinking as the one before it did.
+After a runner is replaced, a Codex run with a spending cap counts the sealed reasoning it sends back at the output of the answers that made it.
