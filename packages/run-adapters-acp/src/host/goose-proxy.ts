@@ -21,7 +21,7 @@
 // once it answers, priced by the host's `price`: the same hooks every proxy-billed harness's proxy takes, so the run's
 // cap and books hold for Goose as for the others.
 import { randomBytes } from "node:crypto";
-import { estimatedTokens, peerModeOf, messagesImagesIn, messagesInputAfter, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
+import { estimatedTokens, peerModeOf, messagesImagesIn, messagesInputAfter, messagesInputAfterMark, messagesInputMark, messagesLocalInputTokens, providerInputOverhead, ProxyRefusal, startModelProxy, type BilledRequest, type InputShape, type ModelProxyOptions, type ProviderPolicy, type ProxyRoute, type ProxyUsage } from "@parcha/agentrun-kernel/host";
 import { MCP_SERVER } from "../calls.js";
 import type { AcpProxy } from "../adapter.js";
 
@@ -313,6 +313,9 @@ export function goosePolicy(options: GoosePolicyOptions): ProviderPolicy {
     serverInputOverhead,
     countInputLocally: (body) => messagesLocalInputTokens(body),
     inputAfter: (earlier: BilledRequest, body) => messagesInputAfter(earlier, body),
+    // The same, for a process with no answer of its own yet, from the records' last one.
+    inputMark: (body) => messagesInputMark(body),
+    inputAfterMark: messagesInputAfterMark,
     outputAsked,
     outputLeast,
     effortOf: (body) => (isPlain(body.output_config) && typeof body.output_config.effort === "string" && body.output_config.effort ? body.output_config.effort : undefined),

@@ -141,7 +141,8 @@ export function handsOf(workspace: Workspace, options: { readonly maxExecS: numb
       try {
         ran = await run("bash");
       } catch (error) {
-        if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND")) throw error;
+        // Never a command that ran and whose save failed.
+        if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND" && error.ran === undefined)) throw error;
         ran = await run("sh");
       }
       emit("stdout", decoders.stdout.end());
