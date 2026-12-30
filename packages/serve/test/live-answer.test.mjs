@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { LIVE_HELD_MAX, liveAnswer } from "../dist/runner/live-answer.js";
+import { LIVE_HELD_MAX, liveAnswer, liveBlocks } from "../dist/runner/live-answer.js";
+import { coveredAcross } from "../dist/runner/redact.js";
 import { redactSecrets } from "../dist/redact/secrets.js";
 
 /** Numbers in [0, 1) that are the same in every run. */
@@ -205,4 +206,70 @@ test("a redactor that fails ends what is shown", () => {
   let shown = "";
   for (let at = 0; at < 40; at++) shown += next(prose(roll, 12));
   assert.ok(calls === 7 && shown.length > 0, `${calls} calls`);
+});
+
+/** What a client is shown of an answer's `blocks` (their text by place), streamed in pieces of 1 to `most` characters. */
+function streamedBlocks(blocks, values, roll, most = 24) {
+  const { more } = liveBlocks(redactor(values), () => values);
+  const shown = [];
+  for (const [at, text] of blocks) {
+    for (let from = 0; from < text.length; ) {
+      const to = from + 1 + Math.floor(roll() * most);
+      shown.push(...more(at, text.slice(from, to)));
+      from = to;
+    }
+  }
+  return shown;
+}
+/** The same blocks as the whole answer has them, by their place. */
+const wholeBlocks = (blocks, values) => {
+  const message = coveredAcross({ role: "assistant", content: blocks.map(([, text]) => ({ type: "text", text })) }, () => values);
+  return new Map(blocks.map(([at], n) => [at, redactor(values)(message.content[n].text)]));
+};
+
+test("an answer's blocks, streamed, say what the whole answer says: a value over any of them is covered, and each block's end comes before the next block, whole", () => {
+  const roll = dice("blocks");
+  let over = 0;
+  for (let round = 0; round < 1500; round++) {
+    // Letters of few kinds, so values begin, overlap and fail everywhere; or a random one in prose.
+    const plain = round % 3 === 0;
+    const values = Array.from({ length: 1 + Math.floor(roll() * 2) }, () => (plain ? random(roll, 20 + Math.floor(roll() * 30)) : random(roll, 8 + Math.floor(roll() * 5), "ab")));
+    const value = () => values[Math.floor(roll() * values.length)];
+    let text = "";
+    for (let part = 0; part < 5; part++) text += roll() < 0.5 ? value() : roll() < 0.5 ? value().slice(0, 1 + Math.floor(roll() * 12)) : prose(roll, 1 + Math.floor(roll() * 30));
+    const cuts = Array.from({ length: 1 + Math.floor(roll() * 4) }, () => 1 + Math.floor(roll() * (text.length - 1))).sort((a, b) => a - b);
+    const places = [0, ...cuts].map((from, n) => [n * 2, text.slice(from, cuts[n] ?? text.length)]).filter(([, part]) => part);
+    const whole = wholeBlocks(places, values);
+    const shown = streamedBlocks(places, values, roll);
+    assert.deepEqual(shown.map(({ at }) => at), shown.map(({ at }) => at).sort((a, b) => a - b), "in order");
+    const joined = (at) => shown.filter((one) => one.at === at).map((one) => one.text).join("");
+    const last = shown.at(-1)?.at ?? -1;
+    for (const [at] of places) {
+      if (at < last) assert.equal(joined(at), whole.get(at), `round ${round}, block ${at}`);
+      else assert.ok(whole.get(at).startsWith(joined(at)), `round ${round}, block ${at}, the last shown`);
+    }
+    if (places.some(([at, part]) => redactor(values)(part) !== whole.get(at))) over++;
+  }
+  assert.ok(over > 300, `${over} answers with a value over their blocks`);
+});
+
+test("blocks that went out whole have no more pieces, and what a value has in the next one is covered all the same", () => {
+  const value = random(dice("whole"), 32);
+  const { more, whole } = liveBlocks(redactor([value]), () => [value]);
+  const words = "some words of an answer ".repeat(20);
+  const first = more(0, `${words}${value.slice(0, 16)}`);
+  assert.ok(first.length === 1 && words.startsWith(first[0].text));
+  whole();
+  assert.deepEqual(more(0, words), [], "a piece of a block that is whole");
+  const next = more(2, `${value.slice(16)} ${words}`);
+  assert.deepEqual(next.map(({ at }) => at), [2]);
+  assert.ok(`[redacted] ${words}`.startsWith(next[0].text) && next[0].text.length > 20);
+});
+
+test("a long block of one letter before another, with values of that letter, is read once", () => {
+  const values = ["a".repeat(64), "a".repeat(20_000), `${"a".repeat(9_000)}b${"a".repeat(8_999)}`];
+  const { more } = liveBlocks((text) => text, () => values);
+  const began = performance.now();
+  for (let at = 0; at < 4; at++) for (let n = 0; n < 200; n++) more(at, "a".repeat(500));
+  assert.ok(performance.now() - began < 4_000, `${Math.round(performance.now() - began)} ms`);
 });

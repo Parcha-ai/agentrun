@@ -457,6 +457,10 @@ export interface ModelPort {
    *  body the session's model proxy forwards, given here before the body is measured or sent, comes back with every
    *  secret the host holds cut out of it. Absent: the body goes as its policy shaped it. */
   cutRequest?(text: string): string;
+  /** The host's cut of a value that a message says over several of a CLI's transcript records, one to a block under the
+   *  message's one id: `records`, handed over in the order they are written, with what each holds of it cut, from the
+   *  second on where the first went before. Each string is still `cutRequest`'s to cut. Absent: each record is cut alone. */
+  cutRecords?<T>(records: readonly T[]): readonly T[];
 }
 
 /** A request about to take its host's note, as its client sent it: its input bound (the provider's count or the local

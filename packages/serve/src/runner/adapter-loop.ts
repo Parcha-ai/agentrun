@@ -129,7 +129,7 @@ import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
-import { carriedRecordCut, heldCrossing, type HeldRedact, mustHold, requestCut } from "./redact.js";
+import { carriedRecordCut, heldCrossing, type HeldRedact, messageRecords, mustHold, requestCut } from "./redact.js";
 import { CHILD_ASKS_NOBODY, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
@@ -3017,6 +3017,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(spec.runCap?.rateOf ? { rateOf: spec.runCap.rateOf, ...(spec.runCap.servedBy ? { servedBy: spec.runCap.servedBy } : {}) } : {}),
           // Every request the session's proxy forwards, cut of every secret the runner holds before it leaves.
           cutRequest: requestCut(deps.redact),
+          // A CLI's transcript, a record to a block: a value its message says over several is cut in them too.
+          cutRecords: messageRecords(() => deps.redact.heldValues?.()),
           // The gateway refused the run's own key on a run that waits for it: the turn's end below says so. A run that
           // holds no key of its own spends the server's, and its refusal ends it as before.
           ...(spec.waitsOnSpentKey && spec.modelKey?.everHeld() ? { keySpent: (said?: string) => void (spentKey = said === undefined ? undefined : { said: cutWhole(deps.redact(said), TURN_ERROR_MAX), at: new Date().toISOString() }) } : {}),
@@ -3516,6 +3518,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           ...(port.outputMost ? { outputMost: port.outputMost.bind(port) } : {}),
           ...(port.lastAnswered ? { lastAnswered: port.lastAnswered.bind(port) } : {}),
           ...(port.cutRequest ? { cutRequest: port.cutRequest.bind(port) } : {}),
+          ...(port.cutRecords ? { cutRecords: port.cutRecords.bind(port) } : {}),
           ...(port.keySpent ? { keySpent: port.keySpent.bind(port) } : {}),
           ...(port.spentUsd ? { spentUsd: port.spentUsd.bind(port) } : {}),
         };

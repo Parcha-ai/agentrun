@@ -290,6 +290,9 @@ export interface ClaudeCodeHarnessOptions {
    * first (JournalSessionStore `cut`). Default none.
    */
   cut?: (text: string) => string;
+  /** The host's cut of a value said over several lines of one message (ModelPort.cutRecords; JournalSessionStore
+   *  `cutRecords`). Default none. */
+  cutRecords?: <T>(records: readonly T[]) => readonly T[];
   /** Keep the child this long after a turn, for a follow-up to skip the resume. Default 0. */
   idleMs?: number;
   /** `query()`'s `maxTurns` (model round trips per turn). */
@@ -597,7 +600,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       journalTurn(options.resultBudget?.turn, journal);
       const records = await journal.read();
       const childSummarised = (child: string) => void (ctx.signal.aborted || ctx.live({ type: 'notice', text: SUMMARISED_STEP, conversation: child }));
-      const store = new JournalSessionStore(journal, { records, onChildSummary: childSummarised, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}), ...(options.cut ? { cut: options.cut, onFailure: (error: Error) => ctx.halt?.(error) } : {}) });
+      const store = new JournalSessionStore(journal, { records, onChildSummary: childSummarised, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}), ...(options.cut ? { cut: options.cut } : {}), ...(options.cutRecords ? { cutRecords: options.cutRecords } : {}), ...(options.cut || options.cutRecords ? { onFailure: (error: Error) => ctx.halt?.(error) } : {}) });
       // The handler reads the credential per request, in the drive's async
       // context: on a serverless function the OIDC token comes from the request
       // that started the drive.
@@ -673,7 +676,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         let turn = new AbortController();
         let barriers = AbortSignal.any([ctx.signal, turn.signal]);
         const transcript = new TranscriptBuilder({
-          message: (e) => store.message(e),
+          message: (e, of) => store.message(e, of),
           // A refusal is told once its answer is in the log, as a host tool's end is told once its outcome is.
           live: (e) => {
             const refused = e as { type?: string; callId?: string };

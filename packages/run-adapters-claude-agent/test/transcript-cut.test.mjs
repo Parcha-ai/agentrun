@@ -113,3 +113,56 @@ test("a cut that throws on a transcript line ends the session's turn failed thro
   const records = await turnWith(t, { beforeRequest: async () => ({ turn: 0 }), afterRequest: async () => {}, cutRequest: refusing }, 'failed');
   assert.deepEqual(heldIn(journaled(records)), [], "the session's journal holds a held form");
 });
+
+/** The entries of one message as the CLI writes them, one to a block, the canary said over the two texts. */
+const HEAD = CANARY.slice(0, 14);
+const TAIL = CANARY.slice(14);
+const lineOf = (uuid, block) => ({ type: 'assistant', uuid, message: { id: 'msg_1', role: 'assistant', content: [block] } });
+const split = [lineOf('u-1', { type: 'text', text: `It is ${HEAD}` }), lineOf('u-2', { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} }), lineOf('u-3', { type: 'text', text: `${TAIL} there` })];
+/** A host's cut over the records: their texts said as one, each part of the canary put as "[redacted]". */
+const cutRecords = (records) => records.map((record) => JSON.parse(JSON.stringify(record).replaceAll(HEAD, '[redacted]').replaceAll(TAIL, '[redacted]')));
+
+test("the entries of a release go through the host's cut of records together, in their order, before each string is cut; one that throws fails as the cut does", async () => {
+  const { JournalSessionStore } = await import('../dist/store.js');
+  for (const coalesceMs of [0, 60_000]) {
+    const written = [];
+    const given = [];
+    const journal = { append: (stream, entry, { id } = {}) => written.push([id, entry]), message: (entry) => written.push([undefined, entry]), flush: async () => {} };
+    const store = new JournalSessionStore(journal, { records: [], coalesceMs, cut, cutRecords: (records) => (given.push(records.flatMap((one) => one?.uuid ?? [])), cutRecords(records)) });
+    await store.append({ projectKey: 'p', sessionId: 's' }, [split[0]]);
+    store.message({ type: 'message', role: 'assistant', text: `the canary ${CANARY}` });
+    await store.append({ projectKey: 'p', sessionId: 's' }, split.slice(1));
+    await store.flush();
+    assert.deepEqual(given.flat(), ['u-1', 'u-2', 'u-3']);
+    if (coalesceMs) assert.deepEqual(given[0], ['u-1', 'u-2', 'u-3'], 'one release, one cut');
+    assert.deepEqual(written.map(([id]) => id), ['u-1', undefined, 'u-2', 'u-3']);
+    assert.deepEqual(written.flatMap(([, entry]) => entry.message?.content[0].text ?? entry.text ?? []), ['It is [redacted]', 'the canary [redacted]', '[redacted] there']);
+    assert.deepEqual(await store.load({ projectKey: 'p', sessionId: 's' }), null, 'what it loads is what the log held');
+  }
+  const refused = new Error('the cut refused');
+  const written = [];
+  const store = new JournalSessionStore({ append: (...one) => written.push(one), message: () => {}, flush: async () => {} }, { records: [], cutRecords: () => { throw refused; } });
+  await assert.rejects(store.append({ projectKey: 'p', sessionId: 's' }, split), (error) => error === refused);
+  await assert.rejects(store.flush(), (error) => error === refused);
+  assert.deepEqual(written, []);
+});
+
+test("the normalized transcript's entries of one message, a call between them, go through the same cut under the message's id, apart from the CLI's own lines", async () => {
+  const { JournalSessionStore } = await import('../dist/store.js');
+  const { TranscriptBuilder } = await import('../dist/transcript.js');
+  const written = [];
+  const given = [];
+  const journal = { append: (stream, entry) => written.push(entry), message: (entry) => written.push(entry), flush: async () => {} };
+  const store = new JournalSessionStore(journal, { records: [], coalesceMs: 60_000, cut, cutRecords: (records) => (given.push(...records), cutRecords(records)) });
+  const builder = new TranscriptBuilder({ message: (entry, of) => store.message(entry, of), live: () => {} });
+  for (const line of split) builder.observe(line);
+  builder.endTurn({ status: 'completed' });
+  await store.append({ projectKey: 'p', sessionId: 's' }, split.slice(0, 1));
+  await store.flush();
+  assert.deepEqual(given.map((record) => record?.message.id), ['said:msg_1', 'said:msg_1', undefined, 'msg_1']);
+  assert.deepEqual(written.slice(0, 3), [
+    { type: 'message', role: 'assistant', text: 'It is [redacted]', toolCalls: [{ id: 'toolu_1', name: 'lookup' }] },
+    { type: 'message', role: 'assistant', text: '[redacted] there' },
+    { type: 'turn', status: 'completed' },
+  ]);
+});
