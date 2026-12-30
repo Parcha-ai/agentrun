@@ -72,6 +72,11 @@ export interface ArchilClaimOptions {
    *  nickname, agentrun:<run>:<epoch>, so a reclaim finds an earlier claim's) and its ttl (the run's lifetime
    *  bound, the safety net if the remove never comes). Absent: a mount is refused in words. */
   readonly mount?: { readonly runId: string; readonly epoch: number; readonly ttlMs: number };
+  /** Done before the credential a mount takes is minted, and none is minted when it fails (folder-mounted.ts
+   *  FolderMarks.computer). Asked too as an earlier claim's is taken on (inherit). */
+  readonly beforeMount?: () => Promise<void>;
+  /** Done before each command run on the disk itself, which is not run when it fails (run-workspace.ts execMarked). */
+  readonly beforeExec?: () => Promise<void>;
   /** Archil's control plane, where the run's disk is read (and made) and its mount credential minted: a loopback fake
    *  and its fetch in a test. Absent: the region's own. */
   readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch };
@@ -87,6 +92,8 @@ export interface ArchilClaimOptions {
 }
 
 export interface ArchilClaim {
+  /** ArchilClaimOptions.beforeExec. */
+  readonly beforeExec?: () => Promise<void>;
   /** The claim's disk: its key is this step's, asked for on every call. */
   readonly disk: ArchilDisk;
   /** Whether the disk belongs to the caller, the agent or the workspace. */
@@ -434,10 +441,15 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     ...(regional ? { providerKey: takeOverControl.key } : {}),
     image,
     secrets: held,
+    ...(options.beforeExec ? { beforeExec: options.beforeExec } : {}),
     token: async () => {
       if (released || options.signal.aborted) throw new Error(RELEASED);
       const mount = options.mount;
       if (mount === undefined) throw new ArchilClaimRefused("This run's Archil claim was made without a mount credential to mint (its run's label and lifetime), so no computer can mount its folder.");
+      await options.beforeMount?.().catch((error: unknown) => {
+        throw new ArchilClaimRefused("This run's folder can't be mounted in its computer: this server could not write that it is.", { cause: error });
+      });
+      if (released || options.signal.aborted) throw new Error(RELEASED);
       // An earlier claim's credential stays until this one's is mounted (mounted): its computer saves the folder under it
       // as it is let go.
       asked = true;
@@ -482,6 +494,8 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     revoke,
     inherit: () => {
       inherited = true;
+      // Mounted already.
+      void options.beforeMount?.().catch(() => undefined);
     },
     mounted: () => {
       if (live === undefined) return;

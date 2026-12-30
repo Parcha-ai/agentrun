@@ -730,6 +730,15 @@ export async function filesFromRunKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsFilesFromRun(row.version, build, row));
 }
 
+/** The first release whose runner takes an earlier run's folder of any kind (runner/earlier-folder.ts). By
+ *  OPENCODE_LOGIN_FLOOR's rule (v0.1.0-beta.1685 was the newest when this was written): it stays above every tag cut
+ *  before this landed. */
+export const FILES_FROM_RUN_ANY_FOLDER_FLOOR = "0.1.0-beta.1760";
+/** features.files_from_run_any_folder: true while every runner there is of that release or later, or this server's own. */
+export async function filesFromRunAnyFolderKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsSince(FILES_FROM_RUN_ANY_FOLDER_FLOOR, row.version, build) || ownRunners.has(runnerKeyOf(row)));
+}
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

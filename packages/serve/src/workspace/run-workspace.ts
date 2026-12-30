@@ -116,6 +116,24 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
   };
 }
 
+/** `workspace` with `mark` done before each command it runs on the disk itself (folder-mounted.ts FolderMarks.exec), but
+ *  for the server's own (ExecOptions.serverOwn): one it fails for is not run. The Workspace its attach hands back runs its commands in the computer, and is left as it is. */
+export function execMarked(workspace: Workspace, mark: () => Promise<void>): Workspace {
+  const exec: Workspace["exec"] = async (argv, options) => {
+    if (!options.serverOwn) await mark().catch((error: unknown) => {
+      throw new WorkspaceError("UNAVAILABLE", "the command was not run: this server could not write that it runs on the run's disk", { cause: error });
+    });
+    return workspace.exec(argv, options);
+  };
+  return new Proxy(workspace, {
+    get: (target, key) => {
+      if (key === "exec") return exec;
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 /** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first. */
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
   const { agentId, runId, log } = options;
@@ -171,7 +189,8 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
     throw new WorkspaceError(error.code, `the run's folder on its Archil disk could not be made: ${error.message}`, { cause: error, words: error.words });
   });
   await swept;
-  const cut = heldFilesWorkspace(workspace, redact, undefined, say);
+  const held = heldFilesWorkspace(workspace, redact, undefined, say);
+  const cut = options.folder !== "agent" && claim.beforeExec ? execMarked(held, claim.beforeExec) : held;
   let ended: Promise<void> | undefined;
   return { workspace: cut, ...(made ? { rootMade: true as const } : {}), end: () => (ended ??= sweep("end")) };
 }
