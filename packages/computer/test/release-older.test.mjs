@@ -3,7 +3,7 @@
 // when a higher epoch holds the run. No Docker, no daemon.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { EPOCH_LABEL, RUN_LABEL, releaseOlder, runLabels } from "../dist/index.js";
+import { EPOCH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, releaseOlder, runLabels } from "../dist/index.js";
 import { fakeComputers } from "./fake-computer.mjs";
 
 const SPEC = { image: "debian:bookworm-slim", lifetimeMs: 600_000, network: "none" };
@@ -118,6 +118,19 @@ test("releaseOlder re-checks each computer's run label: a list that ignores the 
 	assert.deepEqual(result.value.kept, [refs.a3]);
 	assert.deepEqual(released(), [refs.a1.name]);
 	assert.deepEqual(alive().sort(), names([refs.a3, refs.b1, refs.b7, refs.nolabel]));
+});
+
+test("a computer with a role of its own beside the run's is passed over at every epoch: a delete of it that would fail stops nothing", async () => {
+	const { provider, refs, released, alive } = await setup([
+		["a1", "a", 1],
+		["second", "a", { [EPOCH_LABEL]: "1", [RUN_ROLE_LABEL]: "offload" }],
+		["later", "a", { [EPOCH_LABEL]: "9", [RUN_ROLE_LABEL]: "offload" }],
+		["a2", "a", 2],
+	], { failRelease: { [RUN_ROLE_LABEL]: "offload" } });
+	const result = await releaseOlder(provider, "a", 2);
+	assert.deepEqual(result, { ok: true, value: { released: [refs.a1], detached: [], kept: [refs.a2], unproven: [], leftovers: [] } });
+	assert.deepEqual(released(), [refs.a1.name]);
+	assert.deepEqual(alive().sort(), names([refs.second, refs.later, refs.a2]));
 });
 
 test("a computer listed with no run label at all is another run's: never released", async () => {

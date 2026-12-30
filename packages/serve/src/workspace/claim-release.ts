@@ -20,6 +20,12 @@ export class ClaimRelease {
     return (this.#keeping ??= start());
   }
 
+  /** The reservation as it reads after its row was written again. */
+  rewritten(reservation: Reservation): Reservation {
+    this.#keeping = Promise.resolve(reservation);
+    return reservation;
+  }
+
   /** Release and leave remove a reservation whose park never followed.
    *  A failed attempt has no row for them to remove. */
   reserved(): Promise<Reservation | undefined> | undefined {

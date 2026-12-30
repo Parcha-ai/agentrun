@@ -22,6 +22,9 @@ export interface Submission {
   /** For a `carry` withdraw of a placed prompt or follow-up its CLI never recorded (process/settle.ts `unsent`):
    *  its text is carried as an unplaced one's is, and it stays placed, so nothing sends it on its own. */
   unsent?: true;
+  /** Who wrote it when the person did not, as the host named it (AdapterSession.send). Absent: the person's own, or a
+   *  record of before a harness kept it. */
+  origin?: { readonly [key: string]: unknown };
   receivedAt: Date;
 }
 

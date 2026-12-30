@@ -37,6 +37,7 @@ import { GITHUB_API } from "../github.js";
 import { githubTokenOf } from "../learning-judge.js";
 import { MIN_SECRET } from "../redact/secrets.js";
 import { held } from "./held.js";
+import { keepValue, type KeepDeps } from "./kept-values.js";
 
 /** The one value RunCreate's `github` takes: the run's GitHub token comes from its operator's launch hook. */
 export const GITHUB_OPERATOR = "operator";
@@ -123,11 +124,15 @@ export interface OperatorGithubTokens {
 }
 
 /** A claim's operator tokens over `ask`. `hold`: each new token, before any command is handed it (the redactor's carry).
+ *  `keep`: each new token, kept sealed with what the run's launch handed it (kept-values.ts) before any command is handed
+ *  it, so a served read of the run's files cuts it too; one not kept is handed to no command, and is kept at the next
+ *  command's ask instead of asking for another (none: a run's own process, whose runner kept it). It says why a token
+ *  was not kept, else nothing.
  *  `revoke`: each token at the release (none: a run's own process, whose runner revokes them); it says why a token was
  *  not confirmed revoked, else nothing. `run`: the run the log names.
  *  `identify`: the App a token belongs to, asked before the token is handed on, once more at once when it names none; a
  *  named App is kept, a failure is not (none: a run's own process, whose runner's tokens carry it). */
-export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly revoke?: (token: string) => Promise<string | void>; readonly run?: string; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
+export function operatorGithubTokens(options: { readonly ask: OperatorAsk; readonly hold: (token: string) => void; readonly keep?: (token: string) => Promise<string | void>; readonly revoke?: (token: string) => Promise<string | void>; readonly run?: string; readonly identify?: (token: string) => Promise<OperatorIdentity | undefined>; readonly now?: () => number }): OperatorGithubTokens {
   const now = options.now ?? Date.now;
   const handed = new Set<string>();
   let held: OperatorToken | undefined;
@@ -145,8 +150,12 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
     return identity;
   };
   const lasts = (one: OperatorToken | undefined): one is OperatorToken => one !== undefined && one.expiresAt - now() >= RENEW_UNDER_MS;
+  // A token given and not kept (`keep`): tried again at the next command, while it lasts.
+  let unkept: OperatorToken | undefined;
+  let saidWhy: string | undefined;
   const ask = async (): Promise<OperatorToken | undefined> => {
-    const got = await options.ask().catch(() => undefined);
+    const got = lasts(unkept) ? unkept : await options.ask().catch(() => undefined);
+    unkept = undefined;
     if (got && tokenShaped(got.token) && Number.isFinite(got.expiresAt)) {
       // Held before anything else sees it, even one too short to hand on: it is revoked at the release like any other.
       if (!handed.has(got.token)) options.hold(got.token);
@@ -154,6 +163,16 @@ export function operatorGithubTokens(options: { readonly ask: OperatorAsk; reado
       // Landed after the release began: the release, which waits on this ask, revokes it with the rest.
       if (released) return undefined;
       if (lasts(got)) {
+        const why = await options.keep?.(got.token).catch(() => "keeping it failed");
+        if (why !== undefined) {
+          unkept = got;
+          // Once for a reason, not at every command that asks.
+          if (why !== saidWhy && !released) console.warn(`[runner] ${options.run ? `run ${options.run}: ` : ""}its operator's GitHub token was not kept with its launch secrets (${why}): its commands get none until it is`);
+          saidWhy = why;
+          return undefined;
+        }
+        saidWhy = undefined;
+        if (released) return undefined;
         const app = await identified(got.token);
         return (held = app ? { ...got, identity: app } : got);
       }
@@ -252,19 +271,20 @@ export async function revokeInstallationToken(token: string, api: string = GITHU
 /** What a claim's operator tokens are asked through: the store's settings (the server's row says whether it has a launch
  *  hook), the data directory (a runner beside the server asks it in its process), the runner's seal key (it opens the
  *  relay's sealed answer; none in a run's own process, which asks its runner instead), and GitHub's API (a test's fake). */
-export type OperatorGithubDeps = { readonly store: { readonly settings: Parameters<typeof githubTokenOf>[0] }; readonly sealKey?: Buffer | undefined; readonly data: string; readonly githubApi?: string | undefined };
+export type OperatorGithubDeps = { readonly store: { readonly settings: Parameters<typeof githubTokenOf>[0] } & KeepDeps["store"]; readonly sealKey?: Buffer | undefined; readonly data: string; readonly githubApi?: string | undefined };
 
 /** Run `run`'s operator tokens for one claim, each handed to `hold` (which holds it in the claim's redactors and carries
  *  it for the run, so its journal is cut of it):
  *  in a run's own process (no seal key, a runner to ask: held.ts), its runner's, which asks, holds and revokes them too;
  *  in a runner, asked of the server's launch hook (githubTokenOf), each revoked at the release. */
-export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runId: string; readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, hold: (token: string) => void): OperatorGithubTokens {
+export function runOperatorGithub(deps: OperatorGithubDeps, run: { readonly runId: string; readonly epoch: number; readonly agentId: string; readonly labels: Readonly<Record<string, string>> }, hold: (token: string) => void): OperatorGithubTokens {
   const runner = deps.sealKey === undefined ? held() : undefined;
   if (runner) return operatorGithubTokens({ ask: () => runner.githubToken(), hold });
   const ask = githubTokenOf(deps.store.settings, deps.data, { sealKey: deps.sealKey });
   return operatorGithubTokens({
     ask: () => ask({ kind: "github_token", agent_id: run.agentId, run_id: run.runId, labels: { ...run.labels } }),
     hold,
+    keep: (token) => keepValue(deps, run, token),
     run: run.runId,
     revoke: (token) => revokeInstallationToken(token, deps.githubApi),
     identify: (token) => installationIdentity(token, deps.githubApi),

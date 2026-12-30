@@ -8,7 +8,7 @@ import { listFiles, WALK_DEPTH } from "../dist/run-files.js";
 import { readRunFile } from "../dist/run-reads-over-store.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { readOnlyWorkspace } from "../dist/workspace/server-run-workspace.js";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 
 const ROOT = "agents/a/runs/r/work";
 
@@ -59,6 +59,18 @@ test("individual run reads ask Archil for the full key, even for a cut, HEAD or 
     await assert.rejects(read(name, "GET"), { code: "not_found" });
     assert.ok(listings(disk).slice(before).every((call) => call.prefix === `${ROOT}/${name}`));
   }
+});
+
+test("a link a command made in the run's folder is 404 when it is read, cut or not; a disk that can't answer is no 404", async () => {
+  const disk = diskOf(["out/real.txt"]);
+  disk.links.set(`${ROOT}/out/link.txt`, "real.txt");
+  const deps = { withheld: async () => false, runWorkspace: async () => readOnlyWorkspace(archilWorkspace(disk, ROOT)), cutValues: async () => ({ values: [] }), cut: async (text) => text };
+  const read = (query = "") => readRunFile({}, "r", "out/link.txt", { method: "GET", headers: {} }, { writeHead: () => assert.fail("a head was sent") }, new URL("http://x/" + query), deps);
+  for (const query of ["", "?cut=run"]) await assert.rejects(read(query), (error) => error.code === "not_found" && error.status === 404, query);
+  disk.links.clear();
+  disk.files.set(`${ROOT}/out/link.txt`, Buffer.from("text"));
+  disk.getRange = async () => { throw new FakeDiskError(500, "InternalError", "the disk is not well"); };
+  for (const query of ["", "?cut=run"]) await assert.rejects(read(query), (error) => error.code === "UNAVAILABLE", query);
 });
 
 /** The workspace as the walk reads it: its listings one folder at a time, no flat listing. */

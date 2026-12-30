@@ -4,7 +4,8 @@
 //
 //   computerd [stdio]                  relay stdin and stdout to the app: the computer protocol's stdio binding
 //   computerd hello                    print the app's hello (its features, with the reason each is off)
-//   computerd pair SERVER CODE [NAME]  pair this Mac with a server, by the code its console shows, so the app dials it
+//   computerd pair SERVER CODE [NAME]  pair this Mac with a server, by the code its console shows, so the app dials it;
+//                                      asks first whose computer it becomes (--yes: a script at a server of its own)
 //   computerd unpair                   forget the server and the token
 //
 // pair and unpair are control calls on the app's socket: the agent pairs, in the login session, so its token goes into
@@ -89,15 +90,17 @@ func control(_ method: String, _ params: JSON?) -> JSON {
 	}
 }
 
-let usage = "usage: computerd [stdio] | hello | pair SERVER CODE [NAME] | unpair"
+let usage = "usage: computerd [stdio] | hello | pair [--yes] SERVER CODE [NAME] | unpair"
 let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case nil, "stdio": relay()
 case "hello": hello()
 case "pair":
-	guard args.count == 3 || args.count == 4 else { fail("usage: computerd pair https://<server> <code from its console> [a name for this Mac]") }
-	let params = PairParams(server: args[1], code: args[2], name: args.count == 4 ? args[3] : nil)
-	let reply = control(Control.pair, try? Coders.json(params))
+	guard let typed = PairByLine.typed(Array(args.dropFirst())) else { fail("usage: computerd pair [--yes] https://<server> <code from its console> [a name for this Mac]") }
+	let reply: JSON
+	do {
+		reply = try PairByLine.run(typed.params, yes: typed.yes, read: isatty(0) == 1 ? { readLine() } : nil, say: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) }) { control($0, try Coders.json($1)) }
+	} catch { fail((error as? RPCError)?.message ?? "\(error)") }
 	print("paired with \(reply["server"]?.stringValue ?? "?") as computer \(reply["computer"]?.stringValue ?? "?")")
 	exit(0)
 case "unpair":
