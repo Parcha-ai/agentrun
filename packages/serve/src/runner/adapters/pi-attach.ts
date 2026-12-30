@@ -520,8 +520,9 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           }
           if (type === "abort") {
             const before = taken;
+            // A stop its client was told failed is not tried again behind it: its next one would be a second.
             let found = false;
-            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), refused);
+            const stopped = Promise.resolve().then(() => door.interrupt()).then((did) => ((found = did === true), answer()), (error: unknown) => ((found = true), refused(error)));
             const held = waiting > 0 ? Promise.all([turns, stopped]).then(() => (taken > before && !found ? door.interrupt() : undefined)).catch(() => undefined) : turns;
             turns = Promise.all([held, stopped]).then(() => undefined);
             return;
