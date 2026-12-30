@@ -44,7 +44,7 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
   const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
   if (asleep.size === 0) return new Map();
   const agents = [...new Set(asleep.values())];
-  const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
+  const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.ofAgents(agents))
     .filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
   // A run reads as archived with its agent: whether a person archived the run itself is on its row alone.
   const itself = new Set<string>();

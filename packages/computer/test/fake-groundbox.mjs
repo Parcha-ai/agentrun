@@ -5,7 +5,8 @@
 // its exec id, and keeps the command and its whole output when a socket goes; output comes as base64 with `seq`, the
 // position just after each chunk; `attach` reads on from a position; a close with 1000 before the exit, and `kill`,
 // end the command (as the image's user: here, whoever runs the tests); a message over 1 MiB closes the socket. The
-// plain exec (POST /v1/sandboxes/{id}/exec): `args` with `stdin_base64` given whole, then its exit code and output.
+// plain exec (POST /v1/sandboxes/{id}/exec): `args` with `stdin_base64` given whole and
+// the variables of `env`, then its exit code and output.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
@@ -155,10 +156,10 @@ export function fakeCommands() {
 		});
 		return socket;
 	};
-	/** POST .../exec: args with stdin_base64 given whole; the answer once it has ended. */
+	/** POST .../exec: args with stdin_base64 given whole and env's variables; the answer once it has ended. */
 	const exec = (body) =>
 		new Promise((answer) => {
-			const child = spawn(body.args[0], body.args.slice(1), { stdio: ["pipe", "pipe", "pipe"] });
+			const child = spawn(body.args[0], body.args.slice(1), { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, ...body.env } });
 			const out = { stdout: [], stderr: [] };
 			for (const stream of ["stdout", "stderr"]) child[stream].on("data", (bytes) => out[stream].push(bytes));
 			child.stdin.on("error", () => {});

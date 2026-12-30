@@ -91,6 +91,25 @@ export async function until(check, what, ms = 5_000, report) {
   }
 }
 
+/** The runs of a test's loops. `of`: `createLoop`, each run its loops start counted. `ended`: once every one has ended, one
+ *  whose claim was lost too: a runner's close does not wait for that one, and it writes in the run's folder as it ends. */
+export function runsOfLoops() {
+  const going = new Set();
+  return {
+    of: (createLoop) => (deps) => {
+      const loop = createLoop(deps);
+      return { ...loop, start(claim) {
+        const run = loop.start(claim);
+        going.add(run);
+        const ended = () => going.delete(run);
+        void run.then(ended, ended);
+        return run;
+      } };
+    },
+    ended: () => until(() => going.size === 0, "every loop's run has ended", 30_000),
+  };
+}
+
 /** Waits until the person's message of command `id` reached pi: queued behind the work in flight, or already placed. Its
  *  row is taken only as pi places it. */
 export const queuedInPi = async (server, id, what, ms) => {

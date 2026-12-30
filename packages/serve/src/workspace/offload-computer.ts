@@ -476,6 +476,7 @@ export function withOffload(own: ClaimComputer, second: OffloadComputers): Claim
     ...(own.settle ? { settle: beside("the run is ending", own.settle, "pay") } : {}),
     ...(own.ending ? { ending: () => (void second.letGo("the run is ending"), own.ending!()) } : {}),
     ...(own.park ? { park: beside("the run rests", own.park) } : {}),
+    ...(own.parkUnsaved ? { parkUnsaved: beside("the run ended", own.parkUnsaved) } : {}),
     ...(own.leave ? { leave: beside("this runner lost the run", own.leave) } : {}),
     ...(own.keepRow ? { keepRow: beside("the run rests", own.keepRow, "pay") } : {}),
   };

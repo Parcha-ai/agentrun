@@ -299,6 +299,7 @@
       "changed": [
         "PUT /agents/{agent_id}/definition",
         "GET /runs/{run_id}/timeline",
+        "GET /runs/{run_id}",
         "GET /agents",
         "GET /agents/{agent_id}/runs",
         "GET /agents/{agent_id}",
@@ -310,7 +311,6 @@
         "POST /runs/{run_id}/messages",
         "POST /agents/{agent_id}/runs",
         "POST /agents",
-        "GET /runs/{run_id}",
         "GET /usage"
       ],
       "fields": [
@@ -460,6 +460,7 @@
         "Run.not_exportable",
         "Run.warnings",
         "Run.claim",
+        "Run.claim_history",
         "Run.place",
         "Run.computer",
         "Run.learning",
@@ -1743,7 +1744,23 @@
             "$ref": "#/components/responses/Unavailable"
           }
         },
+        "parameters": [
+          {
+            "name": "claims",
+            "in": "query",
+            "required": false,
+            "description": "`whole`: a run that ended or was stopped says each claim that held it (`claim_history`). Absent, the answer names none.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "whole"
+              ]
+            }
+          }
+        ],
+        "x-agentrun-options-second": "It shipped as (run_id, options) before it took `claims`: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
+          "claims": "claimhistory/1",
           "responses": "purge/1"
         },
         "x-agentrun-audience": "customer"
@@ -75063,6 +75080,11 @@
                 ],
                 "format": "date-time",
                 "description": "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it."
+              },
+              "left_out": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known."
               }
             },
             "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
@@ -75216,6 +75238,44 @@
             },
             "description": "The runner holding the run now, when one does (a running run): its id, the claim's count, and when the claim runs out. Null when no runner holds the run.",
             "x-agentrun-serve": "claim/1"
+          },
+          "claim_history": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "runner",
+                "epoch",
+                "from",
+                "until"
+              ],
+              "properties": {
+                "runner": {
+                  "type": "string",
+                  "description": "The id of the runner process that held the run, as `claim.runner` said it."
+                },
+                "epoch": {
+                  "type": "integer",
+                  "description": "The claim's count, as `claim.epoch` said it."
+                },
+                "from": {
+                  "type": "string",
+                  "format": "date-time",
+                  "description": "When the runner claimed the run."
+                },
+                "until": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "When the claim ended or stopped the run; after a look-back this is later than the run's `ended_at`, as the claim goes on until the look-back is done. Null for every other claim, whose end is not given: the run parked, was handed back, or its runner was lost, or a later message opened the run again. Such a claim ended some time before the next claim's `from` if there is one, and the run may have waited unheld between the two."
+                }
+              }
+            },
+            "description": "On a run read that asks for it (GET /v2/runs/{run_id}?claims=whole), once the run has ended or was stopped: each claim that held it, oldest first. Absent on every other read and on a list, while a runner still looks back at the ended run, and for a run with no claim on record (never claimed, imported, or claimed before claims were recorded); claims that old are missing from it.",
+            "x-agentrun-serve": "claimhistory/1"
           },
           "place": {
             "oneOf": [
