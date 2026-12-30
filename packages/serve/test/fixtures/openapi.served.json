@@ -70734,7 +70734,7 @@
                               "work_needs_usd": {
                                 "type": "number",
                                 "minimum": 0,
-                                "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
+                                "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
                               },
                               "least_cap_usd": {
                                 "type": "number",
@@ -75359,7 +75359,7 @@
                   "work_needs_usd": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",
@@ -78184,7 +78184,7 @@
                   "work_needs_usd": {
                     "type": "number",
                     "minimum": 0,
-                    "description": "Room under the cap for the refused model request at its standalone bounds, with uncached input, to go without a wrap-up note and for its first tool call to pass the wrap-up gate. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
+                    "description": "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts, any computer hold renewed on wake and the cost of the raise message. Absent when unknown, for paid tool refusals and on a plan."
                   },
                   "least_cap_usd": {
                     "type": "number",
