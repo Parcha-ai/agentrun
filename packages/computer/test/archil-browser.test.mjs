@@ -110,7 +110,7 @@ test("another process with the same key connects to it, and one with another key
 	const first = value(await provider.connect(ref));
 	const second = value(await make().connect(ref));
 	assert.equal(second.cdp.headers["x-agentrun-browser-secret"], first.cdp.headers["x-agentrun-browser-secret"]);
-	refused(await make({ apiKey: "another-test-key" }).connect(ref), "gone", /no longer answers.*HTTP 401/);
+	refused(await make({ apiKey: `${KEY}-another` }).connect(ref), "gone", /no longer answers.*HTTP 401/);
 });
 
 test("a network that is not a list of exact names is refused before any call, and never made open", async (t) => {
@@ -212,6 +212,19 @@ test("a create cut off while the browser starts deletes its sandbox", async (t) 
 	assert.deepEqual(left(fake), []);
 	refused(await provider.create(SPEC, { ...request(), signal: AbortSignal.abort() }), "aborted", /before Archil was called/);
 	assert.equal(fake.named("create").length, 1);
+});
+
+test("a create cut off once its browser runs, while the list of others is still read, deletes its sandbox", async (t) => {
+	const { fake, provider } = setup(t);
+	const abort = new AbortController();
+	// The first list is the one before the create; the second never answers.
+	fake.vendor.fail("list", { after: 1, hang: true });
+	const making = provider.create(SPEC, { ...request(), signal: abort.signal });
+	while (fake.started.size === 0) await new Promise((done) => setImmediate(done));
+	await new Promise((done) => setTimeout(done, 50));
+	abort.abort();
+	refused(await making, "aborted", /its sandbox was deleted/);
+	assert.deepEqual(left(fake), []);
 });
 
 test("a create whose answer is lost finds the sandbox it made by its own attempt, and deletes that one alone", async (t) => {

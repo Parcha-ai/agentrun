@@ -296,9 +296,11 @@ export class ArchilBrowserProvider implements ComputerProvider {
 
 		const settings = JSON.stringify({ only: only.value, secret: this.#secretOf(id), deadline: deadline.toISOString(), window: spec.browser?.viewport ?? VIEWPORT });
 		const [started, listed] = await Promise.all([this.#start(id, settings, signal), this.#named(name, signal)]);
-		if (!started.ok) {
+		// A caller that stopped while the list was read is given no browser, as one that stopped before it ran.
+		const running = started.ok && signal?.aborted ? fail("aborted", "create was aborted once its browser ran") : started;
+		if (!running.ok) {
 			this.#requests.end(request);
-			return fail(started.error.code, `${started.error.message}; ${await this.#undo(id)}`);
+			return fail(running.error.code, `${running.error.message}; ${await this.#undo(id)}`);
 		}
 		// Another process may have made one for the same request in the same moment: every one of them keeps the oldest.
 		const mine = { id, labels: {}, createdAt: new Date().toISOString() };
