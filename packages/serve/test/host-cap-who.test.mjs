@@ -27,7 +27,6 @@ test("an app's key, one that names a person and the owner's session are refused 
   const before = await written();
   const callers = {
     "an app's key": (method, path, body) => api(method, path, body, { authorization: `Bearer ${key}` }),
-    "an app's key that names a person": (method, path, body) => api(method, path, body, { authorization: `Bearer ${key}`, "agentrun-caller": "someone" }),
     "the owner's session": page,
   };
   for (const [who, ask] of Object.entries(callers)) {
@@ -37,6 +36,12 @@ test("an app's key, one that names a person and the owner's session are refused 
       assert.match(answer.body.error.message, /host_cap/);
     }
     assert.deepEqual(await written(), before, who);
+  }
+  // An app's key that names a person is refused for the name, before its body is read.
+  for (const [method, path, body] of [["POST", "/agents/asks/runs", { ...start, host_cap }], ["PATCH", `/runs/${run}`, { max_cost_usd: 7, host_cap }]]) {
+    const answer = await api(method, path, body, { authorization: `Bearer ${key}`, "agentrun-caller": "someone" });
+    assert.deepEqual([answer.status, answer.body.error?.code], [400, "bad_request"], JSON.stringify(answer.body));
+    assert.deepEqual(await written(), before);
   }
   // The field is what is refused: each of them raises the cap without it.
   let cap = 7;
@@ -65,8 +70,8 @@ test("the backend's own token, which must name a workspace, sends host_cap at a 
   assert.equal(more.status, 200, JSON.stringify(more.body));
   assert.deepEqual(await raises(theirs.body.run_id), [{ usd: 20, rate: 1.7 }]);
   // A run exports once it has ended.
-  assert.equal((await asked("POST", `/runs/${theirs.body.run_id}/cancel`)).status, 202);
-  for (let look = 0; look < 100 && (await asked("GET", `/runs/${theirs.body.run_id}`)).body.poll_after_ms !== 0; look++) await new Promise((next) => setTimeout(next, 100));
+  const claim = await store.claim(theirs.body.run_id, "runner-test", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: Date.now() });
   for (const path of ["", "/timeline", "/export"]) {
     const read = await asked("GET", `/runs/${theirs.body.run_id}${path}`);
     assert.equal(read.status, 200, path);
