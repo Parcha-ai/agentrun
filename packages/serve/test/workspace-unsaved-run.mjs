@@ -75,7 +75,7 @@ export const PRICES = { AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" 
 async function sayLost(store, claim) {
   const journal = store.journal(claim);
   const root = await journal.conversation(1, BACKGROUND_CONTEXT);
-  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, "c1") } }], BACKGROUND_CONTEXT);
+  await commitWrites(journal, [...(root ? [] : [{ type: "conversation", value: { id: 1 } }]), { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: FOLDER_SYNC_FAILED, data: lostNote({ code: "failed" }, "daytona", 45_000, (text) => text, "c1") } }], BACKGROUND_CONTEXT);
 }
 
 /** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of

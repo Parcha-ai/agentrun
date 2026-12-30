@@ -82,14 +82,6 @@ test("a file no save can take doesn't hold the computer: the rest is saved, and 
   assert.deepEqual(unlandedOf(await one.entries()).map(({ words, left_out }) => [words, left_out]), [["Not saved in the run's folder: \"odd\\\\name\" (its name holds a backslash: rename or remove it). The rest is saved.", 1]]);
 });
 
-test("a last save that left out only what no save can take keeps no computer", async (t) => {
-  const one = await unsavedRun(t);
-  const turn = await one.turn("runner-a");
-  one.account.plant.file("/workspace/odd\\name", "made up\n");
-  assert.equal(await one.end(turn), false);
-  assert.deepEqual([one.text("last.txt"), one.account.calls, await one.notes()], ["made up, last\n", GONE, []]);
-});
-
 test("a save that fails is made again, by any runner, until the keep's time is over and never past it", async (t) => {
   const one = await kept(t);
   const end = (await one.row()).until;

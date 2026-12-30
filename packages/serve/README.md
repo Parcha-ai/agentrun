@@ -5678,8 +5678,23 @@ completed, failed, stopped or cancelled. The run is over at once, for its status
 saves the files out of the sandbox, and the sandbox goes as soon as they are saved. Until then the run's read says
 `saving`. Where files are still missing after that, it goes on saying so (`folder_sync_failed`).
 
-  does one whose files could not be saved in the ten minutes. An agent's runs keep three at once at most. A folder over its
-  limits keeps none, nor does a save that left out only what can't be saved (`left_out` in `folder_sync_failed`).
+- **The next message comes first.** It has the sandbox at once, a save under way or not, and its files are saved while the
+  turn works. The turn's end waits for them as for any save.
+- **A pause.** The sandbox of a run that waits for a person is kept for the answer as ever, and its files are saved
+  meanwhile.
+- **A cancel that keeps nothing.** `POST /v2/runs/{run_id}/cancel?at_once=true` has the sandbox go with the turn, whatever
+  is unsaved. It counts for a run that already ended too, and ends a save under way. Only the server's own token may send
+  it, for no person; `features.cancel_at_once` says that the server takes it. The sandbox of a run or an agent that is
+  deleted goes at once without it.
+- **Who saves.** Any runner, at most two such saves at a time; the rest wait for a runner with room. A runner that stops
+  gives its save to the next one.
+- **Files changed by hand.** A file of that run you write or delete through the workspace disk's file API in the meantime
+  stays as you left it: the rest is saved, and the run goes on saying that files may be missing. While a save is under way
+  such a change answers 409 `home_busy`; send it again.
+- **What it doesn't cover.** A sandbox that does not answer, whose programs can't all be ended, or whose time has no
+  price in this server's settings goes as ever. An agent's runs keep three at once at most and a workspace's ten; one with
+  a GPU stays two minutes. A folder over its limits keeps none, nor does a save that left out only what can't be saved
+  (`left_out` in `folder_sync_failed`).
 - **What it costs.** The provider bills the kept time to its account; it is counted to no run.
 - **What the log says.** `unsaved_files_keep` (kept, or why not), `unsaved_files_save` (what came of each save) and
   `unsaved_files_keep_over` (how it ended and after how many seconds).
