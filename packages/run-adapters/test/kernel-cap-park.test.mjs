@@ -173,3 +173,17 @@ test("the displayed spend and hold leave room at the strict note threshold after
   const raised = capOn(p.spent_usd + p.held_usd + p.work_needs_usd, { spentUsd: 0.03000098 }).cap;
   assert.equal(raised.note(modelRequest(SONNET, 30_000, 4_096)), undefined);
 });
+
+test("a park covers the higher typical cost on either side of booking the request", () => {
+  const model = { id: "faux", api: "openai-responses", price: { input: 0, output: 125 }, outputCeiling: 1_000 };
+  const request = modelRequest(model, 0, 1_000, { alone: { inputTokensMax: 0 } });
+  // The first answer sets the typical cost until the $0.125 request becomes the only warm answer.
+  for (const [first, need] of [[0.02, 0.375], [0.25, 0.75]]) {
+    const capUsd = first + 0.01;
+    assert.throws(() => capRule.judge(request, { capUsd, spentUsd: first, heldUsd: 0, costs: [first] }), (error) => {
+      assert.ok(error instanceof CapRefused);
+      assert.equal(parkOf(error, capUsd).pending.work_needs_usd, need);
+      return true;
+    });
+  }
+});
