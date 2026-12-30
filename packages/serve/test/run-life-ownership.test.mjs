@@ -77,11 +77,12 @@ async function record(dialect) {
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
 // a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
-// It reads the run's labels in the same SELECT. Include SQL whitespace, locks, parameters in bind order, fence
-// expectations and transaction options.
+// It reads the run's labels in the same SELECT. A release that parks the run ends a place shared with it: one UPDATE of
+// settings, right after the move of the epoch and under the same row lock. Include SQL whitespace, locks, parameters in
+// bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "b3ad22b0f02afb401f9d10696c481368fc7f47bd6f52ed44ea08f7716cb8fcc2"],
-  [postgresDialect("ownership"), "030094d9b87417bf157fca786121ad1f6daccb7ad019f3fe10ea3633c95a4c90"],
+  [SQLITE, "a37e59463b2044a727e4ac1b60d0039bbff7f052dd1e40e0a48cd91a9cdc35dd"],
+  [postgresDialect("ownership"), "bbb1d41659760cf4ec4947e35e67212b49117f6fed3ad1a6d04273cc454c0acd"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
