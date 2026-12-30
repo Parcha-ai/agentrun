@@ -1678,8 +1678,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const leftToClaim = (): boolean => leftForNextTurn && heldNow === undefined && computerNow === undefined && specNow?.neverWaits === undefined && attached.pauses !== false && !attached.busy?.();
     const waitingNotice = (): string => {
       const busy = attached.busy?.() === true;
-      const checkout = attached.pauses === false;
-      if (busy && checkout) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and this terminal is closed.";
+      const stays = attached.pauses === false || heldNow !== undefined || computerNow !== undefined || specNow?.neverWaits !== undefined;
+      if (busy && stays) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended and this terminal is closed.";
       if (busy) return "A message that connects a tool server waits. It runs, with everything sent after it, once the running command has ended.";
       return "A message that connects a tool server waits. It runs, with everything sent after it, once this terminal is closed.";
     };
