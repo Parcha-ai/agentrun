@@ -1446,7 +1446,7 @@ test("trigger and server inputs are dim notices, and only the person's own echo 
   assert.equal(screen.editor.getText(), words);
   assert.equal(boxes().length, 1);
   echo({ ...user("one\x1b[2J\ntwo\u200dthree"), origin: "trigger" });
-  const trigger = "agentrun: this came from a trigger, not from a person:";
+  const trigger = "agentrun: this came in through a trigger:";
   const server = "agentrun: the server wrote this:";
   assert.equal(chatText(screen), ["first message", trigger, words, server, words, trigger, "one[2J", "two\u200dthree"].join("\n"));
   const lines = screen.chat.render(110);

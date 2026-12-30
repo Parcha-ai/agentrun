@@ -26,10 +26,10 @@ import type { Conversation, ConversationView, ConversationWindow, Cursor, EntryI
 import type { AttachDoor } from "../codex-run-front.js";
 import { capSaid } from "../cap-terminal.js";
 import { LEGACY_CAP_REFUSAL_PREFIX, legacyCapRefusal, requestOutcomeOf } from "../../timeline/legacy-cap-refusal.js";
-import { HOST_PHASE, originOf } from "../../timeline/index.js";
+import { HOST_PHASE } from "../../timeline/index.js";
 import { tooLongWords } from "../../too-long.js";
 import { KINDS } from "../journal-kinds.js";
-import { recordCallRunsOf, recordMessagesOf, recordTurnOf } from "./record-attach.js";
+import { recordCallRunsOf, recordMessagesOf, recordTurnOf, withInputOrigin } from "./record-attach.js";
 
 type Frame = Record<string, unknown>;
 
@@ -134,16 +134,9 @@ function piMessagesOf(entry: EntryRecord): Frame[] {
   if (entry.kind === HOST_PHASE && entry.model?.length) return [{ role: "assistant", content: [], stopReason: "aborted" }];
   const role = SHOWN.get(entry.kind);
   if (role === undefined) return [];
-  const messages = ((entry.model ?? []) as readonly unknown[]).filter((message): message is Frame => isObject(message) && message.role === role).map(shown);
-  if (role === "user") {
-    const origin = entry.kind === KINDS.input && isObject(entry.data) ? originOf(entry.data.origin)?.kind : undefined;
-    for (const message of messages) {
-      // Only the host's entry can supply this field, never the message itself.
-      if (origin) message.origin = origin;
-      else delete message.origin;
-    }
-  }
-  return messages;
+  return ((entry.model ?? []) as readonly unknown[])
+    .filter((message): message is Frame => isObject(message) && message.role === role)
+    .map((message) => role === "user" ? withInputOrigin(entry, shown(message)) : shown(message));
 }
 
 /** The messages waiting for the turn, split by how each goes in (pi's inbox; a write is none). */

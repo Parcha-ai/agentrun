@@ -640,7 +640,7 @@ test("POST whose answer is lost repeats with the same Idempotency-Key", { timeou
   assert.doesNotMatch(after, /send the same words again/, "resend prompt gone once taken");
 });
 
-const WENT_ON = "agentrun: the run went on by itself and answered:";
+const WENT_ON = "agentrun: the run went on meanwhile and answered:";
 
 for (const paused of [false, true]) test(`a run that ${paused ? "pauses idle" : "ends"} again between reads shows one notice above its new answer`, { timeout: 30_000 }, async (t) => {
   const stand = await standIn(t, { answers: (n) => n === 1 ? undefined : 404, status: paused ? "working" : "completed", reads: () => undefined });

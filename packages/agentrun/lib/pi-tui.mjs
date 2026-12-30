@@ -189,7 +189,7 @@ class Footer {
 }
 
 const originNotice = (message) => {
-  if (message.origin === "trigger") return "agentrun: this came from a trigger, not from a person:";
+  if (message.origin === "trigger") return "agentrun: this came in through a trigger:";
   if (message.origin === "server") return "agentrun: the server wrote this:";
 };
 
@@ -799,7 +799,7 @@ export class PiScreen {
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) {
       // A local send leaves the park before dialing. Still parked, we missed a whole turn between reads.
-      if (this.park?.mode === "completed" || this.park?.mode === "paused") this.say("agentrun: the run went on by itself and answered:");
+      if (this.park?.mode === "completed" || this.park?.mode === "paused") this.say("agentrun: the run went on meanwhile and answered:");
       this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     } else this.clearStreaming(false);
     if (mode === "completed" && this.queued) {
