@@ -440,8 +440,10 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         followUps.add(requestId);
         personWritten = true;
       }),
-    steered: (input, requestId, origin) =>
-      inTurn(async () => {
+    steered: (input, requestId, origin) => {
+      // Said before the model took the message: its row stands before the message's.
+      if (answer === undefined && text.trim() !== "") void flushText(undefined, true).catch(() => undefined);
+      return inTurn(async () => {
         if (followUps.has(requestId)) return;
         const entry = origin
           ? { entry: { kind: KINDS.input, data: { origin, requestId, at: now() } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } }
@@ -450,7 +452,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         else if ("entry" in entry) await harness.commit((tx) => tx.appendEntry(root.id, entry.entry as never), context);
         else await append(entry.kind, entry.data);
         followUps.add(requestId);
-      }),
+      });
+    },
     message: (input, origin, commandId, requestId) =>
       inTurn(async () => {
         if (origin) await startsTurn({ entry: { kind: KINDS.input, data: { origin, ...(requestId ? { requestId } : {}) } as unknown as JsonValue, model: [{ role: "user", content: input, timestamp: now() }] } });

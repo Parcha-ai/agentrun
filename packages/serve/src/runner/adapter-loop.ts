@@ -107,9 +107,10 @@ type EndCost = Required<Pick<EndData, "costUsd" | "costUpperBound">>;
 /** Whether anyone wrote in the run after its first input (a person's follow-up, steer, answer to its question or declined
  *  approval's words, or a trigger's message): pi's user entries with no origin or a trigger's (MESSAGE_ORIGIN read as the
  *  Timeline reads it) and a CLI record's person, steer and trigger messages. The server's own messages (a raised cap, an
- *  approval, a handback, a retry, a continue) are not. A run someone wrote in is theirs to watch: a turn of theirs that
+ *  approval, a handback, a retry, a continue) are not, nor is a person's message that joined a turn in flight:
+ *  that turn still owes its answer. A run someone wrote in is theirs to watch: a turn of theirs that
  *  shows nothing (a CLI's /compact, a trigger's message that needs no reply) ends as it is, never asked to go on. */
-const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
+export const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
   const originAt = originMatcher();
   let inputs = 0;
   for (const entry of entries) {
@@ -119,6 +120,8 @@ const someoneWrote = (entries: readonly EntryRecord[]): boolean => {
     inputs += 1;
     if (inputs === 1) continue;
     const origin = entry.kind === "pi.user" ? marked : originOf(data?.origin);
+    // On pi, an entry the running turn placed is a steer's (journal-reader.ts messagesOf).
+    if (entry.kind === "pi.user" ? origin === undefined && entry.byTaskId !== undefined && asksWords(entry) : joinedTurn(entry)) continue;
     if (origin === undefined || origin.kind === "trigger" || origin.reason === "approval_declined") return true;
   }
   return false;
@@ -137,7 +140,7 @@ import { endedOnModelLogin, MODEL_LOGIN_FAILURES, modelLoginStop } from "../mode
 import { answerText, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
-import { agentEntriesOf, approvalOf, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, KernelFault, lastAnswerText, Parked, placesSubmission, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
+import { agentEntriesOf, approvalOf, asksWords, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, joinedTurn, KernelFault, lastAnswerText, Parked, placesSubmission, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
 import { outputMiss, outputRetryWords } from "../answer-json.js";
 import { namesLanded, notLanded, withNotLanded } from "../landed.js";
 import { journalEntries } from "./journal-reader.js";
