@@ -1098,8 +1098,9 @@ test("the runner's own composition sweeps Docker past a labelled container made 
   const said = [];
   const runner = await startRunnerProcess({ dataDir: dir, name: "runner-docker", janitor: true, warn: (line) => said.push(line) });
   t.after(() => runner.close());
-  await until(async () => said.some((line) => line.includes("docker")), "the start's sweep of docker");
-  assert.deepEqual(said.filter((line) => line.includes("docker")), ["the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
+  await until(async () => said.some((line) => line.includes("docker's computers")), "the start's sweep of docker");
+  // The one made by hand names a run and no server, so the sweep counts it.
+  assert.deepEqual(said.filter((line) => line.includes("docker")).map((line) => line.replace(/^at=\S+ /, "")), ["event=computers_without_server provider=docker computers=1 past_deadline=0", "the computer janitor ended docker's computers past their deadline: computer-0000000000aa"]);
   assert.deepEqual(fake.names(), ["computer-0000000000dd"]);
 });
 
