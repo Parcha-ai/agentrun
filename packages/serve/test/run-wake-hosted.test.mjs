@@ -51,6 +51,23 @@ test("a host that says keep seven times has the wake asked again under the same 
   assert.equal(at.hook.got.length, 8, "nothing is fired again");
 });
 
+test("a wake its host keeps is shown at the time it is asked again, the same wake still, and at its own time once that has come", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  // A run's answer reads a wake's time against the real clock.
+  const now = Math.ceil(Date.now() / 1000) * 1000;
+  await at.wake("w", { due: now });
+  const shown = async () => [(await at.api("GET", `/runs/${at.run}`)).body.wake, (await at.api("GET", "/runs")).body.runs.find((row) => row.run_id === at.run).wake].map((wake) => [wake.trigger_id, Date.parse(wake.at)]);
+  at.host.say = keep(900);
+  await at.on(now, 1);
+  await waits(at, "w", now + 900_000);
+  assert.deepEqual(await shown(), [["w", now + 900_000], ["w", now + 900_000]]);
+  at.host.say = TAKEN;
+  await at.on(now + 900_000, 2);
+  await atHost(at);
+  assert.deepEqual(await shown(), [["w", now], ["w", now]]);
+  assert.equal(new Set(at.hands().map((hand) => hand.firing_id)).size, 1, "asked again under the same firing");
+});
+
 test("the seconds a host names are bounded: none, zero, a negative one, a word and a huge one are never a tight loop, nor a wake that never comes back", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w");

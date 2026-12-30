@@ -52,7 +52,7 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
-import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead } from "./wake-run.js";
+import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead, watchedRun } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
@@ -61,7 +61,7 @@ import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_ST
 import { workerOf } from "./team-proof.js";
 import { anyOpen, teamWake, waitingWorkers } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
-import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
+import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { GivenSecret } from "./trigger-signatures.js";
 import { ID, IDEMPOTENCY_TTL_S, isObject, type Json, unknownFields } from "./validate.js";
@@ -127,6 +127,8 @@ export const WAIT_POLL_MS = 500;
 /** The longest a server's timer sleeps. Servers on one store tell each other nothing: each reads it at least this often, so
  *  a time saved by a server that has gone since, or by a run's runner, is found by another. */
 export const LOOK_MS = 30_000;
+/** That time while a run waits for one it started: another process may write that one's news (runner/team-rows.ts tellLead). */
+const TEAM_LOOK_MS = 5_000;
 /** How many due triggers one read of the store takes: the rest are read next, soonest first. */
 const DUE_READ = 100;
 /** The most firings one server drives at once. The rest stay due in the store, no try of theirs counted, and are driven
@@ -1003,10 +1005,11 @@ export class Triggers {
   }
 
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
-   *  a time of its own to gather in, and its last event kept however many wait): kept due for WAKE_SETTLE_MS, told with what
-   *  else comes by then. A push (`moved`) wakes nobody: a check of an older commit not told yet is dropped with it. A
-   *  closed pull request is the wake's last event. One that comes once the wake's last time is over is ignored, a push
-   *  too: what came before it and waits is told as it was. */
+   *  a time of its own to gather in, and its last event kept however many wait) or for the runs it started (the last open
+   *  one's end: LEAD_SETTLE_MS): kept due for WAKE_SETTLE_MS, told with what else comes by then. A push (`moved`) wakes
+   *  nobody: a check of an older commit not told yet is dropped with it. A closed pull request is the wake's last event.
+   *  One that comes once the wake's last time is over is ignored, a push too: what came before it and waits is told as it
+   *  was. */
   private async receiveWake(trigger: Trigger, key: string, payload: string, attrs: Record<string, string> = {}): Promise<{ created: boolean; firing: ReturnType<typeof firingView> | { ok: "duplicate" }; settled?: boolean }> {
     const { id } = trigger;
     const now = this.clock.now();
@@ -1023,7 +1026,7 @@ export class Triggers {
       return recorded.created ? { created: true, firing: firingView(recorded.firing), settled: true } : { created: false, firing: { ok: "duplicate" } };
     }
     if (recorded.created) {
-      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + WAKE_SETTLE_MS });
+      await this.store.triggers.settle(id, key, place ? { retryAt: await this.gatheredAt(trigger, now), reason: WAKE_GATHERS } : { retryAt: now + (closed && watchedRun(trigger.source) !== undefined ? LEAD_SETTLE_MS : WAKE_SETTLE_MS) });
       if (closed) await this.store.triggers.update(id, { enabled: false, nextAt: null });
       await this.arm();
     } else if (recorded.firing.status === "ignored") return { created: false, firing: { ok: "duplicate" } };
@@ -2800,6 +2803,8 @@ export class Triggers {
         // in hand is looked at again after the table's first wait, however long its next try has been due.
         else if (state.kind === "due" && !this.driving.has(f.key) && !this.line.has(f.key) && !this.starting.has(f.key) && state.waitsOn === null) soonest = Math.min(soonest, Math.max(state.retryAt ?? this.clock.now() + BACKOFF_MS[0], this.elsewhere.get(f.key) ?? 0));
       }
+      // Asked last, and only where it brings the look forward: it reads the enabled triggers with no next time.
+      if (this.deps.wakes && soonest > this.clock.now() + TEAM_LOOK_MS && (await this.store.triggers.awaited())) soonest = this.clock.now() + TEAM_LOOK_MS;
     } catch {
       soonest = this.clock.now() + BACKOFF_MS[0];
     }

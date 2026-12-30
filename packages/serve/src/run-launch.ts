@@ -63,6 +63,14 @@ function storedFeatures(value: unknown): value is RunFeatures {
     (name === "tool_admission_v1" || name === "live_usage_v1" || name === "turn_budget_v1") && bit === true);
 }
 
+/** An earlier run as a launch names it (RunLaunch.filesFromRun). `missing`: its last files, or those of the run its own
+ *  came from, may be missing from its folder (earlier-run.ts). */
+export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true };
+const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
+  const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
+  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
+};
+
 export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start. */
   readonly deviceAnswers?: readonly DeviceKind[];
@@ -169,6 +177,9 @@ export interface RunLaunch {
   /** The machine somebody else made that the run works on, in place of any computer of its agent's
    *  (workspace/existing-for-claim.ts): every claim of the run opens it. A launch whose field can't be read is none. */
   readonly existingComputer?: ExistingMachine;
+  /** The earlier run whose whole folder this one starts with (RunCreate `files_from_run`, earlier-run.ts), and that run's
+   *  epoch as it had ended then. */
+  readonly filesFromRun?: FilesFromRun;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -422,6 +433,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
+    ...(launch.filesFromRun ? { files_from_run: { ...launch.filesFromRun } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
     ...(launch.sourceProject ? { source_project: launch.sourceProject } : {}),
@@ -512,6 +524,9 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
   // Unread, the run would go on in its agent's own computer, or in none.
   const existingComputer = existingComputerOf(stored.existing_computer);
   if (stored.existing_computer !== undefined && !existingComputer) return undefined;
+  // Unread, the run would start on an empty folder.
+  const filesFromRun = filesFromRunOf(stored.files_from_run);
+  if (stored.files_from_run !== undefined && !filesFromRun) return undefined;
   const boxAllow = readBoxAllow(stored.box_allow);
   const network = stored.held_network;
   const archilDisk = readDisk(stored.archil_disk);
@@ -581,6 +596,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
+    ...(filesFromRun ? { filesFromRun } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),
     ...(sourceProject ? { sourceProject } : {}),

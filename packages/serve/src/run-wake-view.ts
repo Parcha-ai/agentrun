@@ -5,7 +5,7 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -61,14 +61,14 @@ export const wakesOfRun = async (store: Pick<Store, "triggers" | "commands" | "r
   (await runWakesOf(store, [run], () => Promise.reject(new Error("no reason is read")))).get(run.run_id);
 
 /** The next of the wakes `rows` of each run: the soonest by time, else one that waits on an event. One whose time has come
- *  and that has not reached the run yet counts, at that time; one whose events are still gathered, when they are told. The
- *  last day of a wake on a connection is no time it comes at. */
+ *  and that has not reached the run yet counts, at that time, or at its next try's while that is ahead: its events are
+ *  still gathered, or its host keeps it. The last day of a wake on a connection is no time it comes at. */
 async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, NextWake>> {
   const next = new Map<string, NextWake>();
   const now = Date.now();
   const due = new Map<string, number>();
   for (const firing of waiting) {
-    const at = firing.reason === WAKE_GATHERS ? (firing.retryAt ?? firing.nominalAt) : firing.nominalAt;
+    const at = firing.status === "due" && firing.retryAt !== null && firing.retryAt > now ? firing.retryAt : firing.nominalAt;
     due.set(firing.triggerId, Math.min(due.get(firing.triggerId) ?? Infinity, at));
   }
   const soonest = new Map<string, { id: string; why: string; at: number }>();
