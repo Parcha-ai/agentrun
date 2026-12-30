@@ -91,8 +91,8 @@ async function runFlow(flow) {
   const stray = new Promise((_, reject) => { fail = reject; });
   stray.catch(() => {});
   const self = { name: flow.name, stray: (error) => { strays.push(error); fail(error); } };
-  let server, context, result, unstopped, killed;
-  const failed = (error) => ({ name: flow.name, state: "FAIL", ms: Date.now() - started, note: String(error?.stack ?? error).split("\n").slice(0, 6).join("\n"), log: server?.log() });
+  let server, context, result, unstopped, killed, stands;
+  const failed = (error) => ({ name: flow.name, state: "FAIL", ms: Date.now() - started, note: String(error?.stack ?? error).split("\n").slice(0, 6).join("\n"), log: server?.log(), stands });
   running.add(self);
   await flowScope.run(self, async () => {
     try {
@@ -111,6 +111,7 @@ async function runFlow(flow) {
       if (errors.length && !flow.allowsErrors) throw new Error(`the page reported errors: ${errors.join(" | ")}`);
       result = { name: flow.name, state: "PASS", ms: Date.now() - started };
     } catch (error) {
+      stands = server?.stands?.();
       result = failed(error);
     } finally {
       await context?.close().catch(() => {});
@@ -171,7 +172,7 @@ const results = [...stopCheck, ...ended.map((result) => result())];
 
 for (const r of results) {
   console.log(`${r.state.padEnd(7)} ${r.name}${r.ms !== undefined ? ` (${(r.ms / 1000).toFixed(1)} s)` : ""}${r.state === "PENDING" || r.state === "SKIP" ? `: ${r.note}` : ""}`);
-  if (r.state === "FAIL") console.log(`  ${r.note.replaceAll("\n", "\n  ")}\n  -- the server's output --\n  ${(r.log ?? "").replaceAll("\n", "\n  ")}`);
+  if (r.state === "FAIL") console.log(`  ${r.note.replaceAll("\n", "\n  ")}\n  -- the server's output --\n  ${(r.log ?? "").replaceAll("\n", "\n  ")}${r.stands ? `\n  -- where its runs stood as it failed --\n  ${r.stands.replaceAll("\n", "\n  ")}` : ""}`);
 }
 const count = (s) => results.filter((r) => r.state === s).length;
 // A server still running STOP_MS after SIGTERM (a run left in its turn, draining past DRAIN_MS) was killed: its flow

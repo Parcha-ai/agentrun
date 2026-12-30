@@ -32,6 +32,7 @@ test('a change to what a job alone tests starts that job', () => {
     'apps/console/e2e/run.mjs': ['console', 'console-e2e'],
     'packages/workflow-ui/src/lib/workflowSchema.ts': ['console'],
     'packages/computer/daemon/main.go': ['computer-docker'],
+    'packages/computer/test/sync-folder-cases.mjs': ['computer-docker'],
     'packages/computer/test/phoned/driver.test.mjs': ['phoned'],
     'packages/serve/runas/main.go': ['runas', 'pane-jail'],
     'packages/serve/scripts/test-run.mjs': ['runas', 'pane-jail', 'computer-docker', 'real-chrome', 'phoned', 'macos-local-run', 'binary'],

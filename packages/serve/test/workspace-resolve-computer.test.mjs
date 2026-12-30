@@ -525,7 +525,7 @@ test("an image the provider does not offer for the kind is refused before anythi
   assert.equal(runShellOf({ kind: "desktop", provider: "acme-desk", image: "beos" }, 2, IMAGED), "none", "a refused setting runs nothing");
 });
 
-test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a value, names its image where AGENTRUN_DAYTONA_SNAPSHOT does, reads those names alone, and leaves every other provider as it is", async () => {
+test("registryHere reads only mount and image keys and resolves Daytona and Groundbox Archil mounts independently", async () => {
   const { PROVIDERS: REAL, SETTING_KINDS, servingRefusals } = await import("@parcha/agentrun-computer");
   const { registryHere, runShellOf: shellOf } = await import("../dist/workspace/index.js");
   const real = { SETTING_KINDS, PROVIDERS: REAL, servingRefusals };
@@ -534,20 +534,30 @@ test("registryHere: Daytona mounts Archil only where DAYTONA_ARCHIL_EGRESS has a
   const daytona = (registry) => registry.PROVIDERS.find((one) => one.id === "daytona");
   const hosted = await here({});
   assert.deepEqual([daytona(hosted).mounts, daytona(hosted).imageNamed], [["sync"], undefined]);
-  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "AGENTRUN_E2B_TEMPLATE", "DAYTONA_ARCHIL_EGRESS"], "only the names an entry's mountsWith or imageEnv names are read");
+  assert.deepEqual([...new Set(read)].sort(), ["AGENTRUN_DAYTONA_SNAPSHOT", "AGENTRUN_E2B_TEMPLATE", "DAYTONA_ARCHIL_EGRESS", "GROUNDBOX_ARCHIL_MOUNT"], "only the names an entry's mountsWith or imageEnv names are read");
   assert.deepEqual(daytona(await here({ DAYTONA_ARCHIL_EGRESS: "  " })).mounts, ["sync"], "a value of whitespace alone is none");
   const relayed = await here({ DAYTONA_ARCHIL_EGRESS: "192.0.2.40:18100:42050", AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-archil-0123456789ab" });
   assert.deepEqual([daytona(relayed).mounts, daytona(relayed).unmounted, daytona(relayed).imageNamed], [["sync", "archil"], {}, true]);
-  // Every other provider as it is, but that one whose machines dial says why it takes no Archil mount, as it does itself.
-  for (const entry of REAL.filter((one) => one.id !== "daytona")) {
+  const groundbox = (registry) => registry.PROVIDERS.find((one) => one.id === "groundbox");
+  assert.deepEqual(groundbox(hosted), groundbox(real));
+  assert.deepEqual(groundbox(relayed), groundbox(real));
+  const enabled = await here({ GROUNDBOX_ARCHIL_MOUNT: "1" });
+  assert.deepEqual(groundbox(enabled), { ...groundbox(real), mounts: ["sync", "archil"], unmounted: {} });
+  assert.deepEqual(daytona(enabled), daytona(hosted));
+  // Dial providers say why they take no Archil mount.
+  for (const entry of REAL.filter((one) => one.id !== "daytona" && one.id !== "groundbox")) {
     const kept = relayed.PROVIDERS.find((one) => one.id === entry.id);
     if (kept !== entry) assert.deepEqual(kept, { ...entry, unmounted: mountsOf(entry, () => false, true).unmounted }, entry.id);
   }
-  assert.deepEqual(relayed.PROVIDERS.filter((one, at) => one !== REAL[at]).map((one) => one.id).sort(), ["cloudflare", "daytona", "fly", "freestyle", "maritime", "render"]);
+  assert.deepEqual(relayed.PROVIDERS.filter((one, at) => one !== REAL[at]).map((one) => one.id).sort(), ["cloudflare", "daytona", "fly", "freestyle", "groundbox", "maritime", "render"]);
   // A Mode 2 Daytona sandbox has its computer's shell either way: with the egress and its image named, its folder an
   // Archil mount; without, a synced folder.
   const { resolveComputer: resolveHere } = await import("../dist/workspace/index.js");
   const side = { keysOf: async () => ({ DAYTONA_API_KEY: "fake-test-key" }), launch: async () => assert.fail("nothing starts") };
+  const groundboxSide = { ...side, keysOf: async () => ({ GROUNDBOX_API_KEY: "fake-test-key" }) };
+  for (const [registry, folder] of [[enabled, "archil"], [hosted, "sync"]]) {
+    assert.equal((await resolveHere({ kind: "sandbox", provider: "groundbox" }, 2, registry, groundboxSide)).folder, folder);
+  }
   for (const [registry, folder] of [[relayed, "archil"], [hosted, "sync"]]) {
     assert.equal(shellOf({ kind: "sandbox", provider: "daytona" }, 2, registry), "computer");
     assert.equal((await resolveHere({ kind: "sandbox", provider: "daytona" }, 2, registry, side)).folder, folder);

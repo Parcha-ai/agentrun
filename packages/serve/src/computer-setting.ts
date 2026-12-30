@@ -258,8 +258,8 @@ export function settingConflict(computer: unknown, place: unknown, field: string
   // A place says a kind and a provider only: a computer's image or GPUs are not ones it can contradict.
   const said = computerOfPlace(place as PlaceView);
   const { kind, provider } = computer as { kind: ComputerSetting["kind"]; provider?: string };
-  // The board runs the guest. Its run folder stays on the runner, as the revision read reports.
-  if (kind === "embedded" && place.mode === "runner" && Object.keys(place).length === 1) return [];
+  // A computer that holds no run folder reads with the runner for its place, so what a read gives saves again.
+  if (kind !== "none" && kind !== "sandbox" && place.mode === "runner" && Object.keys(place).length === 1) return [];
   if (sameComputer((kind === "none" ? { kind } : { kind, provider }) as ComputerSetting, said)) return [];
   return [{ field: `${field}.place`, reason: "invalid", message: "computer and place say two settings: give one (place is computer's v2 view)", fix: `Remove ${field}.place, or make it ${JSON.stringify(placeOfComputer(computer as ComputerSetting))}.` }];
 }

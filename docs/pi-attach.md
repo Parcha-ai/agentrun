@@ -8,6 +8,26 @@ turn goes through the run's one door.
 no tools of its own. The run's journal holds the conversation; the console, the API and every attached terminal read
 the same history.
 
+## Starting a run
+
+`agentrun pi --agent AGENT_ID` starts a new run of a Pi agent with a sandbox. Without `--agent`, the choice depends on where you run it.
+
+- On AgentRun cloud, `AGENTRUN_PI_AGENT` takes precedence. Otherwise the CLI uses your workspace Pi agent, creating it on a sandbox with `agent-model/particle-1` if needed.
+- On another server, in a checkout with a GitHub origin, the CLI uses the Pi agent bound to that repository. If no agent is bound, it creates one with a sandbox. If only other harnesses are bound, name a Pi agent with `--agent`.
+- Elsewhere the CLI uses `AGENTRUN_PI_AGENT` if set, then the agent named `pi`.
+
+## Terminal commands
+
+Type `/` at the start of a message to see Pi's command list. Tab completes the selection and Enter runs it.
+Esc closes the list. Once it is closed, Esc stops one turn or waiting message as described below.
+
+- `/help` explains the terminal and `/hotkeys` lists its shortcuts.
+- `/copy` copies the last answer to your local clipboard.
+- `/session` shows the run ID, the model when known and the command to reattach.
+- `/quit` leaves the terminal while the run continues.
+
+These commands stay in the terminal. It cannot show Pi's changelog. Paths and unrecognized prompt names go to the run as typed.
+
 ## Which pi runs take a terminal
 
 pi is the default harness, so only a pi run whose computer is a sandbox takes one. Its computer is read as its claim
