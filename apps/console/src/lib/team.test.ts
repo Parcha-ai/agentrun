@@ -13,6 +13,11 @@ describe("a run's team", () => {
     expect(all.map(teamState)).toEqual(["done", "asleep", "working", "failed", "needs_you"]);
     expect(inOrder(all).map((r) => r.run_id)).toEqual(["run-refund-copy", "run-tax-rounding", "run-cart-totals", "run-currency-switch", "run-address-form"]);
   });
+  it("counts a worker whose turn broke off or failed as asleep while a wake of its own opens it again", () => {
+    const { asleep, failed } = madeTeam();
+    expect(teamState({ ...failed, wake: asleep.wake })).toBe("asleep");
+    expect(teamState({ ...asleep, status: "input_required", pending: { kind: "stopped", broke_off: true } } as typeof asleep)).toBe("asleep");
+  });
   it("leaves the open worker in its place when the others move", () => {
     expect(keepPlace(["c", "a", "b"], ["a", "b", "c"], ["b"])).toEqual(["c", "b", "a"]);
     expect(keepPlace(["new", "a", "b"], ["a", "b"], ["a"])).toEqual(["a", "new", "b"]);

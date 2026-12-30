@@ -3,6 +3,7 @@ import { cliRunLabel } from "./cliLearning";
 import type { Client } from "./client";
 import { cost, runEnded, runLabel, runTitle } from "./format";
 import { isEscalated, NO_MESSAGES, runState, stateWords } from "./runState";
+import { wakeOf } from "./wake";
 import type { FactoryRun, FactoryScope } from "./v2";
 
 /** Bounds work per refresh while letting a large fleet be read further explicitly. */
@@ -98,7 +99,7 @@ function nextStep(run: FactoryRun): FactoryCard["action"] {
 
 /** Cancellation is optimistic in /v2: the runner can still be withdrawing effects until its end is recorded. */
 const settled = (run: FactoryRun) => runEnded(run.status) && run.ended_at !== null;
-const needsEndedAttention = (run: FactoryRun) => run.status === "failed" || !!run.review || isEscalated(run.status, run.error);
+const needsEndedAttention = (run: FactoryRun) => (run.status === "failed" && !wakeOf(run)) || !!run.review || isEscalated(run.status, run.error);
 
 /** Both scope queries can straddle an end or reopen. A committed watermark taken inside each run's snapshot orders
  * those observations; wall clocks and query start times cannot. Classify the newest observation independently of
@@ -143,12 +144,12 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const ended = settled(run);
     if (review ? !ended || !needsEndedAttention(run) : ended) continue;
     const factory = run.factory;
-    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending);
+    const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run.wake);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
     const reason = attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
-      : run.status === "input_required" ? (state.cause === "stopped" ? "waiting" : "attention")
+      : run.status === "input_required" ? (state.label === "Resting" ? "waiting" : "attention")
       : run.status === "cancelled" ? "waiting"
       : run.status === "queued" || run.status === "paused" || run.state !== "working" ? "waiting"
       : "working";

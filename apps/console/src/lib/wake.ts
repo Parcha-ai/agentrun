@@ -22,10 +22,17 @@ export const missedWakeOf = (run: Pick<Run, "status" | "wake_missed">): MissedWa
 /** A code is a refusal: that wake didn't run. A sentence speaks for itself: it can say that nobody knows. */
 export const missedWords = ({ at, reason }: MissedWake) => `Its wake at ${when(at)}${isCode(reason) ? " didn't run." : ":"} ${wakeReason(reason)}`;
 
-/** The wake a run sleeps for; null for a run at work, one that ended for good, and one that waits for a person's review,
- *  which comes first. */
-export const wakeOf = (run: Pick<Run, "status"> & { review?: unknown; wake?: Wake | null }): Wake | null =>
-  run.status === "completed" && !run.review ? run.wake ?? null : null;
+/** What says whether a run goes on without a person. */
+export type Sleeper = Pick<Run, "status"> & { error?: { code: string } | null; review?: unknown; pending?: Run["pending"]; wake?: Wake | null };
+
+/** Whether a run's last turn failed or broke off. The server names a wake of such a run only where that wake opens it. An
+ *  escalated one is a person's. */
+const brokeOff = ({ status, error, pending }: Sleeper) =>
+  status === "failed" ? error?.code !== "escalated" : status === "input_required" && pending?.kind === "stopped" && !!(pending.broke_off || pending.reason);
+
+/** The wake a run sleeps for, also after a turn that failed or broke off; null for a run at work, one that ended for good,
+ *  and one that waits for a person's review, which comes first. */
+export const wakeOf = (run: Sleeper): Wake | null => ((run.status === "completed" && !run.review) || brokeOff(run) ? run.wake ?? null : null);
 
 /** How long past its time a wake still reads as waking now. */
 const OVERDUE_MS = 120_000;

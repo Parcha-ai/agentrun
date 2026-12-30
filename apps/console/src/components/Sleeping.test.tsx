@@ -35,6 +35,21 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).toContain("Resting");
     expect(text).toContain(`Wakes ${when(AT)}: Check that the old link is refused`);
   });
+  it("one whose turn broke off or failed, and that a wake opens again, rests: what went wrong and when it goes on", () => {
+    for (const [over, wrong] of [
+      [{ status: "input_required", pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } }, "Its last turn broke off: The model stopped answering."],
+      [{ status: "failed", error: { code: "harness_error", message: "The model refused the key." } }, "Its last turn failed: The model refused the key."],
+    ] as unknown as [Partial<Sleeper>, string][]) {
+      const text = shown(run({ ...over, wake: WAKE }));
+      expect(text).toContain("Resting");
+      expect(text).not.toContain("Needs you");
+      expect(text).toContain(wrong);
+      expect(text.split(`Wakes ${when(AT)}`)).toHaveLength(2);
+      const stays = shown(run({ ...over, wake: null }));
+      expect(stays).toContain("Needs you");
+      expect(stays).not.toContain("Resting");
+    }
+  });
   it("one that waits for its pull request names no time", () => {
     expect(shown(run({ wake: { ...WAKE, at: null } }))).toContain("Wakes when something happens: Check that the old link is refused");
   });

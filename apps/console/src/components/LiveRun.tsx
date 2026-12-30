@@ -144,15 +144,15 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   }, [recording, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   // A sleeping run's timeline is final, so nothing follows it: while it sleeps the run is read again, and once it woke
   // (also for a turn that has ended since) its timeline is followed anew.
-  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at;
+  const asleep = !!run && !!wakeOf(run), sleptAt = run?.ended_at, sleptAs = run?.status;
   useEffect(() => {
     if (!asleep) return;
     return pollSettled(async () => {
       if (document.hidden) return;
       const now = await refresh(true);
-      if (now && (now.status !== "completed" || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
+      if (now && (now.status !== sleptAs || now.ended_at !== sleptAt)) { restartFollow(); changed.current?.(); }
     }, SLEEPING_REREAD_MS);
-  }, [asleep, sleptAt, runId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [asleep, sleptAt, sleptAs, runId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const ctl = new AbortController();
     setPageCost(null);

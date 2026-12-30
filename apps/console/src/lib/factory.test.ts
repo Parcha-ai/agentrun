@@ -46,6 +46,15 @@ describe("factory session projection", () => {
     ]);
   });
 
+  it("asks nobody to look at a run whose turn broke off while a wake of its own opens it again", () => {
+    const wake = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+    const broke = { status: "input_required", state: "idle", pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as const;
+    const cards = factoryCards([run("wakes", { ...broke, wake }), run("stays", broke)], name);
+    expect(cards.map((c) => [c.lane, c.stateLabel])).toEqual([["waiting", "Resting"], ["attention", "Needs you"]]);
+    const failed = { status: "failed", state: "idle", ended_at: "2026-11-21T10:00:00Z" } as const;
+    expect(factoryCards([run("wakes", { ...failed, wake }), run("stays", failed)], name, true).map((c) => c.stateLabel)).toEqual(["Needs you"]);
+  });
+
   it("says nothing of connection freshness for a run no runner holds: a queued run, and one that waits for its person", () => {
     // The server reads such a run as runner-observed and unreported: there is no connection to report on, so the card
     // keeps the agent's own words whole.

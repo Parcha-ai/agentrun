@@ -35,13 +35,14 @@ export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
 
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";
+  if (wakeOf(run)) return "asleep";
   if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && (run.pending.broke_off || run.pending.reason) ? "failed" : "stopped";
   if (run.status === "failed") return "failed";
   if (run.status === "cancelled") return "cancelled";
   if (run.status === "paused") return "paused";
   if (run.status === "queued") return "starting";
   if (run.status === "working") return run.kind === "agentic" && run.state === "idle" ? "between" : "working";
-  return wakeOf(run) ? "asleep" : "done";
+  return "done";
 }
 /** Whether a worker still has something to do by itself, or waits for somebody: what stopping its team would end. */
 export const isOpen = (run: Run): boolean => ["needs_you", "working", "starting", "between", "asleep"].includes(teamState(run));
