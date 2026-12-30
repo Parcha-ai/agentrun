@@ -2,7 +2,7 @@
  *  stand-in curl first on PATH that takes the loopback address over http and hands everything else to the real one, and a
  *  stand-in sleep that notes each pause instead of waiting. The script itself holds no switch for either. */
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
@@ -28,6 +28,12 @@ done
 exec "$REAL_CURL" "$@"
 `;
 
+// The script runs in a Linux image, which has sha256sum. A host without it (stock macOS) gets this one on the test's PATH.
+const HOST_SUMS = spawnSync("sh", ["-c", "command -v sha256sum"]).status === 0;
+const SUM = `#!/bin/sh
+exec "$NODE" -e 'const hash = require("node:crypto").createHash("sha256"); process.stdin.on("data", (part) => hash.update(part)).on("end", () => console.log(hash.digest("hex") + "  -"))'
+`;
+
 const answer = (body) => (res) => res.writeHead(200).end(body);
 const unavailable = (res) => res.writeHead(503).end("try later\n");
 /** A part of the body it announced, then the connection dropped. */
@@ -46,9 +52,10 @@ async function fetchPinned(t, answers, { want = sha256(RIGHT), args, standIn = t
   await mkdir(bin);
   await writeFile(join(bin, "sleep"), '#!/bin/sh\necho "$1" >> "$SLEEP_LOG"\n');
   if (standIn) await writeFile(join(bin, "curl"), SHIM);
-  for (const name of standIn ? ["sleep", "curl"] : ["sleep"]) await chmod(join(bin, name), 0o755);
+  if (!HOST_SUMS) await writeFile(join(bin, "sha256sum"), SUM);
+  for (const name of ["sleep", ...(standIn ? ["curl"] : []), ...(HOST_SUMS ? [] : ["sha256sum"])]) await chmod(join(bin, name), 0o755);
   const env = {
-    PATH: `${bin}:${process.env.PATH}`, NO_PROXY: "127.0.0.1", CURL_LOG: join(dir, "curl.log"), SLEEP_LOG: join(dir, "sleep.log"),
+    PATH: `${bin}:${process.env.PATH}`, NO_PROXY: "127.0.0.1", CURL_LOG: join(dir, "curl.log"), SLEEP_LOG: join(dir, "sleep.log"), NODE: process.execPath,
     REAL_CURL: execFileSync("sh", ["-c", "command -v curl"], { encoding: "utf8" }).trim(),
   };
   const child = spawn("sh", [SCRIPT, ...(args ? args(url, out, want) : [url, out, want])], { env, stdio: ["ignore", "pipe", "pipe"] });
