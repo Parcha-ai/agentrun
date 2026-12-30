@@ -877,6 +877,36 @@ for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by o
   });
 }
 
+for (const settle of ['first', 'second']) test(`a message sent into a turn that is stopped before Codex has it, the settle asked ${settle}: no turn begins by itself, and the turn that goes on has it once`, { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:into-stopped', label: 'stopped', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  // The message's own write is held until the turn is over and, `first`, its settle asked for.
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), (r) => r.kind === 'kernel.submission' && r.data?.id === 'said-1');
+  const { adapter: codex, provider: model } = adapter(['idle after lookup']);
+  let ended;
+  const looked = new Promise((resolve) => { ended = resolve; });
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
+  const a = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
+  t.after(() => a.close());
+  await a.send('go');
+  await looked;
+  const steered = a.steer('and this?', 'said-1');
+  await reached;
+  await a.interrupt();
+  const settled = settle === 'first' ? a.stopCalls() : undefined;
+  release();
+  await steered;
+  await (settled ?? a.stopCalls());
+  const before = model.seen.length;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(model.seen.length, before, 'no turn began by itself');
+  assert.equal((await a.turnEnd()).status, 'interrupted');
+  await a.send('and now?');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  assert.equal(seenBy(model).at(-1).split('and this?').length - 1, 1);
+});
+
 test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
   const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();

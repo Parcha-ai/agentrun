@@ -888,9 +888,13 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           sentWaiters.set(submissionId, wake);
           try {
             const place = () => drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-            if (turning()) await place();
+            const stops = session.haltEpoch;
+            const intoTurn = turning();
+            if (intoTurn) await place();
             // Between turns, or its turn over since: one of its own.
             if (!turning()) await session.inLine(async () => {
+              // Where a stop ended that turn it begins nothing: it waits for recover(), or the next message.
+              if (intoTurn && session.haltEpoch !== stops) return;
               if (!drive.state().submissions.some((one) => one.id === submissionId)) {
                 // A drive an interrupt halted is opened again before anything is written through it.
                 if (!turning()) await ready();

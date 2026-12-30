@@ -770,8 +770,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           if (drive.state().submissions.some((s) => s.id === submissionId)) return begin();
           const place = () => drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
           const inTurn = async (turn: NonNullable<typeof session.running>) => {
+            const stops = session.haltEpoch;
             await place();
-            void turn.then(begin, begin);
+            // Where a stop ended that turn it begins nothing: it waits for recover(), or the next message.
+            const unlessStopped = () => session.inLine(async () => void (session.haltEpoch === stops && own()));
+            void turn.then(unlessStopped, unlessStopped);
           };
           if (session.phase === "turning") return inTurn(session.running!);
           return session.inLine(async () => {
