@@ -67,8 +67,7 @@ export const KINDS = {
    *  follow-up's), so the run reads as working from that commit on, as pi's open input does. Data only: the reader passes
    *  over it, and turns.ts reads it. */
   turnStart: "agentrun.turn.start",
-  /** A CLI run's turn is over (`TurnRecordData`): written once its last model text is on the record, before the run's end
-   *  or the next turn. It closes the newest turn still open. Data only, as the start is. */
+  /** How a turn ended (`TurnRecordData`), so a runner taking over can go on or end the run as that turn did. */
   turnEnd: "agentrun.turn.end",
   /** A tool call the gate asked a person about: the run parks on it. */
   ask: "agentrun.ask",
@@ -389,7 +388,7 @@ export interface TurnStop {
   readonly leastCapUsd?: number;
 }
 
-/** What a CLI turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
+/** What a turn's end (KINDS.turnEnd) says: how the adapter ended it, and its error when it failed with one. A turn the
  *  host stopped by refusing its model's request carries `stop` in place of an error: the harness's error is its own words
  *  for that refusal. */
 export interface TurnRecordData {
