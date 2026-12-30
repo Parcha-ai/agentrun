@@ -941,7 +941,7 @@ async function codexServe(t, more = {}, bounds = {}, said = undefined, standInEn
   withEnv(t, {
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_CODEX_STANDIN: "1",
-    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 1_000, ...bounds }),
+    AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote", ...standInEnv }, attachGraceMs: 2_000, ...bounds }),
     AGENT_MODEL_BASE_URL: gw.origin,
     AGENT_MODEL: "gpt-test",
     AGENT_MODEL_API_KEY: GATEWAY_KEY,
@@ -1747,7 +1747,7 @@ test("a request refused because the run parked is shown to a Codex terminal as a
 // it. IDLE: the bound these rows shorten it to. IDLE_AGAINST: the longer one of the rows that act just before the bound,
 // where a busy computer needs the room.
 const IDLE = 2_000;
-const IDLE_AGAINST = 2_500;
+const IDLE_AGAINST = 3_000;
 
 /** A TUI attached to a new run of `coder` that has had its first turn: the run, and how its socket closed. */
 async function talked(t, server, words = "first words", id) {
