@@ -564,7 +564,7 @@ export const FRAGMENT_MIN = MIN_SECRET;
  *  characters or more, and its head where it is such a tail. A whole value is the in-place cut's; this reads a text's two
  *  ends alone, so text inside it is never touched. A text it cuts ends and starts with "[redacted]", which no value's
  *  piece is, so a second pass changes nothing. */
-function endsCut(values: readonly string[]): (text: string) => string {
+export function endsCut(values: readonly string[]): (text: string) => string {
   const forms = [...new Set(values.flatMap((value) => [value, encodeURIComponent(value)]))].filter((form) => form.length > FRAGMENT_MIN);
   if (!forms.length) return (text) => text;
   return (text) => {
@@ -903,58 +903,95 @@ export function coveredEdges(texts: readonly string[], values: readonly string[]
   });
 }
 
-/** How many messages messageRecords keeps the end of: a sub-agent's come between those of the run's own. */
+/** Whether one of `values` can run over the edge between two texts, neither empty: only where the last letter of the one
+ *  and the first of the other stand side by side in it. */
+export function edgesIn(values: readonly string[]): (before: string, after: string) => boolean {
+  const pairs = new Set<string>();
+  for (const value of values) for (let at = 1; at < value.length; at++) pairs.add(value.slice(at - 1, at + 1));
+  return (before, after) => pairs.has(before.charAt(before.length - 1) + after.charAt(0));
+}
+
+/** Whose words a record's message is, for messageRecords: a sub-agent's (its transcript names it, the SDK's message the
+ *  call it was started by), the run's own transcript (`said:`, JournalSessionStore), or the main conversation's. */
+const speakerOf = (record: Record<string, unknown>, id: unknown): string => {
+  const child = [record.agentId, record.parent_tool_use_id].find((one) => typeof one === "string" && one !== "");
+  return `${typeof id === "string" && id.startsWith("said:") ? "said" : "main"}:${child ?? ""}`;
+};
+
+/** How many conversations messageRecords keeps the end of: the run's own and its sub-agents'. */
 const ENDS_KEPT = 32;
 
-/** For records as Claude Code writes them, one to a block, those of one message under its one id: covers each held value
- *  that a message says over several of its records (coveredEdges), in all of those handed over together, and from the
- *  second record on in ones that come later, when the first is already written or sent: the rest of the value, and a
- *  record all of which goes on with one that a later record may end. It keeps the end of each
- *  message's text for that, no longer than the longest value. Records are taken in their order, whatever stands between
- *  them, and never with another message's; a record nothing is covered in is the very one given. */
-export function messageRecords(values: () => readonly string[] | undefined): <T>(records: readonly T[]) => readonly T[] {
+/** What a block of a message says, by its kind: spoken words, or thinking. */
+type SaidField = "text" | "thinking";
+const saysIn = (field: SaidField) => (one: unknown): one is Record<string, unknown> => (field === "text" ? isTextBlock(one) : isRecord(one) && one.type === "thinking" && typeof one.thinking === "string");
+
+/** For records as an agent writes them (Claude Code's one to a block, pi's one to a message): the texts of one
+ *  conversation are read as one (coveredEdges), those handed over together and those that come later, for which it keeps
+ *  the end of what each conversation said, shorter than the longest value, in memory alone. Each conversation is read by
+ *  itself, and so are spoken words and thinking (`fields`: which are read; what goes back to a provider keeps its thinking
+ *  as it is). A turn's result reads as its last text does. A record nothing is covered in is the very one given. */
+export function messageRecords(values: () => readonly string[] | undefined, fields: readonly SaidField[] = ["text"]): (<T>(records: readonly T[]) => readonly T[]) & { end(): string } {
   const ends = new Map<string, string>();
-  return (records) => {
-    const messages = new Map<string, { at: number; content: readonly unknown[] }[]>();
+  /** The last text of the main conversation that was covered, as it came, and as it went out. */
+  let said: { came: string; went: string } | undefined;
+  const cutField = <T>(records: readonly T[], field: SaidField, held: readonly string[], longest: number): readonly T[] => {
+    const runsOver = edgesIn(held);
+    const says = saysIn(field);
+    const conversations = new Map<string, { at: number; content: readonly unknown[] }[]>();
     records.forEach((record, at) => {
-      const message = (record as { message?: { id?: unknown; role?: unknown; content?: unknown } } | null | undefined)?.message;
-      if (typeof message?.id !== "string" || message.role !== "assistant" || !Array.isArray(message.content) || !message.content.some(isTextBlock)) return;
-      messages.set(message.id, [...(messages.get(message.id) ?? []), { at, content: message.content }]);
+      if (!isRecord(record)) return;
+      // Pi's history holds the messages themselves, every other record its message.
+      const message = isRecord(record.message) ? record.message : record;
+      if (message.role !== "assistant" || !Array.isArray(message.content) || !message.content.some(says)) return;
+      const of = `${field}:${speakerOf(record, message.id)}`;
+      const own = conversations.get(of);
+      if (own) own.push({ at, content: message.content });
+      else conversations.set(of, [{ at, content: message.content }]);
     });
-    if (!messages.size) return records;
-    const held = (values() ?? []).filter((one) => one.length >= MIN_SECRET);
-    if (!held.length) return records;
-    const longest = held.reduce((most, one) => Math.max(most, one.length), 0);
-    let out: (typeof records)[number][] | undefined;
-    for (const [id, own] of messages) {
-      const texts = [ends.get(id) ?? "", ...own.flatMap(({ content }) => content.filter(isTextBlock).map((block) => block.text))];
-      // One text, the first of its message: no edge yet.
-      const covered = texts.length > 2 || texts[0] ? coveredEdges(texts, held, true) : undefined;
-      ends.delete(id);
-      ends.set(id, texts.join("").slice(1 - longest));
+    let out: T[] | undefined;
+    for (const [of, own] of conversations) {
+      const texts = [ends.get(of) ?? "", ...own.flatMap(({ content }) => content.filter(says).map((block) => block[field] as string))];
+      const spoken = texts.filter((text) => text !== "");
+      const covered = spoken.length > 1 && spoken.some((text, n) => n > 0 && runsOver(spoken[n - 1]!, text)) ? coveredEdges(texts, held, true) : undefined;
+      ends.delete(of);
+      ends.set(of, texts.join("").slice(1 - longest));
+      if (of === MAIN_SAID) said = covered ? { came: texts.at(-1)!, went: covered.at(-1)! } : undefined;
       if (!covered) continue;
       let next = 1;
       for (const { at, content } of own) {
         let changed = false;
         const blocks = content.map((one) => {
-          if (!isTextBlock(one)) return one;
+          if (!says(one)) return one;
           const text = covered[next++]!;
-          if (text === one.text) return one;
+          if (text === one[field]) return one;
           changed = true;
-          return { ...one, text };
+          return { ...one, [field]: text };
         });
         if (!changed) continue;
-        const record = records[at] as { message: object };
-        (out ??= [...records])[at] = { ...record, message: { ...record.message, content: blocks } } as (typeof records)[number];
+        const record = records[at] as Record<string, unknown>;
+        (out ??= [...records])[at] = (isRecord(record.message) ? { ...record, message: { ...record.message, content: blocks } } : { ...record, content: blocks }) as T;
       }
-    }
-    for (const id of ends.keys()) {
-      if (ends.size <= ENDS_KEPT) break;
-      ends.delete(id);
     }
     return out ?? records;
   };
+  const cut = <T>(records: readonly T[]): readonly T[] => {
+    const held = (values() ?? []).filter((one) => one.length >= MIN_SECRET);
+    if (!held.length) return records;
+    const longest = held.reduce((most, one) => Math.max(most, one.length), 0);
+    let out = records;
+    for (const field of fields) out = cutField(out, field, held, longest);
+    for (const of of ends.keys()) {
+      if (ends.size <= ENDS_KEPT) break;
+      ends.delete(of);
+    }
+    if (!said) return out;
+    const { came, went } = said;
+    return out.some((one) => isResultOf(one, came)) ? out.map((one) => (isResultOf(one, came) ? { ...one, result: went } : one)) : out;
+  };
+  return Object.assign(cut, { end: () => ends.get(MAIN_SAID) ?? "" });
 }
+const MAIN_SAID = "text:main:";
+const isResultOf = <T>(record: T, text: string): record is T & { result: string } => isRecord(record) && record.type === "result" && record.result === text;
 
 /** `value` with each held value that a message in it says over several of its text blocks covered in each of them
  *  (coveredEdges): no block's own cut finds it there. A message is a record with a `role` and a list of blocks as its

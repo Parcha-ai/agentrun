@@ -4,6 +4,7 @@ import { composioMadeKey, composioPerRun } from "../composio-made.js";
 import { ownersComposioUsers, ownersUser } from "../composio-owners.js";
 import { COMPOSIO_PER_RUN, type ComposioControl, composioServerId } from "../composio-preset.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
+import { noRunToken } from "../existing-computer-start.js";
 import { RETIRED_MAX, retiredValues } from "../handed-values.js";
 import { RUN_LEARNING_FOLLOW_UP_NEEDS_KEY } from "../learning-setting.js";
 import { mcpAuthOf } from "../mcp-probe.js";
@@ -152,7 +153,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  (model-access-move.ts), over its launch's. `on`: the version of its agent the message names (run-revision-move.ts),
    *  whose tool keys count. The run's turn on it holds what this message hands and nothing it held before: credentials the
    *  message leaves out are gone in its write, all but a model key. */
-  async function messageSeal(run: { id: string; kind: string }, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined> {
+  async function messageSeal(run: { id: string; kind: string; existingComputer?: true }, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined> {
+    if (run.existingComputer && handed.onepassword) throw invalid([noRunToken()]);
     const launch = readLaunchBody((await store.runs.launch(run.id)).body);
     // A held run its model kept from running takes no message (runs-over-store.ts message refuses it in its create's
     // words): nothing to seal, and no key check answers before that refusal (its launch pins no model to check).
