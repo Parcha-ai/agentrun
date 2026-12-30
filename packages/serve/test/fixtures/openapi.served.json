@@ -68510,7 +68510,7 @@
           },
           "files_from_run_any_folder": {
             "type": "boolean",
-            "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1720 or later. Earlier servers omit this feature.",
+            "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1760 or later. Earlier servers omit this feature.",
             "x-agentrun-serve": "filesfromrun/2"
           },
           "existing_computer": {
