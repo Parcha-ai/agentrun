@@ -373,11 +373,10 @@ const answerNote = (entry) => entry.kind === COMPUTER_NOTE && entry.data?.answer
 const cutAnswer = (entry) => entry.kind === "pi.assistant" && entry.model?.[0]?.stopReason === "aborted";
 const runEnd = (entry) => entry.kind === KINDS.end;
 
-for (const [where, holds, byHost] of [
+for (const [where, holds] of [
   ["before the note", answerNote],
   ["before the cut answer", cutAnswer],
   ["after the note, before the end", runEnd],
-  ["after a host stop, before the end", runEnd, true],
 ]) {
   test(`pi: runner lost ${where}`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
     let takeover;
@@ -391,12 +390,12 @@ for (const [where, holds, byHost] of [
       },
     });
     const { data, api } = talk.server;
-    assert.equal((await api("POST", `/runs/${talk.id}/stop${byHost ? "?by_host=true" : ""}`)).status, 200);
+    assert.equal((await api("POST", `/runs/${talk.id}/stop`)).status, 200);
     await until(() => takeover !== undefined, where);
     const before = journalOf(data, talk.id);
     const read = await talk.state();
     assert.equal(before.some(runEnd), false);
-    assert.equal(before.some(answerNote), holds === runEnd && !byHost);
+    assert.equal(before.some(answerNote), holds === runEnd);
     if (holds === cutAnswer) {
       assert.equal(read.state, "working");
       assert.equal(read.pending?.kind, undefined);
@@ -411,7 +410,7 @@ for (const [where, holds, byHost] of [
     const ended = journalOf(data, talk.id);
     assert.equal(ended.some(cutAnswer), holds !== cutAnswer);
     const next = await talk.turn("go on from there", { api: true });
-    if (holds === cutAnswer || byHost) {
+    if (holds === cutAnswer) {
       assert.equal(ended.some(answerNote), false);
       assert.equal(count(JSON.stringify(next), NOTE), 0);
       assert.equal(count(JSON.stringify(next), FIRST), 0);

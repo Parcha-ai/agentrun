@@ -3797,7 +3797,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
             // The old runner may have written pi's cut answer but lost its claim before the note. The untaken
             // stop says who stopped it. Never reach back to an earlier answer if this request left none.
-            if (!record && personsStop(cut) && !cut.cancel && rootEntries) {
+            if (!record && !cut.cancel && rootEntries) {
               const start = rootEntries.findLastIndex(({ kind }) => kind === REQUEST_STARTED || kind === "pi.user" || kind === KINDS.input || kind === KINDS.end);
               await tellPiStopped(stopped, rootEntries.slice(start + 1));
             }
