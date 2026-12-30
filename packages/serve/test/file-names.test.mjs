@@ -166,3 +166,127 @@ test("a listing that fails or takes too long names nothing, never an error; one 
   assert.ok(Date.now() - from < 1_000, "at once");
   assert.equal(started, 1);
 });
+
+import * as views from "../dist/runner/file-names.js";
+import { secretRedactor } from "../dist/runner/redact.js";
+
+const diffOf = (hands, more = {}) => views.fileViews({ hands, cwd: ".", there: () => true, redact: same, ...more }).diff;
+
+async function checkout(t, files = {}, nested = false) {
+  const root = await scratch(t);
+  const cwd = nested ? join(root, "repo") : root;
+  await mkdir(cwd, { recursive: true });
+  const git = (...args) => execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test.invalid", ...args], { cwd, encoding: "utf8" }).trim();
+  const put = (name, text) => writeFile(join(cwd, name), text);
+  const commit = () => {
+    git("add", "-A");
+    git("commit", "--allow-empty", "-qm", "snapshot");
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q");
+  for (const [name, text] of Object.entries(files)) await put(name, text);
+  const head = commit();
+  return { git, put, commit, head, cwd, ask: diffOf(shell(root)) };
+}
+
+test("workspace diff includes tracked, staged, deleted, renamed, binary and untracked files, without running checkout programs", async (t) => {
+  const { git, put, head, cwd, ask } = await checkout(t, {
+    ".gitignore": "*.log\n", ".gitattributes": "*.ts diff=custom\n", "alpha.ts": "one\ntwo\n", gone: "deleted\n", old: "moved\n",
+  });
+  git("mv", "old", "new name");
+  await rm(join(cwd, "gone"));
+  await put("alpha.ts", "seven\ntwo\nthree\n");
+  await put("staged", "staged\n");
+  git("add", "staged");
+  await put("binary", Buffer.from([0, 1, 2]));
+  await put("new $(touch ran)", "fresh\n");
+  await put("skip.log", "ignored");
+  await mkdir(join(cwd, ".agentrun"));
+  await put(".agentrun/scratch", "scratch");
+  for (const key of ["diff.external", "diff.custom.command", "diff.custom.textconv", "core.fsmonitor", "core.pager"]) git("config", key, "touch ran; exit 1");
+  const diff = await ask();
+  assert.equal(existsSync(join(cwd, "ran")), false);
+  assert.deepEqual(diff.headCommits, [head]);
+  assert.deepEqual(diff.source, { kind: "working-tree" });
+  assert.deepEqual(diff.stats, { filesCount: 6, linesAdded: 4, linesRemoved: 2 });
+  const byName = Object.fromEntries(diff.perFileStats.map((row) => [row.path, row]));
+  assert.deepEqual(byName["alpha.ts"], { path: "alpha.ts", added: 2, removed: 1, isBinary: false, isUntracked: false, status: "modified", uncommittedStatus: "modified" });
+  assert.equal(byName.gone.status, "removed");
+  assert.equal(byName.staged.status, "added");
+  assert.equal(byName.staged.isUntracked, false);
+  assert.equal(byName.binary.isBinary, true);
+  assert.equal(byName["new $(touch ran)"].isUntracked, true);
+  const moved = byName["old => new name"];
+  assert.deepEqual([moved.status, moved.previousPath, moved.newPath], ["renamed", "old", "new name"]);
+  const hunks = Object.fromEntries(diff.hunks.map((row) => [row.path, row.hunks]));
+  assert.deepEqual(hunks["alpha.ts"], [{ oldStart: 1, oldLines: 2, newStart: 1, newLines: 3, lines: ["-one", "+seven", " two", "+three"] }]);
+  assert.deepEqual(hunks.gone[0].lines, ["-deleted"]);
+  assert.deepEqual(hunks["new $(touch ran)"][0].lines, ["+fresh"]);
+  assert.equal(hunks.binary, undefined);
+});
+
+for (const ref of ["repo/head", "pr/head"]) test(`a clean repo checkout compares with ${ref} only until another edit`, async (t) => {
+  const { git, put, head, commit, ask } = await checkout(t, {}, true);
+  assert.deepEqual((await ask()).stats, { filesCount: 0, linesAdded: 0, linesRemoved: 0 });
+  git("update-ref", "refs/" + ref, head);
+  await put("alpha.ts", "committed\n");
+  const tip = commit();
+  const diff = await ask();
+  assert.deepEqual(diff.source, { kind: "branch", baseBranch: ref, baseRef: head });
+  assert.deepEqual(diff.headCommits, [tip, head]);
+  assert.equal(diff.perFileStats[0].uncommittedStatus, "none");
+  assert.deepEqual(diff.hunks[0].hunks[0].lines, ["+committed"]);
+  await put("other", "new\n");
+  const next = await ask();
+  assert.deepEqual(next.source, { kind: "working-tree" });
+  assert.deepEqual(next.perFileStats.map((row) => row.path), ["other"]);
+  assert.equal(next.rootId, diff.rootId);
+});
+
+test("the diff cuts held values over both sides before capping, and withholds a private key's whole file", async (t) => {
+  const { cwd, put } = await checkout(t, { old: "firstpart\nsecondpart\n" });
+  await put("old", "firstpart\nchanged\n");
+  await put("new", "firstpart\nsecondpart\n");
+  await put("single", "safe held-value\n");
+  await put("key", ["do not show", "-----BEGIN " + "PRIVATE KEY-----", "body", "-----END PRIVATE KEY-----", ""].join("\n"));
+  await put("held-value.txt", "hidden path\n");
+  const diff = await diffOf(shell(cwd), { redact: secretRedactor(["firstpart\nsecondpart", "held-value"]) })();
+  assert.doesNotMatch(JSON.stringify(diff), /firstpart|secondpart|held-value|do not show|hidden path/);
+  assert.ok(diff.restricted.includes("key"));
+  assert.equal(diff.perFileStats.find((row) => row.path === "key").added, 4);
+  assert.ok(!diff.hunks.some((row) => row.path === "key"));
+  assert.deepEqual(diff.hunks.find((row) => row.path === "single").hunks[0].lines, ["+safe [redacted]"]);
+});
+
+test("the diff accounts for files beyond 200", async (t) => {
+  const { put, ask } = await checkout(t);
+  for (let i = 0; i < 203; i++) await put("file" + i, "new\n");
+  const diff = await ask();
+  assert.equal(diff.perFileStats.length, 200);
+  assert.deepEqual(diff.omitted, { files: 3, exact: true });
+});
+
+test("the diff caps lines per file and counts UTF-8 bytes across files", async (t) => {
+  const { put, ask } = await checkout(t);
+  await put("a", "line\n".repeat(2001));
+  for (const path of ["b", "c"]) await put(path, "é".repeat(150_000) + "\n");
+  const diff = await ask();
+  assert.deepEqual(diff.lineCapped, ["a"]);
+  assert.equal(diff.perFileStats.find((row) => row.path === "a").added, 2001);
+  assert.equal(diff.hunks.find((row) => row.path === "a").hunks[0].lines.length, 2000);
+  assert.deepEqual(diff.skippedLarge, ["c"]);
+  assert.deepEqual(diff.hunks.map((row) => row.path), ["a", "b"]);
+});
+
+test("no diff outside a checkout, with no computer, or after a failed or timed out command", async (t) => {
+  const hands = shell(await scratch(t));
+  assert.equal(await diffOf(hands, { there: () => false })(), undefined);
+  assert.equal(hands.ran.length, 0);
+  assert.equal(await diffOf(hands)(), undefined);
+  let timeout, stopped;
+  assert.equal(await diffOf({ exec: async (_, options) => { timeout = options.timeoutS; return { exitCode: 1 }; } })(), undefined);
+  assert.equal(timeout, 10);
+  const ask = diffOf({ exec: (_, options, signal) => ((stopped = signal), new Promise(() => {})) }, { diffMs: 20 });
+  assert.equal(await ask(), undefined);
+  assert.ok(stopped.aborted);
+});
