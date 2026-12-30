@@ -192,6 +192,11 @@ export async function keptUnsaved(settings: Pick<KeptSettings, "get">, { agentId
   return note?.id === kept.id && note.epoch === kept.epoch;
 }
 
+/** A cancel of a run whose turn is over (`run`, its row now, final): no computer stays for files its last save left. One
+ *  kept is ended by its runner's watch or the next sweep, as its note is gone (keptPastEnd). A cancel of a run a person's
+ *  stop ended is the store's (cancelStopped), and ends it the same way. */
+export const endUnsavedKeep = (settings: Pick<KeptSettings, "remove">, run: Pick<RunRow, "agentId" | "id">): Promise<unknown> => settings.remove(unsavedKeepKeyOf(run.agentId, run.id));
+
 /** The key of the note beside `kept`, where its run's end kept it for files its last save left. A run deleted outright names
  *  its agent no more, so its note is looked for by the run's id. */
 async function unsavedNoteOf(settings: Pick<KeptSettings, "get" | "all">, run: Pick<RunRow, "agentId"> | undefined, runId: string, kept: Kept): Promise<string | undefined> {

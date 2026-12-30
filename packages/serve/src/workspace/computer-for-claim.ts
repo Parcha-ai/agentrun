@@ -86,7 +86,7 @@ import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
 import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
-import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
+import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, keptTimeApart, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
 import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
@@ -3925,6 +3925,9 @@ export async function computerForClaim(
     if (keeps.kind !== "sandbox" || resolved.folder === undefined || resolved.folder === "bind") return "not_a_sandbox";
     // Its usage is final only once its computers have ended, and its next message waits for that.
     if (await liveUsage()) return "live_usage";
+    // Its kept time is nobody's: a computer whose time no claim books can't be told so.
+    const made = (await store.computerIntervals?.forRun(launch.runId))?.find((one) => one.provider === keeps.entry && one.providerId === keeps.computer.ref.id);
+    if (!deps.compute || !made || !keptTimeApart(keeps.entry, made, deps.compute.env)) return "no_price";
     if (!(await started.quiet?.())) return "programs_not_ended";
     const kept = await keepRow(undefined, undefined, "unsaved");
     if (!kept) return "no_row";

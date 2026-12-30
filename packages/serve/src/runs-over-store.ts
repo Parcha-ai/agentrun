@@ -83,6 +83,7 @@ import { callerNow, triggerCaller } from "./run-caller.js";
 import type { PlaceOptions } from "./uploads-archil.js";
 import { workspaceNow } from "./workspace-scope.js";
 import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
+import { endUnsavedKeep } from "./workspace/computer-kept.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
@@ -235,14 +236,30 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  the turn in flight and cancelling a tool call waiting for approval). Returns whether a cancel was requested — the old
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
- *  key and the message it was sent after (sendEnd). */
-export async function cancel(store: RunsStore, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
+ *  key and the message it was sent after (sendEnd). One of a run already ended ends the computer kept for its files too. */
+export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
+  const over = (state: string): boolean => (FINAL_STATES as readonly string[]).includes(state);
+  const was = await store.runs.get(moment.id);
   const sent = await sendEnd(store, moment, "cancel", request);
+  // Its turn is over: a computer kept for files its last save left goes now, as at any cancel. Only while the run stands at
+  // that end: over before and unchanged, or open then and ended since (its end moves the epoch on by one). One that a
+  // message opened needs the computer for its files, also while it waits for a runner, its epoch as it was.
+  const endKeep = async (): Promise<void> => {
+    const run = await store.runs.get(moment.id);
+    if (!run || !was || !over(run.state)) return;
+    if (over(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1) await endUnsavedKeep(store.settings, run);
+  };
+  if (sent === "ended") await endKeep();
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
-  if (sent === "final") return { requested: await store.runs.cancelStopped(moment.id) };
+  if (sent === "final") {
+    const requested = await store.runs.cancelStopped(moment.id);
+    // It ended by itself after `moment` was read.
+    if (!requested) await endKeep();
+    return { requested };
+  }
   return typeof sent === "object" ? { requested: true, replayed: sent } : { requested: sent !== "ended" };
 }
 

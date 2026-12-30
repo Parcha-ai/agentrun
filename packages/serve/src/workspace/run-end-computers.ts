@@ -60,7 +60,7 @@ import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_
 import { archilBoxRegion, archilRegionsEnabled, providerSettingsNow, runDiskKept } from "../archil-settings.js";
 import type { ProviderSettings } from "../computer-keys.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type Claim, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
+import { type Claim, FINAL_STATES, type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import { settingOf } from "./computer-for-claim.js";
 import { serverIdOf } from "./agent-computer.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
@@ -334,6 +334,14 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       return undefined;
     }
   };
+  /** Whether the kept computer of `claim`'s end stays no more for the run's next message: a cancel took its note off
+   *  (computer-kept.ts endUnsavedKeep). A read that fails says no. */
+  const noLongerLeft = async ({ runId, epoch }: Pick<Claim, "runId" | "epoch">): Promise<boolean> => {
+    const kept = await readKept(store.settings, runId).catch(() => undefined);
+    if (!kept || kept.ending || kept.ended || kept.taking !== undefined || kept.epoch > epoch) return false;
+    const run = await store.runs.get(runId).catch(() => undefined);
+    return run !== undefined && (FINAL_STATES as readonly string[]).includes(run.state) && !(await keptPastEnd(store.settings, run, runId, kept));
+  };
   /** A purge erases the run's launch, which a run's end picks the provider by. The kept row names its own, so the
    *  janitor's kept pass is run at once, over this run's row alone. */
   const endPurged = async (runId: string): Promise<void> => {
@@ -354,7 +362,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       if (!read.run) return void (await endPurged(claim.runId));
       if ((read.run.state !== "stopped" && read.run.state !== "ended") || read.run.startedAt !== claim.startedAt) return;
       if (read.run.purgedAt != null) await endPurged(claim.runId);
-      else if (read.run.outcome === "cancelled") await end(claim);
+      else if (read.run.outcome === "cancelled" || (await noLongerLeft(claim))) await end(claim);
       else next();
     };
     const next = (): void => {
