@@ -4,76 +4,21 @@
 // kept and fails the test, every open is counted, and so is what is sent over each connection. What a person reads when
 // the run can't have it must hold neither the machine's id nor a word of the vendor's.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { statSync } from "node:fs";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { errorOfRow } from "../dist/run-failure.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { computerDepsFrom } from "../dist/workspace/computer-deps.js";
 import { existingComputerKey } from "../dist/workspace/existing-computer.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
-import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { API_KEY, FAILED, ID, machineOf, REPO, VENDOR_WORDS } from "./existing-machine.mjs";
 
-const ID = "machine-0a1b2c";
-const REPO = "/work/repo";
 const NAMED = { provider: "archil", id: ID, folder: REPO };
-const API_KEY = "not-a-secret";
-const VENDOR_WORDS = `the vendor said: E1234 at host-7.internal for ${API_KEY}`;
-const dirs = [];
-after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
-const FAILED = (code, more = {}) => ({ ok: false, error: { code, message: VENDOR_WORDS, ...more } });
 const until = async (ready) => {
   for (const end = Date.now() + 5_000; !(await ready()) && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.ok(await ready(), "it came in 5 s");
 };
-
-/** The owner's machine, and a provider that opens it. `state`: what its vendor reads, "running" or what refuses it (a
- *  standing, or the failure to answer). `opens`: each open's number and folder; `sent`: every call its daemon took;
- *  `touched`: every other call of the provider's; `drop()`: every connection breaks, the calls on it too. */
-function machineOf({ onOpen } = {}) {
-  const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-existing-claim-")));
-  dirs.push(dir);
-  for (const name of ["repo", "tmp"]) mkdirSync(join(dir, name));
-  const daemon = fakeComputer(undefined, { folders: { [REPO]: join(dir, "repo"), "/tmp": join(dir, "tmp") } });
-  const machine = { dir, state: "running", holder: 0, opens: [], sent: [], touched: [], closed: 0, lines: new Set(), hang: undefined };
-  machine.drop = () => { for (const line of machine.lines) line.break(); };
-  const connect = (holder) => {
-    const line = { gone: false, waiting: new Set(), break: () => { line.gone = true; machine.lines.delete(line); for (const cut of line.waiting) cut({ ok: false, error: { code: "gone", message: VENDOR_WORDS } }); } };
-    machine.lines.add(line);
-    return {
-      hello: { version: "0", os: "linux", kind: "sandbox", arch: "arm64", groups: ["files", "exec", "processes"] },
-      close: async () => { machine.closed += 1; line.break(); },
-      client: {
-        async call(method, params, options) {
-          if (line.gone) return { ok: false, error: { code: "gone", goneReason: "not_connected", message: VENDOR_WORDS } };
-          if (holder < machine.holder) return FAILED("refused");
-          machine.sent.push(method);
-          if (machine.hang !== method) return await daemon.client.call(method, params, options);
-          return await new Promise((resolve) => line.waiting.add(resolve));
-        },
-        close: () => line.break(),
-      },
-    };
-  };
-  const provider = {
-    async openExisting(id, { holder, folder, signal }) {
-      assert.equal(id, ID);
-      machine.opens.push({ holder, folder });
-      await onOpen?.();
-      if (signal?.aborted) return FAILED("aborted");
-      if (typeof machine.state === "object") return machine.state;
-      if (machine.state !== "running") return FAILED("refused", { standing: machine.state });
-      if (holder < machine.holder) return FAILED("refused", { standing: "other" });
-      machine.holder = holder;
-      return { ok: true, value: { connection: connect(holder), notes: [] } };
-    },
-  };
-  machine.provider = new Proxy(provider, {
-    get: (target, name) => (name in target || typeof name === "symbol" || name === "then" ? target[name] : (...given) => { machine.touched.push(String(name)); throw new Error(`the machine's provider was asked to ${String(name)} ${given.length}`); }),
-  });
-  return machine;
-}
 
 /** A store with a run per id whose launch names the machine, and a claim's computer as the runner asks for it.
  *  `host`: what the server's host answers of a machine that does not run, in turn, the last again and again. */
@@ -336,4 +281,13 @@ test("a folder that is the run's own on the machine, or the disk's root, is refu
     assert.match(await refusedWith((await claimed()).computer(), said), /can't be worked on/);
     assert.deepEqual([machine.opens, await row()], [[], undefined]);
   }
+});
+
+test("a run that asks for what it can't have on such a machine is told so before the machine is held or opened", async (t) => {
+  const { machine, said, claimed, row } = await world(t, { revision: { tools: ["bash", "browser"], harness: "pi" } });
+  assert.match(await refusedWith((await claimed()).computer(), said), /was not opened: a run on a computer that exists already can't have browser/);
+  assert.deepEqual([machine.opens, await row()], [[], undefined]);
+  const codex = await world(t, { revision: { tools: ["bash"], harness: "codex" } });
+  assert.match(await refusedWith((await codex.claimed()).computer(), codex.said), /was not opened: only a run on the pi harness/);
+  assert.deepEqual([codex.machine.opens, await codex.row()], [[], undefined]);
 });

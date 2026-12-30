@@ -91,6 +91,7 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        broke_off?: true;
       } | {
         kind: "model_key_spent";
         said: string;
@@ -781,6 +782,7 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1293,6 +1295,7 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    broke_off?: true;
   } | {
     kind: "model_key_spent";
     said: string;

@@ -273,6 +273,10 @@ A Stop pressed while the line is down is told at the next contact: the driver di
 with `4410` before it answers `hello`, or anything else. A driver that quits, or that has no Stop, closes with `1001` as
 before, and its run goes on.
 
+A driver that has a Stop ends more than its socket. At a Stop, and when the server closes with `4401`, it breaks off the
+step under way and ends every program a run started there, with its children, as far as the system still knows them as its
+own; a program handed to the system to start may go on. A line that only dropped ends nothing.
+
 An upgrade the server refuses before the socket opens is taken as its code: `401` as `4401`, `426` as `4426`.
 
 Any other code, or a drop with none (`1006`), is redialed. A driver waits 1 s before its first redial, doubling each

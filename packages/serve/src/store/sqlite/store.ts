@@ -26,7 +26,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { brokeOff, holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
+import { endMarks, holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1964,9 +1964,9 @@ class SqliteStore implements Store, LeaseStore {
         ))?.key,
       soonest: async () => (await db.get<{ at: number | null }>("SELECT MIN(next_at) AS at FROM triggers WHERE enabled = 1 AND next_at IS NOT NULL"))?.at ?? null,
       roomTaken: (triggerId, clockNow) => roomTakenOf(db, triggerId, clockNow),
-      held: async (triggerId, clockNow) =>
+      held: async (triggerId, clockNow, except) =>
         (await db.get<{ key: string }>(
-          `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow,
+          `SELECT f.key FROM trigger_firings f WHERE f.trigger_id = ? AND ${holdsRoom("f")}${except === undefined ? "" : " AND f.key <> ?"} ORDER BY f.at DESC, f.${d.firingOrder} DESC LIMIT 1`, triggerId, clockNow, ...(except === undefined ? [] : [except]),
         ))?.key,
       hold: (triggerId, { key, holder, kind }, { now: clockNow, until }) =>
         db.transaction(async (tx) => {
@@ -2921,10 +2921,11 @@ class SqliteStore implements Store, LeaseStore {
         return await db.transaction(async (tx) => {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
-          // The run under way again reads as moved; any other that waits on no key, and that no wake of its own may open, has
-          // nothing to keep a stop on.
+          // The run under way again reads as moved; any other that waits on no key, and whose turn did not break off by itself
+          // or is not left to its wakes, has nothing to keep a stop on.
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
-          if (!(await waitsOnKey(tx, d, runId)) && !(await brokeOff(tx, runId))) return false;
+          const { brokeOff, byItself } = await endMarks(tx, runId);
+          if (brokeOff !== true && byItself !== true && !(await waitsOnKey(tx, d, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
           if (await stopHeld(tx, runId)) return true;
           const written = now();

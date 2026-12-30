@@ -6,7 +6,9 @@ import { COMPUTER_UNAVAILABLE_CODE } from "./computer-lost.js";
 
 /** How each of them begins, and no other end's words. */
 export const GIVEN = "the machine this run was given ";
-const GIVEN_END = `${COMPUTER_UNAVAILABLE_CODE}: ${GIVEN}`;
+/** How the summary of a run that ended for its machine begins. Such a run failed, and a later message opens it again
+ *  (store/run-life-sql.ts machineFailed): its machine may be back by then. */
+export const GIVEN_END = `${COMPUTER_UNAVAILABLE_CODE}: ${GIVEN}`;
 
 /** Another run has it, which has not ended. */
 export const HELD_WORDS = `${GIVEN}is in use by another run, and it serves one at a time: continue this run once that one has ended or is cancelled`;
@@ -14,6 +16,9 @@ export const HELD_WORDS = `${GIVEN}is in use by another run, and it serves one a
 export const TAKEN_WORDS = `${GIVEN}was taken by a later caller, so this run sends it nothing more: continue this run once that one is done`;
 /** Its connection was ended twice for what it sent. */
 export const UNASKED_WORDS = `${GIVEN}kept sending lines nobody asked for, so its connection was ended for good`;
+
+/** What the run asks for beside it can't be had there: goes on with why (existing-computer-rules.ts). */
+export const NOT_FOR_RUN = `${GIVEN}was not opened: `;
 
 /** The answer of a call that came once the run let go of its machine. */
 export const LET_GO_WORDS = "the run let go of its machine: this call did not run";

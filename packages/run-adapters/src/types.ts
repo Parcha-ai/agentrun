@@ -716,6 +716,9 @@ export interface AdapterSession {
   /** Whether a turn runs now and no stop has reached it: a stop that comes while none does is no running turn's. Absent:
    *  the session cannot tell. */
   readonly turning?: boolean;
+  /** Whether the session's clients were sent its last turn's end and no turn has begun since, the session done with that turn
+   *  or not yet: for them no turn runs (`turning` is false), so what they send now is the next turn's, never that one's. */
+  readonly ending?: boolean;
   /** Place the input, then send it: a new turn. `id`: the input's own request id (a follow-up's, such as a raised run's
    *  turn), so placing it again is the same input, never the run's first one. `origin`: who wrote it when the person did
    *  not (a trigger's first input, its launch's): an adapter that keeps the run's record writes it with the input. */

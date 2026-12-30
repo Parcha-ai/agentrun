@@ -10,8 +10,10 @@ import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/index.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
+import { type StepMarks, stepNow } from "../step-marks.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
 import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS } from "../workspace/synced-folder.js";
+import { leftOutLine, type outputsOf } from "./machine-files.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a
  *  park's keep reads the first too). */
@@ -187,6 +189,42 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
     return false;
   };
 }
+
+/** The outputs/ of a run on a machine's own disk (machine-files.ts outputsOf) copied where another computer's folder has its
+ *  last copy: before its job's end is kept for a look-back, and before each end and park. One still under way past
+ *  FINAL_SYNC_MS moves the release's bound along with it: it ends by itself, by its own limit. The turn waits for it, so
+ *  each says on the runner's log how long it took and how much it brought (`mark`). What it left out is said on the run's
+ *  root as a copy that did not land is, once for the same files, as one that took too long where its time was up. One the
+ *  release takes over (ReleaseRoom.leaving) ends there and says nothing. A lost claim's copies nothing (`signal`): the
+ *  next claim's does. */
+export function registerMachineOutputs(register: { beforeRelease(hook: ReleaseHook): void; beforeJobEnd(hook: ReleaseHook): void }, copy: ReturnType<typeof outputsOf>, told: { readonly provider: string; readonly redact: (text: string) => string; readonly log: (line: string) => void; readonly mark: StepMarks; readonly signal?: AbortSignal }): void {
+  let said: string | undefined;
+  const hook: ReleaseHook = async (harness, room) => {
+    if (told.signal?.aborted) return;
+    const began = stepNow();
+    const taken = new AbortController();
+    const moving = setInterval(() => {
+      if (room?.leaving?.()) taken.abort();
+      else if (stepNow() - began > FINAL_SYNC_MS) room?.extend(MOVED_EVERY_MS);
+    }, MOVED_EVERY_MS);
+    const done = await copy(AbortSignal.any([taken.signal, ...(told.signal ? [told.signal] : [])])).catch((error: unknown) => {
+      if (!taken.signal.aborted) throw error;
+    }).finally(() => clearInterval(moving));
+    if (!done) return;
+    const { copied, bytes, left, late } = done;
+    told.mark("computer.copy_out", began, { files: copied.length, bytes, left: left.length });
+    const line = leftOutLine(left);
+    if (line === undefined || line === said) return;
+    said = line;
+    told.log(`${left.length} of the run's outputs could not be saved from the machine it works on`);
+    const data: CopyLostNote = { words: told.redact(line), code: late ? "timeout" : "left_out", timed_out: late, deadline_ms: MACHINE_OUTPUTS_MS, provider: told.provider, at: Date.now() };
+    await harness.commit(async (tx) => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT);
+  };
+  register.beforeJobEnd(hook);
+  register.beforeRelease(hook);
+}
+/** How long one copy of a machine's outputs/ may take: as long as another computer's last copy may, however it moves. */
+export const MACHINE_OUTPUTS_MS = FINAL_SYNC_MAX_MS;
 
 /** A claim's computer's part of the run's release: the wait for the syncs behind commands answered early (beforeEnd,
  *  before any of the copies below, whose bounds then start), the end of the commands still running in it where this runner

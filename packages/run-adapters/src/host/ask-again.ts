@@ -10,7 +10,7 @@ const SETTLE_MS = 2_000;
 /** The longest one waits to be asked again; past it the gateway's refusal stands (as run-booking.ts WAIT_STALL_MS). */
 export const ASK_AGAIN_WITHIN_MS = 10 * 60_000;
 /** How long before each further ask, with nothing else of the run open (mayAskLater). */
-export const ASK_AGAIN_GAPS_MS: readonly number[] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+export const ASK_AGAIN_GAPS_MS: readonly number[] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 35_000];
 
 /** LiteLLM 1.112.2's whole sentence for a key's own budget, with the cost and the budget it names. A later version may
  *  word it otherwise, and is then not asked again. The key's name and short form are not read: either may change. */
@@ -19,12 +19,15 @@ const KEY_BUDGET = /^Budget has been exceeded! Key=[\s\S]* Current cost: (\d+(?:
 const ROUNDING = 1e-9;
 
 /** Whether a refusal in `words` may be asked again later: it names the key, at a cost equal to its budget, and the run
- *  has spent at most half of that. Another holder, a cost above or below, other words or a spend not known: no. */
+ *  has spent less than that. Equality is the sign that money may be left: what the gateway set aside for a stopped request
+ *  can stand in its counter for about 60 seconds, and it then names a cost equal to the budget. A budget really spent can
+ *  read the same, and is then asked until the gaps are used up. Another holder, a cost above or below, other words, a run
+ *  that has spent the budget or a spend not known: no. */
 export function mayAskLater(words: string, spentUsd: number | null | undefined): boolean {
   const named = KEY_BUDGET.exec(words);
   if (!named || typeof spentUsd !== "number") return false;
   const [cost, budget] = [Number(named[1]), Number(named[2])];
-  return budget > 0 && Math.abs(cost - budget) <= ROUNDING * budget && spentUsd <= budget / 2;
+  return budget > 0 && Math.abs(cost - budget) <= ROUNDING * budget && budget - spentUsd > ROUNDING * budget;
 }
 
 /** The run's requests at its gateway, each known by an object of its own. */

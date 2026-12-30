@@ -25,6 +25,29 @@ export const PI_MODEL = "agent-model/particle-1";
 const AWAY_MS = 2_000;
 /** How long a message to a run with no session waits for the server's answer. */
 const POST_MS = 15_000;
+/** The most rows of a run's timeline its conversation is drawn from, the newest ones: one page of the route's. */
+const TALK_ROWS = 500;
+
+/** The newest rows of a run's timeline, `{ rows, cut }` (`cut`: older ones are left out), or undefined when it can't be
+ *  read before `signal`. The route pages forward alone, so it is followed to its end; `read(after)` answers one page. A
+ *  read of the timeline wakes nothing. */
+async function talkOf(read, signal) {
+  const rows = new Map();
+  let cut = false;
+  for (let after = 0; !signal.aborted; ) {
+    const page = await read(after);
+    if (!Array.isArray(page?.rows)) return undefined;
+    if (page.reset === true) rows.clear(), (cut = false);
+    for (const id of Array.isArray(page.drop) ? page.drop : []) rows.delete(id);
+    for (const row of page.rows) if (row && typeof row === "object") rows.set(row.id, row);
+    const kept = [...rows.values()].sort((a, b) => a.seq - b.seq);
+    for (const row of kept.splice(0, Math.max(0, kept.length - TALK_ROWS))) rows.delete(row.id), (cut = true);
+    if (page.has_more !== true) return { rows: kept, cut };
+    if (!(page.next_after > after)) return undefined;
+    after = page.next_after;
+  }
+  return undefined;
+}
 
 export const PI = {
   command: ["pi"],
@@ -271,7 +294,8 @@ export const PI = {
         await sleep(awayMs, undefined, { signal: on }).catch(() => {});
       }
     };
-    const running = runPiTui({ runId, attach, post, ended, pausing: (tui) => (pausing = tui) });
+    const talk = (signal) => talkOf(async (after) => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${after}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer, signal);
+    const running = runPiTui({ runId, attach, post, ended, talk, talkMs: watchMs, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;

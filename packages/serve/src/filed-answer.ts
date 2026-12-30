@@ -8,7 +8,7 @@
 // into pieces of that length, said in the note. The start shown is the file's first lines, whole, so the note's offset is
 // where the file goes on. Under a harness that hands its model at most so many bytes of one result, the start and its
 // note are within them together: a cut after this one would take the note.
-import { type Workspace, workspaceErrorWords } from "./workspace/index.js";
+import { toldPath, type Workspace, workspaceErrorWords } from "./workspace/index.js";
 
 /** The longest line a filed answer keeps: at three bytes of UTF-8 a character at most, well within the 50 KB pi's read
  *  shows of one line. */
@@ -122,10 +122,12 @@ export async function filedAnswer(work: Workspace | (() => Workspace | Promise<W
     ...(filed.broken ? [`${filed.broken} line${filed.broken > 1 ? "s" : ""} longer than ${filed.lineMax.toLocaleString("en-US")} characters broken into pieces of that length`] : []),
   ];
   const cut = (shown: number, chars: number) => `\n[cut at line ${shown} of ${total} (${chars} of ${filed.text.length} characters${how.length ? `; ${how.join("; ")}` : ""}); `;
-  const path = `${folder}/${stem}.${filed.json ? "json" : "txt"}`;
+  let path = `${folder}/${stem}.${filed.json ? "json" : "txt"}`;
   let unsaved: string | undefined;
   try {
-    await (await (typeof work === "function" ? work() : work)).write(path, filed.text);
+    const into = await (typeof work === "function" ? work() : work);
+    await into.write(path, filed.text);
+    path = toldPath(into, path);
   } catch (error) {
     unsaved = `the whole answer could not be saved (${workspaceErrorWords(error) ?? (error as { code?: string })?.code ?? "write failed"})`;
   }

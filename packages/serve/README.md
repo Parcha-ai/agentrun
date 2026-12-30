@@ -2776,8 +2776,10 @@ Custody, as for a per_run MCP server's `mcp_auth`:
 **Waiting on a spent key.** A run started with `on_model_key_spent: "wait"` does not fail when the model gateway
 refuses its own key because the budget is spent, or the key or its team is blocked, before any provider was called. Its
 turn ends and it reads `input_required`, `idle`, with `pending.kind` `model_key_spent` (`said`, the gateway's words,
-and `at`). The refused request costs nothing and is not asked again, but for one case: refused as spent while other model
-requests of the run are open, it waits for them to end and is asked once more, and that answer stands. A message with a new `model_key` starts the next
+and `at`). The refused request costs nothing and is not asked again, but for two cases. Refused as spent while other model
+requests of the run are open, it waits for them to end and is asked once more. Refused at a cost equal to the key's
+budget while the run itself has spent less than that budget, it is asked again after growing gaps, for about 65 seconds.
+The last answer stands. A message with a new `model_key` starts the next
 turn of the same run, its conversation, the run folder's files and finished steps kept; a tool call or sub-agent still
 in flight is cut as a stop cuts it. The run's computer is let go while it waits, once the run folder is saved: anything
 on it outside the run folder (installed packages, other files, running processes) is lost, and so are the latest writes
@@ -5934,6 +5936,10 @@ saved and any account saved before kept as it was. `DELETE` forgets the account.
 
 **The trigger.** `{kind: "email", mailbox?: "INBOX", every_s?: 60, accept?}` reads the mailbox every `every_s` seconds
 and starts a run for each new message its `accept` takes (a rule's `where` reads `/from`, `/to`, `/subject`, `/text`).
+An email's sender counts only where its From line names exactly one plain address: the address alone, or a display name
+and the address in angle brackets. For any other From (none, several, a group, a comment, a quoted local part) `from` is
+empty, `from_uncertain` holds what it said, as text, and no condition on `/from` or `/from_name` holds, `exists: false`
+included. A trigger that asks nothing of the sender takes such a message.
 It watches from when it is made or turned on: the messages already there, and any that came while it was off, start no
 runs, and its note says so ("Watching INBOX from now: the 3 messages already there won't start runs."). A create or a
 turn-on waits for its first check (10 seconds at most), so the answer carries `last_check`. When the first checks fail, the first that signs in says
@@ -5970,7 +5976,7 @@ can't file its own evidence there. Once it has made a folder, `email_file` files
 by exactly the name given, so a name the server takes as another's (`Sent/` read as Sent) files nothing. Mail sent from a "send as" alias is filed from that alias, so a send to its
 recipients asks. The new-address check never asks about the account's own address or an address the run already sent
 to (unasked or approved). On a thread-scoped email run it doesn't ask about the thread's starter (the From of the
-message that started the run) either, but only when the receiving mail server vouched for that From: the message's
+message that started the run, where it names exactly one plain address) either, but only when the receiving mail server vouched for that From: the message's
 topmost Authentication-Results header carries the account provider's authserv-id and says `dmarc=pass` with a
 `header.from` equal to the From's domain (case-blind, ASCII letters only). A header lower down may be the sender's own
 and is never read; `dkim=pass` or `spf=pass` alone doesn't count. The provider's authserv-id is known for Gmail

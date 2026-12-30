@@ -410,6 +410,12 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let writing; // the message and the block the last piece was of, its text so far, and whether Esc was pressed in it
   const streamed = (event) => push({ type: "stream_event", event, parent_tool_use_id: null, uuid: randomUUID() });
   const begun = (id, content) => ({ id, type: "message", role: "assistant", model, content, stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } });
+  // A turn of the run's has begun, which the TUI may know nothing of: one another terminal, the console or a wake started, or
+  // a message it sent as the turn before ended. It shows work, and sends Esc on, from an answer's start on: it is given one.
+  const starts = () => {
+    last = "starts";
+    streamed({ type: "message_start", message: begun(randomUUID(), []) });
+  };
   const written = () => {
     if (!writing) return;
     const { id, at, text, cut } = writing;
@@ -543,7 +549,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
-    if (isObject(frame.live)) return write(frame.live);
+    if (isObject(frame.live)) return frame.live.starts === true ? starts() : write(frame.live);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
