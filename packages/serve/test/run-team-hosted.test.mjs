@@ -418,6 +418,10 @@ for (const [what, act, reason] of [["turned off", (at, path) => at.api("PATCH", 
     assert.deepEqual(await at.stands(), [false, reason]);
     assert.equal(await at.write(), 202);
     assert.deepEqual(await at.stands(), [false, reason]);
+    // Its other worker ends: nobody is woken of it.
+    await at.end("b");
+    for (let n = 0; n < 2; n++) await at.tick();
+    assert.deepEqual([at.handed("b"), await at.stands()], [0, [false, reason]]);
   });
 }
 

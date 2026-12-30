@@ -5,15 +5,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { ToolExecutionResult } from "@earendil-works/pi-durable";
 import { ApiError, type InputIssue } from "../errors.js";
-import { saidByHost } from "../goal-says.js";
 import { forModel } from "../result.js";
 import { lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, WAKE_MIN_S, WAKE_REASON_MAX, WAKE_RESTS, wakeEndedAt, wakeOf, WAKES_MAX, WAKES_SPENT_KEPT, wakeTarget } from "../run-wakes.js";
 import { originOf } from "../timeline/index.js";
 import { AgentArchived, AgentDeleting, type RunRow, type Store, StoreConstraint, type TriggerRow } from "../store/index.js";
 import type { Source } from "../trigger-adapter.js";
 import { wakesOfRun } from "../run-wake-view.js";
-import { goalRowId } from "../store/goal-row.js";
-import { commandRequest } from "./loop.js";
 import { schedule } from "../trigger-schedule.js";
 import type { Json } from "../validate.js";
 import { WAKE_TOOL } from "../wake-names.js";
@@ -112,21 +109,6 @@ export async function sleeps(store: Pick<Store, "triggers" | "commands" | "runs"
   if (run.state === "ended") return await wakeStands(store, { runId: run.id, agentId: run.agentId }, now);
   const status = run.state === "stopped" && run.outcome === "stopped" ? "input_required" : run.state;
   return (await wakesOfRun(store, { run_id: run.id, agent_id: run.agentId, status }))?.wake !== undefined;
-}
-
-/** What run `runId`'s journal does not say of its goal (going-on.ts Aside). `stopped`: when a person last stopped it as it
- *  slept, as its goal's row keeps it (Triggers.stoppedAsleep), or by a stop its end took no more, one behind the host's own
- *  among them; ms, 0 for never. `host`: the requests its host's own messages came under. `input`: whether its first input is the
- *  host's own too. */
-export type GoalAside = { readonly stopped: number; readonly host: readonly string[]; readonly input: boolean; /** No wake can open the run: it needs a model key brought, and its server has no host that brings one. */ readonly needsKey?: true };
-export async function goalAside(store: Pick<Store, "commands"> & { readonly triggers: Pick<Store["triggers"], "get"> }, runId: string, input: boolean): Promise<GoalAside> {
-  const commands = await store.commands(runId, 0);
-  const late = commands.flatMap(({ kind, refused, createdAt, body }) => (kind === "stop" && refused !== null && !saidByHost(body) ? [createdAt] : []));
-  const host = commands.flatMap(({ id, body }) => {
-    const sent = saidByHost(body) ? (body as { message_id?: unknown }).message_id : undefined;
-    return typeof sent === "string" ? [commandRequest(id), sent] : [];
-  });
-  return { stopped: Math.max(wakeOf((await store.triggers.get(goalRowId(runId)))?.target)?.stopped ?? 0, ...late), host, input };
 }
 
 /** One call of the wake tool by `run`, answered in the model's words; `now` in ms. */
