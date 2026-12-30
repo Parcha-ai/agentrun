@@ -25,8 +25,9 @@ type Held = {
   readonly checkout?: { end(): Promise<void>; readonly needsNewComputer?: true } | undefined;
   /** `park`: its release at the run's park, for its cause, true when it kept the computer (computer-for-claim.ts
    *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
-   *  running for the runner's next claim (ClaimComputer.leave). */
-  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause): Promise<boolean>; leave?(): Promise<boolean>; readonly keeps?: string };
+   *  running for the runner's next claim (ClaimComputer.leave). Each runs `beforeLetGo` before it lets a computer go
+   *  because it keeps nothing. */
+  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<void>): Promise<boolean>; leave?(beforeLetGo?: () => Promise<void>): Promise<boolean>; readonly keeps?: string };
   /** The runner's word that it lost the claim while it goes on claiming (LoopDeps.claimLost), read at the release. */
   readonly lost?: () => boolean;
   /** Whether this claim's gate turned the run's computer off for the rest of the run (RunGate.computerOff): a park lets
@@ -87,8 +88,9 @@ export class SpecHolds {
    *  waits for the first and does nothing more. At a park (`parked`, its cause: a runner's shutdown is one, the run going
    *  to another runner's claim, loop/release.ts), a computer that keeps (a desktop, a
    *  phone or a sandbox) is kept for the resume first: the tools' end is left out (the processes they started and their
-   *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, as does a park
-   *  of a computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
+   *  output live on it) and so is the revoke (its mount writes on); a keep that fails lets it go as above, the tools'
+   *  end and the checkout's removal before the computer (ClaimComputer.park's `beforeLetGo`), as does a park of a
+   *  computer this claim's gate turned off (computerOff). A claim the runner lost while it goes on claiming (`lost`)
    *  leaves such a computer running for the runner's next claim of the run instead, the same way (ClaimComputer.leave):
    *  that claim may take it back with what runs on it. */
   release(how?: { readonly parked?: ParkCause }): Promise<ClaimReleaseOutcome> {
@@ -160,14 +162,16 @@ export class SpecHolds {
     // At a shutdown, a run with a pull request's checkout lets its computer go: the release removes the checkout, and
     // beside a kept one it may not be made again (a kept computer is given no token, and its mount holds the folder).
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true && !(parked === "shutdown" && this.#checkoutNeedsNewComputer);
+    // For a park or a leave that finds it keeps nothing: it lets the computer go itself, which the tools' end asks.
+    const beforeLetGo = (): Promise<void> => this.endCheckout();
     const parkedHere = parked !== undefined && keepable && computer?.park
-      ? await computer.park(parked).catch((error: unknown) => {
+      ? await computer.park(parked, beforeLetGo).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);
           return false;
         })
       : false;
     const left = parked === undefined && keepable && computer?.leave && this.#lost()
-      ? await computer.leave().catch((error: unknown) => {
+      ? await computer.leave(beforeLetGo).catch((error: unknown) => {
           log(`the run's computer could not be left for the runner's next claim: ${words(error)}`);
           return false;
         })
