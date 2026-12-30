@@ -107,7 +107,7 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
       ? choices(item.options, multiSelect, redact) : undefined;
     if (options) q.options = options;
     else if (kinds.includes(item.wants as DeviceKind)) {
-      const kind = item.wants as DeviceKind, { asks } = kindSpec(kind), read = asks ? asks.read(item) : {};
+      const kind = item.wants as DeviceKind, { asks } = kindSpec(kind), read = asks ? asks.read(item, redact) : {};
       if (read) Object.assign(q, { wants: kind }, read);
     }
     questions.push(q);

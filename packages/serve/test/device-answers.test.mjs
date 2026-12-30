@@ -11,7 +11,8 @@ import { askParameters, questionsOf } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
-import { agent, answered, follow, serve } from "./support.mjs";
+import { hostToolsOf } from "./host-tools-of.mjs";
+import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
 const WHERE = { faux, deviceAnswers: "location" };
@@ -229,6 +230,13 @@ test("a question nobody could answer goes back to the agent, and no person sees 
   // 31 days, the last whole.
   assert.doesNotMatch(await said({ ...free, to: "2027-02-03" }), /Nobody was asked/);
   assert.equal((await ask(noDay)).pending, null);
+  // A harness other than pi calls the tool with its arguments as they came.
+  const [host] = hostToolsOf({}, ["ask_person"], {}, new Map(), [tool]);
+  for (const one of wrong) {
+    const out = await host.call({ questions: [one] }, { callId: "ask", signal: new AbortController().signal });
+    assert.deepEqual([out.isError, /Nobody was asked: /.test(out.text)], [true, true], JSON.stringify([one, out]));
+  }
+  assert.ok(!(await host.call({ questions: [free] }, { callId: "ask", signal: new AbortController().signal })).isError);
   // One that waits since before the server knew better: none of its answers is one.
   for (const [kind, given] of [["free_times", { free: [] }], ["free_times", { free: [span] }], ["calendar_entry", { added: true }]]) assert.equal(kindSpec(kind).check(given, {})?.reason, "not_allowed");
   // As many as the check takes.
@@ -276,4 +284,18 @@ test("the tool says when to ask for a place, and the setting names only kinds th
   const launch = readLaunchBody(launchBody({ input: { content: "x" }, title: "x", place: { mode: "runner" } }));
   assert.ok(launch && !("deviceAnswers" in launch));
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["location", "mood"] })?.deviceAnswers, ["location"]);
+});
+
+test("a proposed entry's title and place are covered as a question's words are", { timeout: 120_000 }, async t => {
+  const held = "held-answer-123456789", signed = "https://files.example/a?X-Amz-Signature=0123456789abcdef0123456789abcdef&X-Amz-Expires=900";
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { api, ask } = await setup(t, CALENDAR);
+  for (const [words, carried] of [[{ title: "Lunch HELD_VALUE" }, false], [{ title: `Lunch ${signed}` }, false], [{ place: "HELD_VALUE" }, true], [{ place: signed }, true]]) {
+    const { id, pending } = await ask({ ...entry, ...words }), [question] = pending.questions;
+    assert.deepEqual([question.wants, question.title, "place" in question], carried ? ["calendar_entry", "Lunch", false] : [undefined, undefined, false], JSON.stringify(question));
+    for (const read of ["", "/timeline", "/timeline?calls=whole"]) {
+      const shown = JSON.stringify((await api("GET", `/runs/${id}${read}`)).body);
+      assert.ok(!shown.includes(held) && !shown.includes("0123456789abcdef0123456789abcdef"), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
+    }
+  }
 });

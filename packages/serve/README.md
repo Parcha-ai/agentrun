@@ -7692,7 +7692,9 @@ calendar can be sent, and a time outside the days and hours asked about is refus
 not have been looked at. Such a run is kept like one that was given a place, with `not_exportable: "free_times"`. With
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
-its title and times, reaches no person: the agent's call fails and says what is missing.
+its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
+title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
+covered place is left out.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,

@@ -89,9 +89,11 @@ export const calendar_entry: DeviceKindSpec<EntryAsks> = {
       title: when("The proposed entry's title."), start: when("Its start, a moment; a day where `all_day`."), end: when("Its end, a moment; where `all_day` the last day."),
       place: when("Where it is."), all_day: { const: true, description: "Whole days." },
     },
-    read: ({ title, start, end, place, all_day }) => {
+    read: ({ title, start, end, place, all_day }, redact) => {
       const good = all_day === true ? isDay(start) && isDay(end) && start <= end : isTime(start) && isTime(end) && Date.parse(start) <= Date.parse(end);
-      return good && oneLine(title) ? { title, start: start as string, end: end as string, ...(oneLine(place) && { place }), ...(all_day === true && { all_day }) } : undefined;
+      // As with a choice's label: a covered title would be another entry, so there is none to add; a covered place is left out.
+      const whole = (value: unknown): value is string => oneLine(value) && redact(value) === value;
+      return good && whole(title) ? { title, start: start as string, end: end as string, ...(whole(place) && { place }), ...(all_day === true && { all_day }) } : undefined;
     },
   },
   mark: "added",
