@@ -241,7 +241,7 @@ final class Onboarding: NSObject, NSWindowDelegate {
 	}
 
 	func show(_ now: Now) {
-		done = now.missing.isEmpty && now.added
+		done = now.missing.isEmpty && now.answered && now.starts && now.added
 		about.stringValue = who(now) + "You can stop them at any time in the menu bar."
 		let uses = zip(Permissions.panes.map(\.name), ["to click and type", "to see the screen"])
 		rights.show(
@@ -272,8 +272,9 @@ final class Onboarding: NSObject, NSWindowDelegate {
 			words: now.added ? more.joined(separator: "\n") : asked != nil ? "" : "In the console, open Settings, then Computers, and press Add a computer. Type the code here.",
 			button: now.added && now.stopped
 		)
-		// Green says that all is well: not while it is stopped or has no line. How it stands is read before the rest.
-		let well = !now.stopped && [nil, "Connected"].contains(now.status)
+		// Green says that all is well: not while it is stopped, has no line, or another process holds the line and this one
+		// can't tell. How it stands is read before the rest.
+		let well = !now.stopped && now.status == "Connected"
 		mac.tick.contentTintColor = well ? .systemGreen : .secondaryLabelColor
 		if now.added, let status = now.status {
 			let words = NSMutableAttributedString(string: mac.words.stringValue, attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)])
