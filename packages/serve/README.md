@@ -3461,8 +3461,10 @@ loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare n
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
 declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
-among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
-extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. The run offers 3D and motion files as downloads.
+Binary glTF (`.glb`) keeps its own type. Files ending in `.fbx`, `.obj`, `.stl`, `.ply`, `.usdz`, `.gltf`, `.mtl` or `.bvh`
+are served as `application/octet-stream`. A response that declares HTML or starts with markup is refused for those files.
+Other types need an extension matching the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
 
@@ -3479,6 +3481,10 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
   Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
   `media_failed`, and files saved and jobs charged before it stay as they are.
+
+For a model or motion output with MIME type `application/octet-stream`, `media.save` keeps the original
+extension. For example, save an OBJ output as `mesh.obj`. These files are available for download only
+and cannot be staged as inputs to another job.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
@@ -3552,9 +3558,9 @@ is used in its place.
   request routes (`/fal-requests/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the
   URLs fal answers. For one release, a gateway whose `/fal-submit` answers 404 gets the submit once more on its older
   queue route (`/fal-queue/<model>`), and that job is read there (`/fal-queue/<owner>/<app>/requests/<id>`).
-  Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
-  result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
-  host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+  Every request carries the run's key, and a redirect is an error, never followed. Images, audio, video and the model
+  and motion files listed under `web_save` are saved under `media/` (at most 16) through the same download guard.
+  The key never goes to fal's file host. Other outputs, including ZIP archives, keep their URL in `unsaved`.
 - **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
   settled usage for the final charge. A host can credit the submission after the error. The tool reports
   `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
@@ -4378,7 +4384,7 @@ not waited on to the two minutes; a stop monid does not take (a 409) reads the r
 answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. A file an answer names (a
 `download_link` in its output, on monid's own storage) is saved in the run's files under `media/` before the link expires,
-with no shell needed: images, audio, video and `.glb` models, at most 16 an answer and two minutes in all, by the download
+with no shell needed: images, audio, video and the same model and motion files as fal, at most 16 an answer and two minutes in all, by the download
 `web_save` makes (public addresses alone, on every redirect, and its size limit). The answer then begins with
 `saved_files` (`file`, `path`, `bytes`, `content_type`) and, for a file that was not saved, `unsaved_files` (`file`, and
 why as `refused` or `error`); `file` is its place among the answer's download links, from 1, and neither list repeats a
