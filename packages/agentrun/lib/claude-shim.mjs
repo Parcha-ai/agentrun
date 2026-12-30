@@ -276,6 +276,8 @@ const MAX_BODY = 16 * 1024 * 1024;
 const MAX_EVENT = 1024 * 1024 - 1024;
 /** Between the header's two names: sent together, the TUI draws neither change. */
 const RENAME_MS = 50;
+/** While a turn works, how often the TUI is given its sign of work again: how long it may miss after a dialog closes. */
+const WORK_MS = 2_000;
 
 /**
  * Starts the shim for run `runId`: the proxy on 127.0.0.1, its CA, and the session behind it. `attach()` opens the run's attach
@@ -330,6 +332,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   const acks = new Map();
   let socket;
   let takesAgain = false; // this connection's history said the server takes a second sending of a message
+  let works = false; // the run has said on this connection that a turn works (its start, or an answer), and no result of its own since
+  let stopping; // the request id of an Esc pressed in that turn, until it has ended or the run refused the stop
   let typings = 0; // the messages and stops typed here
   let shut = false;
   // The run paused with nothing to do: nothing dials it until a turn typed here (`wake(true)`) or a message has woken it
@@ -581,12 +585,16 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     if (isObject(frame.message)) {
       // Before the result: a stream's event after it would set the spinner going again.
-      if (frame.message.type === "result") written();
+      if (frame.message.type === "result") written(), (works = false), (stopping = undefined);
+      if (frame.message.type === "assistant") works = true;
+      // A stop the run refused: the turn goes on.
+      const { response } = frame.message;
+      if (frame.message.type === "control_response" && response?.subtype === "error" && response.request_id === stopping) stopping = undefined;
       serve(frame.message, true);
       if (writing && frame.message.message?.id === writing.id) written();
       return;
     }
-    if (isObject(frame.live)) return frame.live.starts === true ? starts() : write(frame.live);
+    if (isObject(frame.live)) return frame.live.starts === true ? ((works = true), starts()) : write(frame.live);
     if (typeof frame.ack === "string") acks.get(frame.ack)?.(frame);
   };
 
@@ -720,6 +728,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       });
       clearInterval(watch);
       socket = undefined;
+      works = false;
+      stopping = undefined;
       for (const settle of acks.values()) settle({ lost: REDIAL.has(code), error: { message: LOST_WORDS } });
       takesAgain = false;
       if (shut) return;
@@ -751,6 +761,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     if (payload.type === "control_request") {
       if (payload.request?.subtype === "interrupt") {
         typings += 1;
+        if (works) stopping = payload.request_id;
         if (writing) writing.cut = true;
       }
       if (payload.request?.subtype === "get_session_cost") {
@@ -1047,9 +1058,15 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   await new Promise((resolve, reject) => proxy.once("error", reject).listen(0, "127.0.0.1", resolve));
   const { port } = proxy.address();
 
+  // Claude Code takes its sign of work away as a dialog of its own (/help, /diff) closes, sends Esc on only while that
+  // sign stands, and says nothing of the close. So while a turn works (`works`) it is given the sign again: not once Esc
+  // asked for a stop, and not while an answer is written, whose pieces show the work.
+  const working = setInterval(() => works && !stopping && !writing && starts(), WORK_MS);
+  working.unref();
   const close = () => {
     if (shut) return;
     shut = true;
+    clearInterval(working);
     clearTimeout(lost);
     clearTimeout(settling);
     clearTimeout(naming);

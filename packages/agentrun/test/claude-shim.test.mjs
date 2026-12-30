@@ -2308,24 +2308,9 @@ test("a message from elsewhere counts from its own time where it has one; else t
 });
 
 /** A shim on a mocked clock, its terminal on the live stream. `passes(ms)`: once `ms` have passed, how many starts of an
- *  answer (`message_start`) the terminal has had in all. `made`: the shim's 2-second timers, each as `{ unref, cleared }`. */
+ *  answer (`message_start`) the terminal has had in all. */
 async function watched(t, make = () => shimOf(t)) {
   t.mock.timers.enable({ apis: ["setInterval"] });
-  const made = [];
-  const { setInterval: set, clearInterval: clear } = globalThis;
-  t.mock.method(globalThis, "setInterval", (run, ms, ...args) => {
-    const timer = set(run, ms, ...args);
-    if (ms !== 2_000) return timer;
-    const one = { timer, unref: false, cleared: false };
-    const unref = timer.unref.bind(timer);
-    timer.unref = () => ((one.unref = true), unref());
-    made.push(one);
-    return timer;
-  });
-  t.mock.method(globalThis, "clearInterval", (timer) => {
-    for (const one of made) if (one.timer === timer) one.cleared = true;
-    clear(timer);
-  });
   const shim = await make();
   const { res } = await shim.call("GET", `/v1/code/sessions/${SESSION}/events/stream`, undefined, { stream: true });
   t.after(() => res.destroy());
@@ -2341,7 +2326,10 @@ async function watched(t, make = () => shimOf(t)) {
     await until(() => text.includes(mark));
     return starts().length;
   };
-  return { ...shim, starts, passes, made };
+  // The shim and the stream clear their timers a moment after they close. That has to happen under this test's mocked
+  // clock: a later one would take such a timer for one of its own.
+  t.after(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  return { ...shim, starts, passes };
 }
 
 test("while a turn works the terminal is given the sign of work again every 2 seconds: a dialog closed in it takes the sign away, and nothing says so", async (t) => {
@@ -2371,6 +2359,17 @@ test("no sign of work is given again after the turn's result", async (t) => {
 
 test("no sign of work is given in a run opened between two turns", async (t) => {
   const { passes } = await watched(t);
+  assert.equal(await passes(10_000), 0);
+});
+
+test("a server that says no turn's start: an answer of the turn says that it works", async (t) => {
+  const { hub, passes } = await watched(t);
+  hub.send({ message: callOf("t-1") });
+  assert.equal(await passes(2_000), 1);
+});
+
+test("no sign of work is given to a terminal that joins a turn the run shows nobody at work: its sub-agents alone work", async (t) => {
+  const { passes } = await watched(t, () => shimOf(t, standIn({ history: [callOf("t-1")], open: true })));
   assert.equal(await passes(10_000), 0);
 });
 
@@ -2405,9 +2404,11 @@ test("no sign of work is given while the run is paused", async (t) => {
 
 test("no sign of work is given once the line to the run is lost, until the run says again that a turn runs", async (t) => {
   const hub = standIn();
-  const { passes } = await watched(t, () => shimOf(t, hub));
+  const { post, passes } = await watched(t, () => shimOf(t, hub));
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 1);
+  // An Esc whose answer the line takes with it: the run may still work, and says so when the line is back.
+  await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
   hub.history = undefined;
   hub.drop(1006);
   await until(() => hub.sockets.length === 2);
@@ -2415,14 +2416,86 @@ test("no sign of work is given once the line to the run is lost, until the run s
   hub.send({ history: [], open: true });
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 2);
+  assert.equal(await passes(2_000), 3);
+});
+
+test("no sign of work is given once Esc asked for a stop: not while the turn winds down, and the next turn has it", async (t) => {
+  const { hub, post, passes } = await watched(t);
+  hub.send({ live: { starts: true } });
+  hub.send({ message: callOf("t-1") });
+  await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
+  hub.send({ message: { type: "control_response", response: { subtype: "success", request_id: "esc-1" } } });
+  hub.send({ message: resultOf("t-1") });
+  assert.equal(await passes(10_000), 1);
+  hub.send({ message: ended("r-1") });
+  // The next turn, also one of which only an answer says that it works.
+  hub.send({ message: callOf("t-2", "m-2") });
+  assert.equal(await passes(2_000), 2);
+});
+
+test("a stop the run refuses leaves the turn working, and the terminal is given the sign of work again", async (t) => {
+  const { hub, post, passes } = await watched(t);
+  hub.send({ live: { starts: true } });
+  await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
+  assert.equal(await passes(2_000), 1);
+  hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
+  assert.equal(await passes(2_000), 2);
+});
+
+test("an Esc that stopped no turn, only a message not begun, leaves the next turn its sign of work", async (t) => {
+  const { hub, post, passes } = await watched(t);
+  await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
+  hub.send({ live: { starts: true } });
+  assert.equal(await passes(0), 1);
+  assert.equal(await passes(2_000), 2);
+});
+
+test("a typed message refused late ends the terminal's wait, not the run's turn: the sign of work is given again", async (t) => {
+  const hub = standIn();
+  const { post, events, passes } = await watched(t, () => shimOf(t, hub, { holdMs: 50, redialMs: 500 }));
+  // Typed while there is no line: answered before it goes in, so its refusal is a notice with an end of the wait behind it.
+  hub.history = undefined;
+  hub.drop(1006);
+  await post({ type: "user", uuid: "typed-1", message: { role: "user", content: "and then this" } });
+  await until(() => hub.sockets.length === 2);
+  hub.send({ history: [], open: true });
+  hub.send({ live: { starts: true } });
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack, error: { message: "agentrun: refused here" } });
+  for (const end = Date.now() + 3_000; (await events()).data[0].payload.type !== "result" && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal((await events()).data[0].payload.type, "result");
+  const had = await passes(0);
+  assert.equal(await passes(2_000), had + 1);
 });
 
 test("the timer for the sign of work keeps no program alive and ends when the shim closes", async (t) => {
-  const { hub, shim, passes, starts, made } = await watched(t);
+  // The timers the shim makes, and what is done with each. Restored before the mocked clock is (in `after`), so that the
+  // real one is what stays.
+  const made = new Map();
+  t.after(() => t.mock.restoreAll());
+  const spied = () => {
+    const { setInterval: set, clearInterval: clear } = globalThis;
+    t.mock.method(globalThis, "setInterval", (run, ms, ...args) => {
+      const timer = set(run, ms, ...args);
+      const did = { ms, unref: false, cleared: false };
+      const unref = timer.unref.bind(timer);
+      timer.unref = () => ((did.unref = true), unref());
+      made.set(timer, did);
+      return timer;
+    });
+    t.mock.method(globalThis, "clearInterval", (timer) => {
+      if (made.has(timer)) made.get(timer).cleared = true;
+      clear(timer);
+    });
+    return shimOf(t);
+  };
+  const { hub, shim, passes, starts } = await watched(t, spied);
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 1);
+  const working = [...made.values()].filter((one) => one.ms === 2_000);
+  assert.deepEqual(working, [{ ms: 2_000, unref: true, cleared: false }]);
   shim.close();
+  assert.equal(working[0].cleared, true);
   t.mock.timers.tick(10_000);
   assert.equal(starts().length, 1);
-  assert.ok(made.every((one) => one.unref && one.cleared), "unref'd, and cleared at the close");
 });
