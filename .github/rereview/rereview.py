@@ -279,7 +279,7 @@ def safe(text, most):
     """Text of the answer as it may stand on GitHub: nobody is pinged, nothing links, no HTML, no hidden marks."""
     t = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S)
     t = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", t); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
-    t = t.replace("<", "&lt;").replace("@", "@\u2060"); t = re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", t)
+    t = t.replace("<", "<\u2060").replace("@", "@\u2060"); t = re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", t)
     t = re.sub(r"(?i)(confidence score|last reviewed commit)", lambda m: m[0].replace(" ", "\u00a0"), t)
     return t if len(t) <= most else t[:most].rstrip() + " (cut)"
 
@@ -355,26 +355,26 @@ class People:
 def busy(e): return str(e).rsplit(" ", 1)[-1] in ("429", "503", "529")
 
 
-def room(ar, agent, runs, usd, cap, most):
+def room(ar, agent, runs, usd, each, most):
     """"go", "wait" or "full" for one more run, over every repository the agent reviews: at most `runs` a day (UTC) and `usd`
-    dollars, at most `most` at once. A run whose bill is not known yet counts with its whole cap, but for that one waits:
-    it mostly costs far less."""
+    dollars, at most `most` at once. A run whose bill is not known yet, and the new one, count with `each` dollars. That
+    is more than one mostly costs and less than its cap: a wild one can pass the day's sum once, and then nothing starts."""
     today, n, spent, unknown, at = time.strftime("%Y-%m-%d", time.gmtime()), 0, 0.0, 0, ""
     while True:
         a = ar("GET", f"/agents/{agent}/runs?limit=100" + (f"&cursor={urllib.parse.quote(at, safe='')}" if at else "")); L = [r for r in a["runs"] if r["created_at"][:10] == today]
         n += len(L); spent += sum(r["cost"]["usd"] or 0 for r in L); unknown += sum(r["cost"]["usd"] is None for r in L); at = a["next_cursor"]
-        if n >= runs or spent + cap > usd: return "full"
+        if n >= runs or spent + each > usd: return "full"
         if not at or a["runs"] and not L: break  # the newest come first
     under_way = sum(len(ar("GET", f"/agents/{agent}/runs?limit=100&status={x}")["runs"]) for x in ("queued", "working"))
-    return "wait" if under_way >= most or spent + (unknown + 1) * cap > usd else "go"
+    return "wait" if under_way >= most or spent + (unknown + 1) * each > usd else "go"
 
 
-def in_turn(ar, agent, runs, usd, cap, most, minutes, sleep=lambda s: time.sleep(s), clock=time.monotonic):
+def in_turn(ar, agent, runs, usd, each, most, minutes, sleep=lambda s: time.sleep(s), clock=time.monotonic):
     """Back when it is this review's turn. What can't be read or understood starts nothing. Two that look in the same second
     can both go: the next one waits then, and the workspace's own balance is the last line."""
     end = clock() + minutes * 60
     while True:
-        try: r = room(ar, agent, runs, usd, cap, most)
+        try: r = room(ar, agent, runs, usd, each, most)
         except (RuntimeError, KeyError, TypeError) as e:
             if not busy(e): raise Stop("what was spent today could not be read")
             r = "wait"
@@ -521,7 +521,7 @@ def main_run():
             ar = Http(conf("AGENTRUN_BASE_URL"), env("AGENTRUN_API_KEY"))
             agent, revision = reviewer(ar); cap = float(conf("CAP_USD", "6")); minutes = int(conf("MINUTES", "15"))
             code, words = sealed(texts(d, base, last, head, drop, names))
-            in_turn(ar, agent, int(conf("DAY_RUNS", "20")), float(conf("DAY_USD", "10")), cap, int(conf("AT_ONCE", "2")), minutes)
+            in_turn(ar, agent, int(conf("DAY_RUNS", "20")), float(conf("DAY_USD", "10")), float(conf("COUNT_USD", "1")), int(conf("AT_ONCE", "2")), minutes)
             a = ask(ar, agent, revision, code, message(repo, pull, base, last, head, len(words), joined, open_, names, by_person), f"rereview-{repo.replace('/', '-')}-{n}-{head}-{k}", cap, minutes, network)
         else: a = {"summary": "This push changes nothing of the pull request itself, and nothing was open.", "findings": [], "earlier": [], "read": []}; words = ()
         findings, left, fixed, summary = checked(a, open_, whole, lambda o: hunks(d, o["at"] if o["at"] and (known(o["at"]) or not _try(fetch, o["at"])) else last, head, gone=True), names, words)

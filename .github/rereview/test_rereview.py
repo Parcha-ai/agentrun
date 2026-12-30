@@ -236,6 +236,7 @@ class T(unittest.TestCase):
     def test_hostile_text(self):
         t = R.safe("@miguel [x](https://e.invalid) https://a.b <img src=x> <!-- settled:5 --> #12 <!-- open", 500)
         for bad in ("@miguel", "https:", "<img", "settled", "#12", "<!--"): self.assertNotIn(bad, t)
+        t = R.safe("`left < many` and `a<b>`", 90); self.assertNotIn("&lt;", t); self.assertEqual(t.replace("\u2060", ""), "`left < many` and `a<b>`"); self.assertNotIn("<b", t)  # reads right inside code too
 
     def test_code(self):
         """What the reviewer gets of a hostile pull request: plain text of our own making, each line under its file's name."""
