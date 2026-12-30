@@ -25,6 +25,8 @@ const PINNED = {
   // server's tool is from its server.
   "monid:faux/person/enrich": [["allow", "ask", "deny"], ["ask", "ask"], "monid:faux/person/enrich", undefined],
   "mcp:linear/create_issue": [["allow", "ask", "deny"], ["ask", "ask"], "mcp:linear/create_issue", undefined],
+  // It rents a computer and runs a command there: never run again for a call a crash cut off.
+  offload: [["allow", "ask", "deny"], ["allow", "allow"], "offload", "never"],
   frobnicate: [["allow", "deny"], ["ask", "ask"], undefined, undefined],
 };
 
@@ -38,7 +40,7 @@ test("each pinned name is permitted, defaulted, keyed and replayed as written", 
 });
 
 test("the table's names are these, in this order", () => {
-  assert.deepEqual(tableTools(), ["read", "write", "edit", "bash", "ask_person", "web_fetch", "web_search", "web_save", "fal", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "wake", "team", "browser", "subagent", "pdf_pages", "llm"]);
+  assert.deepEqual(tableTools(), ["read", "write", "edit", "bash", "ask_person", "web_fetch", "web_search", "web_save", "fal", "email_search", "email_read", "email_draft", "email_send", "email_file", "calendar_events", "wake", "team", "offload", "browser", "subagent", "pdf_pages", "llm"]);
   assert.equal(blurbOf("web_search"), "Search the web");
   assert.equal(isHostTool("web_search") && !isHostTool("monid:faux/person/enrich") && !isHostTool("browser"), true);
 });

@@ -2926,6 +2926,91 @@ test("Archil: a higher epoch fences the create: nothing mounted, init never star
 	assert.equal(newest.deleted, true);
 });
 
+test("a run's second computer of an earlier claim, its delete failing, does not stop the run's own from mounting the folder; it is still listed and let go when asked again", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const role = { "agentrun.run.role": "offload" };
+	const second = made(await create(provider, { ...SPEC, labels: { "agentrun.run": "r1", "agentrun.epoch": "2", ...role } }));
+	const del = fake.host.delete;
+	let down = true;
+	fake.host.delete = (id, ctx) => (down && id === second.id ? Promise.reject(new Error("down")) : del.call(fake.host, id, ctx));
+	const own = made(await create(provider, ARCHIL_SPEC));
+	assert.ok(runsOf(fake, own.id).includes("run mount"), "the folder is mounted");
+	assert.deepEqual(fake.live().map((m) => m.id).sort(), [second.id, own.id].sort());
+	assert.deepEqual(made(await provider.list({ "agentrun.run": "r1", ...role })).map((one) => one.ref.id), [second.id]);
+	assert.equal((await provider.release(second, "delete")).ok, false);
+	down = false;
+	made(await provider.release(second, "delete"));
+	assert.deepEqual(fake.live().map((m) => m.id), [own.id]);
+});
+
+const second = { "agentrun.run": "r1", "agentrun.run.role": "offload", "agentrun.run.server": "0123456789ab" };
+
+test("releaseById deletes the computer whose own labels are the expected ones, and no other: not the run's own, not another run's or server's", async () => {
+	const { provider, fake } = setup();
+	const of = async (labels) => made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...labels } }));
+	const { "agentrun.run.role": _role, ...bare } = second;
+	const own = await of(bare);
+	const others = await of({ ...second, "agentrun.run": "r2" });
+	const elsewhere = await of({ ...second, "agentrun.run.server": "ba9876543210" });
+	const right = await of(second);
+	for (const { id } of [own, others, elsewhere]) assert.equal((await provider.releaseById(id, second)).error.code, "refused");
+	assert.equal(fake.live().length, 4, "each left alone");
+	for (const labels of [{}, { "agentrun.run.role": "offload" }]) assert.equal((await provider.releaseById(right.id, labels)).error.code, "invalid", "a caller that names no run");
+	made(await provider.releaseById(right.id, second));
+	assert.deepEqual(fake.live().map((m) => m.id).sort(), [own.id, others.id, elsewhere.id].sort());
+	assert.equal((await provider.release({ id: own.id, name: own.id }, "delete")).error.code, "invalid", "release takes no id for a name");
+	assert.equal((await provider.release({ id: own.id, name: right.name }, "delete")).error.code, "not_found");
+	assert.equal(fake.live().length, 3);
+});
+
+test("releaseById: none found twice running is gone; none once and then found, or none once behind the delete's first look, is no proof", async () => {
+	const { provider, fake } = setup();
+	const { id } = made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...second } }));
+	const get = fake.host.get;
+	let reads = 0;
+	const wrong = new Set([1]);
+	fake.host.get = (...args) => (wrong.has((reads += 1)) ? Promise.resolve(undefined) : get.apply(fake.host, args));
+	assert.equal((await provider.releaseById(id, second)).error.code, "not_ready");
+	assert.deepEqual([reads, fake.live().length], [2, 1]);
+	// Found, then none once at the normal delete's own look: that delete says ok and sent nothing.
+	reads = 0;
+	wrong.clear();
+	wrong.add(2);
+	assert.equal((await provider.releaseById(id, second)).ok, false, "it is still there");
+	assert.equal(fake.live().length, 1);
+	wrong.clear();
+	made(await provider.releaseById(id, second));
+	assert.deepEqual(fake.live(), []);
+	reads = 0;
+	made(await provider.releaseById(id, second));
+	assert.equal(reads, 2);
+});
+
+test("where a machine's id is its name, a delete and a delete by id each end, the second after one reading of its own", { timeout: 20_000 }, async () => {
+	const { provider, fake } = setup();
+	const make = async () => {
+		const ref = made(await create(provider, { ...SPEC, labels: { "agentrun.epoch": "1", ...second } }));
+		const machine = fake.machines.get(ref.id);
+		fake.machines.delete(ref.id);
+		machine.id = ref.name;
+		fake.machines.set(ref.name, machine);
+		return { id: ref.name, name: ref.name };
+	};
+	const calls = [];
+	const { get, delete: del } = fake.host;
+	fake.host.get = (...args) => (calls.push("get"), get.apply(fake.host, args));
+	fake.host.delete = (...args) => (calls.push("delete"), del.apply(fake.host, args));
+	const one = await make();
+	calls.length = 0;
+	made(await provider.release(one, "delete"));
+	const alone = calls.indexOf("delete");
+	const two = await make();
+	calls.length = 0;
+	made(await provider.releaseById(two.id, second));
+	assert.equal(calls.indexOf("delete"), alone + 1);
+	assert.deepEqual(fake.live(), []);
+});
+
 test("Archil: a failed root step refuses in words that never hold the token, init never starts, and the machine is deleted", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { mount: { exitCode: 3, output: `mount failed for ${TOKEN.slice(0, 4)}` } } });
 	const failed = await create(provider, ARCHIL_SPEC);

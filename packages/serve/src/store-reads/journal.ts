@@ -809,7 +809,7 @@ function mapSaid<T extends EntryLike>(entry: T, field: "text" | "thinking", each
 
 /** coveredEdges, read only where a value can run over an edge (`runsOver`, edgesIn): a long conversation has thousands of
  *  texts, and next to none of them end inside a word of a held value. `more`: the last of them may be gone on with. */
-function coveredRuns(texts: readonly string[], held: readonly string[], runsOver: (before: string, after: string) => boolean, more: boolean): string[] | undefined {
+export function coveredRuns(texts: readonly string[], held: readonly string[], runsOver: (before: string, after: string) => boolean, more: boolean): string[] | undefined {
   let out: string[] | undefined;
   let run: number[] = [];
   const read = (last = false): void => {
