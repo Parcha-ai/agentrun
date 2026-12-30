@@ -15,7 +15,11 @@ const { reflectRequestId } = await import("../dist/runner/end-of-run.js");
 const { mostCostOf } = await import("../dist/runner/metrics.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runCostOverStore } = await import("../dist/store-view.js");
+const { noteLearningChild } = await import("../dist/learning-work.js");
+const { shadowRunId } = await import("../dist/learn/audit.js");
+const { endRepairKey, pendingEndRepairMark } = await import("../dist/store/end-repair-mark.js");
 after(closeOpenSessions);
+const DIGEST = "c".repeat(16);
 
 const near = (a, b, said) => assert.ok(typeof a === "number" && Math.abs(a - b) < 1e-9, `${said ?? ""} ${a} is not ${b}`);
 const absent = (cost, field, said) => assert.equal(field in cost, false, `${said ?? ""} ${field}: ${JSON.stringify(cost)}`);
@@ -224,6 +228,66 @@ test("a learning turn's broken-off answer is in the learning figure alone, and t
   const job = await costOf(t, [...answered(1, 0.01), ...broken(2, 0.2, 0.2), sayAnswer, look, ...answered(3, 0.005)], learned(null, 0.005), { learning: true });
   near(job.most_usd, 0.21);
   near(job.most_learning_usd, 0.005);
+});
+
+/** A run made beside run-1 that works `records` in one claim: its audit's shadow, or a check's replay on its own key. The
+ *  answer ends it. */
+async function besideOf(store, kind, records) {
+  const id = kind === "shadow" ? shadowRunId("run-1") : `replay-${records.length}-${Math.random().toString(36).slice(2, 8)}`;
+  const audit = { of: "run-1", workflow: "answer", digest: DIGEST };
+  await noteLearningChild(store.settings, "run-1", { run: id, kind, at: Date.now(), ...(kind === "replay" ? { keyed: true } : {}) });
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Hi" }, title: "t", place: { mode: "runner" }, max_cost_usd: 10, ...(kind === "shadow" ? { audit } : { replay: { ...audit, of: "run-0", paid_by: "run-1" } }) } });
+  const claim = await store.claim(id, "runner-b", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const harness = await journal.mintId();
+  const entry = async (conversationId, entryKind, data) => ({ type: "entry", value: { id: await journal.mintId(), conversationId, kind: entryKind, data } });
+  const writes = [{ type: "conversation", value: { id: 1 } }, { type: "conversation", value: { id: harness } }, await entry(1, KINDS.sessionKey, { key: "harness", conversation: harness }), await entry(1, KINDS.message, { role: "person", text: "Hi" })];
+  for (const [entryKind, data] of [...records, sayAnswer]) writes.push(await entry(entryKind === REQ || entryKind === END ? harness : 1, entryKind, data));
+  await commitWrites(journal, writes, ctx);
+  return async ({ costUsd = null, bound = false } = {}) => {
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "done", costUsd, costUpperBound: bound, endedAt: Date.now(), metrics: kind === "shadow" ? { path: "audit", audit } : { path: "replay" } });
+    return store.runs.get(id);
+  };
+}
+
+test("a shadow run or a check replay that ended at an unknown cost counts at the most its own requests can have cost, and at nothing while it works", async (t) => {
+  const cut = [...answered(1, 0.01), ...broken(2, 0.03, 0.2)];
+  for (const [said, kind, records, end, most] of [
+    ["a shadow with no price", "shadow", cut, {}, 0.21],
+    // Its row keeps the hold, 0.04 in all: below the most it can have cost.
+    ["a shadow known as a bound", "shadow", cut, { costUsd: 0.04, bound: true }, 0.21],
+    ["a replay with no price", "replay", cut, {}, 0.21],
+    ["a replay known as a bound", "replay", cut, { costUsd: 0.04, bound: true }, 0.21],
+    ["a shadow that is priced", "shadow", answered(1, 0.01), { costUsd: 0.01 }, 0.01],
+    ["a request with no such figure", "shadow", [...answered(1, 0.01), ...broken(2, 0.03)], {}, undefined],
+    ["no request at all", "replay", [], {}, undefined],
+  ]) {
+    const run = await runOf(t, { learning: true });
+    await run.turn([...answered(1, 0.02), sayAnswer], { costUsd: 0.02, ...learned(0.02, 0.005) });
+    const ends = await besideOf(run.store, kind, records);
+    absent(await run.cost(), "most_learning_usd", `${said}, at work`);
+    await ends(end);
+    const cost = await run.cost();
+    near(cost.most_usd, 0.02, said);
+    if (most === undefined) absent(cost, "most_learning_usd", said);
+    else near(cost.most_learning_usd, 0.005 + most, said);
+    assert.equal(cost[kind === "shadow" ? "shadow_usd" : "check_usd"], end.costUsd !== undefined && !end.bound ? end.costUsd : null, `${said}: its own figure as before`);
+  }
+});
+
+test("each run beside a run is counted once, and one at work or read again leaves the learning unsaid", async (t) => {
+  const run = await runOf(t, { learning: true });
+  await run.turn([...answered(1, 0.02), sayAnswer], { costUsd: 0.02, ...learned(0.02, 0.005) });
+  await (await besideOf(run.store, "shadow", answered(1, 0.03)))({ costUsd: 0.03 });
+  await (await besideOf(run.store, "replay", answered(1, 0.04)))({ costUsd: 0.04 });
+  const ends = await besideOf(run.store, "replay", broken(1, 0.05, 0.3));
+  const last = await besideOf(run.store, "replay", broken(1, 0.05, 0.1));
+  const row = await ends();
+  absent(await run.cost(), "most_learning_usd", "one ended, one at work");
+  await last();
+  near((await run.cost()).most_learning_usd, 0.475);
+  await run.store.settings.put(endRepairKey(row.id), pendingEndRepairMark(row.epoch, "runner-b", true, false, Date.now(), Date.now() + 60_000));
+  absent(await run.cost(), "most_learning_usd", "its end is read again");
 });
 
 test("capabilities say the read has it", async (t) => {

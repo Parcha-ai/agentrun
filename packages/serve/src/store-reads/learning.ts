@@ -461,6 +461,20 @@ async function ownCheckOf(store: Store, runId: string): Promise<{ row: RunRecord
   return out;
 }
 
+/** The runs that make up run `runId`'s `shadow_usd` and `check_usd`, each once: its audit's shadow and the replays of its
+ *  own-key check, at the cost the ledger or its row has for it, null with neither. Undefined while one is at work. */
+export async function learningRunsOf(store: Store, runId: string): Promise<{ runId: string; usd: number | null }[] | undefined> {
+  const run = await store.runs.get(runId);
+  if (!run) return undefined;
+  const shadow = isShadowRun(runId) ? undefined : await store.runs.get(shadowRunId(runId));
+  const rows = [...(shadow ? [shadow] : []), ...(await ownCheckOf(store, runId)).map((one) => one.row)];
+  if (rows.some((row) => !FINAL_STATES.includes(row.state))) return undefined;
+  const { spend } = await ledgerRowsOf(store, run.agentId, [runId, ...(shadow ? [shadow.id] : [])]);
+  const costs = new Map(spend.filter((one) => one.ofRun === runId && (one.kind === "audit" || ownCheck(one))).map((one) => [one.runId, one.usd]));
+  for (const row of rows) costs.set(row.id, costs.get(row.id) ?? row.costUsd);
+  return [...costs].map(([id, usd]) => ({ runId: id, usd }));
+}
+
 /** `figures` with its own-key check unknown (a replay of it still running): its learning and all-in with it, never $0. */
 const checkOpen = (figures: RunFigures): RunFigures => ({ ...figures, check_usd: null, learning_usd: null, all_in_usd: null, series_learning_usd: null, series_total_usd: null });
 
