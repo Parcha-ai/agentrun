@@ -1068,6 +1068,9 @@ export function sayFlagsKept({ io, say, kept = [] }) {
   return lines;
 }
 
+/** Said of a TUI, `label`, that ended by itself (`how`: its exit code or signal) before it opened the run. */
+export const unopened = (label, how, io) => `${label} ended before it opened the run (${typeof how === "number" ? `exit code ${how}` : how})${io.stdout.isTTY ? "" : ": it draws on a terminal, so run this command in one"}`;
+
 /** How long a refused attach's cancel (cancelUnattached) has, its read of the run and its cancel together: past it, the
  *  cancel is unconfirmed and the refusal is said. */
 export const CANCEL_MS = 5_000;

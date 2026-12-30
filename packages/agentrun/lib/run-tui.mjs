@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { attachOf, closedWords, refusal, refusedClose } from "./claude.mjs";
 import { childSignals, endChild, endedFirst, keptTerminal } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
-import { cacheOf, PinError } from "./pin.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, backgroundLine, call, endOf, endRead, goOn, ID, joinRun, paneUp, QUIET, REFUSED, refusedMessages, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, wokenOf } from "./pane.mjs";
+import { cacheOf, PinError, roomIn } from "./pin.mjs";
 import { inertPlain } from "./run-line.mjs";
 
 /** How long the TUI has to connect to its helper, and to exit once its connection has ended: past either it is a TUI with
@@ -66,6 +66,7 @@ export async function runTui(tui, { values, env, io, cli }) {
   // The program, before anything is asked of the server: one that cannot run starts no run.
   let program;
   try {
+    roomIn(cacheOf(env), "XDG_CACHE_HOME");
     program = await tui.program({ env, io });
   } catch (error) {
     if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
@@ -141,7 +142,8 @@ export async function runTui(tui, { values, env, io, cli }) {
   const why = () => exited || ended || closed || lost;
   helper.closed.then((how) => !why() && ((closed = how), close()));
   const unregistered = setTimeout(() => !why() && ((lost = true), close()), REGISTER_MS);
-  helper.attached.then(() => clearTimeout(unregistered));
+  let opened = false;
+  helper.attached.then(() => ((opened = true), clearTimeout(unregistered)));
   helper.gone.then(() => setTimeout(() => !why() && close(), LEAVE_MS).unref());
   const reads = new AbortController();
   const refused = refusedMessages();
@@ -184,9 +186,12 @@ export async function runTui(tui, { values, env, io, cli }) {
     return signalled(signals.by);
   }
   if (cut) terminal?.restore();
-  if (out?.error || lost) {
-    io.stderr.write(`${say}: ${out?.error ? `${tui.label} did not start (${printable(out.error)})` : `${tui.label} did not connect to this command in ${REGISTER_MS / 1000} s, so it was closed: a setting of this machine's may keep it from running as a client`}\n`);
-    await ownRun?.("its terminal never started");
+  // Ended by itself with nobody having seen the run (no terminal to draw on); a Ctrl-C is the person's own.
+  const never = !opened && !ended && !closed && cut !== "SIGINT" && (cut ?? out?.code ?? code);
+  if (out?.error || lost || never) {
+    io.stderr.write(`${say}: ${never && !out?.error && !lost ? unopened(tui.label, never, io) : out?.error ? `${tui.label} did not start (${printable(out.error)})` : `${tui.label} did not connect to this command in ${REGISTER_MS / 1000} s, so it was closed: a setting of this machine's may keep it from running as a client`}\n`);
+    if (ownRun) await ownRun("its terminal never started");
+    else if (never) io.stderr.write(`  To attach again: ${againCommand(say, values, runId, agent)}\n`);
     return 1;
   }
   if (capLine) io.stderr.write(`${capLine}\n`);

@@ -6,7 +6,7 @@
 // read for its version.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { accessSync, chmodSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -82,6 +82,21 @@ export function onPath(name, env) {
 const VERSION_ENV = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|LC_[A-Z]+|XDG_[A-Z_]+)$/;
 const versionEnv = (env) => Object.fromEntries(Object.entries(env).filter(([key]) => VERSION_ENV.test(key)));
 
+/** Throws PinError, in words, when this user can't make a folder and a file in `root` (no right, no room). Asked before a
+ *  run is started, so none works on with nobody at its terminal. `variable` names another place. */
+export function roomIn(root, variable) {
+  let dir;
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    dir = mkdtempSync(join(root, ".room-"));
+    writeFileSync(join(dir, "room"), Buffer.alloc(4096));
+  } catch (error) {
+    throw new PinError(`the terminal needs a folder it can write to, and ${root} is none (${error.code ?? error.message}): make room there, or name another with ${variable}`);
+  } finally {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** The version `--version` of the program at `file` says, its first (`codex-cli 0.172.0`, `2.1.355 (Claude Code)`), or
  *  undefined when it says none. */
 export function versionOf(file, env) {
@@ -122,7 +137,7 @@ export async function pinnedPackage({ env, io, say, label, platform, path, url, 
   const root = dirname(dir);
   const program = join(dir, inside);
   if (ownedFrom(root, program)) return program;
-  mkdirSync(root, { recursive: true, mode: 0o700 });
+  roomIn(root, "XDG_CACHE_HOME");
   // The folder it goes in and the one that holds that, checked before anything is fetched: one that someone else may
   // write would let them put another program, or another folder, in place of the checked one.
   const unsafe = [dirname(root), root].find((path) => !ownedAlone(path));

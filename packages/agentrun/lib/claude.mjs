@@ -12,14 +12,14 @@
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
 import { printable } from "./follow.mjs";
-import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
-import { PinError, cacheOf, pinnedPackage, programToRun } from "./pin.mjs";
+import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, endOf, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
+import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
 /** The Agent SDK release the claude-agent harness pins (its versions.ts CLAUDE_AGENT_SDK_VERSION), whose platform packages
  *  hold the Claude Code CLI it bundles, CLAUDE_VERSION (its CLAUDE_CODE_VERSION). A test holds the three equal. */
@@ -180,6 +180,7 @@ export const CLAUDE = {
     // The TUI's Claude Code, before anything is asked of the server: one that cannot run starts no run.
     let program;
     try {
+      roomIn(tmpdir(), "TMPDIR");
       program = await claudeToRun({ given: values.claude, env, io });
     } catch (error) {
       if (error instanceof PinError) throw cli.fail(1, `${say}: ${error.message}`);
@@ -378,6 +379,12 @@ export const CLAUDE = {
     if (signals.by) {
       if (signal && signals.by !== "SIGHUP") terminal?.restore();
       return signalled(signals.by);
+    }
+    // Ended by itself with nobody having seen the run (no terminal to draw on, another version); a Ctrl-C is the person's own.
+    if (code !== 0 && signal !== "SIGINT" && !shim.opened && !ended && !closed) {
+      io.stderr.write(`${say}: ${unopened("Claude Code", signal ?? code, io)}\n`);
+      await (ownRun ? ownRun("its terminal never started") : io.stderr.write(`  To attach again: ${againCommand(say, values, runId, agent)}\n`));
+      return 1;
     }
     // A row of our own: a killed TUI leaves the cursor where it was, in its input box.
     if (signal && terminal) {
