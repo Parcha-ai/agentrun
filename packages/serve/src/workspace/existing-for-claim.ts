@@ -10,15 +10,17 @@
 // A connection that breaks is made again at the next call, the way the first was: the claim's number again, so the run's
 // programs there run on, and the host asked where the machine does not run. The call that was cut is never sent twice.
 import type { ComputerClient, ComputerConnection, ComputerError, DaemonMethod, DaemonMethods, Result } from "@parcha/agentrun-computer";
-import { KEY_TABLE, providerOptions } from "../computer-keys.js";
+import { ArchilClaimRefused, loadArchilSettings, machineRegionSettings } from "../archil-settings.js";
+import { KEY_TABLE, type KeyTable, providerOptions, type ProviderSettings } from "../computer-keys.js";
 import { cutInCallWords } from "../computer-lost.js";
 import { GIVEN, LET_GO_WORDS, MACHINE_BACK_WORDS, machineAskedWords, machineEnd, NOT_BACK_WORDS, TAKEN_WORDS, UNASKED_WORDS } from "../existing-computer-words.js";
 import type { ComputerAsk } from "../learning-judge.js";
 import { stopRun } from "../paid-calls.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import type { KeyEnv } from "../key-meta.js";
 import { getSealedKey } from "../server-keys.js";
 import { type Claim, Fenced, type Store } from "../store/store.js";
-import { withArchilKey } from "./archil-key.js";
+import { machineKeys } from "./archil-key.js";
 import { type ClaimComputer, type ClaimLaunch, type ComputerForClaimDeps, deniedKind } from "./computer-for-claim.js";
 import { stderrLog } from "./computer-intervals.js";
 import { storeLedger } from "./computer-ledger.js";
@@ -26,12 +28,26 @@ import { within } from "./computer-reconnect.js";
 import { type ExistingHold, holdExisting, openWhenReady } from "./existing-computer.js";
 import { checkMachineFolders, type MachineFolders } from "./machine-disk.js";
 import { downAnswered, isOwnWords, ownWords, providerFailed, type ProviderTell, redactedProviderText, saidAlready } from "./provider-error-words.js";
-import { type ProviderEntry, providerKeys } from "./resolve-computer.js";
+import { type KindRegistry, type ProviderEntry, providerKeys } from "./resolve-computer.js";
 import { WorkspaceError } from "./workspace.js";
 
-/** A machine somebody else made, as a run's launch names it: its provider here, its id there, and the folder the run
- *  works in, which its owner made. */
-export type ExistingMachine = { readonly provider: string; readonly id: string; readonly folder: string };
+/** A machine somebody else made, as a run's launch names it: its provider here, its id there, the region it is in, as the
+ *  run's start found it, and the folder the run works in, which its owner made. */
+export type ExistingMachine = { readonly provider: string; readonly id: string; readonly region: string; readonly folder: string };
+
+/** What such a machine is opened with: its provider's options, in the machine's own region and with that region's account
+ *  key, wherever the run's folder is (`disks`: the server's Archil disks). A start asks for them as every claim does, so
+ *  it takes no run whose machine this server can't open. Else `why`, for the operator alone: it names keys and settings. */
+export async function machineOptions(provider: string, region: string, { kinds, keyOf, disks, env, settings, keyTable = KEY_TABLE }: { readonly kinds: Pick<KindRegistry, "PROVIDERS">; readonly keyOf: (name: string) => Promise<string | undefined>; readonly disks: { readonly region: string } | undefined; readonly env: KeyEnv; readonly settings?: ProviderSettings | undefined; readonly keyTable?: KeyTable | undefined }): Promise<{ readonly ok: true; readonly options: Record<string, string>; readonly keys: Record<string, string> } | { readonly ok: false; readonly why: string }> {
+  try {
+    const keys = await providerKeys(kinds, machineKeys(keyOf, region, disks, env))(provider);
+    const made = providerOptions(provider, keys, machineRegionSettings(settings, region), keyTable);
+    return made.ok ? { ok: true, options: made.options, keys } : { ok: false, why: made.error.message };
+  } catch (error) {
+    if (error instanceof ArchilClaimRefused) return { ok: false, why: error.message };
+    throw error;
+  }
+}
 
 /** The folder of the run's own files on the machine (machine-disk.ts), one per run: its later claims find what the
  *  earlier ones put there. */
@@ -44,7 +60,7 @@ const PING_MS = 5_000;
 /** The bounds a test shortens: openWhenReady's, and the beat's. */
 export type ExistingBounds = { readonly everyMs?: number; readonly forMs?: number; readonly beatMs?: number; readonly pingMs?: number };
 
-type ExistingDeps = Pick<ComputerForClaimDeps, "kinds" | "providers" | "keyOf" | "sealKey" | "archilKey" | "settings" | "keyTable" | "turnedOff" | "onComputerNote" | "onSandbox" | "stopRun" | "signal" | "log" | "now" | "askComputer" | "existingBounds">;
+type ExistingDeps = Pick<ComputerForClaimDeps, "kinds" | "providers" | "keyOf" | "sealKey" | "archilCleanup" | "settings" | "keyTable" | "turnedOff" | "onComputerNote" | "onSandbox" | "stopRun" | "signal" | "log" | "now" | "askComputer" | "existingBounds">;
 type ExistingStore = Pick<Store, "agents" | "sealedKeys" | "computerLedger" | "settings"> & { readonly runs: Pick<Store["runs"], "get"> };
 
 /** A machine the run can't have, in this server's own `words` (they begin with GIVEN), as its run ends in them. */
@@ -185,7 +201,7 @@ export async function existingForClaim(launch: ClaimLaunch, machine: ExistingMac
   const log = deps.log ?? stderrLog;
   const claim = launch.claim as Claim;
   const { everyMs, forMs, beatMs = BEAT_MS, pingMs = PING_MS } = deps.existingBounds ?? {};
-  const { provider, tell } = await providerOf(entry, launch, store, deps, log);
+  const { provider, tell } = await providerOf(entry, machine.region, launch, store, deps, log);
 
   const hold: ExistingHold = await holdExisting(store, machine, claim, now).catch((error: unknown) => {
     throw isOwnWords(error) ? refusal(error.message) : error;
@@ -285,15 +301,18 @@ export async function existingForClaim(launch: ClaimLaunch, machine: ExistingMac
 }
 
 /** The provider the machine is at, made for this claim with the server's own keys, and where its failures are told. */
-async function providerOf(entry: ProviderEntry, launch: ClaimLaunch, store: ExistingStore, deps: ExistingDeps, log: (line: string) => void) {
+async function providerOf(entry: ProviderEntry, region: string, launch: ClaimLaunch, store: ExistingStore, deps: ExistingDeps, log: (line: string) => void) {
   const make = Object.hasOwn(deps.providers, entry.id) ? deps.providers[entry.id] : undefined;
   if (!make) throw refusal(`${GIVEN}is at ${entry.label}, and this server has no provider to open it with`);
   const saved = async (name: string) => (deps.sealKey ? await getSealedKey(store, deps.sealKey, name) : undefined);
-  const keys = await providerKeys(deps.kinds, withArchilKey(deps.keyOf ?? saved, deps.archilKey))(entry.id);
-  const options = providerOptions(entry.id, keys, deps.settings ?? {}, deps.keyTable ?? KEY_TABLE);
-  if (!options.ok) throw refusal(`${GIVEN}could not be opened: ${options.error.message}`);
-  const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id), claim: { runId: launch.runId, epoch: launch.epoch } });
+  const env = deps.archilCleanup?.().env ?? {};
+  const found = await machineOptions(entry.id, region, { kinds: deps.kinds, keyOf: deps.keyOf ?? saved, disks: await loadArchilSettings(store, env), env, settings: deps.settings, keyTable: deps.keyTable });
+  if (!found.ok) {
+    log(`run ${launch.runId}'s machine could not be opened: ${found.why}`);
+    throw refusal(`${GIVEN}can't be opened with what this server is set up with, and its log says what is missing`);
+  }
+  const provider = await make(found.options, { ledger: storeLedger(store.computerLedger, entry.id), claim: { runId: launch.runId, epoch: launch.epoch } });
   if (!provider.openExisting) throw refusal(`${GIVEN}is at ${entry.label}, which can't open a machine somebody else made`);
-  const tell: ProviderTell = { runId: launch.runId, log, secrets: Object.values(keys) };
+  const tell: ProviderTell = { runId: launch.runId, log, secrets: Object.values(found.keys) };
   return { provider, tell };
 }

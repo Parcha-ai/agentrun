@@ -12,7 +12,6 @@ import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js"
 import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
 import type { Answer as QuestionAnswer } from "../questions.js";
 import { DEFAULT_HARNESS } from "../harness.js";
-import { RUN_EGRESS_OPEN } from "../run-egress.js";
 import type { createIdempotency } from "../idempotency.js";
 import type { MessageGuards } from "../message-guards.js";
 import { type ModelAccess, MODEL_ACCESS_CODES, MODEL_ACCESS_FIELD, modelAccessOf } from "../model-access.js";
@@ -21,7 +20,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, heldEgressOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
 import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
@@ -38,8 +37,11 @@ import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
-/** Why an approval's answer with a note is refused on a run whose computer has open egress (answerApproval). */
-const OPEN_RUN_NOTE = "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.";
+/** Why an approval's answer with a note is refused on a run that is its host's to drive (answerApproval). */
+const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
+  open_egress: "Notes aren't passed to the agent of a run whose computer has open egress, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.",
+  existing_computer: "Notes aren't passed to the agent of a run on a computer its host named, so nothing was answered. Answer again without a note: a Deny then tells the agent only that you declined.",
+};
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
@@ -489,13 +491,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (issues.length) throw invalid(issues);
     // A note is cut as a message is, in the turn that writes it (cutHeld): refused when the seal does not open here.
     const note = typeof body.note === "string" && body.note.trim() ? body.note.trim() : undefined;
-    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run whose computer
-    // does not have open egress, which a server token's start alone opens and drives (refuseOpenRun). On such a run an
-    // answer with a note is refused, nothing written, so its owner knows and answers again without one; a launch that
-    // cannot be read just now to say is a retryable 503 (heldEgressOf), nothing written. An answer with no note reads none.
-    if (note !== undefined && (await heldEgressOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`)) === RUN_EGRESS_OPEN) {
-      throw new ApiError("not_continuable", OPEN_RUN_NOTE, { details: { reason: "open_egress" } });
-    }
+    // A note is words the run's model reads (a deny's: tool-gate.ts refusedText), so it is sent only to a run that is
+    // not its host's to drive (hostDrivenOf), or by the host of one on a computer it named. Any other answer with a note
+    // is refused, nothing written, so its owner knows and answers again without one; a launch that
+    // cannot be read just now to say is a retryable 503 (hostDrivenOf), nothing written. An answer with no note reads none.
+    const driven = note === undefined ? undefined : await hostDrivenOf(store.runs, run.id, `Run ${run.id}'s launch could not be read just now, so whether its agent may read a note is unknown. Nothing was answered: send it again.`);
+    if (driven && !(driven === "existing_computer" && byServerToken(req))) throw new ApiError("not_continuable", NOTE_REFUSED[driven], { details: { reason: driven } });
     await runWrite(run.agentId, run.id, async () => approve(store, run, decodeRouteParam(second!, "answerApproval"), body.decision as "allow" | "deny", note === undefined ? undefined : await cutHeld(run.id, note), body.confirm_destructive === true, callerNow()));
     return empty(res);
   }

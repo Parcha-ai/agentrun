@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
+import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
@@ -27,7 +28,7 @@ import { JournalPositionChanged, RevisionMovedOn, type ServerWake, TurnConflict 
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { endMarks, holdGoalRow, opensAt, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
+import { endMarks, holdGoalRow, opensAt, pauseOpens, wakeNeedsKey, writeGoalRow } from "../goal-row.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -1952,6 +1953,7 @@ class SqliteStore implements Store, LeaseStore {
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
           // or written, where it would wait untaken; a final run takes none (RunFinal) and the firing stays as it was.
           await lockCommandsOf(tx, runId);
+          if (firing.atPause && (await opensAt(tx, triggerId, runId)) === undefined) return { skipped: WAKE_BEHIND_TURN };
           if (neverReopens(command.kind, command.body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
           await endLiveOfOther(tx, runId, undefined);
           const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
@@ -1960,6 +1962,7 @@ class SqliteStore implements Store, LeaseStore {
           // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed);
           await writeDelivery(tx, firing, runId, admittedAt);
+          await skipTold(tx, firing);
           await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", at, triggerId);
           return { sent: true as const, commandId: row!.id };
         });
@@ -1973,7 +1976,7 @@ class SqliteStore implements Store, LeaseStore {
         (await db.all<FiringRecord & { free: number | boolean; parked: number | boolean }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
-               AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}))
+               AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}) AND NOT (CASE WHEN w.state = 'parked' AND w.summary = '${IDLE_PAUSED_WORDS}' THEN ${pauseOpens(d, "w.id")} ELSE false END))
                  ELSE ((substr(f.waits_on, 1, 4) = 'fir_' AND NOT EXISTS (SELECT 1 FROM trigger_firings h WHERE h.trigger_id = f.trigger_id AND h.key = f.waits_on
                        AND (h.status = 'started' OR (h.status = 'sent' AND h.run_id IS NULL))))
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})

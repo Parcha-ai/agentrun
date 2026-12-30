@@ -12,8 +12,9 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
-import { refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseExistingComputerWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
+import { noRunToken, notListed } from "../existing-computer-start.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
@@ -33,7 +34,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name", "computer"] as const;
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {
@@ -67,6 +68,8 @@ interface RunCreateDeps<Handed> {
   readonly log?: (line: string) => void;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byServerToken(req: IncomingMessage): boolean;
+  /** Whether a server token the operator lists opened the request (existing-computer-start.ts): it may name a computer. */
+  mayNameComputer(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
@@ -87,7 +90,7 @@ interface RunCreateDeps<Handed> {
 }
 
 export function runCreateRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
-  byServerToken,
+  byServerToken, mayNameComputer,
   store, runnerApart, agents, harnesses, log, bodyOf, handedBy, handedLaunchSecrets, startSeal, carriedOf,
   runBodyIssues, saveable, idempotent, refuseTakenRunId, startDepsFor, fetchGroupStart, stillOpens, scopeOf,
   linkOrigin, viewDepsFor, settings, toolGateFor, env,
@@ -170,6 +173,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // in the console, the owner's or the console's session, and so every workspace member's key, is refused by name.
     if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
       throw new ApiError("forbidden", `Only a server token can set egress: "${RUN_EGRESS_OPEN}" opens the run's computer to the public internet.`, { details: { reason: EGRESS_SERVER_ONLY, field: "egress" } });
+    }
+    // A computer that exists already (RunCreate `computer`, existing-computer-start.ts): this server reaches it with its
+    // own key at its provider, so only a token its operator lists names one.
+    if (isObject(body) && body.computer !== undefined) {
+      if (!mayNameComputer(req)) throw notListed();
+      if (body.onepassword_token !== undefined && body.onepassword_token !== "") throw invalid([noRunToken()]);
+      await refuseExistingComputerWhileEarlierRunner(store.runners);
     }
     return body;
   }
