@@ -1094,7 +1094,8 @@ the store never answers in time (on SQLite, 8 s from its call, its connection's 
 claim lapses another runner claims the run and resumes it from its journal. A run's own computer doesn't survive a
 runner loss, a crash, a server stop or a park (the claim that resumes the run starts a new one, and says so on the
 timeline and, once, to the model as an "AgentRun server note"), and the agent's own computer, a persistent setting, does.
-The exceptions are a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume;
+The exceptions are a park's keep: a desktop, phone or sandbox a park keeps for 10 minutes comes back to the run's resume
+(and one kept after a turn by `keep_minutes` comes back to the next message);
 and a runner taking back its own run: a claim lost while its runner goes on leaves that computer running for one minute,
 and the same runner's next claim of the run (same process) attaches it again, its files, processes and folder's mount
 (with its Archil credential) as they were.
@@ -1968,6 +1969,22 @@ one computer that it keeps between runs, instead of a fresh one for each run:
 - Archiving the agent, turning `persistent` off, or moving the setting to another provider or image deletes it.
 - The computer is owned by this server's id (kept in its store) and the agent's id, so two servers on one vendor
   account never take each other's. The janitor deletes an agent's computer only once its agent no longer wants it.
+
+**Kept for the next message.** `computer: {"kind": "sandbox", "provider": "docker", "keep_minutes": 5}` keeps a run's
+sandbox, desktop or phone for that many minutes (1 to 10) after a turn that completed, or after a person's stop. Off by
+default, and not with `persistent: true`, which keeps a computer already.
+
+- A message sent within them goes on on the same computer: the files outside the run's folder, what was installed, and
+  the programs left running with `bash_background`. A command a stop cut has ended. A provider that pauses a waiting
+  run's computer pauses this one too.
+- The run reads `completed` or `stopped` at once, and its timeline says the computer is kept. With no message, the
+  computer is deleted at its time.
+- A cancel or a delete of the run ends it within seconds. A failed run keeps nothing, nor does a run that takes no
+  follow-up (an SDK, CLI or native run, a pane, a held computer, a replay or a learning run, an archived run or agent),
+  a run with live usage or turn budgets (their usage is final only with no computer open), or a computer set to `deny`
+  during the run.
+- Your provider bills the kept time, as it bills a waiting run's. The run's cost and cap don't count it: its usage shows
+  it as the `unheld_quantity` of the computer's time, which grows until the computer is deleted.
 
 **A video of each run.** `computer: {"kind": "desktop", "provider": "e2b", "record": true}` records the computer's
 screen during each of the agent's runs. Off by default; a desktop, a phone or a browser (a sandbox is 422). A browser's is

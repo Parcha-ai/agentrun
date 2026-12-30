@@ -294,6 +294,7 @@ export type DefinitionInput = {
     surface?: "code" | "tools";
     exec?: boolean;
     volumes?: Record<string, string>;
+    keep_minutes?: number;
     record?: boolean;
     needs?: Array<string>;
   };

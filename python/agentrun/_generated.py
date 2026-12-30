@@ -2127,6 +2127,7 @@ class DefinitionComputer(_DefinitionComputerRequired, total=False):
     surface: Literal["code", "tools"]
     exec: bool
     volumes: dict[str, str]
+    keep_minutes: int
     record: bool
     needs: list[str]
 
@@ -2826,6 +2827,7 @@ class DefinitionInputComputer(_DefinitionInputComputerRequired, total=False):
     surface: Literal["code", "tools"]
     exec: bool
     volumes: dict[str, str]
+    keep_minutes: int
     record: bool
     needs: list[str]
 
