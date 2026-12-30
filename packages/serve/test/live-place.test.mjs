@@ -877,7 +877,8 @@ async function apart(t, { data, store }, told, watch = () => {}) {
   const runner = await startRunnerProcess({ dataDir: data, name: "runner-apart", env, createLoop: ofStore((store, sealKey) => (watch(store), runnerLoop(store, data, env, sealKey, { kind: "process", why: "a test's runner" }))), warn: () => {} });
   t.after(() => runner.close());
   // A checkout's own version may be older than what a server asks of a runner apart before it takes an answer.
-  const { seenAt: _, ...row } = (await store.runners.list()).find((one) => one.runner === "runner-apart");
+  // Its row is written as it starts, and nobody waits for that.
+  const { seenAt: _, ...row } = await until(async () => (await store.runners.list()).find((one) => one.runner === "runner-apart"));
   await store.runners.put({ ...row, version: "1.0.0" });
 }
 /** A runner's store that fails at the first `times` ends of a sharing. */
@@ -1006,11 +1007,14 @@ test("a runner beside its server that can't read that server's facts as it claim
   assert.ok(await run.kept(), "a claim with facts, and the question after it, end nothing");
   gone = true;
   await answered(run.post([{ question: 0, text: "Left." }]), 202);
-  // Its loop reads the facts too: the run fails there, which alone would end the sharing as done.
+  // Its loop reads the facts too, and the run fails there: the sharing ends by the claim ("other") or by the run's end ("done"),
+  // whichever is first.
   await follow(api, run.id, ["completed", "failed"]);
   assert.equal((await run.view()).status, "failed");
   assert.equal(await run.kept(), undefined);
-  await over(run.put({ latitude: 52.51, at: at(60_000) }), "other");
+  const { status, body } = await run.put({ latitude: 52.51, at: at(60_000) });
+  assert.deepEqual([status, body.sharing], [200, "over"]);
+  assert.ok(["other", "done"].includes(body.ended_by), body.ended_by);
 });
 
 test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
@@ -1073,7 +1077,7 @@ async function besideOff(t) {
   const b = await serve(t, { ...ON, liveLocation: undefined, data, runner: false, openStore: (options) => beside(options, true) }).finally(() => (globalThis.setInterval = setInterval));
   assert.equal(looks.length, 1);
   // A checkout's own version may be older than what a server asks of a runner apart, as A's is to B.
-  for (const { seenAt: _, ...row } of await a.store.runners.list()) await a.store.runners.put({ ...row, version: "1.0.0" });
+  for (const { seenAt: _, ...row } of await until(async () => { const all = await a.store.runners.list(); return all.length > 0 && all; })) await a.store.runners.put({ ...row, version: "1.0.0" });
   const at = (server) => (run) => {
     const path = `/runs/${run.id}`;
     return { view: async () => (await server.api("GET", path)).body, put: (more) => server.api("PUT", `${path}/location`, gate(more)), send: (body) => server.api("POST", `${path}/messages`, body) };
