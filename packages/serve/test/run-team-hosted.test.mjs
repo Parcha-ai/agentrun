@@ -32,12 +32,16 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const headers = { authorization: `Bearer ${token}`, "agentrun-workspace": "org:one" };
   const host = { no: undefined, wakes: undefined, hold: false, taken: [] };
   let up;
+  let unanswered = 0;
   const hook = await hookServer(t, (res, sent) => {
     if (!sent.made_by_run && host.no?.[sent.kind ?? "start"]) return host.no[sent.kind ?? "start"](res);
     // A worker's own wake, the lead's being the team's news.
     if (sent.made_by_run && host.wakes && sent.trigger_id !== teamWakeId(sent.run_id)) return host.wakes(res);
     answers(202, {})(res);
-    if (!host.hold && !sent.made_by_run) void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message]));
+    if (!host.hold && !sent.made_by_run) {
+      unanswered++;
+      void up.then((server) => take(server, sent)).then((taken) => host.taken.push([sent.kind ?? "start", taken.status, taken.body.error?.message])).finally(() => unanswered--);
+    }
   });
   const take = (server, sent) => {
     const trigger_firing = { trigger_id: sent.trigger_id, firing_id: sent.firing_id };
@@ -64,6 +68,9 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
     return answer.isError ? text : JSON.parse(text);
   };
   const tick = async (by = 31_000) => {
+    // The clock stands while a start or a message the host took is on its way: one that runs on would pass the launch's
+    // own limits on a slow machine, and the server would rightly refuse it.
+    await until(() => unanswered === 0, 60_000, "the host's start or message is answered");
     const at = Math.max(clock.now(), Date.now()) + by;
     await armed(clock, at, 10_000).catch(() => undefined);
     clock.to(new Date(at).toISOString());
