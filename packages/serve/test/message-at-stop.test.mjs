@@ -12,7 +12,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 import { onPostgres } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
@@ -152,10 +152,15 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const program = PROGRAMS[harness];
   const llm = await model(t, failed ? ["fail"] : handed ? ["read", "hold"] : ["silent"]);
@@ -189,7 +194,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     };
   };
   const lease = lost ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
-  const startOne = (name, store) => runners.push(startRunner({ store, name, ...POLL, ...lease, createLoop: createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => specOf(given, run, store, claim)), { delivered, onLive: (read) => (readLive = read) }) : undefined) }) }));
+  const startOne = (name, store) => runners.push(startRunner({ store, name, ...POLL, ...lease, createLoop: runs.of(createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => specOf(given, run, store, claim)), { delivered, onLive: (read) => (readLive = read) }) : undefined) })) }));
   startOne("runner-a", opened.runners[0]);
   const state = async () => JSON.stringify([await server.runs.get(RUN), llm.seen.length]);
   let last = "";
@@ -322,10 +327,15 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
   const opened = await stores({ runners: cut.length + 1, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const llm = await model(t, ends === "failed" ? Array(FAILS[harness] ?? 1).fill("fail") : [ends === "answered" ? "text" : "silent"]);
   if (harness !== "pi") await linkHarnesses(dir);
@@ -356,7 +366,7 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
     const loop = createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => PROGRAMS[harness].spec(given, run, deps, claim)), { delivered }) : undefined) });
     // The journal the loop itself writes: the runner hands it over.
     const createLoop = (given) => loop(at ? { ...given, journal: (claim) => lostAt(given.journal(claim), at.cuts, lose, at.written) } : given);
-    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop: runs.of(createLoop) }));
   };
   startOne(0);
   // At rest: ended, and with nothing that opens it again by itself.
@@ -500,10 +510,15 @@ async function wokenPlay(t, { lost, fails }) {
   const opened = await stores({ runners: 3, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const llm = await model(t, [fails]);
   if (!fails) llm.go();
@@ -534,7 +549,7 @@ async function wokenPlay(t, { lost, fails }) {
     };
     const cuts = (writes) => armed && (lost === "end" ? CUTS.end.cuts(writes) : writes.some((one) => one.type === "submission" && String(one.value?.requestId ?? "").startsWith("agentrun:command:")));
     const createLoop = (given) => loop(lost && n === 0 ? { ...given, journal: (claim) => lostAt(given.journal(claim), cuts, lose) } : given);
-    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...POLL, ...LOST_LEASE, createLoop: runs.of(createLoop) }));
   };
   startOne(0);
   const parked = await until(async () => { const now = await server.runs.get(RUN); return now.state === "parked" && now.runner === null && now; }, "the run pauses for fresh usage", 60_000);
