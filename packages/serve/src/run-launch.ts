@@ -76,7 +76,7 @@ export interface RunLaunch {
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
-  /** The day it was for the person who started it, where that is not the run's own (person-day.ts). */
+  /** The day it was for the person who started it, where the start named their zone (person-day.ts). */
   readonly personDay?: string;
   /** Pinned for this run. A later startup may have different capabilities. */
   readonly features?: RunFeatures;

@@ -82,7 +82,7 @@ import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
-import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
+import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
@@ -2369,7 +2369,7 @@ class SqliteStore implements Store, LeaseStore {
       learningStarts: (agentId) => readLearningStarts(db, agentId, NOT_A_LEARNING_RUN),
       seededBefore: (agentId, at) => readSeededBefore(db, agentId, at),
       openedAgain: (agentId) => readOpenedAgain(db, agentId, NOT_A_LEARNING_RUN),
-      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, before, workspace, caller }) => {
+      list: async ({ agentId, revisionId, state, archived, labels, disk, limit, purged = false, scope, failedSince, before, workspace, caller }) => {
         // A built-in learning run (a run's grade and merge, queued with its kept learning) is no run of a person's: no list,
         // count, stat or notice names it. A purged run is a tombstone: only the readers that sum or count ask for it.
         // The Agent Factory's active scope alone lists a learning run: there it is an execution like any other. Its review
@@ -2409,10 +2409,13 @@ class SqliteStore implements Store, LeaseStore {
               const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
               const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
                 AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL)`;
-              where.push(`(${review} OR (state = 'ended' AND id IN (${targets}))
+              // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
+              // no end goes by its start, the run's created_at.
+              const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;
+              where.push(`(${reviewed} OR (state = 'ended' AND id IN (${targets}))
                 OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
                   OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
-              params.push(...behind.params(n.params));
+              params.push(...(failedSince === undefined ? [] : [failedSince]), ...behind.params(n.params));
             }
           }
         }
@@ -4913,6 +4916,10 @@ class SqliteStore implements Store, LeaseStore {
 
   async refusedMessages(runId: string): Promise<Command[]> {
     return (await this.#db.all<CommandRecord>(`SELECT ${COMMAND_COLUMNS} FROM commands WHERE run_id = ? AND kind IN ('steer', 'deny') AND refused IS NOT NULL ORDER BY id`, runId)).map(commandOf);
+  }
+
+  async opensAfterStop(runId: string): Promise<readonly number[]> {
+    return opensAfterStop(this.#db, runId, this.#db.dialect);
   }
 
   async pauseRequest(runId: string): Promise<PauseRequest> {

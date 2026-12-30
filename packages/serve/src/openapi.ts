@@ -181,8 +181,15 @@ const TOOL_QUOTA_FIELDS: Json = {
 
 const FACTORY_SCOPE = {
   name: "scope", in: "query", required: false,
-  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
+  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
   schema: { enum: ["active", "review", "needs_person"] },
+};
+/** runfailedsince/1: the needs_person scope's floor on a failed run's end. */
+const FAILED_SINCE_PARAMETER: Json = {
+  name: "failed_since", in: "query", required: false,
+  description: "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.",
+  schema: { type: "string", format: "date-time" },
+  "x-agentrun-serve": "runfailedsince/1",
 };
 /** GET /runs' and GET /agents/{agent_id}/runs' word on a page's order against each run's `created_at`. */
 const RUN_LIST_ORDER = "A host that queues runs before launching them may show a run's `created_at` as the time it was asked for, so `created_at` within a page need not be in order: dedupe by `run_id`, don't sort by it. A page can hold fewer runs than `limit`, or none, while more follow: go on from `next_cursor` until it is null.";
@@ -3201,7 +3208,7 @@ const WORKSPACE_DISK_PATH = {
   schema: { type: "string", minLength: 1, maxLength: 1024 },
 };
 /** A start's and a message's `time_zone` (person-zone.ts). */
-const TIME_ZONE = { type: "string", description: "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.", "x-agentrun-serve": "timezone/1" };
+const TIME_ZONE = { type: "string", description: "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.", "x-agentrun-serve": "timezone/1" };
 /** A host's sealed model login on the workspace's disk (model-login-store.ts). */
 const SEALED_LOGIN_MARK = { "x-agentrun-serve": "modelloginstore/1" };
 const CONNECTION_PATH = {
@@ -3400,6 +3407,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         { name: "revision", in: "query", required: false, description: "Only runs of this revision.", schema: { type: "string" } },
         { name: "status", in: "query", required: false, description: "Only runs with this status.", schema: ref("schemas/RunStatus") },
         FACTORY_SCOPE,
+        FAILED_SINCE_PARAMETER,
         { name: "archived", in: "query", required: false, description: "true lists only archived runs; false, the default, the others.", schema: { type: "boolean" } },
         LABEL_PARAMETER,
         SOURCE_PARAMETER,
@@ -7792,12 +7800,12 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   listAgents.parameters = [...listAgents.parameters, { name: "archived", in: "query", required: false, description: "true lists only archived agents; false, the default, the others.", schema: { type: "boolean" } }];
   listAgents["x-agentrun-serve-changed"] = { archived: "archivedparam/1" };
   changed.push("GET /agents");
-  // GET /agents/{agent_id}/runs takes GET /runs' `scope` and `label` filters too (routes/run-list.ts runsPage, shared by both routes),
+  // GET /agents/{agent_id}/runs takes GET /runs' `scope`, `failed_since` and `label` filters too (routes/run-list.ts runsPage, shared by both routes),
   // and says what GET /runs says of a page's order against `created_at` (runorder/1).
   const listAgentRuns = (doc.paths["/agents/{agent_id}/runs"] as Json).get as Json & { parameters: Json[] };
-  listAgentRuns.parameters = [...listAgentRuns.parameters, FACTORY_SCOPE, LABEL_PARAMETER];
+  listAgentRuns.parameters = [...listAgentRuns.parameters, FACTORY_SCOPE, FAILED_SINCE_PARAMETER, LABEL_PARAMETER];
   listAgentRuns.description = RUN_LIST_ORDER;
-  listAgentRuns["x-agentrun-serve-changed"] = { ...(listAgentRuns["x-agentrun-serve-changed"] as Json | undefined), scope: "factory/1", label: "runlabels/1", description: "runorder/1" };
+  listAgentRuns["x-agentrun-serve-changed"] = { ...(listAgentRuns["x-agentrun-serve-changed"] as Json | undefined), scope: "factory/1", failed_since: "runfailedsince/1", label: "runlabels/1", description: "runorder/1" };
   changed.push("GET /agents/{agent_id}/runs");
   // GET /agents/{agent_id} always sends the agent's `tools` (server.ts getAgent; [] before it has a revision), which the
   // agent in a list, a create or a save does not: its 200 is the contract's Agent with `tools` required.

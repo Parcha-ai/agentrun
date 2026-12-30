@@ -36,7 +36,10 @@ export const idleStoppedTurn = `${stoppedTurn} AND imported_from IS NULL AND pur
 /** Reopening checks the launch harness, even before a proposal links the learning run.
  *  The caller supplies its dialect's JSON expression for the harness. `orFailed`: the failed ends a message opens too
  *  (machineFailed). */
-export const reopenableRun = (harness: string, orFailed = ""): string => `(state = 'ended' OR (${stoppedTurn})${orFailed}) AND imported_from IS NULL AND purged_at IS NULL
+export const reopenableRun = (harness: string, orFailed = ""): string => `(state = 'ended' OR (${stoppedTurn})${orFailed}) AND ${openableRun(harness)}`;
+
+/** reopenableRun but for the run's state: for a read that asks before the end wrote it (run-patch.ts opensAfterStop). */
+export const openableRun = (harness: string): string => `imported_from IS NULL AND purged_at IS NULL
   AND ${agenticRevision}
   AND NOT EXISTS (SELECT 1 FROM run_launch WHERE run_launch.run_id = runs.id AND ${harness} = 'learning')`;
 
