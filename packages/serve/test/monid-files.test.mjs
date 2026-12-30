@@ -279,7 +279,7 @@ export default () => ({ lookup: async () => ["93.184.216.40"], fetchImpl: async 
 
 test("a handed Monid answer saves FBX and OBJ, refuses HTML and leaves an archive at its link", async (t) => {
   const work = await scratch(t);
-  const [clip, mesh, page, archive] = ["clip.fbx", "mesh.obj", "page.fbx", "bundle.zip"].map((name) => `https://sfs.monid.ai/${name}`);
+  const [clip, mesh, page, archive] = ["clip.fbx", "download", "page.fbx", "bundle.zip"].map((name) => `https://sfs.monid.ai/${name}`);
   const fbx = Buffer.from("Kaydara FBX Binary  \0\x1a\0");
   const obj = Buffer.from("v 0 1 2\n");
   const web = net({
@@ -287,7 +287,7 @@ test("a handed Monid answer saves FBX and OBJ, refuses HTML and leaves an archiv
     [mesh]: () => new Response(obj, { headers: { "content-type": "text/plain" } }),
     [page]: () => new Response("<html>expired</html>"),
   });
-  const answer = answerOf([{ download_link: clip }, { download_link: mesh, content_type: "text/plain" }, { download_link: page }, { download_link: archive }]);
+  const answer = answerOf([{ download_link: clip }, { download_link: mesh, file_name: "mesh.obj", content_type: "text/plain" }, { download_link: page }, { download_link: archive }]);
   const { files_to_save, ...rest } = handedMonid(answer, (text) => text);
   const got = await withMonidFiles(rest, () => localWorkspace(work), web, undefined, undefined, files_to_save);
   assert.deepEqual(got.saved_files, [
