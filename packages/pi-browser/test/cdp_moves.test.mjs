@@ -31,7 +31,7 @@ test("scroll needs no snapshot, sends no mouse event, and says where it ended an
   assert.equal(sent("Input.dispatchMouseEvent").length, 0);
 });
 
-for (const [how, late] of [["asks for more", { ask: 450, answer: 50, draw: 0 }], ["draws what it got", { ask: 0, answer: 50, draw: 500 }], ["is answered", { ask: 450, answer: 700, draw: 0 }]]) {
+for (const [how, late] of [["asks for more", { ask: 450, answer: 50, draw: 0 }], ["draws what it got", { ask: 0, answer: 50, draw: 500 }], ["is answered", { ask: 450, answer: 700, draw: 0 }], ["asks, is answered and only then draws", { ask: 500, answer: 80, draw: 220 }], ["asks a server that takes 1.8 s", { ask: 500, answer: 1800, draw: 0 }]]) {
   test(`bottom says a page grew that ${how} later than the quiet after the scroll`, async (t) => {
     const { page, run } = await open(t);
     page.state.scroll.late = { ...late, grows: 1000 };

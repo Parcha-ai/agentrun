@@ -219,7 +219,7 @@ export async function scroll({ page, ax, signal }: Driven, { to, id }: { to: (ty
     const { from, at, panel, heard } = (await on(scroller, SCROLL_JS, to, true)).value as { from: Place; at: Place; panel: string | null; heard: boolean };
     const deadline = Date.now() + SCROLL_SETTLE_MS;
     const left = () => Math.max(0, deadline - Date.now());
-    const settle = () => ax.settle({ capMs: left(), quietMs: SCROLL_QUIET_MS, since });
+    const settle = (heldSince?: number) => ax.settle({ capMs: left(), quietMs: SCROLL_QUIET_MS, since, heldSince });
     await settle();
     const what = panel ? "panel" : "page";
     const moved = Math.abs(at.top - from.top) >= 1;
@@ -231,12 +231,14 @@ export async function scroll({ page, ax, signal }: Driven, { to, id }: { to: (ty
     // A tab that draws no frames never heard of the scroll, so nothing in it answers one: it is not watched longer.
     if (to === "bottom" && !panel && heard && now && now.height - from.height <= 1) {
       const ms = Math.min(GROWTH_LOOK_MS, left());
+      const looked = Date.now();
       await soon(on(scroller, GROWTH_JS, [from.height, ms], true), ms, signal);
       now = await measure();
-      // A page that grew is waited for until it is quiet, and one that still waits for an answer until it has it. A page that
-      // only keeps changing is not: it did not grow.
-      if (now && (now.height - from.height > 1 || (await ax.settle({ capMs: 0 })).pending)) {
-        await soon(settle(), left(), signal);
+      // A page that grew, or had a request at work during the look, is waited for until it is quiet, and what it asked for
+      // during the look until it is answered. A page that only keeps changing is not: it did not grow.
+      const { pending, net = 0 } = await ax.settle({ capMs: 0 });
+      if (now && (now.height - from.height > 1 || pending || net >= looked)) {
+        await soon(settle(looked), left(), signal);
         now = await measure();
       }
     }
