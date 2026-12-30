@@ -17,7 +17,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
-import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal, type RequestAlone } from "../types.js";
+import { CONTENT_FILTERED, type CapCut, type CapCutAgain, type NoteRequest, type OutputShare, type PlanLimit, type PlanRefusal, type RecordedCache, type RequestAlone } from "../types.js";
 import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode, isGatewayTimeout, rejectionCode } from "../booking.js";
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
@@ -816,6 +816,8 @@ export interface ProxyRequest {
   /** Of `inputTokensMax`, the tokens its provider is expected to read from its cache (the policy's `cachedAfter`), never
    *  more than it: an expectation, never a bound. Absent: none expected. */
   inputTokensCached?: number;
+  /** The same by the session's records, on a proxy with no answer of its own yet (ModelRequest.cachedByRecord). */
+  cachedByRecord?: RecordedCache;
   /** Its size as it left (InputSize), for a stop's own cost, and the same without the host's note; absent: unknown. */
   inputSize?: InputSize;
   inputSizeWithoutNote?: InputSize;
@@ -2287,7 +2289,7 @@ function recordedOutputMost(hooks: ModelProxyHooks, policy: ProviderPolicy, body
 
 /** The input bound the session's last recorded answer gives a request (ModelProxyHooks.lastAnswered,
  *  ProviderPolicy.inputAfterMark), for a process with no answer of its own yet. Undefined: its other bounds stand. */
-function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): { tokens: number; by: "recorded" | "recorded_prompt_changed" } | undefined {
+function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): { tokens: number; by: "recorded" | "recorded_prompt_changed"; cache?: RecordedCache } | undefined {
   if (!hooks.lastAnswered || !policy.inputAfterMark) return undefined;
   try {
     const thread = policy.conversationOf?.(body);
@@ -2296,7 +2298,11 @@ function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body
     if (after === undefined) return undefined;
     const count = typeof after === "object" && after !== null ? after.atMost : after;
     if (!Number.isSafeInteger(count) || count < 0) throw new Error(`not a token count: ${String(count).slice(0, 40)}`);
-    return { tokens: count, by: typeof after === "object" ? "recorded_prompt_changed" : "recorded" };
+    if (typeof after === "object") return { tokens: count, by: "recorded_prompt_changed" };
+    // The conversation goes on whole under the same prompt, so what that answer left in the cache is read again while warm.
+    const { cached, at } = recorded!;
+    const until = (at ?? Number.NaN) + CACHE_WARM_MS;
+    return { tokens: count, by: "recorded", ...(cached !== undefined && Number.isSafeInteger(cached) && cached > 0 && until > Date.now() ? { cache: { tokens: cached, until } } : {}) };
   } catch (error) {
     say(`model proxy (${policy.id}): the bound from the recorded answer failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     return undefined;
@@ -2485,7 +2491,7 @@ function prepareNote({
   outputTokensAsked: number | undefined;
   outputTokensLeast: number | undefined;
   /** What the request's record would keep of its size and where it was asked (NoteRequest). */
-  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread">;
+  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread" | "cachedByRecord">;
   taken: { note?: string };
   say: MeasureLog;
 }) {
@@ -3003,9 +3009,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       inputTokensMax = lowerBound;
       boundBy = "earlier";
     }
-    if (earlier === undefined && ownModel && counted === undefined && !route.free && inputTokensMax !== undefined) {
+    /** What the last answer an earlier process recorded left in the cache, where this proxy has no answer of its own yet. */
+    let cachedByRecord: RecordedCache | undefined;
+    if (earlier === undefined && ownModel && !route.free && inputTokensMax !== undefined) {
       const recorded = recordedInputAfter(hooks, policy, body, asked, conversation, say);
-      if (recorded !== undefined && recorded.tokens < inputTokensMax) {
+      if (answering && host === undefined && policy.cachedAfter) cachedByRecord = recorded?.cache;
+      // A provider's own count is the input to the token: no bound from a bill is taken over it.
+      if (counted === undefined && recorded !== undefined && recorded.tokens < inputTokensMax) {
         inputTokensMax = recorded.tokens;
         boundBy = recorded.by;
       }
@@ -3026,7 +3036,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering && !policy.summarises?.(body),
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
-        recorded: { ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
+        recorded: { ...(cachedByRecord === undefined ? {} : { cachedByRecord }), ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
       // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.
@@ -3052,6 +3062,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         // the session's model that is no answer of the turn (a title, a summary, a child's: `answering`, the policy's
         // answers) is `unanswered`: booked as any request, but no answer the host keeps its reserve back for.
         model: asked, inputTokensMax, ...(inputTokensCached === undefined ? {} : { inputTokensCached, ...(inputTokensCachedUntil === undefined ? {} : { inputTokensCachedUntil }) }), ...(asked !== model || host !== undefined ? { side: true as const } : {}), ...(!answering && host === undefined ? { unanswered: true as const } : {}),
+        ...(cachedByRecord === undefined ? {} : { cachedByRecord }),
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputSize === undefined ? {} : { inputSize }),
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),

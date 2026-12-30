@@ -263,6 +263,10 @@ export interface RequestAlone {
   readonly outputTokensAsked?: number;
 }
 
+/** Of a request's input, the tokens its provider is expected to read from the cache its last recorded answer left, and
+ *  when that cache is no longer expected warm, in ms since the epoch. */
+export interface RecordedCache { readonly tokens: number; readonly until: number }
+
 export interface ModelRequest {
   model: string;
   /** The most input tokens the request can be billed for (the model proxy's `inputTokensMaxOf`: the body's UTF-8 bytes
@@ -274,6 +278,9 @@ export interface ModelRequest {
   /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
    *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
   inputTokensCachedUntil?: number;
+  /** The same, as the session's records say it, on a process with no answer of its own yet: for what a host tells the
+   *  model and keeps back, never for what it admits or holds. Absent: none. */
+  cachedByRecord?: RecordedCache;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
@@ -467,8 +474,8 @@ export interface ModelPort {
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
  *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
- *  the booking adds. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number };
+ *  the booking adds; `cachedByRecord` as ModelRequest's. */
+export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */

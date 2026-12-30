@@ -583,8 +583,9 @@ const readOf = (name: string | undefined, value: unknown): string => {
  *  `withoutPrompt` and `noted`. */
 export type InputMark = { readonly items: number; readonly hash: string; readonly withoutPrompt?: string; readonly noted?: boolean };
 
-/** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
-export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
+/** An answered request as the session's records say it: its mark, the input its provider billed for it, how much of that
+ *  input it read from and wrote to its cache (`cached`), and when it was booked (`at`, in ms since the epoch). */
+export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number; readonly cached?: number; readonly at?: number }
 
 /** A recorded answer's bound on a request that carries its input whole under another system prompt: at most `atMost`
  *  input tokens, none of them to be taken as cached (the prompt is at the very start of what a provider caches). */
