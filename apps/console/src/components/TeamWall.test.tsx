@@ -233,6 +233,14 @@ describe("the page of a run that leads a team", () => {
     expect(document.querySelectorAll("[data-start]")).toHaveLength(1);
     expect(listTriggers).toHaveBeenCalledTimes(1);
   });
+  it.each([["large", 1], ["middle", 5], ["small", 13]] as const)("says why a worker did not start in red, on %s tiles", async (size, n) => {
+    const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free.")] }));
+    await page(t.lead, Array.from({ length: n }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run), { listTriggers });
+    const did = await until(() => document.querySelector('[data-start="start-stock"]'));
+    expect((await tile("w0")).parentElement!.dataset.size).toBe(size);
+    const why = [...did.querySelectorAll("p")].find((p) => p.textContent === "No computer was free.")!;
+    expect([...why.classList].filter((c) => /warning|destructive|muted/.test(c))).toEqual(["text-destructive-text"]);
+  });
   it("opens a worker beside the wall, and Team goes back", async () => {
     await page(t.lead, [t.working, t.done]);
     await press((await tile("cart-totals")).querySelector("[data-open-worker]")!);
