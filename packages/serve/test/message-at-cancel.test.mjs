@@ -15,7 +15,11 @@ const MODEL_ENV = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY",
 const [KEY_ONE, KEY_TWO] = ["one", "two"].map((n) => `not-a-secret-${`cancel-key-${n}`}-5c1e`);
 const SPENT = { status: 400, type: "budget_exceeded", message: "Budget has been exceeded! Current cost: 1.02, Max budget: 1.0" };
 const NAMED = "The run was cancelled before this message was answered: send it in a new run.";
-const TIMING = { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500 };
+// The runner polls for claims and for a run's new messages every 100 ms, not its own 1 s and 500 ms: no row is about
+// those intervals.
+const TIMING = { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500, pollMs: 100, commandPollMs: 100 };
+// A row that loses its runner waits for the lost claim's lease to lapse, so it takes a shorter one: no row is about its length.
+const LOST_TIMING = { ...TIMING, leaseMs: 3_000, stopMarginMs: 1_000, renewEveryMs: 500 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PROGRAMS = ["pi", "claude-agent", "codex", "opencode"];
 const all = (name, body, programs = PROGRAMS) => { for (const harness of programs) test(`${harness}: ${name}`, { timeout: 300_000 }, (t) => body(t, harness)); };
@@ -51,7 +55,16 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, runnerTiming: TIMING });
+  const at = await serve(t, { faux: undefined, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
+  // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
+  const past = new Map();
+  const commands = Object.getPrototypeOf(at.store);
+  const commandsOf = commands.commandsOf;
+  t.mock.method(commands, "commandsOf", function (wanted) {
+    for (const { runId, after } of wanted) past.set(runId, Math.max(past.get(runId) ?? 0, after));
+    return commandsOf.call(this, wanted);
+  });
   let armed = lost;
   let died = false;
   if (lost) {
@@ -83,6 +96,22 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     assert.equal(sent.status, 202, JSON.stringify(sent.body));
     return sent.body.message_id;
   };
+  /** Until the run's loop has answered for `message`. */
+  const taken = async (message) => {
+    const row = (await at.store.commands(id, 0)).find((one) => one.kind === "steer" && one.body.message_id === message);
+    assert.ok(row, `message ${message} has its command row`);
+    await until(() => past.get(id) >= row.id, 60_000, `the run's loop to take message ${message}`);
+  };
+  /** Until the run holds `words` as a message the model has. An answer before that does not count for it, and a program
+   *  may say so only once the request that holds it is out (claude-agent). pi writes its own before the request. */
+  const recorded = (words) => harness === "pi" || until(async () => (await entriesOf(at, id, ["agentrun.message"])).some((one) => one.role === "steer" && one.text.includes(words)), 60_000, `the run's record that the model has "${words}"`);
+  /** Until the program's session, as the next runner resumes it, is saved: Claude Code's holds `words` in its queue;
+   *  Codex's rollout is its second save, made on an interval. Lost before that, the next runner starts a session anew. */
+  const saved = (words) => !["claude-agent", "codex"].includes(harness) || until(async () => {
+    const steps = await entriesOf(at, id, ["kernel.start", "kernel.end"]);
+    const done = new Set(steps.filter((one) => one.kind === "kernel.end").map((one) => one.stepId));
+    return steps.some((one) => one.kind === "kernel.start" && one.name === "journal" && done.has(one.stepId) && (harness === "codex" ? !one.stepId.startsWith("journal:0#") : String(JSON.stringify(one.input)).includes(words)));
+  }, 60_000, `the program's saved session with "${words}"`);
   /** The requests whose hold on the run's cap is still open: held for, and not booked yet. */
   const held = async () => {
     const booked = new Set((await entriesOf(at, id, ["runner.turn"])).map((one) => one.turn));
@@ -108,7 +137,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     assert.deepEqual(await held(), [], "nothing is held after the cancel");
   };
   return {
-    ...at, id, read, say, posts, held, settled, bookings,
+    ...at, id, read, say, taken, recorded, saved, posts, held, settled, bookings,
     died: () => died,
     letGo: (n = 1) => gates[n - 1].resolve(),
     request: (n) => until(() => posts().length >= n, 60_000, `request ${n}`),
@@ -131,7 +160,7 @@ async function waitingAfterACall(t, harness, options) {
   await at.request(1);
   const crane = await at.say("Also say the word crane.");
   // The program holds it before its first answer comes.
-  await sleep(1_500);
+  await at.taken(crane);
   at.letGo();
   await at.waiting();
   assert.deepEqual((await at.read()).refused_messages ?? [], [], "nothing is named while the run waits");
@@ -185,13 +214,14 @@ all("a stop of the waiting run names nothing, and the next message goes on with 
 all("two messages, the first in an answered request: only the second is named", async (t, harness) => {
   const at = await running(t, harness, { rounds: 2 });
   await at.request(1);
-  await at.say("Also say the word crane.");
-  await sleep(1_500);
+  const crane = await at.say("Also say the word crane.");
+  await at.taken(crane);
   at.letGo(1);
   await at.request(2);
   assert.equal(times(at.posts()[1], "word crane"), 1, "the first is in the second request");
   const stork = await at.say("Also say the word stork.");
-  await sleep(1_500);
+  await at.taken(stork);
+  await at.recorded("word crane");
   at.letGo(2);
   await at.waiting();
   const count = at.posts().length;
@@ -213,7 +243,7 @@ all("resting at its cap with a message, then cancelled: named once, however far 
   const at = await running(t, harness, { output: 99_960 });
   await at.request(1);
   const crane = await at.say("Also say the word crane.");
-  await sleep(1_500);
+  await at.taken(crane);
   at.letGo();
   await until(async () => (await at.read()).pending?.kind === "budget" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the rest at the cap");
   const count = at.posts().length;
@@ -235,11 +265,14 @@ for (const verb of ["stop", "cancel"]) for (const first of ["answered", "refused
     const at = await running(t, harness, { first, lost: first === "refused" });
     await at.request(1);
     const crane = await at.say("Also say the word crane.");
-    await sleep(1_500);
+    await at.taken(crane);
     if (first === "refused") {
       at.letGo();
       await until(at.died, 60_000, "the loss");
-    } else await at.crashRunner();
+    } else {
+      await at.saved("word crane");
+      await at.crashRunner();
+    }
     const count = at.posts().length;
     assert.equal((await at.api("POST", `/runs/${at.id}/${verb}`, {})).status, verb === "stop" ? 200 : 202);
     if (verb === "cancel") return at.cancelled(count, [crane]);
@@ -260,7 +293,7 @@ for (const alone of [false, true]) {
     let crane = "m-crane";
     if (alone) await at.store.command(at.id, { kind: "steer", body: { text: "Also say the word crane.", message_id: crane, reopens: false } });
     else crane = await at.say("Also say the word crane.");
-    await sleep(1_500);
+    await at.taken(crane);
     assert.equal((await at.cancel()).status, 202);
     await at.cancelled(1, [crane]);
   });
@@ -275,8 +308,9 @@ for (const [opened, when] of [["silent", "before the first word of its answer: n
     const crane = await at.say("Also say the word crane.");
     const count = opened === "call" ? 3 : 2;
     await at.request(count);
-    // The words that came are read before the cancel.
-    await sleep(1_500);
+    // The words that came are read before the cancel: no record or view shows that before it. In the other two cases the
+    // request's arrival is all there is to wait for: no word comes, or the tool call was run before that request left.
+    if (opened === "words") await sleep(1_500);
     assert.equal((await at.cancel()).status, 202);
     await at.cancelled(count, opened === "silent" ? [crane] : []);
   });

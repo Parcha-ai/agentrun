@@ -5575,9 +5575,9 @@ behind, and the answer names them. The computer has the network the run's launch
 
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
-end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, up to when it is first let go, is on the run's cap and in
-its usage lines beside its own computer's: where the cap has no room for more of both, the second one is let go and the run
-goes on. A command whose computer is lost is said to be lost and never run again.
+end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, from its create's answer up to when it is first let go, is on the run's cap and in
+its usage lines beside its own computer's; where the cap has no room for more of both, the second one is let go and the run
+goes on. One that was made and never reached is not billed: all of its time is in `unheld_quantity`. A command whose computer is lost is said to be lost and never run again.
 
 On a server with a launch hook its host is asked before each one is made, signed as the hook's other requests are:
 `{"kind": "computer_check", "event_id", "run_id", "workspace", "caller", "call_id", "provider", "cpus", "memory_mb",
@@ -5585,7 +5585,7 @@ On a server with a launch hook its host is asked before each one is made, signed
 computer within 60 seconds, or `{"verdict": "refuse", "message"}`, whose words the agent is given. Any other answer, or none
 within the hook's time, is no computer. Once the computer is gone the host is told, once:
 `{"kind": "computer_ended", "event_id", "run_id", "workspace", "call_id", "provider", "seconds"}`, `seconds` the time of it
-the run is billed for, left out where that is not final or none was made. A server that was lost tells nothing,
+the run is billed for (0 for one made and never reached), left out where that is not final or none was made. A server that was lost tells nothing,
 so count one as taken until `max_seconds` have passed. The command and the names of files are in neither.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
@@ -6829,6 +6829,8 @@ the same with the switch on or off: for a wrong, used or expired code, and after
 them, 16 at most, and `DELETE /v2/owned-computers` removes them all with any unused code: call it when the person leaves
 the workspace or their account ends. A removal ends the token for good and closes the live connection, on every server and
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
+Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
+itself in the store, its name included, also for ones removed earlier.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
@@ -7921,15 +7923,17 @@ not have been looked at. Such a run is kept like one that was given a place, wit
 `calendar_entry` a question can propose one entry (`title`, `start`, `end`, `place`, `all_day`), and
 `"given": {"added": true}` says that the person added it, perhaps changed. A question of either kind that lacks its days, or
 its title and times, reaches no person: the agent's call fails and says what is missing. A proposed entry's
-title and place are covered as a question's words are: with a covered title the question is one to answer in words, and a
-covered place is left out.
+title and place are read and covered as a question's words are: with a covered title, or in a question that is covered or
+longer than 2,000 characters, the question is one to answer in words, and a covered place is left out.
 
 With `confirm` in it a question can ask for a yes to what it says (experimental): `wants: "confirm"` and no options. A client
 answers after the device's own lock let the person through: `"given": {"yes": true, "at": "2027-01-04T09:00:00Z"}`; a no is an
 answer in words. The server can't see that check and takes the word of the caller who answers. The yes is no proof of who
 gave it and approves no tool call: one that waits for an approval still waits. A yes is asked for only where the person sees
-the whole question, unchanged and alone: one with a covered word in it, one longer than 2,000 characters, and a fourth
-question that a fifth was added to, are to be answered in words.
+the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
+answered in words.
+
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
@@ -8235,6 +8239,7 @@ that refuses the run's key (401) fails the run naming the key and where to set i
 OPENROUTER_API_KEY (401: User not found): set it where AgentRun starts, or save it in Settings → Model keys."), on every
 harness, with the provider's first sentence only.
 Every request to OpenRouter carries AgentRun's app attribution (`HTTP-Referer: https://github.com/Parcha-ai/agentrun`, `X-OpenRouter-Title: AgentRun`), so a self-hosted server's usage on its own key counts toward AgentRun's listing on OpenRouter; `AGENTRUN_OPENROUTER_ATTRIBUTION=off` where AgentRun starts sends none.
+`AGENTRUN_OPENROUTER_DATA=no-training` where AgentRun starts (default `off`; any other word refuses the start) asks OpenRouter only for hosts that do not train on prompts (`provider.data_collection: deny`) on every request made with a key the server was started with (`OPENROUTER_API_KEY`, and another provider's key where that provider's base address is set to OpenRouter's), never with a key a person, a workspace or a run brings; where no host of the model is allowed, the request is refused in words and nothing is booked. A runner started apart from its server reads its own environment, so set it on the server and on any separate runners.
 
 **Claude Code through a gateway.** Set `ANTHROPIC_BASE_URL` to a gateway that speaks Anthropic Messages, such as
 LiteLLM's `/v1/messages`, and `ANTHROPIC_API_KEY` to the key it wants, or any placeholder when it adds its own. No

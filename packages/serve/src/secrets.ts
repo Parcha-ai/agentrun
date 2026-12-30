@@ -40,6 +40,10 @@ export const DECISION_KEYS: readonly string[] = ["TYPESAFE_API_KEY", "PARALLEL_A
 const held = new Map<string, string>();
 /** Whether this process was handed its secrets over a pipe, and closed it. */
 let handed: { fd: number; closed: boolean } | undefined;
+/** The pair on a run's process's pipe that names the server's OpenRouter keys by digest (openrouter-data.ts). */
+export const OPENROUTER_OWN_PAIR = "AGENTRUN_OPENROUTER_DATA_OWN";
+let openRouterOwn: string | undefined;
+export const handedOpenRouterOwn = (): string | undefined => openRouterOwn;
 /** The pair a run's saved sign-in comes as on the same pipe (sign-ins.ts): JSON `{provider, ref, save}`, held apart from
  *  the secrets, so it is no tool's environment and no key a scan looks for by name. */
 const SIGN_IN_PAIR = "AGENTRUN_SIGN_IN";
@@ -53,6 +57,7 @@ function decode(bytes: Buffer): void {
     const at = pair.indexOf("=");
     if (at > 0 && (SECRET_NAMES.includes(pair.slice(0, at)) || pair.slice(0, at) === MCP_AUTH)) held.set(pair.slice(0, at), pair.slice(at + 1));
     else if (pair.slice(0, at) === SIGN_IN_PAIR) signIn = pair.slice(at + 1);
+    else if (pair.slice(0, at) === OPENROUTER_OWN_PAIR) openRouterOwn = pair.slice(at + 1);
   }
 }
 

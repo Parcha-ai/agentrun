@@ -6,6 +6,7 @@ import type { TSchema } from "typebox";
 import { OFFLOAD_DESCRIPTION, OFFLOAD_DIR, OFFLOAD_FILES, OFFLOAD_NOT_HERE, OFFLOAD_TOOL } from "./offload-names.js";
 import { forModel } from "./result.js";
 import { held } from "./runner/held.js";
+import { HOST_PHASE } from "./timeline/index.js";
 import type { ToolBinding, ToolHost } from "./tools.js";
 import { isObject } from "./validate.js";
 
@@ -29,7 +30,11 @@ export function offloadRegistration(): ToolRegistration {
     execute: async (args, api, context) => {
       const runner = held();
       if (!runner) return forModel(`${OFFLOAD_TOOL}: ${OFFLOAD_NOT_HERE}`, { isError: true });
-      return runner.offloadCall(isObject(args) ? args : {}, api?.callId, context?.abortSignal);
+      // What it waits for, a row of the run's timeline each. A row that can't be written ends nothing.
+      const say = (summary: string): void => {
+        void api?.commit?.(async (tx) => void (await tx.appendEntry(api.conversationId, { kind: HOST_PHASE, data: { summary, at: Date.now() } })), context)?.catch(() => undefined);
+      };
+      return runner.offloadCall(isObject(args) ? args : {}, api?.callId, context?.abortSignal, say);
     },
   }) as unknown as ToolRegistration;
 }

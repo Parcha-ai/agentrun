@@ -742,9 +742,10 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   }
 
   /** DELETE /v2/owned-computers: every computer of `owner`'s here removed, and a code of theirs not used yet: the backend's
-   *  one call when the person may no longer have them (they left the workspace, their account ended). */
+   *  one call when the person may no longer have them (they left the workspace, their account ended). Served with the
+   *  switch off too: those paired before stay in the store, and would come back with it. */
   async function withdrawOwned(owner: DeviceOwner): Promise<{ removed: string[] }> {
-    const rows = await ownedHere().withdraw(owner);
+    const rows = await (store.ownedComputers ?? ownedHere()).withdraw(owner);
     // Each cut though another's route could not be removed; all of them are dead in the store already.
     await Promise.all(rows.map(({ id, name }) => removed(id, `${name} was removed from its account: pair it again to use it`)));
     return { removed: rows.map(({ id }) => id) };

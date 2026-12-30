@@ -7,6 +7,7 @@ import { browserSessionsOf } from "./browser-sessions.js";
 import { attemptTags, type AttemptTag } from "./run-usage.js";
 import { unheldBrowserTag } from "./cap.js";
 import { COMPUTE_UNITS, computeRate, resourcesOf, SECONDS_PER_MONTH, unmetered } from "./compute-cost.js";
+import { OFFLOAD } from "./offload-names.js";
 import type { ComputeHold } from "./store/time-evidence.js";
 import type { ComputerIntervalRow, RunAttemptRow } from "./store/store.js";
 import type { UsageTimeLine, UsageTimeSample, UsageTurnBoundary } from "./store/usage-snapshots.js";
@@ -77,6 +78,10 @@ function groups() {
   };
 }
 
+/** A second computer that was made and never reached: no meter held it and none of its time is its run's. */
+const neverReached = (row: ComputerIntervalRow, holds: readonly ComputeHold[]): boolean =>
+  row.kind === OFFLOAD && row.connectedAt === null && row.endedAt !== null && row.bookedMs === 0 && holds.length === 0;
+
 type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: number | null };
 
 // Meter stretches, not ledger settlements, delimit custody. Keep the same
@@ -84,6 +89,7 @@ type ComputeHistory = History & { holds: readonly ComputeHold[]; activeEpoch: nu
 // an abandoned meter past the claim that actually observed it.
 function idleMs(history: ComputeHistory, row: ComputerIntervalRow, holds: ComputeHold[], end: number): number | undefined {
   if (unmetered(row.provider) || end === row.startedAt) return 0;
+  if (neverReached(row, holds)) return end - row.startedAt;
   // The creating claim must have metered this computer. Later claims may skip
   // a kept computer entirely, for example when the provider refuses reattachment.
   const creator = history.attempts.findLast(a => a.claimedAt <= row.startedAt) ?? history.attempts[0];
@@ -141,7 +147,7 @@ export function computeTime(history: ComputeHistory, rows: readonly ComputerInte
             ? round(decimal(row.diskGb!) * BigInt(ms), BigInt(SECONDS_PER_MONTH) * 1000n)
             : round(decimal(perSecond) * BigInt(ms), 1000n);
           const unused = quantity === null || unheld === undefined ? null : round(quantity * BigInt(unheld), BigInt(lifetime || 1));
-          const cost = (quantity === 0n && row.endedAt !== null) || unmetered(row.provider) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
+          const cost = (quantity === 0n && row.endedAt !== null) || unmetered(row.provider) || neverReached(row, holds) ? 0n : quantity === null || rate === null ? null : quantity * decimal(rate);
           sums.add({ ...at, provider: row.provider, unit: COMPUTE_UNITS[resource], resource, gpuType },
             quantity, cost, unused, row.endedAt === null && !holds[i + 1] && window === windows.at(-1));
         }
