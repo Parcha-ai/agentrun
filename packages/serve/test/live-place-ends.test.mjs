@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { liveKey, liveOverKey } from "../dist/live-place-keys.js";
-import { liveRows } from "../dist/live-place.js";
+import { endLive, liveRows, putLive } from "../dist/live-place.js";
 import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { CommandRaced, RunFinal } from "../dist/store/index.js";
 import { queued, storeOn, T0 } from "./store-helpers.mjs";
@@ -45,7 +45,7 @@ async function sides(t) {
       left: () => server.settings.get(liveKey(id)),
     };
   };
-  return { begin, server, schema: schemaOf(file) };
+  return { begin, server, runner, schema: schemaOf(file) };
 }
 
 /** Both writes, the first asked first: on SQLite, which has one writer, the second once the first is done. */
@@ -129,4 +129,21 @@ test("an answer that shares while an earlier message still waits shares nothing:
   await server.command("run-waits", { kind: "steer", body: { text: "Where are they?" } }, { by: "bob" });
   await server.command("run-waits", { kind: "steer", body: { text: "Here." } }, { by: "ada", settings: await liveRows(server, "run-waits", "ada", given, T0) });
   assert.deepEqual([await run.left(), await run.why()], [undefined, "other"]);
+});
+
+test("a place shared anew beside a new point and the end of the one before, by two servers: no write fails, and why the last one ended never stands beside a shared place", { timeout: 60_000 }, async (t) => {
+  const { begin, server, runner } = await sides(t);
+  const { live: _, ...point } = given;
+  for (let round = 0; round < 12; round += 1) {
+    const id = `run-anew-${round}`;
+    const run = await begin(id, true);
+    const moment = { id, terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+    // Every other time one has ended already, so that its word stands as the new one begins.
+    if (round % 2) await endLive(server, moment, "ada");
+    const writes = [run.answer, () => putLive(runner, moment, "ada", { ...point, at: new Date(T0 + 1_000).toISOString() }, T0 + 1_000), () => endLive(runner, moment, "ada")];
+    const done = await Promise.allSettled([...writes.slice(round % 3), ...writes.slice(0, round % 3)].map((write) => write()));
+    assert.deepEqual(done.map((one) => one.reason), [undefined, undefined, undefined], `round ${round}`);
+    const [place, why] = [await run.left(), await run.why()];
+    assert.ok((place === undefined) !== (why === undefined), `round ${round}: ${place && "a place"}, ${why}`);
+  }
 });
