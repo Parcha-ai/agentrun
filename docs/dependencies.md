@@ -657,3 +657,14 @@ What the dev box image adds to the box image, unmodified, with the license each 
 | pkg-config, libpq, libffi, OpenSSL headers | Debian 13 | GPL-2.0-or-later, PostgreSQL, MIT, Apache-2.0 | Debian 13 main | /usr/include, /usr/lib |  |
 | jq, zip, unzip, openssh-client, procps, lsof, less, gpgv, tmux, iproute2, strace | Debian 13 | MIT, Info-ZIP, Info-ZIP, BSD-2-Clause and others, GPL-2.0-or-later, lsof, GPL-3.0-or-later OR BSD-2-Clause, GPL-3.0-or-later, ISC, GPL-2.0-only, LGPL-2.1-or-later and others | Debian 13 main | /usr/bin, /usr/sbin |  |
 | 1Password CLI (op) | 2.43.0 (downloaded on first use, not in the image) | proprietary (1Password's terms) | https://cache.agilebits.com/dist/1P/op2/pkg/ (downloaded by the op shim on a user's first call, sha256 and 1Password's signature) | $HOME/.local/share/agentrun-op | not redistributed: the image carries only the shim, since 1Password's terms give no right to redistribute the binary |
+
+## Listed browser image
+
+What the listed browser's image adds to its base, unmodified, with the license each project publishes. The image redistributes these binaries; Debian's packages keep their copyright files under /usr/share/doc, and their source is on snapshot.debian.org at the instant install.sh names. The base is python:3.12-slim (Debian 13 and Python, PSF-2.0), whose packages move to that same instant. listed-browser-image.test.mjs holds this list to install.sh. Published as `ghcr.io/parcha-ai/agentrun-browser`.
+
+| Tool | Version | License | Source | Where | Review |
+| --- | --- | --- | --- | --- | --- |
+| chromium | Debian 13 security | BSD-3-Clause and others | snapshot.debian.org, debian-security | /usr/lib/chromium | its copyright file lists the code it bundles, some of it under LGPL-2.1, MPL and Apache-2.0 |
+| Node.js | 24.22.3 | MIT | https://nodejs.org/dist/ (release tarball, sha256) | /usr/local/bin/node, /usr/local/share/doc/node/LICENSE | its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others) |
+| fonts-dejavu-core, fonts-liberation, fonts-noto-cjk, fonts-noto-color-emoji | Debian 13 | Bitstream-Vera, OFL-1.1, OFL-1.1, OFL-1.1 AND Apache-2.0 | snapshot.debian.org, debian | /usr/share/fonts |  |
+| util-linux, ca-certificates | Debian 13 | GPL-2.0-or-later and others, MPL-2.0 | snapshot.debian.org, debian | /usr/bin/setpriv, /etc/ssl/certs | GPL tools shipped unmodified in an image; their source is Debian's |

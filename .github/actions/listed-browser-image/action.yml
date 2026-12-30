@@ -1,0 +1,32 @@
+name: The listed browser's image, built and tested
+description: >-
+  Builds the image of packages/computer/browser on this runner from a built @parcha/agentrun-computer, as agentrun-browser:tested,
+  and runs its Docker test against it: the real Chromium, sandbox on, a hostile page, and a program that runs as the browser's own
+  user. Nothing is pushed. listed-browser-image.yml runs it on a pull request's checkout, and release.yml's browser-image job on
+  the package npm serves, before it pushes, so a pull request tries the steps a release publishes by. The caller sets up Node and buildx.
+inputs:
+  package:
+    description: The package's folder, holding browser/ and dist/.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+      with:
+        context: ${{ inputs.package }}
+        file: ${{ inputs.package }}/browser/Dockerfile
+        platforms: linux/amd64
+        load: true
+        # The runner's own image store takes no attestation; the release's push adds them.
+        provenance: false
+        tags: agentrun-browser:tested
+    # Ubuntu 24.04 runners confine unprivileged user namespaces with AppArmor, and Chromium's sandbox needs one. This is the
+    # runner's documented switch; the sandbox stays on, and the test holds that it is.
+    - name: Let Chromium start its sandbox
+      shell: bash
+      run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+    - name: Test the image
+      shell: bash
+      env:
+        AGENTRUN_LISTED_BROWSER_IMAGE: agentrun-browser:tested
+      run: node --test packages/computer/test/docker/listed-browser.docker.test.mjs

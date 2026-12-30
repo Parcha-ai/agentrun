@@ -1,0 +1,37 @@
+{
+  "image": "ghcr.io/parcha-ai/agentrun-browser",
+  "note": "What the listed browser's image adds to its base, unmodified, with the license each project publishes. The image redistributes these binaries; Debian's packages keep their copyright files under /usr/share/doc, and their source is on snapshot.debian.org at the instant install.sh names. The base is python:3.12-slim (Debian 13 and Python, PSF-2.0), whose packages move to that same instant. listed-browser-image.test.mjs holds this list to install.sh.",
+  "tools": [
+    {
+      "name": "chromium",
+      "version": "Debian 13 security",
+      "license": "BSD-3-Clause and others",
+      "source": "snapshot.debian.org, debian-security",
+      "where": "/usr/lib/chromium",
+      "review": "its copyright file lists the code it bundles, some of it under LGPL-2.1, MPL and Apache-2.0"
+    },
+    {
+      "name": "Node.js",
+      "version": "24.22.3",
+      "license": "MIT",
+      "source": "https://nodejs.org/dist/ (release tarball, sha256)",
+      "where": "/usr/local/bin/node, /usr/local/share/doc/node/LICENSE",
+      "review": "its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others)"
+    },
+    {
+      "name": "fonts-dejavu-core, fonts-liberation, fonts-noto-cjk, fonts-noto-color-emoji",
+      "version": "Debian 13",
+      "license": "Bitstream-Vera, OFL-1.1, OFL-1.1, OFL-1.1 AND Apache-2.0",
+      "source": "snapshot.debian.org, debian",
+      "where": "/usr/share/fonts"
+    },
+    {
+      "name": "util-linux, ca-certificates",
+      "version": "Debian 13",
+      "license": "GPL-2.0-or-later and others, MPL-2.0",
+      "source": "snapshot.debian.org, debian",
+      "where": "/usr/bin/setpriv, /etc/ssl/certs",
+      "review": "GPL tools shipped unmodified in an image; their source is Debian's"
+    }
+  ]
+}

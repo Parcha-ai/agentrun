@@ -5,7 +5,7 @@
 # sha256. Run twice on one machine it ends the same.
 set -eu
 
-# The Node release the box image runs (box/install.sh), its program alone: no npm.
+# The Node release the box image runs (box/install.sh), its program and its license alone: no npm.
 NODE_VERSION=24.22.3
 NODE_SHA256_AMD64=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
 NODE_SHA256_ARM64=6e51a2ada00f0011cc266f65d98922b403d7ad88f809ca2aa615a5fe1ce6e86c
@@ -30,7 +30,9 @@ packages() {
 	esac
 	curl -fsSL --retry 5 -o /tmp/node.tar.xz "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$arch.tar.xz"
 	echo "$sum  /tmp/node.tar.xz" | sha256sum -c -
+	install -d -m 0755 /usr/local/share/doc/node
 	tar -xJf /tmp/node.tar.xz -C /usr/local/bin --strip-components=2 --no-same-owner "node-v$NODE_VERSION-linux-$arch/bin/node"
+	tar -xJf /tmp/node.tar.xz -C /usr/local/share/doc/node --strip-components=1 --no-same-owner "node-v$NODE_VERSION-linux-$arch/LICENSE"
 	rm /tmp/node.tar.xz
 	apt-get purge -y --auto-remove curl xz-utils
 	rm -rf /var/lib/apt/lists/*
@@ -65,6 +67,7 @@ checked() {
 	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
 	[ -z "$(find /usr/local ! -type l \( -perm /022 -o ! -user root \))" ]
 	[ "$(/usr/local/bin/node --version)" = "v$NODE_VERSION" ]
+	[ -s /usr/local/share/doc/node/LICENSE ] && [ -s /usr/share/doc/chromium/copyright ]
 	/usr/lib/chromium/chromium --version
 	/usr/bin/setpriv --version
 }

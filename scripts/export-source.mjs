@@ -118,9 +118,13 @@ for (const app of (await readdir(join(root, 'apps'), { withFileTypes: true }).ca
     vendored.push({ name: manifest.name, version: manifest.version, source: manifest.source, where: `apps/${app}/vendor/${name}`, licenses, bytes: manifest.files.reduce((sum, file) => sum + file.bytes, 0) });
   }
 }
-// What the dev box image adds to the box image (packages/computer/box/dev/licenses.json): binaries in a published image,
-// not packages in the lockfile, so listed apart.
-const devBox = await readFile(join(root, 'packages/computer/box/dev/licenses.json'), 'utf8').then(JSON.parse, error => { if (error.code === 'ENOENT') return undefined; throw error; });
+// What a published image adds to the one it starts from (its recipe's licenses.json): binaries, not packages in the lockfile, so
+// listed apart.
+const images = [];
+for (const [title, recipe] of [['Dev box image', 'box/dev'], ['Listed browser image', 'browser']]) {
+  const listed = await readFile(join(root, 'packages/computer', recipe, 'licenses.json'), 'utf8').then(JSON.parse, error => { if (error.code === 'ENOENT') return undefined; throw error; });
+  if (listed) images.push({ title, ...listed });
+}
 const flagged = [...rows, ...vendored.flatMap(row => row.licenses.map(license => ({ ...row, license })))].filter(row => !permissive.has(row.license)).map(row => ({ name: row.name, version: row.version, license: row.license, reason: row.license === 'UNKNOWN' ? 'Missing license metadata' : /GPL|AGPL|LGPL|SSPL|BUSL|BSL|UNLICENSED/i.test(row.license) ? 'Restrictive or reciprocal metadata needs release-owner review' : 'License expression needs release-owner review' }));
 const fromSource = rows.filter(row => declared[`${row.name}@${row.version}`] == null && LICENSE_FROM_SOURCE.has(`${row.name}@${row.version}`)).map(row => ({ ...row, source: LICENSE_FROM_SOURCE.get(`${row.name}@${row.version}`).source }));
 const missingOptional = [...new Map(unresolved.map(item => [`${item.from}:${item.dependency}`, item])).values()];
@@ -155,15 +159,15 @@ Release files kept in the repository rather than installed, so not in \`pnpm-loc
 | Package | Version | Licenses | Where | Source | Bytes |
 | --- | --- | --- | --- | --- | --- |
 ${vendored.map(row => `| ${cell(row.name)} | ${cell(row.version)} | ${row.licenses.map(cell).join(', ')} | ${cell(row.where)} | ${cell(row.source)} | ${row.bytes} |`).join('\n')}
-` : ''}${devBox ? `
-## Dev box image
+` : ''}${images.map(({ title, note, image, tools }) => `
+## ${title}
 
-${devBox.note} Published as \`${devBox.image}\`.
+${note} Published as \`${image}\`.
 
 | Tool | Version | License | Source | Where | Review |
 | --- | --- | --- | --- | --- | --- |
-${devBox.tools.map(row => `| ${cell(row.name)} | ${cell(row.version)} | ${cell(row.license)} | ${cell(row.source)} | ${cell(row.where)} | ${cell(row.review ?? '')} |`).join('\n')}
-` : ''}`;
+${tools.map(row => `| ${cell(row.name)} | ${cell(row.version)} | ${cell(row.license)} | ${cell(row.source)} | ${cell(row.where)} | ${cell(row.review ?? '')} |`).join('\n')}
+`).join('')}`;
 await writeFile(join(root, 'docs/dependencies.md'), dependencyDoc);
 if (arguments_.includes('--inventory-only')) {
   console.log(`Dependency inventory updated: ${rows.length} locked runtime package/version pairs.`);

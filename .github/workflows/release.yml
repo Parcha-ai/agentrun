@@ -21,10 +21,10 @@ env:
   GIT_HTTP_LOW_SPEED_TIME: '60'
 
 # No run-wide concurrency group: pypi and box each have their own, and publish keeps its order from the runs' steps instead (its
-# job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its uploads
-# (fresh-install, image-release, chart, github-release, website) hold nothing. The cut tags a release only once every release before
-# it has started its uploads (scripts/release-cut.mjs --wait-for-release), so no more than one run waits for a group, where a newer
-# job would cancel the pending one.
+# job says how), so a release's gate, verify job and images run while the release before it uploads, and the jobs after its
+# uploads (fresh-install, image-release, browser-image, chart, github-release, website) hold nothing. The cut tags a release only
+# once every release before it has started its uploads (scripts/release-cut.mjs --wait-for-release), so no more than one run waits
+# for a group, where a newer job would cancel the pending one.
 
 jobs:
   # The release's preconditions, checked once before anything publishes: the tag is a reviewed beta tag, the run was
@@ -839,7 +839,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           NPM_JOBS: publish
-          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release chart chart-public
+          OTHER_JOBS: gate verify publish fresh-install pypi-build pypi-smoke image image-index image-release browser-image chart chart-public
           POLL_SECONDS: 30
           QUEUED_LIMIT_SECONDS: 900
           WATCH_SECONDS: 1380
@@ -1282,6 +1282,119 @@ jobs:
           DEV_REF: ${{ env.DEV_IMAGE }}:${{ steps.dev-recipe.outputs.hash }}
         run: |
           node scripts/ghcr-published.mjs "$DEV_REF" || { echo "::error::$DEV_REF can't be pulled with no credentials (GHCR's answer is the line above): the package is private. An org admin makes ${DEV_REF%:*} public once, in the package's settings, then re-runs this job" >&2; exit 1; }
+
+  # The listed browser's image (packages/computer/browser): one Chromium in a sandbox of its own that reaches only the hosts it is
+  # given. Published once per recipe as ghcr.io/parcha-ai/agentrun-browser:<recipe hash> (browser/recipe.mjs) and tagged with the
+  # release, for linux/amd64. Its programs are the computer package's compiled ones, so it is built from the archive npm serves, never
+  # from a build of its own, and the hash an installed package computes names the image built from the same files.
+  # It asks for no approval of its own and reads no secret but this run's GITHUB_TOKEN: its first check is that npm serves this
+  # release's computer package byte for byte, which only an approved publish job makes true. So it runs after publish, one that
+  # failed on another package included (as image-release does), and publishes nothing for a release nobody approved.
+  # Nothing waits for it: a failed build, a failed test or a private package holds no part of the release, and a re-run finishes it.
+  # So it holds no concurrency group: two releases that build one new recipe at once push the same files under its hash.
+  browser-image:
+    needs: publish
+    if: >-
+      github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && !cancelled() &&
+      (needs.publish.result == 'success' || needs.publish.result == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/parcha-ai/agentrun-browser
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag }}
+          persist-credentials: false
+      - name: Match the checkout to the provenance commit
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.22.3'
+      - name: Take the verified archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-verified
+          path: .release
+      # Exit 3 is npm's 404: this release's computer package is not published, so its image is not either.
+      - name: Check that npm serves the verified computer package
+        run: node scripts/verify-published.mjs --package computer --allow-absent
+      # Unpacked inside the checkout: buildx takes the repository and the commit it writes into the image's provenance from the
+      # Git checkout its context is in, and writes neither for a folder outside one.
+      - name: Unpack it, and its recipe's hash
+        id: recipe
+        run: |
+          archive="$(node -p 'JSON.parse(require("node:fs").readFileSync(".release/release-plan.json", "utf8")).packages.find(entry => entry.directory === "computer").filename')"
+          package="$GITHUB_WORKSPACE/.release/listed-browser"
+          mkdir "$package"
+          tar -xzf ".release/packages/$archive" -C "$package" --strip-components=1
+          hash="$(node "$package/browser/recipe.mjs")"
+          [[ "$hash" =~ ^[0-9a-f]{12}$ ]] || { echo "browser/recipe.mjs printed '$hash', not a recipe hash" >&2; exit 1; }
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "hash=$hash" >> "$GITHUB_OUTPUT"
+      # BuildKit's own image from mirror.gcr.io, by the same digest: Docker Hub refused the anonymous pull (beta.956).
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          # Docker Hub images (the Dockerfile's FROM lines) through mirror.gcr.io, as BuildKit runs in its own container and
+          # does not read the daemon's mirrors: anonymous pulls from docker.io fail from the runners' shared addresses at
+          # times. The mirror serves the same content by digest, and BuildKit falls back to docker.io for an image it lacks.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # As the box job: a recipe is built once, and only the registry's "not found" builds it; any other failed read stops the job.
+      - name: Is this recipe published already?
+        id: published
+        env:
+          RECIPE: ${{ steps.recipe.outputs.hash }}
+        run: |
+          if read_error="$(docker buildx imagetools inspect "$IMAGE:$RECIPE" 2>&1 >/dev/null)"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$IMAGE:$RECIPE is published already: tagging it $RELEASE_TAG"
+          elif [[ "$read_error" == *": not found"* ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::reading $IMAGE:$RECIPE failed, so whether it is published is unknown: $read_error" >&2
+            exit 1
+          fi
+      - if: steps.published.outputs.published != 'true'
+        name: Build it and test it here first
+        uses: ./.github/actions/listed-browser-image
+        with:
+          package: ${{ steps.recipe.outputs.package }}
+      # The same builder, so the layers it pushes are the ones just tested.
+      - if: steps.published.outputs.published != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ steps.recipe.outputs.package }}
+          file: ${{ steps.recipe.outputs.package }}/browser/Dockerfile
+          platforms: linux/amd64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
+            ${{ env.IMAGE }}:${{ inputs.tag }}
+      - if: steps.published.outputs.published == 'true'
+        name: Tag the published recipe with the release
+        env:
+          RECIPE: ${{ steps.recipe.outputs.hash }}
+        run: docker buildx imagetools create --tag "$IMAGE:$RELEASE_TAG" "$IMAGE:$RECIPE"
+      # A sandbox's maker pulls it with no credentials, so a private package fails here, saying so.
+      - name: The image is public
+        env:
+          BROWSER_REF: ${{ env.IMAGE }}:${{ steps.recipe.outputs.hash }}
+        run: |
+          node scripts/ghcr-published.mjs "$BROWSER_REF" || { echo "::error::$BROWSER_REF can't be pulled with no credentials (GHCR's answer is the line above): the package is private. An org admin makes ${BROWSER_REF%:*} public once, in the package's settings, then re-runs this job" >&2; exit 1; }
 
   # The Helm chart (deploy/helm/agentrun) as oci://ghcr.io/parcha-ai/charts/agentrun, once the image it installs is tagged
   # (image-release). Packaged from Chart.yaml, which the release pull request moves (railway-template.test.mjs).
