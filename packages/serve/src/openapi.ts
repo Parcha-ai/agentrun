@@ -6694,7 +6694,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   RunFileList: {
     folder_sync_failed: {
       ...FOLDER_SYNC_FAILED,
-      description: "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed.",
+      required: ["reason", "at"],
+      description: "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed. With `cut`, its `message` is cut as the names are, and absent where the list has no `name`.",
       "x-agentrun-serve": "foldersync/2",
     },
   },
@@ -7733,7 +7734,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   listFilesOp["x-agentrun-serve-changed"] = { ...(listFilesOp["x-agentrun-serve-changed"] as Json), parameters: "filecut/2" };
   // A list of a run whose last save did not land is not whole, and says why (RunFileList.folder_sync_failed).
   const fileList = ((doc.components as Json).schemas as Record<string, Json>).RunFileList as Json & { properties: Record<string, Json> };
-  fileList.properties.complete = { ...fileList.properties.complete, "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back." };
+  fileList.properties.complete = { ...fileList.properties.complete, "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait." };
   // An agentic run's cancel is its end at once: the 202 reads `cancelled`, and no later end of its turn moves it.
   const cancel = (doc.paths["/runs/{run_id}/cancel"] as Json).post as Json;
   cancel.description = `${String(cancel.description).trimEnd()}\nHere an agentic run reads \`cancelled\` from the 202 on, \`final\` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads \`cancelled\` once its workflow has stopped.\n`;
