@@ -52,10 +52,13 @@ type Source struct {
 	nextID int
 
 	// What the readings so far have told.
-	dialogs  map[uint64]bool
-	apps     map[string]bool
-	twins    map[string]int
-	named    map[string]map[string]bool
+	dialogs map[uint64]bool
+	apps    map[string]bool
+	twins   map[string]int
+	// seen is each window's identities in its last reading; ownName the one a set here gave its own name as its value,
+	// for as long as each reading has it.
+	seen     map[string]map[string]bool
+	ownName  map[string]string
 	readings int
 }
 
@@ -74,7 +77,7 @@ func New(r io.Reader, w io.Writer, options Options) *Source {
 	}
 	s := &Source{
 		w: w, options: options, lines: make(chan received, 1), dead: make(chan struct{}),
-		dialogs: map[uint64]bool{}, apps: map[string]bool{}, twins: map[string]int{}, named: map[string]map[string]bool{},
+		dialogs: map[uint64]bool{}, apps: map[string]bool{}, twins: map[string]int{}, seen: map[string]map[string]bool{}, ownName: map[string]string{},
 	}
 	go s.read(r)
 	return s

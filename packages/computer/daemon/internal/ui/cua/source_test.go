@@ -473,8 +473,9 @@ func TestAFieldSetToItsOwnNameIsTheSameField(t *testing.T) {
 	unnamed := func(value string) obj {
 		return obj{"value": value, "is_password": false, "automation_id": "FormulaBar"}
 	}
+	set("Formula Bar")
 	beside("Edit", "other", unnamed("other"))
-	r.ref("Formula Bar")
+	r.observe(`{"target":{"window":"1001"},"full":true}`)
 	beside("Text", "Formula Bar", unnamed("Formula Bar"))
 	stepRefused(t, r.on(`{"set":"`+ref+`","value":"x"}`), ui.KindStale, "gone")
 }
@@ -483,7 +484,7 @@ func TestAFieldSetToItsOwnNameIsTheSameField(t *testing.T) {
 func TestAFieldWithNoNameIsNotTheOneItReplaced(t *testing.T) {
 	r := newRig(t)
 	ref := r.ref("Formula Bar")
-	for _, value := range []string{"other", "Formula Bar"} {
+	for _, value := range []string{"Formula Bar", "other", "Formula Bar"} {
 		r.fake.locked(func() {
 			field := r.fake.trees[1001].elements[2]
 			field["label"], field["value"] = value, value

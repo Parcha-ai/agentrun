@@ -11,7 +11,7 @@
 export const DAEMON_VERSION = "0.1.0-beta.1642";
 
 /** The digest of the source that version is built from (scripts/daemon-source.mjs, sourceDigest). */
-export const DAEMON_SOURCE = "sha256:fdeff0d3a68daf6975104998fb01c984a216e3369119fc51dd3d03676effeddb";
+export const DAEMON_SOURCE = "sha256:d4a4ca025c655d7facb984838ee057b3b01712a4b24904aa4a435a300e85ebde";
 
 /** The sha256 of dist/computerd-linux-<arch>, built with the Go version daemon/go.mod names. */
 export const DAEMON_SHA256 = {

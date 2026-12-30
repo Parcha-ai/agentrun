@@ -87,6 +87,8 @@ type known struct {
 	token   string
 	control string
 	actions []string
+	// The row's identity and label, which tell a field that was set to its own name.
+	identity, label string
 }
 
 // roles is UI Automation's control types in the protocol's roles. One not listed is generic.
@@ -249,16 +251,16 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 
 	top = cover(top, false)
 
-	// Each element's identity, and how often each is there. A label that is also the value may be the name all the same: it
-	// is where the reading before had an element of that name in that place, and none with no name.
+	// Each element's identity, and how often each is there. A label that is also the value is the name all the same in
+	// the one field a set here gave its own name, where the reading before had none with no name in that place.
 	count := map[string]int{}
-	before, now := s.named[windowID], map[string]bool{}
+	before, now := s.seen[windowID], map[string]bool{}
 	var identify func(nodes []*branch, parent string)
 	identify = func(nodes []*branch, parent string) {
 		for _, n := range nodes {
 			n.identity = identity(n.row, parent, name(n.row))
 			if n.row.Value != nil && n.row.Label == *n.row.Value {
-				if labelled := identity(n.row, parent, n.row.Label); before[labelled] && !before[n.identity] {
+				if labelled := identity(n.row, parent, n.row.Label); labelled == s.ownName[windowID] && !before[n.identity] {
 					n.identity = labelled
 				}
 			}
@@ -268,7 +270,10 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 		}
 	}
 	identify(top, "")
-	s.named[windowID] = now
+	s.seen[windowID] = now
+	if !now[s.ownName[windowID]] {
+		delete(s.ownName, windowID)
+	}
 
 	var out []ui.Element
 	ordinal := map[string]int{}
@@ -295,7 +300,7 @@ func (s *Source) elements(windowID string, read state, window rect, native *read
 			e.Parent = parent
 			e.Inner = grid || n.row.Role == "DataItem"
 			out = append(out, e)
-			native.elements[e.Key] = &known{token: n.row.Token, control: n.row.Role, actions: n.row.Actions}
+			native.elements[e.Key] = &known{token: n.row.Token, control: n.row.Role, actions: n.row.Actions, identity: n.identity, label: n.row.Label}
 			walk(n.children, e.Key, e.Inner || n.row.Role == "DataGrid" || n.row.Role == "Table", e.Alike)
 		}
 	}

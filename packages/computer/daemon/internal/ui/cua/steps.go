@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -276,6 +277,8 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 	if !slices.Contains(target.actions, "set_value") {
 		return ui.Run{}, unsupported("this element takes no value by its ref")
 	}
+	window := strconv.FormatUint(native.window, 10)
+	delete(s.ownName, window)
 	done, wantsForeground, err := s.input(ctx, toolSetValue, native, map[string]any{"element_token": handle, "value": step.Value}, "")
 	if wantsForeground {
 		// A value is never written as real input.
@@ -283,6 +286,9 @@ func (s *Source) set(ctx context.Context, step ui.Step, native *reading, element
 	}
 	if err != nil {
 		return ui.Run{}, err
+	}
+	if step.Value == target.label {
+		s.ownName[window] = target.identity
 	}
 	// A password is never read back, so its set is never verified.
 	return ui.Run{Route: done.route, Verified: !secure && !done.notApplied}, nil
