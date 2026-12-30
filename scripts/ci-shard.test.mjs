@@ -149,13 +149,21 @@ test('a test file still open after its last test is ended and fails by its name,
       test('its clean-up fails before the server closes', (t) => { createServer().listen(0, '127.0.0.1'); t.after(() => { throw new Error('planted: the folder is not empty'); }); });
       test('the test after it', () => new Promise((resolve) => setTimeout(resolve, 1500)));
     `,
+    'test/broken.test.mjs': `
+      import { createServer } from 'node:net';
+      import test, { after } from 'node:test';
+      after(() => { throw new Error('planted: the clean-up failed'); });
+      test('leaves a server', () => { createServer().listen(0, '127.0.0.1'); });
+    `,
+    'test/cleans.test.mjs': "import test, { after } from 'node:test'; after(() => new Promise((resolve) => setTimeout(resolve, 2000))); test('cleans up for longer than the bound', () => {});",
     'test/slow.test.mjs': "import test from 'node:test'; test('takes longer than the bound', () => new Promise((resolve) => setTimeout(resolve, 2500)));",
   });
   const { status, output, seconds } = await shard(t, root, 'any-1', { CI_SHARD_TEST_TIMEOUT_MS: '60000', CI_SHARD_TIMEOUT_MS: '60000', CI_SHARD_LEFT_OPEN_MS: '1000', AGENTRUN_TEST_RESULTS: join(scratch, 'left-open-results') });
   assert.equal(status, 1, output);
-  for (const name of ['open', 'failed', 'worker']) assert.match(output, new RegExp(`^test-run: LEFT OPEN .*${name}\\.test\\.mjs was still there 1 s after its last test`, 'm'), output);
+  for (const name of ['open', 'failed', 'worker']) assert.match(output, new RegExp(`^test-run: LEFT OPEN .*${name}\\.test\\.mjs was still there 1 s after its last test and its clean-up`, 'm'), output);
+  assert.match(output, /^test-run: LEFT OPEN .*broken\.test\.mjs was still there 3 s after its last test, its clean-up not over/m, output);
   for (const name of ['open', 'worker']) assert.match(output, new RegExp(`LEFT OPEN .*${name}\\.test\\.mjs .*1 processes it started`), output);
-  assert.doesNotMatch(output, /LEFT OPEN .*slow\.test\.mjs/, 'a test longer than the bound is left alone');
+  assert.doesNotMatch(output, /LEFT OPEN .*(?:slow|cleans)\.test\.mjs/, 'a test or a clean-up longer than the bound is left alone');
   for (const name of ['the test after it', 'takes longer than the bound']) assert.match(output, new RegExp(`✔ ${name}`), output);
   assert.match(output, /^test-run: 1 of 1 files ended; 1 tests, 1 passed/m, 'the suite after it ran');
   assert.ok(seconds < 25, `${seconds} s`);

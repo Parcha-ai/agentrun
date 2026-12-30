@@ -20,8 +20,8 @@
 // - A shard's suites get 24 min in all (CI_SHARD_TIMEOUT_MS): the suite still running then is killed with every process it
 //   started, those after it are not run, and an ::error:: line names each. The slowest shard takes 5 min; the steps before this one, up to 3, and two tries at setting
 //   Node up, up to 6 more.
-// - With AGENTRUN_TEST_RESULTS, a test file whose tests all ended and whose process stays alive is ended 2 min later
-//   (CI_SHARD_LEFT_OPEN_MS) and fails by its name (packages/serve/scripts/test-run-left-open.mjs). It used to hold the shard
+// - With AGENTRUN_TEST_RESULTS, a test file whose tests and clean-up all ended and whose process stays alive is ended 2 min
+//   later (CI_SHARD_LEFT_OPEN_MS), 6 min after its last test when its clean-up is not over, and fails by its name (packages/serve/scripts/test-run-left-open.mjs). It used to hold the shard
 //   to the limit above.
 // AGENTRUN_TEST_RESULTS names a folder for the results of each `node --test` suite, `<shard>.<suite>.ndjson`: every test's
 // name, result and time, no other text (packages/serve/scripts/test-run-reporter.mjs). A suite that passes then has the end
