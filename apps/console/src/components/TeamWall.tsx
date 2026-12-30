@@ -172,7 +172,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
         : size === "large" ? <Large run={run} task={task} state={state} tone={tone} rows={rows} files={files} />
-        : <p className={cn("break-words text-body", amber ? tone : "text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, task, state, rows)}</p>}
+        : <p className={cn("break-words text-body", state === "failed" ? tone : "text-muted-foreground", size === "small" ? "truncate max-md:hidden" : "line-clamp-2")}>{line(run, task, state, rows)}</p>}
       {size !== "small" && <p className={cn("mt-auto truncate font-mono text-small", !needs && "text-muted-foreground")} title={`Started ${when(run.created_at)}`}>{about}</p>}
     </li>
   );
