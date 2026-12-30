@@ -79,8 +79,10 @@ import { Connection, DEFAULT_BUSY_TIMEOUT_MS, type SqliteExecutor, type SqliteVa
 import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
+import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
+import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
@@ -1282,7 +1284,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?)", NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
   await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
@@ -1715,14 +1717,7 @@ class SqliteStore implements Store, LeaseStore {
     const ownWake = `CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
     const ownWakes = `SELECT id FROM triggers WHERE ${ownWake}`;
     const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
-    // A run with no workspace of its own is its agent's (Runs.workspace).
-    const workspaceOf = (run: string) => `COALESCE(${run}.workspace, (SELECT agents.workspace FROM agents WHERE agents.id = ${run}.agent_id), '')`;
-    // The runs (w) that a lead's (l) start rows (t) started in its workspace: what proves a worker (team-proof.ts workerOf).
-    // Read as ownWakes reads its own: a target holds what an agent wrote, and one of another run's must fail no list.
-    const inTeam = (path: string[]) => `CASE WHEN t.target LIKE '%"team"%' THEN ${d.jsonText(readableJson(d, "t.target"), path)} END`;
-    const startLead = inTeam(["team", "lead"]);
-    const startedRuns = `FROM triggers t JOIN trigger_firings f ON f.trigger_id = t.id JOIN run_origins o ON o.key = f.key JOIN runs w ON w.id = o.run_id JOIN runs l ON l.id = ${startLead}
-      WHERE ${inTeam(["kind"])} = 'start_run' AND w.purged_at IS NULL AND ${workspaceOf("w")} = ${workspaceOf("l")}`;
+    const { startLead, startName, startedRuns } = teamStarts(d);
     this.triggers = {
       get: async (id) => {
         const row = await db.get<TriggerRecord>(`SELECT ${TRIGGER_COLUMNS} FROM triggers WHERE id = ?`, id);
@@ -1740,7 +1735,7 @@ class SqliteStore implements Store, LeaseStore {
       },
       leadsOf: async (runs, starts) => {
         if (starts.length === 0) return new Map();
-        const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${inTeam(["team", "name"])} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
+        const rows = await db.all<{ id: string; lead: string; name: string }>(`SELECT w.id AS id, ${startLead} AS lead, ${startName} AS name ${startedRuns} AND l.purged_at IS NULL AND t.id IN (${marks(starts)}) AND w.id IN (${marks(runs)})`, ...starts, ...runs);
         return new Map(rows.map(({ id, lead, name }) => [id, { lead, name }]));
       },
       due: async (until, most, after) =>
@@ -2947,6 +2942,7 @@ class SqliteStore implements Store, LeaseStore {
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           const written = now();
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
+          if (!firing && personSteer(kind, body)) await restoreWorkerStart(tx, d, runId, written);
           await this.#waitForNewRunner(tx, runId, { kind, body });
           if (receipt) await commitReceipt(tx, acknowledgement ? { ...receipt, answer: acknowledgement } : receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
@@ -4888,6 +4884,7 @@ class SqliteStore implements Store, LeaseStore {
         params: [kind, json(body), this.#now(), runId, ...(unparked ? [IDLE_PAUSED_WORDS] : [])],
         expect: { kind: "final", runId },
       });
+      if (personSteer(kind, body)) await restoreWorkerStart(tx, tx.dialect, runId, this.#now());
       await this.#waitForNewRunner(tx, runId, { kind, body });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, this.#db.dialect.claimOneLock);

@@ -365,6 +365,8 @@ export interface CapCutSaid {
 
 /** A cap's refusal as the proxy read it from the admission's error (ProviderPolicy.capRefusalAnswer). */
 export interface CapRefusalSaid {
+  /** The sentence uses host dollars. Do not quote the server minimum beside it. */
+  readonly hostAmounts?: true;
   /** The cap's words, its code first ("spend_cap_reached (out of budget): Not sent: …"). */
   readonly message: string;
   /** What the run had spent, what the request needs at the least, and the least cap that sends it: present only when all
@@ -2496,7 +2498,7 @@ function prepareNote({
   outputTokensAsked: number | undefined;
   outputTokensLeast: number | undefined;
   /** What the request's record would keep of its size and where it was asked (NoteRequest). */
-  recorded: Pick<NoteRequest, "inputSize" | "conversation" | "thread" | "cachedByRecord">;
+  recorded: Pick<NoteRequest, "inputSize" | "inputByProvider" | "conversation" | "thread" | "cachedByRecord">;
   taken: { note?: string };
   say: MeasureLog;
 }) {
@@ -3041,7 +3043,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         policy, hooks, asked, eligible: !route.free && asked === model && host === undefined && answering && !policy.summarises?.(body),
         body, sent, measuring, byteBound, inputTokensMax, inputTokensCached, inputTokensCachedUntil,
         outputTokensAsked, outputTokensLeast, taken, say,
-        recorded: { ...(cachedByRecord === undefined ? {} : { cachedByRecord }), ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
+        recorded: { ...(cachedByRecord === undefined ? {} : { cachedByRecord }), ...(counted === undefined ? {} : { inputByProvider: true as const }), ...(inputSize === undefined ? {} : { inputSize }), ...(conversation === undefined ? {} : { conversation }), ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }) },
       });
       if (prepared) ({ body, sent, plainPair, inputTokensMax, inputTokensMaxWithoutNote } = prepared);
       // With a note, its size is the body's as sent; a local count grows by the bytes the note adds to the bound.
@@ -3071,6 +3073,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(cachedByRecord === undefined ? {} : { cachedByRecord }),
         ...(plainPair ? { noted: true as const, ...(inputTokensMaxWithoutNote === undefined ? {} : { inputTokensMaxWithoutNote }) } : {}),
         ...(inputSize === undefined ? {} : { inputSize }),
+        ...(counted === undefined ? {} : { inputByProvider: true as const }),
         ...(plainPair && inputSizeWithoutNote ? { inputSizeWithoutNote } : {}),
         ...(inputMark === undefined ? {} : { inputMark }),
         ...(billedKey === asked ? {} : { thread: billedKey.slice(asked.length + 1) }),
@@ -3105,7 +3108,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         let answer: { contentType: string; body: string } | undefined;
         try {
           const figures = capFiguresOf(error);
-          answer = policy.capRefusalAnswer({ message: words, ...(figures ? { figures } : {}) }, { path: route.path });
+          const hostAmounts = (error as { hostAmounts?: unknown })?.hostAmounts === true;
+          answer = policy.capRefusalAnswer({ message: words, ...(hostAmounts && { hostAmounts }), ...(figures ? { figures } : {}) }, { path: route.path });
         } catch (failed) {
           say(`model proxy (${policy.id}): the cap's refusal could not be put in the client's words; it is refused as it is`, { error: String((failed as Error)?.message ?? failed).slice(0, 200) });
         }

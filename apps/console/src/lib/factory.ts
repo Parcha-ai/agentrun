@@ -152,13 +152,11 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const factory = run.factory;
     const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
-    const reason = attention(run);
+    const reason = run.status === "cancelled" && !ended ? "It is being cancelled." : attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
       : state.label === "Needs you" ? "attention" : state.label === "Resting" ? "waiting" : "working";
-    const label = sourceOffline && !review ? "Activity unknown"
-      : run.status === "cancelled" && !ended ? "Cancelling"
-      : state.label;
+    const label = sourceOffline && !review ? "Activity unknown" : state.label;
     // A connected CLI session is named as the rest of the console names it (cliRunLabel): "Codex CLI", "Claude Code".
     const source = factory.source === "native" ? `Native · ${factory.runtime}`
       : factory.source === "sdk" ? `SDK · ${factory.runtime}`

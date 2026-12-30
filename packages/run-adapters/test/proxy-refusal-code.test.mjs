@@ -107,3 +107,10 @@ test("a turn's own request the cap refused is answered as its policy says (capRe
   const unfigured = await answeredWith(t, Object.assign(new Error(WORDS), { code: 'spend_cap_reached', figures: { leastCapUsd: 'x' } }), { turn: true });
   assert.equal(unfigured.text, `/v1/test | ${WORDS} | undefined`, 'figures that are not numbers are left out');
 });
+
+test("a pane policy knows when the refusal quotes host amounts and still gets the server figures", async t => {
+  const figures = { spentUsd: 0, needsUsd: 0.01, leastCapUsd: 0.01 };
+  const error = Object.assign(new Error(WORDS), { code: 'spend_cap_reached', figures, hostAmounts: true });
+  const answer = await answeredWith(t, error, { turn: true }, refusal => ({ contentType: 'application/json', body: JSON.stringify(refusal) }));
+  assert.deepEqual(JSON.parse(answer.text), { message: WORDS, figures, hostAmounts: true });
+});
