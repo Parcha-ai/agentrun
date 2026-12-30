@@ -742,6 +742,53 @@ test('a terminal stops one background agent with a call open and the main conver
   assert.deepEqual(one.notices(), ['The agent "a" was stopped.']);
 });
 
+const stopOf = (one, id) => one.client.receive({ event: { type: 'control_request', request_id: 'stop', request: { subtype: 'stop_task', task_id: id } } });
+
+test('stopping one sub-agent ends its open call and no other one\'s', { skip, timeout: 60_000 }, async (t) => {
+  const ended = [];
+  const w = await world(t, (who, k) => {
+    if (who !== MAIN) return k === 0 ? lookupBy(who === 'CHILD-a' ? 'a1' : 'b1') : { text: 'done' };
+    return k === 0 ? { tools: ['a', 'b'].map((name) => spawn(name, { run_in_background: true })) } : { text: 'main' };
+  }, { call: async ({ q }, { signal }) => {
+    signal.addEventListener('abort', () => ended.push(q), { once: true });
+    // It ends by its signal alone.
+    if (q === 'a1') await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    if (q === 'b1') await until(() => ended.length > 0).then(() => new Promise((r) => setTimeout(r, 300)));
+    return 'found';
+  } });
+  const session = await w.open();
+  const one = terminal(session);
+  await session.send('go');
+  await until(() => w.ran.includes('a1') && w.ran.includes('b1'));
+  stopOf(one, w.children().get('a').id);
+  await completed(session);
+  assert.deepEqual(ended, ['a1']);
+  assert.equal(w.bodies.filter((one) => one.who === 'CHILD-b').length, 2, 'the other one has its answer and goes on');
+  assert.deepEqual(one.notices().toSorted(), ['The agent "a" was stopped.', 'The agent "b" has finished.']);
+});
+
+for (const late of [false, true]) {
+  test(`a sub-agent stopped while its call waits at the gate holds up no turn, and a yes ${late ? 'that comes then' : 'at a later claim'} runs nothing`, { skip, timeout: 60_000 }, async (t) => {
+    let allow;
+    const w = await world(t, (who, k) => (who !== MAIN ? lookupBy('a1') : k === 0 ? { tools: [spawn('a', { run_in_background: true })] } : { text: 'main' }), {
+      gate: async ({ conversation }) => (!conversation ? 'allow' : late ? new Promise((resolve) => { allow = () => resolve('allow'); }) : { park: true }),
+    });
+    const session = await w.open();
+    const one = terminal(session);
+    await session.send('go');
+    await until(() => w.gated.some((call) => call.conversation));
+    stopOf(one, w.children().get('a').id);
+    await until(() => one.notices().includes('The agent "a" was stopped.'));
+    allow?.();
+    await completed(session);
+    await session.close();
+    const later = await w.open(undefined, async () => 'allow');
+    await later.send('go on');
+    await completed(later);
+    assert.deepEqual(w.ran, []);
+  });
+}
+
 test('a background failure reported twice gives one notice, and a foreground stop gives none', () => {
   const notices = [];
   const children = new Children({

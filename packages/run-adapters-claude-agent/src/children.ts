@@ -81,6 +81,8 @@ const noticeWords = (told: string): string => {
 };
 
 export interface ChildrenDeps<T> {
+  /** A sub-agent was stopped at work: its calls still running are to end, for nobody waits for their answers. */
+  stopped?: ((talk: T) => void) | undefined;
   attach?: Pick<AttachTap, 'said'> | undefined;
   ctx: DriveContext;
   journal: NativeJournal;
@@ -274,6 +276,7 @@ export class Children<T> {
     if (child.state !== 'running') return;
     child.state = 'idle';
     this.deps.ended?.(id);
+    if (status !== 'completed' && status !== 'failed') this.deps.stopped?.(child.talk);
     // A stopped one has no answer.
     this.keep(child, { working: false, ...(child.background && (status === 'completed' || status === 'failed') ? { unread: true as const } : {}) });
     this.say(id, status !== 'completed');

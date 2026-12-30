@@ -733,13 +733,15 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
              *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
             released: [] as { callId: string; key: string }[],
             before: (callId: string, name: string) => (id === undefined ? transcript.beforeCall(callId, name) : Promise.resolve()),
+            /** Ends the calls of a sub-agent that was stopped. One sent more work later has a new one. */
+            stop: new AbortController(),
           };
         };
         type Talk = ReturnType<typeof talkOf>;
         const main = talkOf();
         const { bridge, gated } = main;
         options.childTurns?.clear();
-        const children = options.subagents ? new Children<Talk>({ attach: options.attach, ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id) }) : undefined;
+        const children = options.subagents ? new Children<Talk>({ attach: options.attach, ctx, journal, store, open: talkOf, waitMs: barrierMs, resumeNote: options.subagents.takeResumeNote?.(), ended: (id) => options.childTurns?.end(id), stopped: (talk) => { talk.stop.abort(new Error('the sub-agent was stopped')); talk.stop = new AbortController(); } }) : undefined;
         childRecorded = children?.recorded.bind(children);
         /** Bash calls whose timeout the invocation clamped: their outcome, if it timed out, says so. */
         const clamped = new Map<string, number>();
@@ -758,7 +760,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           }
           const t = who.bridge.get(name)!;
           await who.before(callId, t.name);
-          const running = t.call(args, callId);
+          const running = t.call(args, callId, who === main ? undefined : who.stop.signal);
           calls.add(running);
           try {
             // The CLI's turn waits on this answer, so a stop waits here: a call told to stop has HOST_CALL_STOP_MS to
