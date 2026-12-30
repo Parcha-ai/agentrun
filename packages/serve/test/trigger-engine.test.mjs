@@ -1140,17 +1140,18 @@ test("a failure whose trigger.failed is not queued yet is told again 5 s on whil
   assert.deepEqual(told, [0, 6, 12, 18]);
 });
 
+const WAKE_FIRING = firingKey("schedule", "trg-wake", "once");
 /** A wake of run-9 that its host took at T - 60 s and may deliver until `startBy` s past T. */
 async function wakeAtHost(on, startBy) {
   await run9(on.store);
   await on.store.triggers.create({ id: "trg-wake", agentId: "a", name: "wake", enabled: true, source: { kind: "schedule", at: past(-60) }, target: { ...toRun9, wake: { by: "run", reason: "Look again.", until: past(86_400) } }, nextAt: null, catchupWindowS: 3_600 });
-  await on.store.triggers.record("trg-wake", [{ key: "fir_wake", by: "schedule", nominalAt: T - 60_000, status: "due" }]);
-  await on.store.triggers.settle("trg-wake", "fir_wake", { status: "sent", runId: "run-9", startBy: T + startBy * 1000 });
+  await on.store.triggers.record("trg-wake", [{ key: WAKE_FIRING, by: "schedule", nominalAt: T - 60_000, status: "due" }]);
+  await on.store.triggers.settle("trg-wake", WAKE_FIRING, { status: "sent", runId: "run-9", startBy: T + startBy * 1000 });
 }
 /** An engine that wakes runs and hands to a host. Run-9 has not ended, so its wake, due again, waits for its turn: the host
  *  is asked nothing. */
 const waking = (t, on) => watched(t, { wakes: true, launchHook: { url: "http://127.0.0.1:9/", secret: mintSecret() } }, on);
-const wakeState = async (store) => (await store.triggers.firing("trg-wake", "fir_wake")).state.kind;
+const wakeState = async (store) => (await store.triggers.firing("trg-wake", WAKE_FIRING)).state.kind;
 
 test("a wake its host has not delivered is taken back within 5 s of its window's end while other work arms the timer every 3 s, and a delivery that comes after all goes in once", async (t) => {
   const opened = await shared(t, past(0));
@@ -1162,9 +1163,9 @@ test("a wake its host has not delivered is taken back within 5 s of its window's
   assert.equal(await otherWork(on, other.id, 90, async () => (await wakeState(store)) === "due"), 63);
   assert.deepEqual(looks.get("wakes"), [63]);
   const deliver = async ({ key, admittedAt }) => void (await store.triggers.message({ triggerId: "trg-wake", key, admittedAt }, "run-9", { kind: "steer", body: { text: "Wake." } }, { max: 10, reason: "full" }));
-  const firing = { trigger_id: "trg-wake", firing_id: "fir_wake" };
-  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: "fir_wake", replayed: false });
-  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: "fir_wake", replayed: true });
+  const firing = { trigger_id: "trg-wake", firing_id: WAKE_FIRING };
+  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: WAKE_FIRING, replayed: false });
+  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: WAKE_FIRING, replayed: true });
   assert.equal((await store.commandsOf([{ runId: "run-9", after: 0 }])).get("run-9").length, 1);
   await triggers.update(other.id, { name: "after" });
   assert.equal(triggers.passed.size, 0, "nothing is kept for it");
