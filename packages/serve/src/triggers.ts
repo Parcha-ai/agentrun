@@ -52,6 +52,7 @@ import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
+import { heldUntil, pausedFor } from "./host-pause.js";
 import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead, watchedRun } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
@@ -969,7 +970,7 @@ export class Triggers {
   /** What run `news.run_id` did at `marker` (an end's time, a wait's ask), told to the run that waits for it: at least
    *  once, one firing per run and moment. */
   async ranNews(news: RunNotice, marker: string, waits?: string): Promise<void> {
-    if (waits !== undefined && !wakesLead(waits, news.pending?.reason)) return;
+    if (waits !== undefined && !wakesLead(waits, news.pending?.reason ?? news.pending?.pause)) return;
     const wake = await this.starterWake(news.run_id);
     if (!wake) return;
     // One whose last turn broke off is told as a wait (held-waits.ts), and waits for nobody while a wake of its own is to
@@ -1935,10 +1936,13 @@ export class Triggers {
     // Told with another wake while it waited its turn, or put off with one.
     const own = all.find((f) => f.key === key);
     if (!own || (own.retryAt !== null && own.retryAt > now)) return;
-    const untilOf = (f: FiringRow) => {
+    const keptUntil = (f: FiringRow) => {
       const wake = wakeOf(rows.get(f.triggerId)!.target)!;
       return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
     };
+    // One due while its host paused the run at its question waits for the answer, however long that takes, and a day after.
+    const held = all.some((f) => now > keptUntil(f)) ? heldUntil(await this.store.commands(runId, 0)) : undefined;
+    const untilOf = (f: FiringRow) => (held === undefined ? keptUntil(f) : Math.max(keptUntil(f), held + WAKE_KEPT_PAST_MS));
     const settle = async (firings: readonly FiringRow[], reason: string) => {
       for (const f of firings) await this.store.triggers.settle(f.triggerId, f.key, { status: "skipped", reason });
     };
@@ -1993,6 +1997,13 @@ export class Triggers {
     if (run.state !== "ended") for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
     if (!isFinalRunState(run.state) && opening.size === 0) return behind();
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
+    if (run.state === "stopped" && pausedFor(await this.store.commands(runId, 0))) {
+      // Its host paused it: its person is waited for, as with its turn open. No turn of it is there to wait on, so it is
+      // looked at again.
+      const told = asked ? others : [];
+      await later(told, now + LOOK_MS, with_);
+      return later(due.filter((f) => !told.includes(f)), now + LOOK_MS, WAKE_BEHIND_TURN);
+    }
     if (run.state !== "ended" && isFinalRunState(run.state)) {
       // A wake of the run's own opens a turn that broke off.
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";

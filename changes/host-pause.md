@@ -1,0 +1,9 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-client, @parcha/agentrun
+kind: feature
+---
+A server's host can pause a run that waits for its person's answer: `POST /runs/{run_id}/stop?pause=question`, with a
+server token that names no caller. The turn ends and no process is left, but nobody stopped the run: its wakes stand and
+come after the answer, however long it takes, a lead's workers work on, and its lead reads that it asks. The read says
+`pending.pause` with the question, and a message answers it as an open one, with `question_asked_at` and `answers` too.
+Any other stop still ends all of it. `runs.host_pause` in the capabilities lists what a run may be paused for.

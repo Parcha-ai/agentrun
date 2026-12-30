@@ -29,6 +29,7 @@ import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, typ
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
+import { pausedFor } from "../../host-pause.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -336,6 +337,27 @@ async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Prom
   const others = (await tx.all<{ value: string }>(`SELECT value FROM settings WHERE ${rows.clause}`, ...rows.params)).map(({ value }) => JSON.parse(value) as string | null).filter((sender) => by === undefined || sender !== by);
   if (others.some((sender) => sender !== null)) return "message";
   return others.length > 0 || (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId)) ? "other" : undefined;
+}
+
+/** Refuses a write whose run moved since its writer read the version `mark` (CommandWrite.questionMark). Journal commits,
+ *  claims, cancellation and every command move list_mark in their own transaction: its row is locked through the write,
+ *  including across API processes. */
+async function refuseMarkMoved(tx: Tx, runId: string, mark: number, kind: string): Promise<void> {
+  await tx.dialect.lockRow(tx, "runs", "id", runId);
+  const row = await tx.get<{ list_mark: number | string }>("SELECT list_mark FROM runs WHERE id = ? AND purged_at IS NULL", runId);
+  if (!row || Number(row.list_mark) !== mark) throw new CommandRaced(runId, kind);
+}
+type MessageSettings = NonNullable<CommandWrite["settings"]>;
+/** A message's body and settings as they are written: a place it would share is not, while somebody else's words wait. */
+async function sharedOrNot(tx: Tx, runId: string, by: string | undefined, body: unknown, unshared: unknown, settings: MessageSettings): Promise<[unknown, MessageSettings]> {
+  const over = liveKey(runId) in settings ? await waitsOfOther(tx, runId, by) : undefined;
+  return over ? [unshared, { ...settings, [liveKey(runId)]: undefined, [liveOverKey(runId)]: over }] : [body, settings];
+}
+async function putSettings(tx: Tx, settings: MessageSettings, now: () => number): Promise<void> {
+  for (const [key, value] of Object.entries(settings)) {
+    if (value === undefined) await tx.run("DELETE FROM settings WHERE key = ?", key);
+    else await tx.run(PUT_SETTING, key, json(value), nativeCommandOwner(key, json(value)), now());
+  }
 }
 
 /** Which untaken rows wake a parked run, over `commands`; `summary` reads that run's (claimableIn tells the rule). Binds IDLE_PAUSED_WORDS. */
@@ -1225,6 +1247,10 @@ async function waitsOnKey(tx: Pick<StoreConnection, "get">, d: Dialect, runId: s
 async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> {
   return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
 }
+
+/** pausedFor over run `runId`'s commands as `tx` reads them. */
+const pausedNow = async (tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> =>
+  pausedFor((await tx.all<CommandRecord>("SELECT * FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'raise') ORDER BY id", runId)).map(commandOf)) !== undefined;
 
 /** The Store over `connection`, on whichever database it is (SQLite here, Postgres in postgres/store.ts), on the store's
  *  clock `now` (ms), its identity `where` (Store.where). The opener sets the schema up and checks its version first.
@@ -2877,7 +2903,7 @@ class SqliteStore implements Store, LeaseStore {
           await tx.run("DELETE FROM runs WHERE id = ?", runId);
         });
       },
-      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, revision, endedAt, epoch, receipt, firing, feedbackEpoch, turn, afterMessageId } = {}) => {
+      reopen: async (runId, { kind, body = null }, { launchSealed, relaunch, revision, endedAt, epoch, receipt, firing, feedbackEpoch, turn, afterMessageId, questionMark, settings = {}, unshared, by } = {}) => {
         const command = await db.transaction(async (tx) => {
           // Never a run of an agent being deleted opened again (its mark, read in this transaction).
           const of = await tx.get<{ agent_id: string }>("SELECT agent_id FROM runs WHERE id = ?", runId);
@@ -2895,6 +2921,7 @@ class SqliteStore implements Store, LeaseStore {
           await lockCommandsOf(tx, runId);
           if (receipt) await reserveReceipt(tx, receipt, now);
           await d.lockRow(tx, "runs", "id", runId, "update");
+          if (questionMark !== undefined) await refuseMarkMoved(tx, runId, questionMark, kind);
           // Read under the run's lock: a person's stop that landed since the caller read the run stands.
           // But a wake of the run's own opens a turn that broke off.
           if (firing?.completedOnly && !(await opensAt(tx, firing.triggerId, runId)) && !await tx.get("SELECT 1 FROM runs WHERE id = ? AND state = 'ended'", runId)) throw new RunFinal(runId);
@@ -2940,8 +2967,10 @@ class SqliteStore implements Store, LeaseStore {
           // The message's launch secrets, with it: the claim that runs its turn reads them.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           const written = now();
+          [body, settings] = await sharedOrNot(tx, runId, by, body, unshared, settings);
           const row = await tx.get<CommandRecord>(`INSERT INTO commands (run_id, kind, body, created_at) VALUES (?, ?, ?, ?) RETURNING ${COMMAND_COLUMNS}`, runId, kind, json(body), written);
           await this.#waitForNewRunner(tx, runId, { kind, body });
+          await putSettings(tx, settings, now);
           if (receipt) await commitReceipt(tx, acknowledgement ? { ...receipt, answer: acknowledgement } : receipt, Number(row!.id), now);
           // The conversation's firing sent with it, or none of it written: a firing driven again finds it sent.
           if (firing) {
@@ -2978,10 +3007,10 @@ class SqliteStore implements Store, LeaseStore {
           // Under the command lock a reopen takes, so a message's opening is wholly before this or after it.
           await lockCommandsOf(tx, runId);
           // The run under way again reads as moved; any other that waits on no key, and whose turn did not break off by itself
-          // or is not left to its wakes, has nothing to keep a stop on.
+          // or is not left to its wakes, or that its host did not pause, has nothing to keep a stop on.
           if (!(await tx.get(`SELECT 1 FROM runs WHERE id = ? AND ${idleStoppedTurn}`, runId))) return (await tx.get("SELECT 1 FROM runs WHERE id = ? AND state IN ('queued', 'running', 'parked')", runId)) ? undefined : false;
           const { brokeOff, byItself } = await endMarks(tx, runId);
-          if (brokeOff !== true && byItself !== true && !(await waitsOnKey(tx, d, runId))) return false;
+          if (brokeOff !== true && byItself !== true && !(await waitsOnKey(tx, d, runId)) && !(await pausedNow(tx, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
           if (await stopHeld(tx, runId)) return true;
           const written = now();
@@ -4803,15 +4832,8 @@ class SqliteStore implements Store, LeaseStore {
         await tx.run(...endsLive(runId, "stop"));
       }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
-      const over = liveKey(runId) in settings ? await waitsOfOther(tx, runId, by) : undefined;
-      if (over) [body, settings] = [unshared, { ...settings, [liveKey(runId)]: undefined, [liveOverKey(runId)]: over }];
-      if (questionMark !== undefined) {
-        // Journal commits, claims, cancellation and every command move list_mark in their
-        // own transaction. Lock the version through insert, including across API processes.
-        await tx.dialect.lockRow(tx, "runs", "id", runId);
-        const row = await tx.get<{ list_mark: number | string }>("SELECT list_mark FROM runs WHERE id = ? AND purged_at IS NULL", runId);
-        if (!row || Number(row.list_mark) !== questionMark) throw new CommandRaced(runId, kind);
-      }
+      [body, settings] = await sharedOrNot(tx, runId, by, body, unshared, settings);
+      if (questionMark !== undefined) await refuseMarkMoved(tx, runId, questionMark, kind);
       // Under the run's commands lock, so no other command of the run lands between this read and the insert.
       for (const read of after === undefined ? [] : [after].flat()) {
         // Number: Postgres answers a bigint as text.
@@ -4851,10 +4873,7 @@ class SqliteStore implements Store, LeaseStore {
       await this.#waitForNewRunner(tx, runId, { kind, body });
       // The message's launch secrets, in the command's own write: written only when the command is (a final run refuses both).
       if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, this.#db.dialect.claimOneLock);
-      for (const [key, value] of Object.entries(settings)) {
-        if (value === undefined) await tx.run("DELETE FROM settings WHERE key = ?", key);
-        else await tx.run(PUT_SETTING, key, json(value), nativeCommandOwner(key, json(value)), this.#now());
-      }
+      await putSettings(tx, settings, this.#now);
       if (receipt) await commitReceipt(tx, receipt, Number((inserted.rows[0] as CommandRecord).id), this.#now);
       return inserted;
     }, slot ? { full: true } : {});

@@ -1810,8 +1810,9 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
-   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -1819,10 +1820,10 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
-  /** A person's stop of a run that waits on its spent key, or whose last turn broke off by itself. Its row is final, as a
+  /** A stop of a run that waits on its spent key, that its host paused, or whose last turn broke off by itself. Its row is final, as a
    *  stopped run's is, so no stop command reaches it: one is written here already refused by the stop, which the read takes
    *  as stopped (store-view.ts), so no host hands it a key on its own and no wake of its own opens it. `body`: the
-   *  command's. Whether the run is one of the two is judged here, on the run as it stands. True when such a stop is on it,
+   *  command's. Whether the run is one of them is judged here, on the run as it stands. True when such a stop is on it,
    *  this call's or an earlier one's (nothing written again); false where the run is over and is neither; undefined where
    *  it is under way again or has a message newer than `after` (its newest steer as the caller read it), nothing written. */
   stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;

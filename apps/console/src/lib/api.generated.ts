@@ -93,6 +93,22 @@ export interface components {
             resets_at?: string;
           };
           by_team?: true;
+          pause?: string;
+          question?: string;
+          questions?: {
+            question: string;
+            multiSelect: boolean;
+            header?: string;
+            options?: {
+              label: string;
+              description?: string;
+              preview?: string;
+              left_out?: ("description" | "preview")[];
+            }[];
+          }[];
+          first_question?: string;
+          question_count?: number;
+          asked_at?: string;
           broke_off?: true;
         } | {
           kind: "model_key_spent";
@@ -268,6 +284,9 @@ export interface components {
       raises?: boolean;
       tool_providers?: string[];
       allowances: boolean;
+    };
+    runs?: {
+      host_pause: string[];
     };
     learning_model: {
       location: "server" | "native";
@@ -1572,6 +1591,20 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      pause?: string;
+      question?: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      asked_at?: string;
       broke_off?: true;
     } | {
       kind: "model_key_spent";
@@ -2306,6 +2339,22 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      pause?: string;
+      question?: string;
+      questions?: {
+        question: string;
+        multiSelect: boolean;
+        header?: string;
+        options?: {
+          label: string;
+          description?: string;
+          preview?: string;
+          left_out?: ("description" | "preview")[];
+        }[];
+      }[];
+      first_question?: string;
+      question_count?: number;
+      asked_at?: string;
       broke_off?: true;
     } | {
       kind: "model_key_spent";

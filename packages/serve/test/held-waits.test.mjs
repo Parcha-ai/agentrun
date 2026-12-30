@@ -435,6 +435,19 @@ test("a turn its run's model login stopped says why in the notice, and none of t
   assert.deepEqual(deliveries, [["hook", "stopped:1970-01-01T00:00:01.000Z", { ...firstNotice, pending }, pending]]);
 });
 
+test("a run its host paused is told as that, and a stop of it afterwards is told too, though nothing of its row moved", async () => {
+  const { waits, frame, listeners, deliveries } = watchClaim();
+  listeners.add("hook");
+  const said = () => deliveries.splice(0).map(([, marker, , pending]) => [marker, pending]);
+  const ended = { ...heldRow, state: "stopped", runner: null, endedAt: 1_000 };
+  frame.view = { ...question, state: "idle", pending: { kind: "stopped", pause: "question" } };
+  assert.equal(await waits.tell(ended), true);
+  assert.deepEqual(said(), [["paused:1970-01-01T00:00:01.000Z", { kind: "stopped", pause: "question" }]]);
+  frame.view = { ...frame.view, pending: { kind: "stopped" } };
+  assert.equal(await waits.tell(ended), true);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+});
+
 test("a turn that broke off, read before the run's own end, is told once, by its name, as that end is in; a parked run's unnamed wait is told", async () => {
   const { waits, frame, listeners, deliveries } = watchClaim();
   listeners.add("hook");

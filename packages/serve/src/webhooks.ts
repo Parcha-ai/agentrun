@@ -172,7 +172,7 @@ const WAITS_KEPT = 20;
 export type Emitted = "queued" | "unsaved" | "off" | "closed";
 /** What a notice says of its run: never its tools' arguments, its output or its input, which a receiver reads through the API.
  *  `agent_name`: its agent's name as the notice is built (server.ts agentNameOf), its id when the agent has no name. */
-export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "model_key_spent" | "budget" | "browser" | "computer"; reason?: string } };
+export type RunNotice = { run_id: string; agent_id: string; agent_name: string; status: string; title: string; pending?: { kind: "question" | "approval" | "stopped" | "model_key_spent" | "budget" | "browser" | "computer"; reason?: string; pause?: string } };
 /** The webhook as the store keeps it, but its secret: `secret_at`, when the secret was made (the same URL keeps it);
  *  `secret_scope`, the scope its secret is sealed under in trigger_settings, one of its own for each secret made, so the
  *  setting names the one secret that signs for its URL, and the two go live in the setting's one write. */
@@ -203,6 +203,8 @@ export { signatureOf } from "./standard-webhooks.js";
 
 /** The mark of a run that stands at its stop, ended at `endedAt` by its row: the same however often, and by whom, it is told. */
 export const stopMarkerOf = (endedAt: number): string => `stopped:${new Date(endedAt).toISOString()}`;
+/** The mark of a run its host paused at `endedAt`: another than its stop's, so a stop of the paused run is told too. */
+export const pauseMarkerOf = (endedAt: number): string => `paused:${new Date(endedAt).toISOString()}`;
 
 /** The mark of the wait a run stands at, its webhook-id's marker: one per ask, however often or whenever the run is read,
  *  so every read of the same ask makes the same webhook-id. A question's is its waiting row (run-view.ts withAsks: the

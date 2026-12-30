@@ -22,8 +22,8 @@ export const watchedRun = (source: unknown): string | undefined => {
 export const runSource = (run: string): Source => ({ kind: RUN, run });
 
 /** Whether a worker's wait of kind `waits` ("" when it names none) wakes its lead. A turn that broke off does: the lead can
- *  write to the worker. What the worker's person alone can settle does not (an approval, a computer, its cap, a sign-in:
- *  a stop with a `reason`). */
+ *  write to the worker. What the worker's person alone can settle does not (an approval, a computer, its cap, a sign-in,
+ *  a question its host paused it for, told as it was asked: a stop with a `reason`). */
 export const wakesLead = (waits: string, reason?: string): boolean => {
   if (waits === "question") return true;
   return waits === "stopped" && reason === undefined;

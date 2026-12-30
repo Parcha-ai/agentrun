@@ -27,10 +27,10 @@ export async function shownReason(reason: string, runId: string, cut: ((runId: s
 }
 
 type Shown = { readonly run_id?: unknown; readonly agent_id?: unknown; readonly status?: unknown; readonly archived_at?: unknown; readonly pending?: unknown };
-/** Whether the turn `run` waits after was interrupted: it is not known to have broken off by itself, nor to want a model key or login. */
+/** Whether the turn `run` waits after was interrupted: it is not known to have broken off by itself, nor to want a model key or login, nor paused by its host. */
 export function interrupted({ status, pending }: Pick<Shown, "status" | "pending">): boolean {
-  const wait = pending as { kind?: unknown; reason?: unknown; broke_off?: unknown } | null | undefined;
-  return status === "input_required" && wait?.kind === "stopped" && wait.reason === undefined && wait.broke_off === undefined;
+  const wait = pending as { kind?: unknown; reason?: unknown; broke_off?: unknown; pause?: unknown } | null | undefined;
+  return status === "input_required" && wait?.kind === "stopped" && wait.reason === undefined && wait.broke_off === undefined && wait.pause === undefined;
 }
 /** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
 export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));

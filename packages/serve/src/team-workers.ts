@@ -6,6 +6,7 @@ import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-
 import { sleeps } from "./runner/wake-rows.js";
 import { moneyOf, type RunMoney } from "./host-cap.js";
 import { readLaunchBody } from "./run-launch.js";
+import { pausedFor } from "./host-pause.js";
 import { isFinalRunState } from "./store/run-states.js";
 import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
 import { workerOf } from "./team-proof.js";
@@ -74,6 +75,8 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     return { state: "starting", open: true };
   }
   if (isFinalRunState(run.state)) {
+    // Its host paused it at its question: it asks, as while its turn is open.
+    if (run.state === "stopped" && pausedFor(await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
     // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
     if (await sleeps(store, run, now)) {
       const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
@@ -94,7 +97,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
  *  that can't be read now is not said to. */
 async function waitsForPerson(store: Workers, id: string): Promise<boolean> {
   const moment = await momentOverStore(store as Store, id).catch(() => undefined);
-  return !!(moment?.waitsOnPerson || moment?.loginStopped || moment?.keySpent);
+  return !!(moment?.waitsOnPerson || moment?.pausedFor || moment?.loginStopped || moment?.keySpent);
 }
 
 /** The runs of lead `lead`'s workers that wait for their person now. */

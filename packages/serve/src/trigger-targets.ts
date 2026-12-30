@@ -24,6 +24,7 @@ import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
+import { pausedFor } from "./host-pause.js";
 import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -326,21 +327,25 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // One paused idle takes it as its next turn, where its wakes may open it: the write asks again.
       const at = opens ? await store.runs.get(run.id) : undefined;
       const atPause = at !== undefined && idlePaused(at);
-      if (wake ? !atPause : await stopped()) throw new RunFinal(run.id);
+      if (wake ? !atPause : await shut()) throw new RunFinal(run.id);
       const done = await store.triggers.message(atPause ? { ...firing, atPause } : firing, run.id, command, bound, handed?.sealed);
       return done && "skipped" in done ? { skipped: done.skipped } : undefined;
     };
     // A run a person stopped waits for that person: only their message goes on with it.
-    // Stopped from the moment they ask: the run's end is written by its runner, some time after the command.
-    const stopped = async () => {
-      if (conversation !== undefined) return false;
+    // Stopped from the moment they ask: the run's end is written by its runner, some time after the command. One its host
+    // paused waits for that person as at its open question.
+    const shut = async (): Promise<string | undefined> => {
+      if (conversation !== undefined) return undefined;
       const state = (await store.runs.get(run.id))?.state;
-      if (state === undefined || isFinalRunState(state)) return state === "stopped";
-      return (await store.commands(run.id, 0)).some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null);
+      if (state === undefined || (isFinalRunState(state) && state !== "stopped")) return undefined;
+      const commands = await store.commands(run.id, 0);
+      if (state !== "stopped" && !commands.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) return undefined;
+      return pausedFor(commands) ? WAITS_ON_A_PERSON : RUN_STOPPED;
     };
     // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
-    if (!opens && (await stopped())) return { skipped: RUN_STOPPED };
+    const skipped = opens ? undefined : await shut();
+    if (skipped) return { skipped };
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -366,9 +371,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         ...(handed?.newKey ? { newKey: handed.newKey } : {}),
         ...(move ? { relaunch: move.relaunch, revision: move.revision } : {}),
         ...(deps.beforeSubmit ? { beforeSubmit: deps.beforeSubmit } : {}),
-        // A completed run opens again with it (`firing`); a run running takes it through `queue`, whichever door it reaches.
+        // A completed run opens again with it, and one its host paused with its conversation's event (`firing`); a run
+        // running takes it through `queue`, whichever door it reaches.
         // A steer alone (steerOnly) never opens one again.
-        queue, ...((now.terminal || opens) && !steerOnly ? { firing } : {}),
+        queue, ...((now.terminal || opens || now.pausedFor !== undefined) && !steerOnly ? { firing } : {}),
         ...(steerOnly ? { steerOnly: true } : {}),
       });
       });
@@ -376,7 +382,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     } catch (error) {
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
-      if ((error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && (await stopped())) return { skipped: RUN_STOPPED };
+      const since = error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable") ? await shut() : undefined;
+      if (since) return { skipped: since };
       if (wake && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && !(await deps.momentOf(run.id))?.terminal) return { skipped: WAKE_BEHIND_TURN, working: true };
       // A run that waits for its caller's own key is none of the install's firings' to open: skipped, once, in the refusal's
       // words. A host's delivery (`handed`) without a key keeps its 422.
@@ -392,7 +399,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof RunFinal && !seen.terminal && steerOnly) throw modeNotExpected("follow_up");
       if (error instanceof RunFinal && !seen.terminal) {
         const again = await deps.momentOf(run.id);
-        if (again?.terminal) return openingMessage(again, input, key, from, bound, conversation, handed, expected, wake, undefined, midTurn);
+        // Or its host paused it meanwhile: its conversation's event opens it as its person's answer.
+        if (again?.terminal || (conversation !== undefined && again?.pausedFor !== undefined && seen.pausedFor === undefined)) return openingMessage(again, input, key, from, bound, conversation, handed, expected, wake, undefined, midTurn);
       }
       throw error;
     }
@@ -503,7 +511,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // team's message too: a lead with no cap starts workers with none.
       if (run.maxCostUsd === undefined && options?.wake === undefined && !teamOf(target)) throw new ApiError("not_continuable", NO_CAP);
       const conversation = options?.conversation;
-      if (run.waitsOnPerson && !(conversation !== undefined && run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)) return { skipped: WAITS_ON_A_PERSON };
+      if ((run.waitsOnPerson || run.pausedFor) && !(conversation !== undefined && (run.pausedFor === "question" || (run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused)))) return { skipped: WAITS_ON_A_PERSON };
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
       // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
       // is refused for the keys the run owes.
