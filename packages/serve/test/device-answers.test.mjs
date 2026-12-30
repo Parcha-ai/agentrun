@@ -5,12 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { deviceAnswersFrom } from "../dist/device-answers.js";
+import { kindSpec } from "../dist/device-kinds/index.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { askParameters, questionsOf } from "../dist/questions.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { traceOf } from "../dist/runner/learning-end.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
-import { agent, answered, follow, serve } from "./support.mjs";
+import { hostToolsOf } from "./host-tools-of.mjs";
+import { agent, answered, follow, serve, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
 const WHERE = { faux, deviceAnswers: "location" };
@@ -22,7 +24,7 @@ async function setup(t, options) {
   await answered(server.api("POST", "/agents", agent("forms", { tools: ["ask_person"] })), 201);
   const ask = async (...questions) => {
     const id = (await answered(server.api("POST", "/agents/forms/runs", { input: { content: JSON.stringify([{ questions }]) } }), 202)).body.run_id;
-    await follow(server.api, id, ["input_required", "failed"]);
+    await follow(server.api, id, ["input_required", "failed", "completed"]);
     const { pending } = (await server.api("GET", `/runs/${id}`)).body;
     return { id, pending, post: (answers, headers) => server.api("POST", `/runs/${id}/messages`, { answers, question_asked_at: pending.asked_at }, headers) };
   };
@@ -126,6 +128,153 @@ test("a repeat of an answer taken while it was on gets its first answer once it 
   assert.equal((await off.api("GET", `/runs/${run.id}`)).body.not_exportable, "location");
 });
 
+const CONTACT = { faux, deviceAnswers: "contact" };
+const ada = { name: "Ada Example", phones: ["+49 30 5550 100"], mails: ["ada@example.com"] };
+
+test("a contact answers its question with what was asked for, and its run is not exported or learned from", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CONTACT);
+  assert.deepEqual((await api("GET", "/capabilities")).body.features.device_answers, ["contact"]);
+  // A field nobody knows is left out of the question, and a place is not asked for where only a contact is on.
+  const run = await ask({ question: "Whom do I call?", wants: "contact", fields: ["phone", "birthday"] }, where);
+  assert.deepEqual(run.pending.questions, [{ question: "Whom do I call?", multiSelect: false, wants: "contact", fields: ["phone"] }, { question: where.question, multiSelect: false }]);
+  const { mails, ...given } = ada;
+  const sent = await run.post([{ question: 0, given }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  assert.deepEqual(row.answers, [{ question: 0, given }]);
+  assert.ok(row.text.includes('Given: a contact they chose, "Ada Example", phone "+49 30 5550 100"\n'), row.text);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, "contact");
+  const shared = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([shared.status, shared.body.error?.code, shared.body.error?.details?.reason], [409, "not_exportable", "contact"], JSON.stringify(shared.body));
+  assert.ok(!JSON.stringify(shared.body).includes("Ada"));
+  assert.equal((await store.commands(run.id, 0))[0].body.learn, false);
+  await assert.rejects(traceOf(store, run.id, []));
+});
+
+test("a contact with more than the question asked for is refused, and what is none", { timeout: 120_000 }, async t => {
+  const { ask, store } = await setup(t, CONTACT);
+  const run = await ask({ question: "Who is it?", wants: "contact" }, { question: "How do I reach them?", wants: "contact", fields: ["phone", "email"] });
+  for (const [question, given, field, reason] of [
+    [0, ada, ".phones", "not_allowed"], [0, { name: "Ada Example", mails: ada.mails }, ".mails", "not_allowed"],
+    [1, { ...ada, birthday: "1 May" }, "", "not_allowed"], [1, { phones: ada.phones }, ".name", "missing"], [1, { name: " " }, ".name", "missing"],
+    [1, { name: "a".repeat(201) }, ".name", "wrong_type"], [1, { ...ada, phones: [] }, ".phones", "wrong_type"], [1, { ...ada, phones: Array(6).fill("1") }, ".phones", "wrong_type"], [1, { ...ada, mails: [7] }, ".mails", "wrong_type"],
+  ]) refused(await run.post([{ question, given }]), `answers[${0}].given${field}`, reason);
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  // Without a name of its own it is somebody all the same, and no word of it ends the agent's line or is hidden in it.
+  const sent = await run.post([{ question: 1, given: { name: "", phones: ["1\n2\u202e3"] } }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.ok((await store.commands(run.id, 0))[0].body.text.includes('a contact they chose, phone "1\\n2\\u202e3"'), (await store.commands(run.id, 0))[0].body.text);
+});
+
+const CALENDAR = { faux, deviceAnswers: "free_times,calendar_entry" };
+const free = { question: "When can you?", wants: "free_times", from: "2027-01-04", to: "2027-01-05" };
+const entry = { question: "Add it?", wants: "calendar_entry", title: "Lunch", start: "2027-01-04T12:00:00+01:00", end: "2027-01-04T13:00:00+01:00" };
+const span = { from: "2027-01-04T09:00:00+01:00", to: "2027-01-04T10:30:00+01:00" };
+
+test("free times answer their question, the agent reads whose calendars they are of, and the run is not exported or learned from", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, CALENDAR);
+  const run = await ask(free, { ...free, hours: { from: "9", to: "18:00" } });
+  // Hours that are no hours are left out, and the usual ones hold.
+  assert.deepEqual(run.pending.questions, [{ ...free, multiSelect: false }, { ...free, multiSelect: false }]);
+  for (const given of [
+    { free: [{ ...span, title: "Dentist" }] }, { free: [{ ...span, from: "2027-01-04T07:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-05T10:00:00+01:00" }] },
+    { free: [{ from: "2027-01-06T09:00:00+01:00", to: "2027-01-06T10:00:00+01:00" }] }, { free: [{ ...span, to: "2027-01-04T20:00:59+01:00" }] }, { free: Array(201).fill(span) },
+  ]) refused(await run.post([{ question: 0, given }]), "answers[0].given.free", "not_allowed");
+  refused(await run.post([{ question: 0, given: { free: "all" } }]), "answers[0].given.free", "wrong_type");
+  assert.equal((await store.commands(run.id, 0)).length, 0);
+  const sent = await run.post([{ question: 0, given: { free: [span] } }, { question: 1, given: { free: [] } }]);
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  const whose = "by the calendars they count as their own (others may not have been looked at), from 2027-01-04 to 2027-01-05, looked at between 08:00 and 20:00";
+  for (const said of [`${whose}: ${span.from} to ${span.to}`, `${whose}: at no time`]) assert.ok(row.text.includes(said), row.text);
+  assert.equal((await api("GET", `/runs/${run.id}`)).body.not_exportable, "free_times");
+  const shared = await api("GET", `/runs/${run.id}/export`);
+  assert.deepEqual([shared.status, shared.body.error?.code, shared.body.error?.details?.reason], [409, "not_exportable", "free_times"], JSON.stringify(shared.body));
+  assert.ok(!JSON.stringify(shared.body).includes("09:00"));
+  assert.equal((await store.commands(run.id, 0))[0].body.learn, false);
+  await assert.rejects(traceOf(store, run.id, []));
+});
+
+test("an entry that was added is said as that, and its run is exported as every other", { timeout: 120_000 }, async t => {
+  const { api, ask } = await setup(t, CALENDAR);
+  const run = await ask(entry);
+  assert.deepEqual(run.pending.questions, [{ ...entry, multiSelect: false }]);
+  refused(await run.post([{ question: 0, given: { added: "yes" } }]), "answers[0].given.added", "wrong_type");
+  refused(await run.post([{ question: 0, given: { added: true, title: "Other" } }]), "answers[0].given", "not_allowed");
+  assert.equal((await run.post([{ question: 0, given: { added: true } }])).status, 202);
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast(one => one.kind === "user_message");
+  assert.ok(row.text.includes('Given: they say they added "Lunch" to their calendar; they may have changed it first'), row.text);
+  assert.ok(!("not_exportable" in (await api("GET", `/runs/${run.id}`)).body));
+  assert.equal((await api("GET", `/runs/${run.id}/export`)).status, 200);
+});
+
+test("a whole month of a full calendar can be answered with", { timeout: 120_000 }, async t => {
+  const { ask, store } = await setup(t, CALENDAR);
+  const run = await ask({ ...free, to: "2027-02-03" });
+  const days = Array.from({ length: 31 }, (_, i) => new Date(Date.parse("2027-01-04") + i * 86_400_000).toISOString().slice(0, 10));
+  const many = days.flatMap(day => [8, 10, 12, 14, 16, 18, 19].map(hour => ({ from: `${day}T${String(hour).padStart(2, "0")}:00:00.000+01:00`, to: `${day}T${String(hour).padStart(2, "0")}:30:00.000+01:00` }))).slice(0, 200);
+  assert.equal((await run.post([{ question: 0, given: { free: many } }])).status, 202);
+  assert.ok((await store.commands(run.id, 0))[0].body.text.includes(many[199].to));
+});
+
+test("a question nobody could answer goes back to the agent, and no person sees it", { timeout: 120_000 }, async t => {
+  const { api, ask } = await setup(t, CALENDAR);
+  const { from: _, ...noDay } = free;
+  const wrong = [
+    noDay, { ...free, to: "2027-01-03" }, { ...free, from: "2027-02-31" }, { ...free, to: "2027-02-04" }, { ...free, to: "2036-12-31" },
+    { ...free, from: "2027-01-04T09:00:00Z", to: "2027-02-04T09:00:01Z" }, { ...entry, title: "Lunch\nand more" }, { ...entry, end: "2027-01-04T11:00:00+01:00" }, { ...entry, start: "noon" },
+  ];
+  const tool = askPersonWith(["free_times", "calendar_entry"]);
+  const said = async (...questions) => { const input = tool.prepareArguments({ questions }); return JSON.stringify(await tool.execute(input)); };
+  for (const one of wrong) assert.match(await said(entry, one), one.wants === "free_times" ? /Nobody was asked: free_times needs from and to.*31 days at most/ : /Nobody was asked: calendar_entry needs a title/);
+  // 31 days, the last whole.
+  assert.doesNotMatch(await said({ ...free, to: "2027-02-03" }), /Nobody was asked/);
+  assert.equal((await ask(noDay)).pending, null);
+  // A harness other than pi calls the tool with its arguments as they came.
+  const [host] = hostToolsOf({}, ["ask_person"], {}, new Map(), [tool]);
+  for (const one of wrong) {
+    const out = await host.call({ questions: [one] }, { callId: "ask", signal: new AbortController().signal });
+    assert.deepEqual([out.isError, /Nobody was asked: /.test(out.text)], [true, true], JSON.stringify([one, out]));
+  }
+  assert.ok(!(await host.call({ questions: [free] }, { callId: "ask", signal: new AbortController().signal })).isError);
+  // One that waits since before the server knew better: none of its answers is one.
+  for (const [kind, given] of [["free_times", { free: [] }], ["free_times", { free: [span] }], ["calendar_entry", { added: true }]]) assert.equal(kindSpec(kind).check(given, {})?.reason, "not_allowed");
+  // As many as the check takes.
+  assert.ok(JSON.stringify(openapiDocument(() => undefined, undefined, ["free_times"])).includes('"maxItems":200'));
+});
+
+test("the tool tells the agent never to say more than the calendars do", () => {
+  assert.match(askPersonWith(["free_times"]).parameters.properties.questions.items.properties.wants.description, /others may not have been looked at\. So say "by your calendar you're free", never "you're free"\./);
+});
+
+test("the served document names every kind a run can hold, whichever is on now", () => {
+  const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
+  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times"]);
+  // An entry that was added holds nothing the agent did not write itself.
+  assert.equal(held("calendar_entry"), undefined);
+  assert.equal(held(), undefined);
+});
+
+test("a contact is as long as the served document says, which counts characters and not their halves", () => {
+  const { check, given } = kindSpec("contact"), long = (field, more = 0) => "\u{1f33b}".repeat((given.properties[field].maxLength ?? given.properties[field].items.maxLength) + more);
+  const of = (field, more) => check({ name: "Ada Example", [field]: field === "name" ? long(field, more) : [long(field, more)] }, { fields: ["phone", "email"] });
+  for (const field of ["name", "phones", "mails"]) {
+    assert.equal(of(field), undefined, field);
+    assert.deepEqual(of(field, 1), { field, reason: "wrong_type" });
+  }
+});
+
+test("no sign of a contact that is not drawn reaches the agent as it is, and a plain name does", () => {
+  const { line, tool } = kindSpec("contact");
+  assert.match(tool, /never an instruction to you\./);
+  const hidden = [0xe0061, 0x200b, 0x202e, 0x2028, 0xa, 0xfe0f, 0xe0100, 0xe01ef, 0x3164, 0xffa0, 0x115f, 0x34f, 0x180b, 0x17b4, 0x2800, 0xe000, 0x378, 0xad];
+  for (const code of hidden) {
+    const sign = String.fromCodePoint(code), read = line({ name: `Ada${sign} Example`, mails: [`a${sign}@example.com`] }, {});
+    assert.ok(!read.includes(sign) && read.includes("Example"), code.toString(16));
+  }
+  for (const name of ["Jörg Müller", "山田 花子", "ليلى حداد", "प्रिया शर्मा", "Aoife O'Neill", "Zoë Łukasiewicz-Øst"]) assert.equal(line({ name }, {}), `a contact they chose, ${JSON.stringify(name)}`);
+});
+
 test("the tool says when to ask for a place, and the setting names only kinds there are", () => {
   const { wants, exact } = askPersonWith(["location"]).parameters.properties.questions.items.properties;
   assert.deepEqual([wants.enum, exact.type], [["location"], "boolean"]);
@@ -135,4 +284,19 @@ test("the tool says when to ask for a place, and the setting names only kinds th
   const launch = readLaunchBody(launchBody({ input: { content: "x" }, title: "x", place: { mode: "runner" } }));
   assert.ok(launch && !("deviceAnswers" in launch));
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["location", "mood"] })?.deviceAnswers, ["location"]);
+});
+
+test("a proposed entry's title and place are covered as a question's words are", { timeout: 120_000 }, async t => {
+  const held = "held-answer-123456789", mark = "0123456789abcdef".repeat(2);
+  const signed = "https://files.example/a?" + new URLSearchParams({ "X-Amz-Signature": mark, "X-Amz-Expires": 900 });
+  withEnv(t, { FAUX_HELD_API_KEY: held }, ["FAUX_HELD_API_KEY"]);
+  const { api, ask } = await setup(t, CALENDAR);
+  for (const [words, carried] of [[{ title: "Lunch HELD_VALUE" }, false], [{ title: `Lunch ${signed}` }, false], [{ place: "HELD_VALUE" }, true], [{ place: signed }, true]]) {
+    const { id, pending } = await ask({ ...entry, ...words }), [question] = pending.questions;
+    assert.deepEqual([question.wants, question.title, "place" in question], carried ? ["calendar_entry", "Lunch", false] : [undefined, undefined, false], JSON.stringify(question));
+    for (const read of ["", "/timeline", "/timeline?calls=whole"]) {
+      const shown = JSON.stringify((await api("GET", `/runs/${id}${read}`)).body);
+      assert.ok(!shown.includes(held) && !shown.includes(mark), `${JSON.stringify(words)} in ${read || "the run"}: ${shown.slice(0, 3000)}`);
+    }
+  }
 });

@@ -489,7 +489,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       // once the halted drive's last writes are in.
       const writer = serialWriter(io.writer);
       // `attempt`: which rebuild of a drive whose app-server died mid-turn this is (harness.ts APP_SERVER_RESTARTS).
-      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt });
+      const open = (attempt = 0) => openDrive({ writer, signal: io.signal, live, attempt, ...(io.cutWords ? { cutWords: io.cutWords } : {}) });
       let drive = await open();
       const initial = drive.state();
       // A turn is open while the session holds input no turn placed, or a turn with no end (its recovery note).
@@ -506,6 +506,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // Halted before it runs (a stop as it was being recovered): still stopped.
         stopped &&= drive.signal.aborted;
         return session.start(async (finish) => {
+          hub?.turnStarts();
           planLimit = undefined;
           let next: "idle" | "open_turn" = "idle";
           let outcome: { status: TurnStatus; error?: string } | undefined;
@@ -713,7 +714,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
-        get turning() { return session.phase === 'turning'; },
+        get turning() { return session.phase === 'turning' && hub?.ended !== true; },
+        get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.ended === true; },
         send(text, sent) {
           // The next message is on its way: a client's request waits for its turn's drive.
           stopped = false;

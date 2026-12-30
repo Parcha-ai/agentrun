@@ -107,12 +107,24 @@ export function questionsOf(args: Fields, redact: (s: string) => string = s => s
       ? choices(item.options, multiSelect, redact) : undefined;
     if (options) q.options = options;
     else if (kinds.includes(item.wants as DeviceKind)) {
-      q.wants = item.wants as DeviceKind;
-      Object.assign(q, kindSpec(q.wants).asks?.read(item));
+      const kind = item.wants as DeviceKind, { asks } = kindSpec(kind), read = asks ? asks.read(item, redact) : {};
+      if (read) Object.assign(q, { wants: kind }, read);
     }
     questions.push(q);
   }
   return questions;
+}
+
+/** Why a question of `args` can't be asked: it wants something from the person's device and lacks what they would need to
+ *  give it. The person would stand before a question with nothing to answer, or one whose answer nobody looked up. */
+export function unaskable(args: unknown, kinds: readonly DeviceKind[]): string | undefined {
+  const list = record(args) && Array.isArray(args.questions) ? args.questions : [];
+  for (const item of list) {
+    if (!record(item) || !kinds.includes(item.wants as DeviceKind)) continue;
+    const [q] = questionsOf({ questions: [item] }, undefined, kinds), needs = kindSpec(item.wants as DeviceKind).asks?.needs;
+    if (q && !q.wants && !q.options && needs) return `Nobody was asked: ${needs} Ask again with that, or in words without wants.`;
+  }
+  return undefined;
 }
 
 /** Pi validates before execute. Repair each entry separately so a malformed choice cannot reject
@@ -122,7 +134,11 @@ export function prepareAsk(input: unknown, kinds: readonly DeviceKind[] = []) {
   const plain = typeof input.question === "string" && input.question ? { question: input.question } : {};
   if (input.questions === undefined) return plain;
   const list = Array.isArray(input.questions) ? input.questions : [];
-  const questions = list.flatMap(item => questionsOf({ questions: [item] }, undefined, kinds));
+  const questions = list.flatMap(item => {
+    // One that can't be asked goes on with its `wants` alone, for execute to say so.
+    const read = questionsOf({ questions: [item] }, undefined, kinds);
+    return unaskable({ questions: [item] }, kinds) ? read.map(q => ({ ...q, wants: (item as Fields).wants as DeviceKind })) : read;
+  });
   for (const q of questions) for (const option of q.options ?? []) {
     // An empty field is the schema-valid spelling of an omitted value. Execute records the omission.
     for (const key of option.left_out ?? []) option[key] = "";

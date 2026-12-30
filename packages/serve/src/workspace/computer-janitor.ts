@@ -672,7 +672,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.
-  const left = await sweepMountRevokes({ settings, revoke: revokeMount, start: deps.leftStart, ...bound });
+  const left = await sweepMountRevokes({ settings, revoke: revokeMount, start: deps.leftStart, now, ...bound });
   return left.failed.length === 0 ? kept : { ...kept, failed: [...kept.failed, ...left.failed] };
 }
 

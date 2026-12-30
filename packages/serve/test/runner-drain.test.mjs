@@ -388,9 +388,13 @@ test("several runs whose turns work with a client attached past the drain's boun
 });
 
 test("a run whose turn waits for the person's answer with a client attached is handed on at once when its runner closes, and the question stands at the next claim", { timeout: 60_000 }, async (t) => {
-  const at = await attachedRuns(t, { personWait: true, says: (n, body) => (n === 1 ? { question: "Which region?" } : `Thanks: ${userTexts(body).at(-1)}`) });
+  const loops = [];
+  const wrap = (createLoop) => (deps) => { const loop = createLoop(deps); loops.push(loop); return loop; };
+  const at = await attachedRuns(t, { personWait: true, wrap, says: (n, body) => (n === 1 ? { question: "Which region?" } : `Thanks: ${userTexts(body).at(-1)}`) });
   const waiting = async (epoch) => { const row = await at.server.runs.get("run-1"); return row.runner !== null && row.epoch > epoch && row.summary === "Waiting for your reply" && row; };
   const { epoch } = await until(() => waiting(0), "the run waits in its claim on its question", 20_000);
+  // The run's row says so first, its runner hears it a moment later.
+  await until(() => loops[0].heldForClients(), "the runner knows that the run waits", 20_000);
   await within(at.runner.close(), 20_000, "the close resolved at once, not at the drain's 10 minute bound");
   assert.deepEqual(at.stops.map((stop) => stop.kind), ["shutdown"]);
   assert.deepEqual(at.events.filter((event) => event.type === "drained"), [], "nothing was drained");
