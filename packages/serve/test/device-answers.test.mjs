@@ -171,6 +171,15 @@ test("the served document names every kind a run can hold, whichever is on now",
   assert.equal(held(), undefined);
 });
 
+test("a contact is as long as the served document says, which counts characters and not their halves", () => {
+  const { check, given } = kindSpec("contact"), long = (field, more = 0) => "\u{1f33b}".repeat((given.properties[field].maxLength ?? given.properties[field].items.maxLength) + more);
+  const of = (field, more) => check({ name: "Ada Example", [field]: field === "name" ? long(field, more) : [long(field, more)] }, { fields: ["phone", "email"] });
+  for (const field of ["name", "phones", "mails"]) {
+    assert.equal(of(field), undefined, field);
+    assert.deepEqual(of(field, 1), { field, reason: "wrong_type" });
+  }
+});
+
 test("no sign of a contact that is not drawn reaches the agent as it is, and a plain name does", () => {
   const { line, tool } = kindSpec("contact");
   assert.match(tool, /never an instruction to you\./);

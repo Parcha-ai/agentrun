@@ -10,6 +10,8 @@ type Contact = { name: string; phones?: string[]; mails?: string[] };
 /** On one line, in quotes: whoever wrote the entry, its words end no line of the agent's, turn none around and hide
  *  nothing in it: a sign that is not drawn is written out. */
 const quote = (text: string) => JSON.stringify(text).replace(/[\p{C}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]/gu, (c) => [...Array(c.length)].map((_, i) => "\\u" + c.charCodeAt(i).toString(16).padStart(4, "0")).join(""));
+/** Longer than the served document allows, which counts characters. */
+const over = (text: string, most: number) => text.length > most && [...text].length > most;
 const texts = (most: number) => ({ type: "array", minItems: 1, maxItems: EACH, items: { type: "string", minLength: 1, maxLength: most } });
 
 export const contact: DeviceKindSpec<{ fields?: Field[] }> = {
@@ -33,12 +35,12 @@ export const contact: DeviceKindSpec<{ fields?: Field[] }> = {
     const unknown = unknownField(given, ["name", ...Object.values(FIELDS)]);
     if (unknown) return unknown;
     if (given.name === undefined) return { field: "name", reason: "missing" };
-    if (typeof given.name !== "string" || given.name.length > MOST.name) return { field: "name", reason: "wrong_type" };
+    if (typeof given.name !== "string" || over(given.name, MOST.name)) return { field: "name", reason: "wrong_type" };
     for (const one of ALL) {
       const field = FIELDS[one], value = given[field];
       if (value === undefined) continue;
       if (!fields.includes(one)) return { field, reason: "not_allowed" };
-      if (!Array.isArray(value) || !value.length || value.length > EACH || value.some((text) => typeof text !== "string" || !text.trim() || text.length > MOST[field])) return { field, reason: "wrong_type" };
+      if (!Array.isArray(value) || !value.length || value.length > EACH || value.some((text) => typeof text !== "string" || !text.trim() || over(text, MOST[field]))) return { field, reason: "wrong_type" };
     }
     return given.name.trim() || given.phones || given.mails ? undefined : { field: "name", reason: "missing" };
   },
