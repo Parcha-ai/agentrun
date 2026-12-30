@@ -59,6 +59,7 @@ import { landedNote } from "./final-sync.js";
 import { cliStoppedAnswer, type ComputerNote, computerNoteRow, dueComputerNotes, lostNote, piComputerNote, piStoppedAnswer, rowWords, stoppedNote } from "./loop/computer-notes.js";
 import { cutWordsOf, lookAtLeftCommands } from "./loop/cut-commands.js";
 import { observeTrace } from "./loop/observe.js";
+import { codexPromptAtTakeover } from "./loop/codex-prompt.js";
 import { messageEntries, unansweredMessages } from "./loop/unanswered.js";
 import { createTurnMessages, deferUntilRunEnd, deliveryRace, openAsk, orderedSteers, steerFailure, writesCliMessage, type TurnEnd } from "./loop/turn-messages.js";
 import { answeredPauseOf, foldCapRaiseState } from "./cap-raise-state.js";
@@ -1328,6 +1329,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   });
   /** The claim's CLI record (record: "loop"), for the end-of-run turn's answer; undefined for an adapter keeping its own. */
   let cliRecord: CliRecord | undefined;
+  // An earlier send whose command still needs its timeline entry. The session owns its delivery.
+  let takeoverPrompt: Awaited<ReturnType<typeof codexPromptAtTakeover>>;
   const { ownWrites, ownCallsOf, interrupted, closeCliSession, closeSession } = createSessionIO({
     get gate() { return gate; },
     get session() { return session; },
@@ -1896,10 +1899,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // this one may have started that turn again, and its session then reads idle.
     const record = cliRecord;
     const team = answersNothing && message?.mid_turn === true && !specNow?.asksPerson;
-    const anyAsk = (record !== undefined || team) && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record?.endOf(callId) !== undefined);
+    const rootRecord = (record !== undefined || team) && root !== undefined ? await entriesOf(gate.journal, root.id, context) : undefined;
+    const anyAsk = rootRecord !== undefined && openAsk(rootRecord, (callId) => record?.endOf(callId) !== undefined);
     const askOpen = record !== undefined && anyAsk;
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
-    const endedOnAsk = (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
+    const endedOnAsk = command.id === takeoverPrompt?.command && rootRecord
+      ? turnEndedOnAsk(rootRecord as never) !== undefined
+      : (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
     // An earlier claim's turn, resumed with this very message in it, waits at its question (askCut): the message is that
     // turn's, whose request carries it, and no turn of its own after it. The session is asked whether it holds the message
     // (by its id): its CLI says it took one only later.
@@ -1911,6 +1917,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // The claim parks on its question (askParking), its seal still to come: the message is the resume's answer.
     if (askParking) return { later: "the run is parking on its question: the message answers it on the resume" };
+    const clearSummary = (reopen !== undefined && reopen === waitTurn) || endedOnAsk || specNow?.attached?.woken;
+    const followUpTake = { take: [command.id], ...(clearSummary ? { run: { summary: null } } : {}) };
+    // A client's stop of it that the session's own record doesn't hold: nothing drives its turn yet, so it ends as one that does.
+    if (cliRecord && command.id === takeoverPrompt?.command) {
+      const stopped = () => takeoverPrompt?.stopped || (given !== undefined && stopKept(given)) || session?.stoppedUnread?.(given ?? requestId);
+      // Recovery waits for this take. A stop can arrive while the warning is being flushed.
+      if (takeoverPrompt.again && !stopped()) {
+        await cliRecord.sending(command.id);
+        await deps.flush();
+      }
+      if (stopped()) takeoverPrompt = { ...takeoverPrompt, stopped: true };
+      else {
+        const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
+        gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
+        await cliRecord.followUp(text, requestId, origin);
+        return { taken: true };
+      }
+    }
     const followUp = answersNothing && !(team && !anyAsk && session.state === "open_turn");
     // A message that may not answer a person (a trigger's), delivered once the run waits on its person (in its claim, or
     // between the question's turn end and that wait): never the wait's answer, never placed now. Its firing reads sent (the
@@ -1967,23 +1991,28 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // end, so its claim reads as reopened). Left until the end commit, the answer's turn reads running, held and "Waiting
       // for your reply", and the server tells that ask again.
       const placedBy = theRecord ? writesCliMessage(by, requestId) : writesSubmission(sendId);
-      const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
+      const taken = gate.expect(placedBy, followUpTake);
       taken.catch(() => undefined);
       const mine = reopen;
       mine.sent = (async () => {
         // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
         // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
+        // The record checks for the person's line when it opens and skips the write if the line already exists.
+        let firstLine = first;
         if (theRecord && command.id !== undefined) {
-          await theRecord.sending(command.id);
+          const again = await theRecord.sending(command.id);
+          // Settling a combined first prompt leaves Codex idle. Its retry still owes the original input
+          // on the record, even though the session already carries it.
+          if (again && specNow?.facts?.promptFromSession && rootRecord && !rootRecord.some((entry) => entry.kind === KINDS.turnStart)) firstLine = specNow;
           await deps.flush();
         }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
         mine.begun = true;
         const stopping = stopIfStopped(given);
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
-        if (first?.input.trim()) {
-          if (first.inputOrigin) await theRecord?.input(first.input, first.inputOrigin, false);
-          else await theRecord?.person(first.input, false);
+        if (firstLine?.input.trim()) {
+          if (firstLine.inputOrigin) await theRecord?.input(firstLine.input, firstLine.inputOrigin, false);
+          else await theRecord?.person(firstLine.input, false);
         }
         await theRecord?.followUp(text, requestId, by);
         await stopping?.();
@@ -2004,7 +2033,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
     // A client stopped it before the model read it, and the runner was lost before its record said so: written now, its row
     // taken with it, and no turn of its own. The next message carries its words.
-    if (cliRecord && session.stoppedUnread?.(given ?? requestId)) {
+    if (cliRecord && (session.stoppedUnread?.(given ?? requestId) || (takeoverPrompt?.stopped && command.id === takeoverPrompt.command))) {
       const written = gate.expect(writesCliMessage(origin, requestId), { take: [command.id] });
       written.catch(() => undefined);
       await cliRecord.steered(text, requestId, origin);
@@ -4053,14 +4082,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let endBeforeReopen: EndData | undefined;
         // Woken from a pause for fresh usage: with no message placed, the run ends on the turn that was refused.
         let usagePaused = false;
-        let inFlight = false;
+        takeoverPrompt = record && spec.facts?.promptFromSession
+          ? await codexPromptAtTakeover(atOpen, spec.session.key, sessionOpened, gate.journal, context)
+          : undefined;
+        let inFlight = takeoverPrompt !== undefined;
         if (restarts === 0) {
           const rootId = root.id;
           // Read before this claim's own writes (foundEntries), and past the bookkeeping any claim writes on the root before
           // its turn (its session's key, a phase row, a takeover's note, the computer's hold, the learning seed it laid):
           // none of them is a turn of the follow-up's.
           const lastInRoot = lastRootStep(foundEntries);
-          inFlight = (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
+          inFlight ||= (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootId && one.type === "input");
           const [journaled, onRecord] = [harness, spec.record];
           const firstTurnFailed = async (): Promise<boolean> => {
             if (onRecord === "loop") return false;
@@ -4127,7 +4159,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
         // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
         const endOnRecord = () => {
-          if (piMarks && (inFlight || spec.attached?.woken)) return undefined;
+          if (takeoverPrompt?.stopped || (session!.state === "open_turn" && session!.stoppedOnRecord)) return { status: "interrupted" as const };
+          if (takeoverPrompt !== undefined || (piMarks && (inFlight || spec.attached?.woken))) return undefined;
           const found = recordedTurnEnd(foundEntries, isUsagePause as never, piMarks);
           if (found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed"))) return found;
           // A client's stop of a message that waited behind the turn comes after its stop of the turn, whose end was not yet
@@ -4141,6 +4174,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // That turn is over: a message handed over from here on is the next turn's, never a steer.
         holding = questionCut || (!reopen && endOnRecord() !== undefined);
         opened();
+        // Record the recovered turn before its first answer can arrive.
+        if (takeoverPrompt !== undefined) await deliveredOrStopped();
         // A channel call a fault's restart cut off from its pass: its record is written through this one.
         settleCalls();
         await reportHeld(harness, root.id);
@@ -4488,7 +4523,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         else if (session!.state === "open_turn" && !recorded) {
           // The calls the program runs now are of the answer its last claim had. One that asked the person cuts the turn at
           // its next main request, whichever of the answer's calls ends last.
-          const round = spec.record === "loop" ? openRound(foundEntries as never) : undefined;
+          const round = spec.record === "loop" && takeoverPrompt === undefined ? openRound(foundEntries as never) : undefined;
           if (round) {
             mainAsked = true;
             cliRecord?.requested(round.request);
