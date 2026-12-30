@@ -2549,6 +2549,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         let capAtPause: number | undefined;
         /** The gateway's refusal of the run's key, on a run that waits for it (ModelPort.keySpent), until its turn's end reads it. */
         let spentKey: { said: string; at: string } | undefined;
+        /** A turn failed with its CLI as this runner closes (hostCloses): the run is handed back, never failed. */
+        let closingUnder = false;
         /** How the run ends once its booked spend passed its cap (the kernel's overCapEnd, main's run end): every session's
          *  booked spend summed, as the cap reads it; the bound, its model session's requests' since the cost last fit, so a
          *  cache miss within that bound pauses the run at its next request instead. Undefined while it fits, with no cap, or
@@ -3736,7 +3738,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }, context).catch(unlessSealed);
           },
         };
-        const io: PiSessionIO = { writer, models: counted, crosses: heldCrossing(deps.redact), signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
+        // A CLI that failed its turn as this runner closes: the run is handed back with the turn open.
+        const hostCloses = async () => (closingUnder = (await deps.closesUnder?.()) === true);
+        const io: PiSessionIO = { writer, models: counted, crosses: heldCrossing(deps.redact), signal: deps.signal, onEvent, answerLost: (callId) => record?.answerLost(callId), gate: sessionGate, ...(permission ? { permission } : {}), hostTool: hosted, ...(ownCalls ? { ownCalls } : {}), bookedCost, keepCalls, ...(record ? { hostNotes, hostCloses } : { nestedEnded }), ...(observation.content ? { content: true as const } : {}), ...(spec.attached ? { attached: true as const } : {}) };
         // The end-of-run turn an earlier claim asked and never saw end (its runner lost mid look-back or mid compile): the
         // root's newest input still in flight is that turn's (end-of-run.ts REFLECT_PREFIX), which pi picks up again as its
         // session opens. The job's turn ended before it, answered: this pass runs no job turn (no recovery as the job's, no
@@ -4544,6 +4548,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const outcome = end === "cut" ? await cutAtQuestion(session!, turn, spec.stopSettleMs ?? STOP_SETTLE_MS, spec.besideQuestionMs) : ((await turn) as TurnEnd);
           // A call beside the question still runs: its turn's next request stays held.
           if (outcome === "held") continue;
+          if (closingUnder) return await interrupted("its CLI failed as its runner closes");
           // The person's message reached the CLI's model with its question's answer: the turn goes on.
           if (outcome === undefined) {
             turn = session!.turnEnd();
