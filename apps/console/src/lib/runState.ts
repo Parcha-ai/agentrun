@@ -105,13 +105,15 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
 
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
-export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & { error?: Run["error"]; review?: Run["review"]; wake?: Wake | null; idle_paused?: boolean }): string | null {
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & { error?: Run["error"]; review?: Run["review"]; wake?: Wake | null; idle_paused?: boolean; pane?: string }): string | null {
   const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending);
   const wake = wakeOf(run), stop = run.pending?.kind === "stopped" ? run.pending : null;
   if (cause === "review") return run.review!.reason;
   if (cause === "failed" || cause === "escalated") return run.error?.message?.trim() || "It failed, and gave no reason.";
   if (cause === "broke_off") return stop?.message?.trim() || "Its turn broke off, and gave no reason.";
   if (cause === "login") return stop?.message?.trim() || "Its model login could not go on.";
+  // A pane takes its messages in its CLI alone; one of a CLI that is no longer supported takes none.
+  if (cause === "stopped" && run.pane) return run.pane === "codex" ? "Its session goes on once somebody attaches to it in Codex." : "Its session rests.";
   // The server names a lead's stop and no person's: a stop it says no more of may be a turn another runner took up.
   if (cause === "stopped") return `${stop?.by_team ? "Stopped by its lead" : "It was stopped"}. Write to it to go on.`;
   if (run.pending?.kind === "model_key_spent") return `${run.pending.said} The next message goes on, with a new model key.`;

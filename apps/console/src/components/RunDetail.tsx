@@ -154,7 +154,7 @@ export function paneTimelineLive(run: Pick<Run, "pane" | "status" | "state">): {
 function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, view: RunView): { title: string; note: string; spin: boolean } {
   // A pane between its person's turns: nothing is being written until they send the next one, in the CLI.
   const cli = paneCli(run.pane);
-  if (cli && run.status === "working" && run.state === "idle") return { title: "Resting", note: `The session waits for your next message in ${cli.name}.`, spin: false };
+  if (cli && (view.cause === "stopped" || (run.status === "working" && run.state === "idle"))) return { title: "Resting", note: `The session waits for your next message in ${cli.name}.`, spin: false };
   // Paused at its spend cap: what it spent of its cap, from the served figures (without them, said without them).
   if (run.status === "input_required" && run.pending?.kind === "budget") {
     // Each figure only as served: a pause sent with its kind alone says so without an amount, as its banner does.
