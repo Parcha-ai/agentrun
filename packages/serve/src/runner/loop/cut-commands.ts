@@ -83,7 +83,10 @@ export function cutWordsOf(entries: Entries): (callId: string) => string | undef
     // Ended by a later claim: how long it ran is not known, since its computer may have stood still meanwhile.
     if (stopped.some(({ left }) => left)) return `interrupted: the server running this command had to stop. The command still ran when the next server took over, which ended it before it was finished. Nothing of it runs any more. ${after}`;
     if (stopped.length > 0) return `interrupted: the server running this command had to stop, so it ended the command after ${seconds(Math.max(...stopped.map(({ ranMs }) => ranMs)))}, before it was finished. Nothing of it runs any more. ${after}`;
-    const { exitCode } = its.at(-1)!;
-    return `this command ended by itself${exitCode === undefined ? "" : ` with exit code ${exitCode}`}: it was not interrupted, and what it changed stands. The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.`;
+    const unread = "The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.";
+    // No exit code: a signal ended it, none of a runner's (its computer ran out of memory, say). One a later claim found may
+    // have ended after its server did.
+    if (its.some(({ exitCode }) => exitCode === undefined)) return `this command ended before ${its.some(({ left }) => left) ? "the next server took over" : "the server running it stopped"}, without an exit code: something else may have cut it short. ${unread}`;
+    return `this command ended by itself with exit code ${its.at(-1)!.exitCode}: it was not interrupted, and what it changed stands. ${unread}`;
   };
 }

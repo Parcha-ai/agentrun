@@ -24,6 +24,13 @@ test("a command that had ended by itself: its exit code, and that its output was
   assert.equal(await told(command({ ended: "itself", exitCode: 0 })), "this command ended by itself with exit code 0: it was not interrupted, and what it changed stands. The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.");
 });
 
+test("a command that ended without an exit code is not said to have finished: something else may have cut it short", async () => {
+  const words = (before) => `this command ended before ${before}, without an exit code: something else may have cut it short. The server running it had to stop before its output was read, so the output is not here. Look at what it did before you run it again.`;
+  assert.equal(await told(command({ ended: "itself" })), words("the server running it stopped"));
+  assert.equal(await told(command({ ended: "itself" }), command({ id: "p2", ended: "itself", exitCode: 0 })), words("the server running it stopped"), "one of two");
+  assert.equal((await looked([command({ ended: undefined })], [{ ended: "itself" }])).words, words("the next server took over"), "found so by the next claim");
+});
+
 test("nothing is said of a call with a command nobody saw end, nor of one with no command cut", async () => {
   assert.equal(await told(command({ ended: undefined })), undefined);
   assert.equal(await told(command(), command({ id: "p2", ended: undefined })), undefined, "one of two still open");
@@ -61,7 +68,6 @@ test("found still running and ended by the next claim, found ended by itself, an
   const open = [command({ ended: undefined })];
   assert.equal((await looked(open, [{ ended: "stopped" }])).words, "interrupted: the server running this command had to stop. The command still ran when the next server took over, which ended it before it was finished. Nothing of it runs any more. What it had done by then is done: look at that before you run it again.");
   assert.match((await looked(open, [{ ended: "itself", exitCode: 0 }])).words, /^this command ended by itself with exit code 0: it was not interrupted, and what it changed stands/);
-  assert.match((await looked(open, [{ ended: "itself" }])).words, /^this command ended by itself: it was not interrupted/);
   const unknown = await looked(open, [{}]);
   assert.deepEqual([unknown.words, unknown.wrote], [undefined, false]);
 });
