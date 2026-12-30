@@ -68,6 +68,12 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   ends for clients in a result of their own (`error_during_execution`, no error text), as the TUI waits for one.
   Stopping a turn also stops agents still working, including those started earlier. The list clears those agents
   before the result, then one notice names up to five and counts the rest. Ask the agent to resume any you still want.
+- **A question the session is held on.** A run that asks its person (`ask_person`) usually parks, and the connection
+  closes (see "An open terminal and a run with no session"). With a browser open it keeps its session at the question and
+  the line stays up. The hub then tells each client the question as a frame of its own (`question` below), and each client
+  that joins while it is held. The turn cut at the question ends for clients in a result that is no error
+  (`success`, with an empty `result`). The host cuts the turn before it knows whether the run parks, so a parked run's
+  cut turn ends that way too.
 - **One door.** A client's `user` event is the run's next message through the host's door, the console's own way in,
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
@@ -102,9 +108,13 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 One JSON object per WebSocket text frame. The host redacts every frame it sends.
 
 Hub to client:
-- `{"history": [...], "open": bool, "again"?: true, "truncated"?: true, "error"?: "..."}`: once, first. `open`: a turn
-  runs now and its result has not been sent. `again`: this server takes a `user` message sent a second time. The latest
+- `{"history": [...], "open": bool, "again"?: true, "questions"?: true, "truncated"?: true, "error"?: "..."}`: once,
+  first. `open`: a turn runs now and its result has not been sent. `again`: this server takes a `user` message sent a
+  second time. `questions`: this server tells a held question and checks a message's `question_asked_at`. The latest
   128 KB, a tool result past 4,000 characters as its size alone.
+- `{"question": {"text", "asked_at"}}`: the session is held on this question, `text` and `asked_at` as the run's read has
+  them in `pending`. It can come again for the same question (on joining, and after a message refused for it). A client
+  may pass it over.
 - `{"message": <SDK message>}`: live, to every client; or a `control_response` to the one client that asked. The result
   of an edit also carries its changed lines, for display alone (no model reads them), live and in the history:
   `tool_use_result._meta["agentrun/editHunks"]`, a list of `{oldStart, oldLines, newStart, newLines, lines}`, each line
@@ -116,8 +126,14 @@ Hub to client:
   history). A client may pass it over.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
-Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`
-message, a `control_request`, or (later, for the run's asks) a `control_response`. `again`: the client sent this `user`
+Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true, "question_asked_at"?: string|null}`,
+where the payload is a `user` message, a `control_request`, or (later, for the run's asks) a `control_response`.
+`question_asked_at`, on a `user` message: the question its words answer, by its `asked_at`, or `null` when the client
+had shown none as they were typed. Where the run waits on another question than that, or `null` came and it waits on
+one, or a question is named and it waits on none, nothing is written: the error's `data` has `details.reason`
+`question_not_pending` and `details.question_asked_at`, and its message says what the run asks. A client that sends no
+`question_asked_at` is not checked. The read and the write are two steps: a run that begins to ask between them takes
+the words as its answer, as it takes any message then. `again`: the client sent this `user`
 message before, under the same `uuid`, and had no answer. If the first was written, nothing is written and the answer
 is the first one's; another text or another person under that `uuid` is refused. If it was not written, it is checked
 as a first one is, and it does not open a run that has ended.
@@ -148,7 +164,8 @@ says so once.
   held value stands in the text, and all of a private key block until its end is there. What is held back is never sent
   as a piece: the whole message follows, redacted whole. So of an answer that is stopped or refused the terminal shows
   what was sent by then and no more. An answer with over 64 KB held back is sent whole at its end.
-- **In.** `{"event", "ack"}`, with `again` when it is `true`, and nothing else. Its event is a `user` turn (with an
+- **In.** `{"event", "ack"}`, with `again` when it is `true` and `question_asked_at` when it is a string or `null`, and
+  nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
   client wait at once, and an ack still waiting, sent again, is dropped.
 - **One door.** A client's turn is the console's message (`attachMessage`), with its checks, as the person named at the
@@ -200,7 +217,17 @@ before it is drawn then, calls included. At a question, and after
 a run that completed or was stopped, the next message typed goes in as `POST /v2/runs/{run_id}/messages` with the
 message's own id as its Idempotency-Key, and the terminal dials until the run's session is up. An answer names its
 question (`question_asked_at`), and after an end the run is read once more before the message is sent: when the run has
-gone on meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run that
+gone on meanwhile, nothing is sent and the terminal says so. The message after an end also names its mode
+(`expect_mode` `follow_up`, or `steer` once the run works again), so a run that asks a question by then refuses it
+(412), nothing is written, and the terminal says what the run asks. A message sent because a run that is still ending
+refused it names no mode once the run has answered that it is at work: a `steer` would be refused at its end.
+
+At a question the run holds its session on, the line stays up and the terminal says the same sentence from the
+`question` frame, once, also after a reconnect. The next message typed is its answer and names it. A message typed
+before the sentence was shown is not sent as the answer: it comes back with "your message was not sent" and the
+question.
+
+At an approval a message is refused in words. A run that
 failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key

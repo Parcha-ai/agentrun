@@ -978,6 +978,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     // Its line closed meanwhile and the end was read: the run goes on with this message, and what was typed after it waits
     // for that session.
     else if (away?.ended) (away = { end: away.end }), wake?.(false);
+    // Refused as past what it was written for, its end read meanwhile: the run is read again.
     if (moved && away?.ended) wake?.(false);
     setImmediate(settle); // once this one's words are said
     if (!moved) unsure = lostAnswer ? { text, key, to: undefined } : undefined;

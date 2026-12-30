@@ -283,17 +283,18 @@ export const CLAUDE = {
         if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
-      // The messages that went as a word to a run working again: sent again under their keys, they say so again.
-      const steers = new Set();
+      // The mode each message goes by after a run refused it as a follow-up: sent again under its key, it says the same.
+      const modes = new Map();
       const post = async (content, key, was) => {
         // An answer names its question. A message to go on after an end names its mode, so that a run which asks by now
         // refuses it rather than take it for the answer.
-        const mode = was.asks ? undefined : steers.has(key) ? "steer" : "follow_up";
+        const mode = was.asks ? undefined : modes.has(key) ? modes.get(key) : "follow_up";
         const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(was.at ? { question_asked_at: was.at } : {}), ...(mode ? { expect_mode: mode } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
-        // The run takes it otherwise by now. One that works again takes it as a word to it.
+        // The run takes it otherwise by now. One that works again after its end takes it as a word to it. One still ending,
+        // with no end read yet, takes it naming no mode, and goes on with it once it has stopped: a steer would be refused.
         const takes = said?.refused?.status === 412 ? said.refused.details?.mode : undefined;
-        if (takes === "steer" && mode === "follow_up") return steers.add(key), post(content, key, was);
+        if (takes === "steer" && mode === "follow_up") return modes.set(key, was.ended ? "steer" : undefined), post(content, key, was);
         // The run is past the question the person saw, or asks one they haven't: these words never answer another.
         if (said?.refused?.status === 412) return { moved: true, ...(takes === "answer" ? { asks: true } : {}) };
         const later = notYet(said?.refused);

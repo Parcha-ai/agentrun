@@ -104,7 +104,7 @@ const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user"
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }) } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }), ackWith } = {}) {
   const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [], messages: [] };
   let status = first;
   let stale = [];
@@ -162,7 +162,14 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     sockets.add(socket);
-    socket.on("error", () => {}).on("data", () => {});
+    socket.on("error", () => {}).on("data", (chunk) => {
+      // `ackWith`: a terminal's turn (a masked text frame under 64 KiB) is answered with this error.
+      if (!ackWith || (chunk[0] & 0x0f) !== 1) return;
+      const at = (chunk[1] & 127) === 126 ? 4 : 2;
+      const mask = chunk.subarray(at, at + 4);
+      const { ack } = JSON.parse(Buffer.from(chunk.subarray(at + 4).map((byte, n) => byte ^ mask[n % 4])).toString("utf8"));
+      if (ack) socket.write(frame(1, JSON.stringify({ ack, error: ackWith })));
+    });
     // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
     if (unansweredAfter !== undefined && seen.upgrades.length > unansweredAfter) return;
     const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
@@ -768,6 +775,20 @@ test("a message to go on with an ended run says so: refused by a run that works 
     assert.equal(times(shown, words), 1, shown);
   };
   await Promise.all([steered(), asks()]);
+});
+
+test("a message a run still ending refused, its line up, goes to it by POST as a follow-up; refused as one to a run at work, it goes naming no mode, never as a steer the run's end would refuse", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-ending");
+  const ackWith = { message: "Send it again", data: { error: { details: { reason: "mode_not_expected", mode: "follow_up" } } } };
+  const { base, seen } = await standIn(t, { first: "running", ackWith, messageAnswers: [takenAs("steer")] });
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_SENDS: join(dir, "sent"), FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length >= 2, 45_000);
+  await sleep(500);
+  assert.deepEqual(seen.messages, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }, { key: "typed-1", content: "fix the tests" }]);
+  job.kill("SIGTERM");
+  await closed;
 });
 
 /** A refusal that is for now only, naming its wait. */
