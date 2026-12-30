@@ -799,6 +799,33 @@ test("a harness that runs programs of its own on this server is refused egress \
   assert.equal((await api("POST", "/agents/plain/runs", { input, ...NONE })).status, 202);
 });
 
+test("a run with egress \"none\" gives its second computer (offload) no network either, whatever the list; a provider that can't make one with none makes none", { timeout: 120_000 }, async (t) => {
+  const { PRICES, claimOf: claimWithSecond, heldBy, ledgerOf, stretches, vendor } = await import("./offload-support.mjs");
+  const { computerSpecOf } = await import("../dist/workspace/index.js");
+  const { api, store, made } = await paneServer(t);
+  assert.equal((await made("boxed")).status, 201);
+  const run = await api("POST", "/agents/boxed/runs", { input, ...NONE });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const account = vendor();
+  const can = account.provider.capabilities;
+  const { ledger } = ledgerOf();
+  const runId = run.body.run_id;
+  const claim = () => claimWithSecond(heldBy(store, { [runId]: { epoch: 1, runner: "runner-1" } }), account, {
+    runId, ledger, boxAllow: ["then.example"],
+    more: { spec: computerSpecOf({ AGENTRUN_BOX_ALLOW: "now.example" }), ownPrograms: () => false, compute: { ledger, env: PRICES, every: stretches().every } },
+  });
+  const first = await claim();
+  const got = await first.offload.take(4);
+  assert.equal(got.ok, true, got.words);
+  await first.release();
+  assert.deepEqual(account.specs().map((spec) => spec.network), ["none"]);
+  account.provider.capabilities = () => ({ ...can(), network: ["open", "allow"] });
+  const second = await claim();
+  assert.equal((await second.offload.take(4)).ok, false);
+  await second.release();
+  assert.equal(account.specs().length, 1, "no second computer was asked of the provider");
+});
+
 test("a later turn can't widen a run with egress \"none\": a message, a raise or a replay that names an egress is refused in words, and its claim still makes no network", { timeout: 120_000 }, async (t) => {
   const { api, store, made, session, sessionHeaders } = await paneServer(t, { accounts: true });
   assert.equal((await made("boxed")).status, 201);

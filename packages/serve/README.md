@@ -2551,6 +2551,8 @@ claim, before the provider is sent anything:
   own tools;
 - a native job and a workflow run.
 
+The second computer such a run takes for a heavy command (`offload`, below) has no network either, or none is made.
+
 An agent with no computer and no shell takes it. `capabilities.features.egress_none` says the server takes the word; a
 runner from before it makes no computer for such a run.
 
