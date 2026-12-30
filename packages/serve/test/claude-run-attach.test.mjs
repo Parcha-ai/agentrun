@@ -26,7 +26,7 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { ATTACH_ASKED_MAX, attachCheck, attachMessage, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
+import { ATTACH_ASKED_MAX, attachCheck, attachMessage, attachStopped, CHECK_FAILED, DOOR_FAILED, heldDoor, RUN_OVER, startRunFront, STOP_FAILED, STOPPED_READ_ENTRIES, WITHHELD_ANSWER } from "../dist/runner/codex-run-front.js";
 import { RUN_ENDED } from "../dist/runner/codex-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
@@ -1108,6 +1108,54 @@ test("the run's record: a person's stop alone leaves a stopped answer, under the
   assert.deepEqual(openedBy(turns, [effect(one.after + 1, "date", ["no"]), effect(two.at + 1, "place", ["after"])]), []);
 });
 
+/** A store whose journal is `conversations` (by id, each its entries oldest first), paged newest first as the store pages
+ *  one. `page(id)` is told of each page asked of a conversation. */
+const journalOf = (conversations, page = () => {}) => ({
+  readJournal: () => ({
+    scanConversations: async () => ({ items: Object.keys(conversations).map((id) => ({ id: Number(id) })) }),
+    scanEntries: async ({ conversationId, order, minEntryId = 0, maxEntryId = Infinity }, limit, after) => {
+      assert.equal(order, "descending");
+      page(conversationId);
+      const rows = conversations[conversationId].filter(({ id }) => id >= minEntryId && id <= maxEntryId && id < (after ?? Infinity)).reverse();
+      const items = rows.slice(0, limit);
+      return { items, ...(rows.length > limit ? { next: items.at(-1).id } : {}) };
+    },
+  }),
+});
+
+test("a run longer than a terminal's join reads: a stop at its end is shown, one at its beginning or cut by the bound is not, and no page past the bound is asked for", async () => {
+  const root = [];
+  const session = [];
+  let id = 0;
+  const put = (list, kind, data) => list.push({ id: (id += 1), kind, data });
+  const turn = (submission, words, end) => {
+    put(root, KINDS.message, { role: "person", text: "go" });
+    put(root, KINDS.turnStart, {});
+    put(session, "kernel.start", { name: "place", input: { ids: [submission] } });
+    put(root, KINDS.message, { role: "model", text: words });
+    put(root, KINDS.turnEnd, end);
+  };
+  const byPerson = { status: "interrupted", byPerson: true };
+  const whole = (turns) => { for (let n = 0; n < turns; n += 1) turn(`w-${id}`, "whole", { status: "completed" }); };
+  turn("early", "early words", byPerson);
+  whole(300);
+  // The bound falls between this one's start and its words.
+  turn("halved", "halved words", byPerson);
+  const late = STOPPED_READ_ENTRIES - 2 - 4;
+  whole(Math.floor(late / 4));
+  for (let n = 0; n < late % 4; n += 1) put(root, "agentrun.phase", {});
+  turn("late", "late words", byPerson);
+  assert.equal(root.filter((entry) => entry.id >= root.at(-STOPPED_READ_ENTRIES).id).at(0).data.role, "model", "cut inside the halved turn");
+  const asked = [];
+  assert.deepEqual(await attachStopped(journalOf({ 1: root, 2: session }, (of) => asked.push(of)), "run"), [{ submission: "late", text: "late words" }]);
+  assert.deepEqual(asked, [...Array(10).fill(1), 2], "the root to its bound, the session back to the one stop shown");
+  // Given up: no page after it.
+  const gave = new AbortController();
+  const pages = [];
+  await assert.rejects(attachStopped(journalOf({ 1: root, 2: session }, (of) => pages.push(of) === 3 && gave.abort()), "run", gave.signal), { name: "AbortError" });
+  assert.deepEqual(pages, [1, 1, 1]);
+});
+
 // An answer a person stops while it is written is not in Claude Code's transcript, so a history names it in a field of its
 // own, off the run's record.
 const STORY = "The keeper climbed the stairs at dusk.";
@@ -1124,7 +1172,20 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     });
     t.after(() => gateway.close());
     withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: gateway.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-    const { api, url, token, store } = await serve(t, { faux: undefined, ...more });
+    // The runner's reads of a journal newest first, by the page a join's read of the stopped answers takes: while `holding`,
+    // each is counted and waits.
+    let holding;
+    const watchRunnerStore = (opened) => {
+      const read = opened.readJournal.bind(opened);
+      opened.readJournal = (...args) => {
+        const journal = read(...args);
+        return new Proxy(journal, { get: (of, key) => (key !== "scanEntries" ? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) : async (query, limit, ...rest) => {
+          if (holding && query.order === "descending" && limit === 500) (holding.pages += 1), await holding.released;
+          return of.scanEntries(query, limit, ...rest);
+        }) });
+      };
+    };
+    const { api, url, token, store } = await serve(t, { faux: undefined, watchRunnerStore, ...more });
     assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}` }))).status, 201);
     const id = (await api("POST", "/agents/claude/runs", { input: { content: "" } })).body.run_id;
     await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
@@ -1177,6 +1238,15 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const last = await joins();
     assert.deepEqual(last.stopped, [entry(one, "one"), entry(two, "two")], "both, in order");
     assert.ok(!JSON.stringify(last).includes(KEY), "a value the run holds is covered");
+    // A read that takes past the wait: the history goes without it, and the runner asks for no page after the one it was on.
+    let release;
+    holding = { pages: 0, released: new Promise((resolve) => (release = resolve)) };
+    const without = await joins();
+    assert.equal(without.stopped, undefined);
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    assert.equal(holding.pages, 1);
+    holding = undefined;
     await tui.close();
   });
 }

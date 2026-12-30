@@ -48,7 +48,7 @@ export interface AttachDoor {
   question?(): Promise<{ readonly text: string; readonly asked_at: string } | undefined>;
   /** The answers a person stopped while they were written, oldest first, off the run's record: each one's text, and the
    *  submission its turn began with. Absent, or a read that fails: a history names none. */
-  stopped?(): Promise<readonly { readonly submission: string; readonly text: string }[]>;
+  stopped?(signal?: AbortSignal): Promise<readonly { readonly submission: string; readonly text: string }[]>;
   /** A client's stop: the run's turn stopped, as a person's stop-turn does. Resolves true when it found what it stops: the
    *  turn running, or a client's message whose turn has not begun, which is then never asked of the model. */
   interrupt(): Promise<boolean | void>;
@@ -694,8 +694,11 @@ export class ClaudeAttachHub implements AttachTap {
   private async stoppedAnswers(door: AttachDoor): Promise<readonly { readonly submission: string; readonly text: string }[]> {
     if (!door.stopped) return [];
     let timer: ReturnType<typeof setTimeout> | undefined;
+    // Aborted once the wait is over: the read asks for nothing more.
+    const gave = new AbortController();
+    const over = new Promise<never>((_resolve, reject) => (timer = setTimeout(() => (gave.abort(), reject(new Error('timed out'))), STOPPED_WAIT_MS)));
     try {
-      return await Promise.race([door.stopped(), new Promise<never>((_resolve, reject) => (timer = setTimeout(() => reject(new Error('timed out')), STOPPED_WAIT_MS)))]);
+      return await Promise.race([door.stopped(gave.signal), over]);
     } catch (error) {
       this.source.log?.('claude attach: the stopped answers could not be read', { error: String((error as Error)?.message ?? error).slice(0, 200) });
       return [];

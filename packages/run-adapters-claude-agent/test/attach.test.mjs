@@ -1743,7 +1743,7 @@ test('a question the session is held on is told each client once, one that joins
 const said = (uuid, content, type = 'user') => ({ type, uuid, sessionId: 's', message: { role: type, content } });
 const modelSaid = (uuid, ...content) => said(uuid, content, 'assistant');
 const textBlock = (text) => ({ type: 'text', text });
-const stoppedDoor = (stopped) => ({ ...door(), stopped: async () => (typeof stopped === 'function' ? stopped() : stopped) });
+const stoppedDoor = (stopped) => ({ ...door(), stopped: async (signal) => (typeof stopped === 'function' ? stopped(signal) : stopped) });
 const historyOf = async (lines, stopped, source = {}) => {
   const one = client();
   // Each line's submission: its uuid under `sub-`.
@@ -1787,10 +1787,13 @@ test('a record that cannot be read, or that does not answer, holds no history up
   assert.deepEqual([failed.stopped, failed.history.length], [undefined, 1]);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const one = client();
-  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, stoppedDoor(() => new Promise(() => {})));
+  let asked;
+  hubOn({ history: async () => ({ lines, submissionOf: () => undefined }) }).join(one, stoppedDoor((signal) => ((asked = signal), new Promise(() => {}))));
   await tick();
   assert.equal(one.frames.length, 0, 'waited for');
+  assert.equal(asked.aborted, false);
   t.mock.timers.tick(5_000);
   await tick();
   assert.deepEqual([one.frames[0].stopped, one.frames[0].history.length], [undefined, 1]);
+  assert.equal(asked.aborted, true, 'the read is told to ask for nothing more');
 });

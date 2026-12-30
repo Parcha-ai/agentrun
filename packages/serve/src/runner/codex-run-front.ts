@@ -37,7 +37,6 @@ import { PI_SCREEN } from "./pi-run-screen.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { MIN_SECRET } from "../redact/secrets.js";
-import type { SessionKeyData } from "./journal-kinds.js";
 import { coveredEdges, endsCut, FRAGMENT_MIN } from "./redact.js";
 import { ATTACH_BACKGROUND_HOLD_MS } from "./loop/background-ended.js";
 import { unbegunMessages } from "./unbegun-messages.js";
@@ -77,7 +76,7 @@ export interface AttachDoor {
   /** The question the run waits on (attachQuestion), for a Claude client of a session held on it. */
   question?(): Promise<HeldQuestion | undefined>;
   /** The answers a person stopped (attachStopped), for a Claude client's history. */
-  stopped?(): Promise<readonly StoppedAnswer[]>;
+  stopped?(signal?: AbortSignal): Promise<readonly StoppedAnswer[]>;
   interrupt(named?: boolean): Promise<boolean | void>;
   /** Writes a client's stop on its waiting message's row (Store.stopWaiting). */
   stopWaiting?(id: string): Promise<boolean>;
@@ -348,7 +347,7 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
   opts = { ...opts, door: { submit: (text, id, caller, again, asked) => {
     const submit = () => (asked !== undefined ? given.submit(text, id, caller, again, asked) : again ? given.submit(text, id, caller, again) : given.submit(text, id, caller));
     return answering(again ? unsure(submit()) : unbegun.took(id, () => unsure(submit())));
-  }, ...(given.question ? { question: () => given.question!() } : {}), ...(given.stopped ? { stopped: () => given.stopped!() } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
+  }, ...(given.question ? { question: () => given.question!() } : {}), ...(given.stopped ? { stopped: (signal) => given.stopped!(signal) } : {}), interrupt, ...(given.stopTask ? { stopTask: (id) => given.stopTask!(id) } : {}), ...(given.files ? { files: (query) => given.files!(query) } : {}), ...(given.diff ? { diff: () => given.diff!() } : {}), ...(given.check ? { check: (text, caller) => given.check!(text, caller) } : {}), ...(given.wrote ? { wrote: (caller) => given.wrote!(caller) } : {}) } };
   const graceMs = opts.graceMs ?? ATTACH_HOLD_GRACE_MS;
   const idleMs = opts.idleMs ?? Infinity;
   const { heartbeatMs, silentMs, sendMax = ATTACH_SEND_MAX } = opts.liveness ?? { heartbeatMs: ATTACH_HEARTBEAT_MS, silentMs: ATTACH_IDLE_MS };
@@ -1261,26 +1260,42 @@ export interface StoppedAnswer {
   readonly submission: string;
   readonly text: string;
 }
-/** Every answer a person stopped in run `runId`, a CLI's, oldest first, off its journal. */
-export async function attachStopped(store: Store, runId: string): Promise<readonly StoppedAnswer[]> {
-  const [{ BACKGROUND_CONTEXT }, { ROOT_CONVERSATION_ID }, { cliStoppedTurns, openedBy }, { KINDS }] = await Promise.all([import("@earendil-works/chord/context"), import("@earendil-works/pi-durable"), import("./loop/computer-notes.js"), import("./journal-kinds.js")]);
+/** The most of a run's newest root entries that a terminal's join reads for its stopped answers. A turn older than they
+ *  reach is not shown. */
+export const STOPPED_READ_ENTRIES = 5_000;
+const STOPPED_PAGE = 500;
+/** The answers a person stopped in run `runId`, a CLI's, oldest first, off the newest entries of its journal
+ *  (STOPPED_READ_ENTRIES). Once `signal` aborts, no further page is asked for, and the read throws. */
+export async function attachStopped(store: Store, runId: string, signal?: AbortSignal): Promise<readonly StoppedAnswer[]> {
+  const [{ BACKGROUND_CONTEXT }, { ROOT_CONVERSATION_ID }, { cliStoppedTurns, openedBy }] = await Promise.all([import("@earendil-works/chord/context"), import("@earendil-works/pi-durable"), import("./loop/computer-notes.js")]);
   const journal = store.readJournal(runId);
-  const entriesIn = async (conversationId: typeof ROOT_CONVERSATION_ID) => {
-    const entries = [];
-    for (let cursor: unknown = undefined; ; ) {
-      const page = await journal.scanEntries({ conversationId, order: "ascending" }, 500, cursor as never, BACKGROUND_CONTEXT);
-      entries.push(...page.items);
-      if (page.next === undefined) return entries;
+  /** The pages of `scan`, in its order, until there are no more or `most` items are read; `cut` when some were left. */
+  const pages = async <T>(scan: (cursor: never) => Promise<{ readonly items: readonly T[]; readonly next?: unknown }>, most = Infinity) => {
+    const items: T[] = [];
+    let cursor: unknown;
+    do {
+      signal?.throwIfAborted();
+      const page = await scan(cursor as never);
+      items.push(...page.items);
       cursor = page.next;
-    }
+    } while (cursor !== undefined && items.length < most);
+    return { items, cut: cursor !== undefined };
   };
-  const root = await entriesIn(ROOT_CONVERSATION_ID);
-  const turns = cliStoppedTurns(root);
+  const newest = (conversationId: typeof ROOT_CONVERSATION_ID, bounds: { readonly minEntryId?: number; readonly maxEntryId?: number }, most?: number) =>
+    pages((cursor) => journal.scanEntries({ conversationId, order: "descending", ...bounds } as never, STOPPED_PAGE, cursor, BACKGROUND_CONTEXT), most);
+  const root = await newest(ROOT_CONVERSATION_ID, {}, STOPPED_READ_ENTRIES);
+  // In a reading that was cut, the oldest turn has no end before it (`after` 0): where it began isn't known.
+  const turns = cliStoppedTurns(root.items.reverse()).filter(({ after }) => !root.cut || after > 0);
   if (turns.length === 0) return [];
-  // The sessions' conversations alone: the root names each.
-  const sessions = root.flatMap((entry) => (entry.kind === KINDS.sessionKey ? [(entry.data as unknown as SessionKeyData).conversation] : []));
-  const records = await Promise.all(sessions.map((id) => entriesIn(id as unknown as typeof ROOT_CONVERSATION_ID)));
-  return openedBy(turns, records.flat()).map(({ submission, text }) => ({ submission, text }));
+  // The other conversations hold the sessions' records (the root's entry that names one may be older than what was read):
+  // each is read from the newest stop back to where the oldest one's turn may have begun.
+  const conversations = await pages((cursor) => journal.scanConversations({ order: "ascending" } as never, STOPPED_PAGE, cursor, BACKGROUND_CONTEXT));
+  const span = { minEntryId: turns[0]!.after + 1, maxEntryId: turns.at(-1)!.at };
+  const rows = [];
+  for (const { id } of conversations.items) {
+    if (id !== ROOT_CONVERSATION_ID) rows.push(...(await newest(id as typeof ROOT_CONVERSATION_ID, span)).items);
+  }
+  return openedBy(turns, rows).map(({ submission, text }) => ({ submission, text }));
 }
 
 /** What a client is told of a turn (or a `!command`'s check, CHECK_FAILED) that failed: a refusal written for it as it is

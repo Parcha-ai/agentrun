@@ -79,7 +79,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       // The question a Claude client is told while its session is held on it (a Codex hub says its own).
       question: () => (sealKey ? attachQuestion(deps.store, sealKey, claim.runId) : heldOrThrow("a session's question").codexAttachQuestion()),
       // The answers a person stopped, which a Claude terminal that joins later draws.
-      stopped: () => (sealKey ? attachStopped(deps.store, claim.runId) : heldOrThrow("a session's stopped answers").codexAttachStopped()),
+      stopped: (signal) => (sealKey ? attachStopped(deps.store, claim.runId, signal) : heldOrThrow("a session's stopped answers").codexAttachStopped(signal)),
       // A person's `!command`, held to the checks a turn of theirs is (the message check for the person named at its
       // attach among them), cut as its words would be, before it runs.
       check: (text, caller) => (sealKey ? attachCheck(deps.store, sealKey, claim.runId, redact(text), refuseHarnessOff, caller, deps.data) : heldDoor(() => heldOrThrow("a Codex client's command").codexAttachCheck(redact(text), caller), CHECK_FAILED)),

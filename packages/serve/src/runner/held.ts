@@ -215,7 +215,7 @@ export interface Held {
   /** The question the claim's run waits on (codex-run-front.ts attachQuestion), for a client of its held session. */
   codexAttachQuestion(): Promise<HeldQuestion | undefined>;
   /** The answers a person stopped in the claim's run (codex-run-front.ts attachStopped), for a client of its held session. */
-  codexAttachStopped(): Promise<readonly StoppedAnswer[]>;
+  codexAttachStopped(signal?: AbortSignal): Promise<readonly StoppedAnswer[]>;
   /** A client's stop of its message that waits (Store.stopWaiting, on the claim's own run). */
   codexAttachStop(id: string): Promise<boolean>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts

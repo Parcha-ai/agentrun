@@ -68,8 +68,10 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
 - **Stopped answers.** The CLI's transcript holds no answer that a person stopped while it was written, so the history
   names each one in a field of its own, `stopped` (frames below), from the run's record (the door's `stopped`): the text
   the model had written since its last call or whole message, under the message its turn began with. A turn that wrote
-  nothing, or ended any other way, has none, and neither has one whose message the history does not show. A record that
-  cannot be read, or not within 5 seconds, leaves the field out.
+  nothing, or ended any other way, has none, and neither has one whose message the history does not show. The record is
+  read from its newest entry back over the root's latest 5,000, so an older stop is not shown (nor the oldest turn of
+  those, whose beginning is not among them). A record that cannot be read, or not within 5 seconds, leaves the field out,
+  and nothing more of it is read.
 - **Live messages.** Each message a drive's CLI emits goes to every client: each turn's user message, whoever sent it
   (the CLI does not echo it, so the harness tells the hub as it sends it), the model's blocks, tool results, and each
   turn's result with no cost of the CLI's own (the run is billed by its own meter). Of the CLI's stream events only the
@@ -221,7 +223,8 @@ says so once.
   (`RUN_ATTACH_CLIS`) are not the CLIs a pane runs.
 - **A stopped answer in a terminal that joins later.** The shim draws each of the history's `stopped` answers at the end
   of its turn, its text and then Claude Code's own words for a stop, as it does after an Esc of its own. A terminal draws
-  an answer once: one that saw the turn end draws nothing of it when it connects again.
+  an answer once: one that saw the turn end draws nothing of it when it connects again. Nor is one drawn below what was
+  typed: once a message is typed, the answers stopped in turns already on the screen have no place left there.
 - **A run with no input.** A `claude-agent` run may start blank: its first turn is its first client's message. A
   message that comes while the run holds for its clients is its next turn, sent under the client's id, never a steer
   into the idle session (the harness steers mid-turn; the hold has no turn to steer).

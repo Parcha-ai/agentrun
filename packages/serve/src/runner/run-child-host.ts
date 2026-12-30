@@ -1804,7 +1804,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // run-caller.ts provenCaller): the process never names one of its own.
     codexAttachMessage: (text, id, caller, again, ownKey, asked) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true, typeof asked === "string" || asked === null ? asked : undefined),
     codexAttachQuestion: () => attachQuestion(store, sealKey, claim.runId),
-    codexAttachStopped: () => attachStopped(store, claim.runId),
+    codexAttachStopped: (signal) => attachStopped(store, claim.runId, signal),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
     codexAttachStop: (id) => store.stopWaiting(claim, id),
