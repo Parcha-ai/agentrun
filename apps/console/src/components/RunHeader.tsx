@@ -72,7 +72,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   const Title = embedded ? "h2" : "h1";
   const onPlan = !!planOf(run.cost);
   // ChatGPT's usage page is for a ChatGPT plan's run only.
-  const chatGPTPlan = onPlan && planOf(run.cost)?.on !== "claude_code";
+  const chatGPTPlan = onPlan && !["claude_code", "opencode_go"].includes(planOf(run.cost)?.on ?? "");
   return (
     <header>
       {/* The breadcrumb is the page's top bar, so its edge is level with the one under the navigation's logo. Beside

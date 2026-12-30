@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import { ApiError, invalid } from "../errors.js";
 import { POLICY_VERSION } from "../timeline/sandbox.js";
 import { HOST_LOGIN_PROVIDERS, type HostLoginProvider, isolationIssue, LOGIN_CLI_WORDS, MODEL_ACCESS_CODES } from "../model-access.js";
+import { GO_HOST_LOGIN } from "../opencode-go.js";
 import { needsOwnUser, ownUserRefusal } from "../harness-own-user.js";
 import { HARNESS_NOT_ALLOWED } from "../harness-allow.js";
 import { IMAGE_ENV } from "../place-offers.js";
@@ -152,7 +153,7 @@ export function keepPresence(runners: Runners, runner: string, refused: string |
         if (!media.signal.aborted) warn("Media programs unavailable because the script jail could not start.");
         return false;
       }),
-      // Each login's CLI is asked of the jail apart: one that holds the Claude CLI may not hold Codex.
+      // Each login's CLI is asked of the jail apart: one that holds the Claude CLI may not hold Codex or OpenCode.
       Promise.all((logins ? HOST_LOGIN_PROVIDERS : []).map(async (provider): Promise<[string, string]> => {
         const problem = await loginEgressProblem(env, undefined, provider);
         if (problem !== undefined) warn(`Runs on a model login (${provider}) their host supplies are refused here: ${problem}.`);
@@ -437,8 +438,8 @@ const MEDIA_PREFIX = "runner.media.v1.";
  *  other way to know. */
 const ISOLATION_PREFIX = "runner.run_isolation.v1.";
 /** What a runner set to hold a login's CLI (login-egress.ts) found, for each login: its jail holds it, or it can't. A runner
- *  that is not set so, or of a build before the setting (or before its jail could hold Codex), says nothing. */
-const EGRESS_PREFIX: Readonly<Record<HostLoginProvider, string>> = { claude: "runner.login_egress.v1.", chatgpt: "runner.login_egress_chatgpt.v1." };
+ *  that is not set so, or of a build before the setting (or before its jail could hold Codex or OpenCode), says nothing. */
+const EGRESS_PREFIX: Readonly<Record<HostLoginProvider, string>> = { claude: "runner.login_egress.v1.", chatgpt: "runner.login_egress_chatgpt.v1.", [GO_HOST_LOGIN]: "runner.login_egress_opencode.v1." };
 const EGRESS_HELD = "held";
 const EGRESS_CANNOT = "cannot";
 
@@ -574,27 +575,42 @@ export function knowsChatGPTLogin(version: string | null, server: string = RUNNE
   return knowsSince(CHATGPT_LOGIN_FLOOR, version, server);
 }
 
+/** The first release whose runners run a run on an OpenCode Go login its host supplies (`model_access` provider
+ *  `opencode`), holding OpenCode's network where that is asked for: a runner before it can't read the launch, and refuses
+ *  every such claim. By MESSAGE_CHECK_FLOOR's rule, with more room than two tags (v0.1.0-beta.1618 was the newest when
+ *  this was written, and one comes every few minutes): a floor too high only offers the login later, one too low hands a
+ *  run to a runner that can't read it. */
+export const OPENCODE_LOGIN_FLOOR = "0.1.0-beta.1700";
+
+/** Whether a runner whose row says `version` runs a run on its host's OpenCode Go login (OPENCODE_LOGIN_FLOOR), by
+ *  knowsLearn's rule. */
+export function knowsOpenCodeLogin(version: string | null, server: string = RUNNER_VERSION): boolean {
+  return knowsSince(OPENCODE_LOGIN_FLOOR, version, server);
+}
+
+const KNOWS_LOGIN: Readonly<Record<HostLoginProvider, (version: string | null, server: string) => boolean>> = { claude: knowsModelLogin, chatgpt: knowsChatGPTLogin, [GO_HOST_LOGIN]: knowsOpenCodeLogin };
+
 /** The providers of `model_access` every runner seen within RUNNER_STALE_MS runs, or all of them with none there:
  *  features.model_login_providers, where the server takes `model_access` at all. */
 export async function modelLoginProvidersKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<HostLoginProvider[]> {
   const live = await runners.live(RUNNER_STALE_MS);
-  return HOST_LOGIN_PROVIDERS.filter((provider) => live.every((row) => (provider === "chatgpt" ? knowsChatGPTLogin : knowsModelLogin)(row.version, build)));
+  return HOST_LOGIN_PROVIDERS.filter((provider) => live.every((row) => KNOWS_LOGIN[provider](row.version, build)));
 }
 
-/** Refuses a start with `model_access` while a runner that does not know it (knowsModelLogin; a `chatgpt` login's,
- *  knowsChatGPTLogin) is there: such a runner could claim the run and run it on a key, or fail it. 503 `unavailable`,
- *  retryable: nothing is written. */
+/** Refuses a start with `model_access` while a runner that does not know its login (KNOWS_LOGIN) is there: such a runner
+ *  could claim the run and run it on a key, or fail it. 503 `unavailable`, retryable: nothing is written. */
 export async function refuseModelLoginWhileEarlierRunner(runners: Pick<Runners, "live">, provider: HostLoginProvider = "claude", build: string = RUNNER_VERSION): Promise<void> {
   if (provider === "chatgpt") return refuseWhileEarlierRunner(runners, build, knowsChatGPTLogin, "model_access on a ChatGPT login", CHATGPT_LOGIN_FLOOR, "it could claim this run and can't run it on its host's ChatGPT login");
+  if (provider === GO_HOST_LOGIN) return refuseWhileEarlierRunner(runners, build, knowsOpenCodeLogin, "model_access on an OpenCode Go login", OPENCODE_LOGIN_FLOOR, "it could claim this run and can't run it on its host's OpenCode Go login");
   await refuseWhileEarlierRunner(runners, build, knowsModelLogin, "model_access", MODEL_LOGIN_FLOOR, "it could claim this run and run it on a model key, never on its host's login");
 }
 
 /** Refuses what brings a run already started back to a claim (a message, a raise of its cap, an approval's answer, an
  *  attach that wakes it), its launch on `login`'s provider, while a runner that can't read that launch is there: such a
- *  runner could claim the turn and fail it. A ChatGPT login's alone: every runner a Claude login's run started among reads
- *  its launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
+ *  runner could claim the turn and fail it. Never a Claude login's: every runner such a run started among reads its
+ *  launch. 503 `unavailable`, retryable: called before anything is written. A stop or cancel never waits on it. */
 export async function refuseLoginTurnWhileEarlierRunner(runners: Pick<Runners, "live">, login: HostLoginProvider | undefined, build: string = RUNNER_VERSION): Promise<void> {
-  if (login === "chatgpt") await refuseModelLoginWhileEarlierRunner(runners, login, build);
+  if (login !== undefined && login !== "claude") await refuseModelLoginWhileEarlierRunner(runners, login, build);
 }
 
 /** Refuses a run's move from its host's login to a model key (model-access-move.ts) while such a runner is there: what the

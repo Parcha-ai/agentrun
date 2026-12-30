@@ -4,6 +4,8 @@ import {cliPolicyOf} from "./sdk/runs.js";
 // (store-reads/learning.ts), fed through the run view's pure functions (run-view.ts) so the figures and words a person or a
 // model sees do not change. runs.ts still answers the API from files; this is the store-backed path the server cut switches
 // onto. viewOverStore answers the run read, summaryOverStore the run list, momentOverStore the one acceptance each act reads.
+import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { showsPlace } from "./given-place.js";
 import { idlePaused } from "./idle-pause.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { budgetStopOf, cutTurnRowOf, keptFailureCause, loginStopOf, planLimitBody, recordedCapRow, rootModelError, showsCapAnswer, type StopEvidence, stopEvidenceOf, wentOnFrom, withFailureReason } from "./end-evidence.js";
@@ -22,6 +24,7 @@ import { launchOf } from "./handed-values.js";
 import { limitsBody, limitsNowOf } from "./run-limits.js";
 import { webRankingOf } from "./tool-plane.js";
 import { modelPayerOf } from "./model-access-move.js";
+import { GO_HOST_LOGIN } from "./opencode-go.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { learningStartOf, RUN_TITLE_CHARS, type RunLaunch, seedFailed } from "./run-launch.js";
 import { forgetGraphReceipts } from "./graph-view.js";
@@ -124,6 +127,8 @@ export interface ViewDeps {
    *  "kept": all of it but who observes the run now, for a listing (KeptFactory): that is read when it is listed. */
   readonly factory?: boolean | "kept";
   readonly origin: string;
+  /** TimelineOptions.deviceAnswers. */
+  readonly deviceAnswers?: readonly DeviceKind[];
   readonly serverSecrets: () => string[];
   /** Those of serverSecrets that are made while the server runs and soon stop working (ServerSecrets.passingValues). */
   readonly passingSecrets?: () => string[];
@@ -404,6 +409,7 @@ interface StoreRun {
   readonly stop?: StopEvidence;
   /** A failed run's class, as the end it is served by kept it (EndData.cause): undefined when it kept none. */
   readonly failureCause?: FailureCause;
+  readonly runnerLost?: boolean;
   /** The journal entry of the end a message opened the run again after (end-evidence.ts wentOnFrom). */
   readonly wentOnFrom?: number;
   readonly mediaFailure?: EndData["mediaFailure"];
@@ -678,7 +684,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // looking back is still going: its look-back's rows come yet.
   // A call's arguments, or a web call's output, split across two strings are withheld whole (TimelineOptions.holds).
   // Each text cut once per held value set (rowCutsOnce): a polled view cuts only what an earlier read had not.
-  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since) };
+  const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
   const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
@@ -861,12 +867,13 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
   // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
   const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
   // Its class, when its end kept one this server knows (a run's process writes its end: anything else is not served).
   const failureCause = isFailureCause(servedEnd?.cause) ? servedEnd.cause : undefined;
+  const runnerLost = servedEnd?.runnerLost === true;
   const wentOn = wentOnFrom(records.entries);
   const cutTokens = stop ? servedEnd?.outputTokens : undefined;
   const planLimit = launch?.modelAccess ? planLimitNowOf(records.entries) : undefined;
@@ -909,7 +916,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the turn held before that end. A run paused idle keeps it: no runner holds the run then, and nothing came after the turn.
   const turnHeld = (live || idlePaused(stored)) && !lookingBack && !launch?.pane && row.kind === "agentic" && holdStands(records.entries, ({ kind }) => kind === HOLD_TURN, (kind) => startsTurn(kind) || kind === KINDS.end);
   const mediaFailure = launch?.mediaProgram && !lookingBack ? (end?.data as EndData | undefined)?.mediaFailure : undefined;
-  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
+  return { ...(factory ? { factory } : {}), ...(cli_learning ? {cli_learning}:{}), ...(sdk ? {sdk}:{}), ...(native ? {native}:{}), row, runRow, launch, paneCeilingUsd: paneBudget?.ceilingUsd, rows, version, harness, learningEnd: shownEnd, shownEnd, view, unshown, ...(refusedMessages ? { refusedMessages } : {}), afterMessageId, values, live, updatedAtMs, lastProgressAt, budget, pause, browserAsk, computerAsk, ...(!asked && !stopRefused && servedEnd?.modelKeySpent ? { keySpent: servedEnd.modelKeySpent } : {}), holdFinishing, approvalsMode, output, ...(review ? { review } : {}), ...(stop ? { stop } : {}), ...(mediaFailure ? { mediaFailure } : {}), ...(failureCause ? { failureCause } : {}), ...(runnerLost ? { runnerLost } : {}), ...(wentOn === undefined ? {} : { wentOnFrom: wentOn }), ...(cutTokens !== undefined ? { cutTokens } : {}), ...(planLimit ? { planLimit } : {}), structured, outputSchema, outputSelects, writesReport, decisions, model, windDown, paidCallsRefused, folderSyncFailed, ...(endCost ? { endCost, endSaidCost } : {}), ...(endUnread ? { endUnread } : {}), ...(endCuts ? { endCuts } : {}),...(checkCost ? { checkCost } : {}), ...(lookingBack ? { lookingBack: true } : {}), ...(turnHeld ? { turnHeld: true as const } : {}), ownLearning, ...(absorbedAtWork === undefined ? {} : { absorbedAtWork }) };
 }
 
 /** Run read `read` (a run still going, as the store holds it) as the end `ended` keeps (its state, summary and end time:
@@ -977,11 +984,12 @@ function costOfView(run: StoreRun): Record<string, unknown> {
   // the unpriced with none, and said, so neither reads as a figure with no reason.
   const endCut = run.endCuts ? { cut_at_end: run.endCuts } : undefined;
   // A request billed to a person's plan costs no dollars, however it ended (the kernel's turnCostOf): every reader counts it
-  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on the
-  // login's harness was on Claude Code's login (claude-login.ts), any other on the ChatGPT sign-in. Read with its model
+  // $0, so it is in no unpriced count; what it used on the plan is said beside the figure, and which plan: a run on an
+  // OpenCode Go login its host supplies, on that plan; else one on the login's harness, on Claude Code's login
+  // (claude-login.ts), and any other, on the ChatGPT sign-in. Read with its model
   // requests (bookedSpend "model"): a request booked twice is one, as it is one request.
   const plan = run.model.plan.requests ? run.model.plan : undefined;
-  const on = run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
+  const on = run.view.modelLogin === GO_HOST_LOGIN ? "opencode_go" : run.harness === LOGIN_HARNESS ? "claude_code" : "chatgpt";
   // Beside its figure: while it is unknown, what is known so far; at $0 with every model request on a free model (and no
   // decision of its own), that it is free.
   const soFar = counted ?? (imported || decisions?.requests ? undefined : freeOf(run.rows, usd));
@@ -1489,6 +1497,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...((await showsPlace(store, runId, runRow.labels, launch?.deviceAnswers?.some((kind) => kindSpec(kind).stays) === true)) ? { not_exportable: "location" as const } : {}),
     place: launch?.place ?? { mode: "runner" },
     // The runner holding the run now, when one does (a running run with a live claim): its id, the claim's count (up one each
     // claim, carried on every write the runner makes), and when the claim runs out. Null when no runner holds the run, so a

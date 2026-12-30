@@ -462,6 +462,7 @@ function readsOf({ rows = [], calls = rows, graph = null }) {
     calls: async () => calls,
     graph: async () => graph,
     files: async () => ({ files: [], truncated: false }),
+    stays: async () => false,
     agentName: async () => "Context agent",
     cut: async () => ({ values: [] }),
   };
@@ -471,6 +472,16 @@ const exported = async (reads, restore = []) => {
   const { body } = await runExport("run_ctx", reads, { restore, version: "0.0.0-ctx" });
   return { body, doc: JSON.parse(body) };
 };
+
+test("a place given to the run while its export is read refuses the export, as one given before does", async () => {
+  const order = [];
+  const reads = (after) => ({ ...readsOf({ rows: [] }), stays: async () => (order.push("stays"), order.length > after), rows: async () => (order.push("rows"), []) });
+  const refused = { code: "not_exportable" };
+  await assert.rejects(exported(reads(0)), refused);
+  assert.deepEqual(order.splice(0), ["stays"], "nothing of it is read");
+  await assert.rejects(exported(reads(1)), refused);
+  assert.deepEqual(order, ["stays", "rows", "stays"]);
+});
 
 /** The cuts at `pointer`. */
 const cutsAt = (doc, pointer) => doc.cuts.filter((cut) => cut.at === pointer);

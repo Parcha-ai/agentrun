@@ -88,7 +88,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeHandedOver, takeKept, untakeKept, type Untold } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, pinnedOf, readKept, restoreKept, returningWords, takeHandedOver, TAKE_PAUSED_MS, takeKept, untakeKept, type Untold } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -2995,6 +2995,14 @@ export async function computerForClaim(
       /** The machine, once reached: closed here when this claim goes on without it. */
       let reached: ProviderComputer | undefined;
       let vendor: ComputerProvider | undefined;
+      /** When the wait for a pause still under way began, and its end said on the log: the same machine, a new one, or
+       *  the wait cut by the claim's signal. */
+      let pausedAt: number | undefined;
+      const waited = (then: "same" | "new" | "stopped") => {
+        if (pausedAt === undefined) return;
+        (deps.log ?? stderrLog)(logLine("paused_computer_waited", { run: launch.runId, provider: entry.id, seconds: Math.round((Date.now() - pausedAt) / 1000), then, ...(then === "new" ? { level: "warn" } : {}) }));
+        pausedAt = undefined;
+      };
       // Taken and not used here: the row turns ending (restoreKept), whoever is there: this claim goes on on a new
       // machine, so no claim takes that one back as the run's. A runner still there (refusing claims or not, or one whose
       // word was only late) ends it at its time (endKept finishes a row so marked) or at its janitor's pass; once it is
@@ -3025,7 +3033,8 @@ export async function computerForClaim(
         }
         // Its time over (on the store's clock, which stamped it): a new one, said lapsed. Marked under this claim's fence,
         // so a claim that lost the run takes nothing.
-        if ((await storeClock()) >= record.until) {
+        const at = await storeClock();
+        if (at >= record.until) {
           keptResult = expiryResult(true);
           return undefined;
         }
@@ -3033,7 +3042,7 @@ export async function computerForClaim(
         // marked it ending between its two reads of the run, run-end-computers.ts), or another claim marked it. Said as
         // a row read ending is: lapsed only once its time passed, else a new one said as any replaced one is.
         const handover = record.from === undefined ? undefined : deps.dialHandover;
-        if (!(taking = handover && fence ? await takeHandedOver(handover, launch.runId, record, fence) : await takeKept(settings, launch.runId, record, launch.epoch, fence))) {
+        if (!(taking = handover && fence ? await takeHandedOver(handover, launch.runId, record, fence) : await takeKept(settings, launch.runId, record, launch.epoch, fence, record.provider === "archil" ? at + TAKE_PAUSED_MS : undefined))) {
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
@@ -3043,9 +3052,14 @@ export async function computerForClaim(
         const provider = recordedDaemon(await vendorProvider(entry, keys, configuration), record.id, recorded);
         vendor = provider;
         const reach = reachSpec(entry, provider, record.kind, configuration);
-        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => deps.onComputerNote?.(returningWords(record.kind)), handover ? await handedWait(record) : undefined);
+        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, () => {
+          pausedAt = Date.now();
+          (deps.log ?? stderrLog)(logLine("paused_computer_wait", { run: launch.runId, provider: entry.id }));
+          deps.onComputerNote?.(returningWords(record.kind));
+        }, handover ? await handedWait(record) : undefined);
         if (!taken) signal?.throwIfAborted();
         if (!taken || "refused" in taken) {
+          waited("new");
           // The provider's words name host paths and its settings: the runner's log alone hears them.
           if (taken) {
             keptResult = { reason: "unknown", refused: true };
@@ -3059,11 +3073,13 @@ export async function computerForClaim(
         // Reached: the mark taken off, only while it still reads so. A row changed since is its end begun (at its time,
         // or a park or a stop marked it ending): the machine goes, so this claim never uses it, and goes on on a new one.
         if (!(await keptTaken(settings, launch.runId, taking))) {
+          waited("new");
           taking = undefined;
           await taken.close().catch(() => undefined);
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
+        waited("same");
         // Metered again once this claim holds its folder (after start), with what its interval says it was made with: the
         // time it was kept, and the pull that saves its folder again, are no claim's.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
@@ -3083,6 +3099,7 @@ export async function computerForClaim(
         deps.onConnected?.({ provider: entry.label, kind: record.kind, hello: { os, ...(osVersion ? { osVersion } : {}), arch }, kept: true });
         return { ...again, epoch: record.epoch };
       } catch (error) {
+        waited(signal?.aborted ? "stopped" : "new");
         // A claim the run moved past (its take refused by its fence) makes nothing and lets nothing go: the kept machine is
         // the newest claim's to take back, never deleted here as an older claim's.
         if (error instanceof Fenced) throw error;
@@ -3094,7 +3111,7 @@ export async function computerForClaim(
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }
-          await untakeKept(settings, launch.runId, taking, fence).catch(() => false);
+          await untakeKept(settings, launch.runId, taking, fence, record.until).catch(() => false);
           // The row names this runner's listener now: let go, so its next claim is dialed and not this one.
           if (taking.from !== undefined) deps.dialHandover?.letGo(record.name);
           throw error;

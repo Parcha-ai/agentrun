@@ -24,6 +24,7 @@ import { unnameRun } from "./agent-run-learning.js";
 import { logLine } from "./print.js";
 import { UsageNotFinal } from "./store/usage-snapshots.js";
 import { ApiError } from "./errors.js";
+import { forgetPlace } from "./given-place.js";
 import { LearningInFlight } from "./learn/delete.js";
 import { purgedRun, purgingRun } from "./purged-workflow.js";
 import { learningChildrenOf } from "./learning-work.js";
@@ -122,6 +123,7 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   let first = true;
   for (const run of await host.store.runs.every(agentId)) {
     await host.forgetRun(agentId, run.id, false);
+    await forgetPlace(host.store, run.id);
     await host.store.runs.remove(run.id);
     forgetServed(host.store, run.id);
     if (first) await host.at?.("in_step_3", agentId);

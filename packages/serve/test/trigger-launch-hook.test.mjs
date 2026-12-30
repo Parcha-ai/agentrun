@@ -1568,3 +1568,51 @@ test("a firing keeps the original host scope when its host retries", async (t) =
   assert.equal((await start({ ...scope, id: "other" })).status, 409);
   assert.deepEqual((await store.runs.launch(first.body.run_id)).body.host_scope, scope);
 });
+
+const busy = [429, 429, 429, 429, 429];
+for (const [name, replies, counts, restart] of [
+  ["five busy firings leave the trigger on", Array(5).fill(busy), [0, 0, 0, 0, 0]],
+  ["a busy firing preserves four failures until the next refusal", [[402], [404], [402], [404], busy, [404]], [1, 2, 3, 4, 4, 5]],
+  ["a final 500 counts after a restart", [[429, 429, 429, 429, 500]], [1], true],
+  ["a final 429 does not count after a restart", [[500, 500, 500, 500, 429]], [0], true],
+]) test(`launch hook failure streak: ${name}`, { timeout: 120_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") }, ["AGENTRUN_SEAL_KEY"]);
+  const clock = fakeClock("2026-06-01T00:00:00Z");
+  const answers = replies.flat();
+  const hook = await hookServer(t, (res, _sent, n) => answerJson(res, answers[n - 1], {}));
+  const receiver = await hookServer(t);
+  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, webhookPrivateTargets: true, launchHook: { url: hook.url, secret: mintSecret() } };
+  let server = await serve(t, options);
+  assert.equal((await server.api("PUT", "/settings/webhook", { url: receiver.url })).status, 201);
+  await made(server.api, "nightly");
+  const created = await server.api("POST", "/triggers", schedule("nightly", { every_s: 3600, start_at: "2026-06-01T01:00:00Z" }));
+  assert.equal(created.status, 201);
+  const id = created.body.id;
+  const notices = () => receiver.got.map(({ sent }) => sent).filter(({ type }) => type === "trigger.failed");
+  const observed = [];
+  for (const [i, tries] of replies.entries()) {
+    let at = `2026-06-01T0${i + 1}:00:00Z`;
+    const before = hook.got.length;
+    for (let n = 1; n <= tries.length; n++) {
+      if (restart && n === tries.length) {
+        await server.close();
+        server = await serve(t, options);
+      }
+      await armed(clock, Date.parse(at));
+      clock.to(at);
+      assert.ok(await until(() => hook.got.length === before + n));
+      if (n < tries.length) at = (await tried(server.api, id, n)).retry_at;
+    }
+    const [firing] = await firings(server.api, id, i + 1);
+    assert.deepEqual([firing.status, firing.error?.code, firing.reason], ["failed", "hook_failed", firing.error?.message]);
+    assert.ok(firing.reason.startsWith(`hook_failed (${tries.at(-1)}):`));
+    assert.deepEqual(hook.got.slice(before).map(({ sent }) => sent.firing_id), tries.map(() => firing.key));
+    assert.ok(await until(() => notices().length >= i + 1));
+    const { firing_key, error, auto_paused } = notices()[i].data;
+    assert.deepEqual([notices().length, firing_key, error], [i + 1, firing.key, firing.error]);
+    const trigger = (await server.api("GET", `/triggers/${id}`)).body;
+    observed.push([trigger.failures_in_a_row, trigger.enabled, trigger.disabled?.reason, auto_paused]);
+    if (!trigger.enabled) break;
+  }
+  assert.deepEqual(observed, counts.map((count) => [count, count < 5, count === 5 ? "auto_paused" : undefined, count === 5]));
+});

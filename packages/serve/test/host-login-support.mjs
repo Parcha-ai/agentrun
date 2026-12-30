@@ -1,5 +1,5 @@
 // What the tests of a run on its host's model login share (host-model-login.test.mjs, host-chatgpt-login.test.mjs,
-// login-egress.test.mjs): a host in a process of its own, a server apart from its runner, stand-ins for the image's helper, and the looks for a token in
+// host-opencode-login.test.mjs, login-egress.test.mjs): a host in a process of its own, a server apart from its runner, stand-ins for the image's helper, and the looks for a token in
 // what a run left behind. Every token is made up, and nothing leaves 127.0.0.1.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -229,26 +229,35 @@ export async function chatgptServer(t, { env: set = {}, gateway = false, plan, p
   if (pinned) for (const folder of [data, runnerData]) await linkHarnesses(folder);
   else withEnv(t, { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: codex, args: [], env: { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_FRAMES: frames } }) });
   if (plan) await putSealedKey(store, sealKey, "chatgpt:plan", JSON.stringify({ v: 1, state: "signed_in", credential: { type: "oauth", access: plan, refresh: `fake-${randomBytes(8).toString("hex")}`, expires: Date.now() + 3_600_000 }, models: ["gpt-6.1-sol"], listedAt: Date.now() }));
+  const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
+  const runs = await loginRuns(t, made, { access: CHATGPT_ACCESS, floor: CHATGPT_LOGIN_FLOOR, upstream: openai.url, definition: { harness: "codex", model: CHATGPT_MODEL, ...definition } });
+  const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
+  return { ...made, ...runs, openai, codexSaw };
+}
+
+/** The runner of `made` (relayed), its runs users of their own and their login's provider `upstream`, and an agent `coder`
+ *  of `definition` on its host's login `access`. `known()` waits until the server takes that login, every runner's row at
+ *  release `floor`; `start(connection)`, `post`, `end(runId)` and `say(runId, body)` as chatgptServer says. */
+async function loginRuns(t, { server, store, data, runnerData, dir }, { access, floor, upstream, definition }) {
   const { helper, handed } = keepingHelper(dir);
   const api = client(server.baseUrl, server.token);
   const lines = [];
-  const saved = await whenFree(() => api("POST", "/agents", agent("coder", { harness: "codex", model: CHATGPT_MODEL, ...definition })));
+  const saved = await whenFree(() => api("POST", "/agents", agent("coder", definition)));
   assert.equal(saved.status, 201, JSON.stringify(saved.body));
-  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: openai.url, log: (line) => void lines.push(line) } });
+  const close = await startInProcessRunner(data, { ownData: runnerData, log: (line) => void lines.push(line), childRuns: { isolation: { kind: "uid", helper, first: 0, slots: 1 }, testModelLoginBaseUrl: upstream, log: (line) => void lines.push(line) } });
   endsWith(t, () => close());
-  const { CHATGPT_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
   /** This checkout's version is the last release's, which a server reads as a build before the login: say one after it. */
   const known = async () => {
     for (const end = Date.now() + 15_000; ; await new Promise((resolve) => setTimeout(resolve, 50))) {
-      for (const row of await store.runners.live(60_000)) await store.runners.put({ ...row, version: CHATGPT_LOGIN_FLOOR });
+      for (const row of await store.runners.live(60_000)) await store.runners.put({ ...row, version: floor });
       const { run_isolation: isolation, features } = (await api("GET", "/capabilities")).body;
-      if (isolation === "uid" && features.model_login_providers?.includes("chatgpt")) return;
+      if (isolation === "uid" && features.model_login_providers?.includes(access.provider)) return;
       assert.ok(Date.now() < end, `${isolation}, ${JSON.stringify(features.model_login_providers)}`);
     }
   };
   const post = async (connection, body = {}, id = "coder") => {
     await known();
-    return whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Do the task." }, model_access: { ...CHATGPT_ACCESS, connection_id: connection }, ...body }));
+    return whenFree(() => api("POST", `/agents/${id}/runs`, { input: { content: "Do the task." }, model_access: { ...access, connection_id: connection }, ...body }));
   };
   const start = async (connection, body) => {
     const run = await post(connection, body);
@@ -266,6 +275,67 @@ export async function chatgptServer(t, { env: set = {}, gateway = false, plan, p
     assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
     return { sent: sent.body, ...(await end(runId)) };
   };
-  const codexSaw = () => [started, frames].map((file) => readFileSync(file, "utf8")).join("\n");
-  return { ...made, api, openai, lines, known, post, start, end, say, close, codexSaw, handed };
+  return { api, lines, known, post, start, end, say, close, handed };
+}
+
+const OPENCODE_FAKE = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
+export const GO_ACCESS = { kind: "host_login", provider: "opencode", generation: 5 };
+export const GO_RESET = Date.UTC(2030, 0, 2, 3, 4, 5);
+
+/** OpenCode Go, in this process: its Responses API and its usage endpoint. Each model request is kept as fakeOpenAI keeps
+ *  one, and takes the next of `replies` (the last one again after that): `{ text }` or `{ call }`, paid from `source`
+ *  (`go`), or `{ status }`, that HTTP error. One on a token of `refuses` is a 401. `usage` answers the usage endpoint. */
+export async function fakeGo(t, { refuses = [], replies = [{ text: "Forty-two." }], used = false } = {}) {
+  const [requests, usage] = [[], []];
+  let answered = 0;
+  const meter = (status, percent) => ({ status, percent, resetsAt: new Date(GO_RESET).toISOString() });
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const json = (status, body) => void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    const bearer = req.headers.authorization ?? "";
+    const token = /-login-([ab])-/.exec(bearer)?.[1] ?? bearer;
+    if (req.method === "GET" && req.url === "/v1/usage") {
+      usage.push(token);
+      return json(200, { usage: { rolling: used ? meter("rate-limited", 100) : meter("ok", 12), weekly: meter("ok", 40), monthly: meter("ok", 5) } });
+    }
+    requests.push({ token, path: `${req.method} ${req.url}`, body: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") });
+    // As a provider echoes a wrong key back: whatever it says of the token must not reach the run.
+    if (refuses.includes(token)) return json(401, { type: "error", error: { type: "AuthError", message: `Invalid key ${bearer.slice(7)}` } });
+    const reply = replies[Math.min(answered++, replies.length - 1)];
+    if (reply.afterMs) await new Promise((resolve) => setTimeout(resolve, reply.afterMs));
+    if (reply.status) return json(reply.status, { type: "error", error: { type: "RefusedError", message: `Refused for ${bearer.slice(7)} of person@example.com` } });
+    const n = `${answered}`;
+    const item = reply.call
+      ? { type: "function_call", id: `fc_${n}`, call_id: `call_${n}`, name: reply.call, arguments: "{}", status: "completed" }
+      : { type: "message", id: `msg_${n}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: reply.text, annotations: [] }] };
+    const response = { id: `resp_${n}`, object: "response", created_at: 1, model: requests.at(-1).body.model };
+    const events = [
+      { type: "response.created", response: { ...response, status: "in_progress", output: [] } },
+      { type: "response.output_item.added", output_index: 0, item: reply.call ? { ...item, arguments: "" } : { ...item, content: [] } },
+      ...(reply.call ? [] : [{ type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: item.id, delta: reply.text }]),
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { ...response, status: "completed", output: [item], usage: { input_tokens: 120, output_tokens: 12, total_tokens: 132, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 }, opencode: { billing_source: reply.source ?? "go" } } } },
+    ];
+    res.writeHead(200, { "content-type": "text/event-stream" }).end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  endsWith(t, () => { server.closeAllConnections(); server.close(); });
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, usage, tokens: () => requests.map((one) => one.token) };
+}
+
+/** chatgptServer for an OpenCode Go login: an OpenCode agent on `definition`'s model (Go's default where it names none)
+ *  and a fake Go. `openCodeSaw()`: every environment, argument and config OpenCode was started with. */
+export async function openCodeServer(t, { env = {}, pinned = false, go: fake = {}, definition = {} } = {}) {
+  const go = await fakeGo(t, fake);
+  // A server with a launch hook serves others, and offers OpenCode only where its operator names it.
+  withEnv(t, { AGENTRUN_OPENCODE_STANDIN: "1", AGENTRUN_SERVE_HARNESSES: "claude-agent,codex,opencode", ...env }, [...MODEL_VARS.filter((name) => !(name in env)), "AGENTRUN_CLAUDE_CODE_LOGIN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+  const made = await relayed(t);
+  const started = join(made.dir, "opencode-started");
+  const opencode = join(made.dir, "opencode-stand-in");
+  writeFileSync(opencode, `#!/bin/sh\n{ env; echo "$@"; cat "$OPENCODE_CONFIG"; } >> ${JSON.stringify(started)}\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(OPENCODE_FAKE)} "$@"\n`, { mode: 0o755 });
+  if (!pinned) withEnv(t, { AGENTRUN_SERVE_OPENCODE_STANDIN: JSON.stringify({ command: opencode, args: [] }) });
+  const { OPENCODE_LOGIN_FLOOR } = await import("../dist/runner/presence.js");
+  const runs = await loginRuns(t, made, { access: GO_ACCESS, floor: OPENCODE_LOGIN_FLOOR, upstream: go.url, definition: { harness: "opencode", ...definition } });
+  return { ...made, ...runs, go, openCodeSaw: () => readFileSync(started, "utf8") };
 }

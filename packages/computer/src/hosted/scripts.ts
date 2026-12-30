@@ -361,6 +361,13 @@ export const diagnoseCommand = (): string[] => argvOf(DIAGNOSE_SCRIPT, [DAEMON_I
 const CLOSED_SCRIPT = ["# agentrun-computer: closed", ROOT, `exec $p sh -c 'rm -rf -- "$0" && umask 077 && set -C && cat ${BOOT_ID} >"$0"' "$1"`].join("\n");
 export const closedCommand = (): string[] => argvOf(CLOSED_SCRIPT, [NETWORK_CLOSED]);
 
+/** folder: [f]. Whether the program's own user can work in the folder f of a machine somebody else made (openExisting): exit
+ *  FOLDER_MISSING where it reaches no folder there, FOLDER_READ_ONLY where it may not write in it. It writes nothing. */
+const FOLDER_SCRIPT = ["# agentrun-computer: folder", '[ -d "$1" ] || exit 3', 'cd -- "$1" && [ -w . ] && [ -x . ] || exit 4'].join("\n");
+export const FOLDER_MISSING = 3;
+export const FOLDER_READ_ONLY = 4;
+export const folderCommand = (folder: string): string[] => argvOf(FOLDER_SCRIPT, [folder]);
+
 /**
  * running-stdio: [d, r]. stdio's bridge where a program whose file is d runs, whatever is at that path since. Where none
  * does, it ends (exit 7) and runs nothing of the disk's: what a fork's disk holds at d was not read yet, and a bridge

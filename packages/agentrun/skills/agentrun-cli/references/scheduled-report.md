@@ -281,6 +281,7 @@ Tell the person the next time in their own zone.
   `url`, and the owner gets an email on the first failure of a streak (at most one a day per trigger) and on the
   failure that turns the trigger off. Five failed firings in a row turn the trigger off: `enabled` false,
   `disabled.reason` `auto_paused`, `failures_in_a_row` at 5, and `auto_paused` true in the message.
+  A firing its host was too busy to take is not counted.
 - On AgentRun Cloud, a firing whose run Cloud can't check before it starts (its content check is briefly unavailable)
   stays queued and is checked again for about five minutes. It fails, and counts toward the streak, only if that runs
   out.

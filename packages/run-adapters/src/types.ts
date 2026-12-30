@@ -751,6 +751,10 @@ export interface AdapterSession {
   /** Whether the session holds the message of this id, whether or not its model has it yet: `steer` under that id places
    *  nothing again. One withdrawn before it was placed is not held. Absent: the adapter cannot tell. */
   holds?(id: string): boolean;
+  /** Whether the message placed under `id` will never reach the model: its turn is over and the program's history does not
+   *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
+   *  only a new turn delivers it. False while a turn runs or is open. */
+  lost?(id: string): Promise<boolean>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of
