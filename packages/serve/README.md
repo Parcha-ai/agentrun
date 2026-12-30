@@ -7904,6 +7904,13 @@ A message to a run can bring files too (`file_ids` in `POST /v2/runs/{id}/messag
 before the agent reads it. Off unless the server starts with `AGENTRUN_MESSAGE_FILES=1` (`features.messages.files` in
 `GET /v2/capabilities`): such a message is then `501 unsupported_here`, and nothing is written.
 
+A start and a message can say in which time zone the person writes (`time_zone`, `America/New_York`;
+`features.messages.time_zone`). When it is another day there than the day the run's agent is told, the agent reads their
+words with one sentence after them that names their day, and from then on with each later message of the run that names a
+zone, so "tomorrow" is theirs. The server keeps the day, never the zone. No timeline row, share or export has the
+sentence, and nothing is learned from it. The day is reckoned as the request arrives. A zone the server does not know is
+passed over.
+
 A question can ask where the person is instead of words (experimental). With `AGENTRUN_DEVICE_ANSWERS=location` the
 agent's question tool takes `wants: "location"` on a question without options, and `features.device_answers` lists the
 kinds. The question's row and the run's `pending` carry `wants`, and `exact` where the question needs the exact spot. A
@@ -7951,8 +7958,12 @@ trigger, a wake, a worker's news, a sender not known) and before the agent reads
 `DELETE`), `hour`, `done` or `other`. Nor does a sharing begin while a message that answers no question waits for the
 agent (a trigger's, a wake's), or before the agent has read its next message after another person's command in an
 attached terminal: the answer then gives its one place, the agent is told that no more is shared, and the first `PUT`
-answers `"over"`. To tell, the server keeps who ran such a command until then, in no read of the run. The text that a
-command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
+answers `"over"`. Behind a backend words are the person's own by their name too: `AgentRun-Caller` names the same person
+(`user:` and a name) under another of the server's tokens. Any other name, or none, is never taken for the same one under
+another token. A name is thus one person under every token that reaches the run: a backend that numbers its people for
+itself gives them names no other backend on the server uses (`user:shop-17`, not `user:17`). A message that is refused
+reaches no agent and ends nothing. To tell whose a command in an attached terminal was, the server keeps who ran it until
+the agent has read of it, in no read of the run. The text that a command the agent left in the background has ended is the run's own and ends nothing. Only the credential that gave the
 answer sends or ends it (behind a backend, with the same `AgentRun-Caller`): to any other the run is `404`. The store
 holds the newest point alone, until the end. No timeline row, run read, list, notification or log line has one, and a
 worker of a team is never offered this. Nor is a run whose harness calls its tools from scripts of its own (Codex on a model

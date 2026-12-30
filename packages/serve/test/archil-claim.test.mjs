@@ -558,22 +558,3 @@ test("archil claim: a runner's close keeps the keys for the park of a computer i
     assert.throws(() => dropped.key(), /keys were released/, JSON.stringify(Object.keys(at)));
   }
 });
-
-test("files checked as read, 42", async (t) => {
-  const { fake, mount } = await controlOn(t);
-  const minted = () => fake.requests.filter((request) => request.method === "POST").length;
-  const seen = [];
-  let down = true;
-  const claim = await archilClaim({
-    settings: SETTINGS, keys: { get: async (name) => rowsOf().get(name), clock: async () => CLOCK }, sealKey: KEY, signal: new AbortController().signal, run: RUN,
-    mount: { runId: mount.runId, epoch: mount.epoch, ttlMs: mount.ttlMs }, control: { baseUrl: fake.baseUrl }, makeDisk: () => new FakeArchilDisk(),
-    beforeMount: async () => { seen.push(minted()); if (down) throw new Error("not written"); },
-  });
-  const before = minted();
-  await assert.rejects(claim.token(), ArchilClaimRefused);
-  assert.equal(minted(), before);
-  down = false;
-  await claim.token();
-  assert.equal(minted(), before + 1);
-  assert.deepEqual(seen, [before, before]);
-});

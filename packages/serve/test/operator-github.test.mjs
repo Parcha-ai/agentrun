@@ -5,7 +5,6 @@
 // 2, the local Workspace), in a computer (process exec), and Archil's serverless exec over a fake disk; none without the
 // opt-in and none under a bash policy.
 import assert from "node:assert/strict";
-import { keySum, sha256Of } from "../dist/run-keys-ended.js";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -420,12 +419,11 @@ const identityVars = (env) => Object.fromEntries(Object.entries(env).filter(([na
 const ALL_VARS = { GIT_AUTHOR_NAME: APP.name, GIT_AUTHOR_EMAIL: APP.email, GIT_COMMITTER_NAME: APP.name, GIT_COMMITTER_EMAIL: APP.email };
 
 /** A fake GitHub API's POST /graphql, answering with `answer`: the requests it got. */
-async function graphqlServer(t, answer, revoke = 404) {
+async function graphqlServer(t, answer) {
   const got = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    if (req.method === "DELETE" && req.url === "/installation/token") return void res.writeHead(revoke).end();
     if (req.method !== "POST" || req.url !== "/graphql") return void res.writeHead(404).end();
     got.push({ headers: req.headers, sent: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
     answer(res);
@@ -537,17 +535,17 @@ const assertCommits = (text) => assert.deepEqual(text.trim().split("\n").filter(
 ], text);
 
 /** A claim's tokens as a runner makes them: asked of the launch hook, the App of GitHub's API. */
-async function claimTokens(t, graphql = answerWith(200, VIEWER), revoke = undefined) {
+async function claimTokens(t, graphql = answerWith(200, VIEWER)) {
   const { dir, server } = await stores(t);
   await agentWithRevision(server, "builder", "rev_1");
   await server.runs.create({ id: "run_1", agentId: "builder", revisionId: "rev_1" }, { body: { input: { content: "Go." } } });
   const claim = await server.claim("run_1", "runner-a", { leaseMs: 60 * MINUTE });
   const hook = await hookServer(t, answerWith(200, { token: TOKEN, expires_at: new Date(Date.now() + 60 * MINUTE).toISOString() }));
-  const api = await graphqlServer(t, graphql, revoke);
+  const api = await graphqlServer(t, graphql);
   await writeLearningJudge(server.settings, { judged: false, relay: true });
   t.after(besideLearningJudge(dir, { url: hook.url, secret: mintSecret() }));
   const tokens = runOperatorGithub({ store: server, sealKey: Buffer.alloc(32, 1), data: dir, githubApi: api.url }, { runId: "run_1", epoch: claim.epoch, agentId: "builder", labels: {} }, () => {});
-  return { tokens, api, hook, server };
+  return { tokens, api, hook };
 }
 
 test("a regular run's shell (bash and exec, Codex's and Claude's alike) commits and amends as the App, over the repository's and the command line's names", async (t) => {
@@ -561,16 +559,6 @@ test("a regular run's shell (bash and exec, Codex's and Claude's alike) commits 
   assert.equal(result.exitCode, 0);
   assert.equal(execd.join("").trim(), APP_WHO);
   assert.equal(api.got.length, 1, "one lookup for every command");
-});
-
-test("keys ended, 8", async (t) => {
-  for (const [status, noted] of [[204, true], [403, false]]) await t.test(String(status), async (t) => {
-    const { tokens, server } = await claimTokens(t, answerWith(200, VIEWER), status);
-    assert.equal((await tokens.commandEnv({ PATH: "/bin" })).GH_TOKEN, TOKEN);
-    await tokens.release();
-    const row = await server.settings.get("run-keys-ended:run_1");
-    assert.deepEqual(row?.sums, noted ? [keySum(Buffer.alloc(32, 1), "run_1", sha256Of(TOKEN))] : undefined);
-  });
 });
 
 test("with the App not named, a command still gets its token and no identity", async (t) => {

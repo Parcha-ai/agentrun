@@ -1,0 +1,34 @@
+# Deletes the re-reviews' runs after a day (.github/rereview/cleanup.py). Its key can delete, so it lies in an environment of
+# its own that only the default branch may use; no job on a pull request reaches it. By hand it only counts.
+name: Re-review clean-up
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      delete:
+        description: delete what is due, not only count it
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: rereview-cleanup
+jobs:
+  clean:
+    if: vars.REREVIEW_CLEANUP == 'on' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: rereview-cleanup
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/rereview
+          persist-credentials: false
+      - run: python3 -I .github/rereview/cleanup.py
+        env:
+          AGENTRUN_BASE_URL: https://api.agentrun.ai/v2
+          AGENTRUN_API_KEY: ${{ secrets.REREVIEW_CLEANUP_KEY }}
+          DELETE: ${{ (github.event_name == 'schedule' || inputs.delete) && 'yes' || '' }}
+          KEEP: ${{ vars.REREVIEW_KEEP }} # runs a person still wants to read
