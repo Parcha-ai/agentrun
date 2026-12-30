@@ -1534,7 +1534,7 @@ class SqliteStore implements Store, LeaseStore {
         return row && revisionOf(row);
       },
       list: async ({ archived = false, purged = false, workspace } = {}) =>
-        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE archived_at IS ${archived ? "NOT NULL" : "NULL"}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
+        (await db.all<AgentRecord>(`SELECT ${AGENT_COLUMNS} FROM agents WHERE ${archived === "any" ? "1 = 1" : `archived_at IS ${archived ? "NOT NULL" : "NULL"}`}${purged ? "" : " AND purged_at IS NULL"}${workspace === undefined ? "" : " AND workspace = ?"} ORDER BY created_at, id`, ...(workspace === undefined ? [] : [workspace]))).map(agentOf),
       workspace: async (id) => {
         const row = await db.get<{ workspace: string | null }>("SELECT workspace FROM agents WHERE id = ?", id);
         return row && row.workspace;

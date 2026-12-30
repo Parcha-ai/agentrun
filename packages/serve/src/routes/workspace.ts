@@ -15,7 +15,7 @@ interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
   readonly store: Pick<Store, "runs" | "agents">;
   needAgent(id: string): Promise<AgentEntry>;
-  listAgents(options: { archived: boolean }): Promise<AgentEntry[]>;
+  listAgents(options: { archived: boolean | "any" }): Promise<AgentEntry[]>;
   boxesAgain(): Promise<void>;
   jsonBody(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
@@ -57,13 +57,12 @@ export function workspaceRoutes({
     // The request's workspace's own disk (archil-routes.ts, workspace/workspace-disk.ts): the rules are the handler's;
     // the dispatch names the workspace (none for a request with no header) and its agents, unarchived ones, each of
     // which gets its folder. A request with no workspace lays out the agents that are in none. A delete asks for `all`,
-    // archived agents too.
+    // archived agents too, in one read: one unarchived between two would be in neither.
     const workspace = workspaceNow() ?? null;
     const signal = abortOnClose(req).signal;
     const agentsOf = async (all = false): Promise<string[]> => {
       const ids: string[] = [];
-      const entries = [...await listAgents({ archived: false }), ...(all ? await listAgents({ archived: true }) : [])];
-      for (const entry of entries) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
+      for (const entry of await listAgents({ archived: all ? "any" : false })) if (workspace !== null || ((await store.agents.workspace(entry.agent.id)) ?? null) === null) ids.push(entry.agent.id);
       return ids;
     };
     return send(res, 200, await archilRoute(archil, name, { workspace: { name: workspace, agents: agentsOf }, signal }), { "cache-control": "no-store" });
