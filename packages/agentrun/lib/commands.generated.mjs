@@ -4210,6 +4210,12 @@ export const COMMANDS = [
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
       },
       {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
+      },
+      {
         "name": "operator_system",
         "type": "string",
         "required": false,
@@ -4809,6 +4815,12 @@ export const COMMANDS = [
         "description": "At most `limits.max_message_chars`. Not only whitespace."
       },
       {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
+      },
+      {
         "name": "max_cost_usd",
         "type": "number",
         "required": false,
@@ -5168,6 +5180,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "Run at a quote's terms. A different `effort` or `max_cost_usd` than the quote's is `409 quote_invalid`."
+      },
+      {
+        "name": "time_zone",
+        "type": "string",
+        "required": false,
+        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "operator_system",

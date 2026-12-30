@@ -42,6 +42,9 @@ const BODY = [
   ["computer", { computer: none }, {}, /another computer/],
   ["computer", { computer: box }, { computer: { ...box, image: "bigger" } }, /another computer/],
   ["computer", { computer: { ...box, persistent: true } }, { computer: { ...box, persistent: true } }, /kept between its runs/],
+  // Files on a named volume outlast the run: only a lead that has the same volumes starts a worker with them.
+  ["computer", { computer: box }, { computer: { ...box, volumes: { "/data": "one" } } }, /another computer/],
+  ["computer", { computer: { ...box, volumes: { "/data": "one" } } }, { computer: { ...box, volumes: { "/data": "two" } } }, /another computer/],
   ["place", { computer: none }, { place: { mode: "sandbox", box: "docker" } }, /another computer/],
   ["model", { model: "a/big" }, { model: "a/small" }],
   ["model", { model: "a/big" }, { model: "b/small" }, /another provider \(b\)/],

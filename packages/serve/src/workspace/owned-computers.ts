@@ -12,6 +12,11 @@ import type { DeviceOwner, OwnedComputerRow, OwnedComputers } from "../store/ind
  *  caller that is no person. */
 export const personOf = (caller: string | undefined): string | undefined => /^token:[^/]+\/(user:[^/]+)$/.exec(caller ?? "")?.[1];
 
+/** Whether one person is behind both callers: the same caller, or the same person named under two server tokens. Only
+ *  callers that reach one run are compared, so both are in its workspace, or their token names none and stands for it. Two
+ *  that name no person are not the same for that. */
+export const samePerson = (a: string | undefined, b: string | undefined): boolean => a !== undefined && (a === b || (personOf(a) !== undefined && personOf(a) === personOf(b)));
+
 /** Whom a run or a request is for: the workspace it is in, the workspace of the agent, and the person. */
 export interface OwnedAsk {
   readonly workspace: string | null | undefined;

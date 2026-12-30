@@ -9,8 +9,9 @@
 // there. Every refusal comes before anything is written, with one of REVISION_CODES in its details.
 import type { AgentEntry } from "./agents-store.js";
 import type { Revision } from "./agent-rows.js";
-import { type ComputerSetting, computerOfPlace, type Definition, type PlaceView, sameComputer, settingOfDefinition } from "./computer-setting.js";
+import { type ComputerSetting, computerOfPlace, type Definition, outlastsRun, type PlaceView, sameComputer, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { type DeviceKind, stays } from "./device-kinds/index.js";
 import { existingComputerBody } from "./existing-computer-start.js";
 import { harnessOfBody } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
@@ -21,7 +22,7 @@ import { launchBody, readRevisionMoves, revisionMovesBody, type RunLaunch } from
 import { limitsBody } from "./run-limits.js";
 import type { ModelKeyTarget } from "./run-model-key.js";
 import type { MonidPinBody } from "./store/agent-body.js";
-import { prepareLaunch, type StartDeps } from "./runs-over-store.js";
+import { prepareLaunch, type StartDeps, TurnSince } from "./runs-over-store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { isObject, type Json } from "./validate.js";
 
@@ -107,10 +108,11 @@ const OF_VERSION = ["model", "effort", "plane", "default_tools", "tools_left_out
 
 /** The move of run `run` to version `to` of its agent `entry`, from `from`, the version it is on; `launch` is its launch.
  *  `effort`: the level a person picked for it, else the new version's own holds. `keys` and `ownModelKey`: the tool keys the
- *  message hands, by name, and whether the run goes on on a model key of its caller's. */
+ *  message hands, by name, and whether the run goes on on a model key of its caller's. `holds`: what the run, or one of
+ *  its team, was given from a person's device that stays with it. */
 export async function revisionMoveOf(
-  deps: StartDeps, entry: AgentEntry, run: { readonly id: string }, launch: RunLaunch | undefined, from: Revision, to: { readonly revision: Revision; readonly version: number } | undefined,
-  { asked, content, effort, keys, ownModelKey }: { readonly asked: string; readonly content: string; readonly effort?: string; readonly keys: readonly string[]; readonly ownModelKey: boolean },
+  deps: StartDeps, entry: AgentEntry, run: { readonly id: string; readonly epoch: number; readonly endedAt: number | null }, launch: RunLaunch | undefined, from: Revision, to: { readonly revision: Revision; readonly version: number } | undefined,
+  { asked, content, effort, keys, ownModelKey, holds }: { readonly asked: string; readonly content: string; readonly effort?: string; readonly keys: readonly string[]; readonly ownModelKey: boolean; readonly holds: () => Promise<DeviceKind | undefined> },
 ): Promise<RevisionMove> {
   if (!to) throw new ApiError("input_invalid", `${asked} is not a version of the agent ${entry.agent.id}.`, { fields: [issue(REVISION_FIELD, `${asked} is not a version of the agent ${entry.agent.id}.`, "not_an_option")], details: { reason: REVISION_CODES.unknown } });
   if (!launch) throw new ApiError("unavailable", `Run ${run.id}'s launch could not be read just now: send it again.`);
@@ -151,6 +153,19 @@ export async function revisionMoveOf(
   const { launch: prepared } = await prepareLaunch(asRun, entry, body, { revision: { ...next, body: cap === undefined ? uncapped : next.body } as Revision, keys, ...(ownModelKey ? { ownModelKey: true as const } : {}) });
   if (!launch.existingComputer && !sameMachine(computerOf(from.body, launch), computerOf(next.body, prepared))) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version runs on another computer. Start a new run on the new version.");
 
+  // What the person may have given it from their device stays with this run: never on a computer that outlasts it. One on
+  // such a computer already, from before a start looked at that, moves as it did.
+  const outlasts = outlastsRun(next.body as Definition) && !outlastsRun(from.body as Definition);
+  // A launch that does not say what it was offered may have been read by what the server offered since.
+  const unsaid = outlasts && launch.deviceAnswers === undefined;
+  // And one that was offered no such thing may hold one all the same: a worker of its team was given it.
+  const refuseOutlasting = async (): Promise<void> => {
+    if (outlasts && (launch.deviceAnswers?.some(stays) || (await holds()) !== undefined)) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version's computer keeps files after a run, and this run may hold, or ask for, things from a person's device that must not outlast it. Go on with the version it has, or start a new run on the new version.");
+  };
+  await refuseOutlasting();
+  // The end that was asked up to: a turn since then may have been given one.
+  let askedTo = `${run.epoch}.${run.endedAt}`;
+
   const moves = from.id !== next.id;
   // What its host asked of its learning at its start is the run's own; any other is its version's, and ends with it. A run
   // that began without learning stays without: learning reads all of a run, and its earlier turns were another version's.
@@ -162,11 +177,17 @@ export async function revisionMoveOf(
     target: { kind: "agentic", model: moves ? prepared.model : launch.model },
     relaunch: (was, { messageId, afterTurn, at }) => {
       if (!isObject(was)) throw new ApiError("unavailable", `Run ${run.id}'s launch could not be read just now: send it again.`);
+      if (outlasts && afterTurn !== askedTo) throw new TurnSince(async () => {
+        await refuseOutlasting();
+        askedTo = afterTurn;
+      });
       // The same version again: only the effort a person picked is new.
       if (!moves) return effort === undefined || fresh.effort === undefined ? was : { ...was, effort: fresh.effort };
       const own = Object.fromEntries(Object.entries(was).filter(([key]) => !(OF_VERSION as readonly string[]).includes(key) && !(key === "learning" && !learns)));
       return {
         ...own,
+        // It is offered nothing from here on.
+        ...(unsaid ? { device_answers: [] } : {}),
         ...Object.fromEntries(OF_VERSION.flatMap((key) => (fresh[key] === undefined ? [] : [[key, fresh[key]]]))),
         revision_moves: revisionMovesBody([...(readRevisionMoves(was.revision_moves) ?? []), { from: from.id, to: next.id, messageId, afterTurn, at, anew }]),
       };

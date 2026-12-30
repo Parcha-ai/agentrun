@@ -25,6 +25,7 @@ import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
+import { offeredTo } from "./device-answers.js";
 import { LIVE } from "./device-kinds/index.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
@@ -203,7 +204,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
       const launch = await launchOf(snapshot, runId);
-      const options = { ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
+      const options = { ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), deviceAnswers: offeredTo(deps.deviceAnswers, launch?.deviceAnswers), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
