@@ -3327,7 +3327,7 @@ Start the browser once, as root, with its settings on stdin. Give the command's 
 - `only`: 1 to 64 exact host names, each with the public addresses you looked up for it. The browser reaches them over
   HTTPS on port 443 only. The sandbox resolves no name itself.
 - `deadline`: when the browser ends, at most a day from now.
-- `window`: optional.
+- `window`: optional. The size of the page, in pixels, 1280x800 if you leave it out. A tab in a window of its own has another size.
 
 It prints one line. `{"ready":true,"port":8722}` means the browser runs until its deadline. `{"failed":"..."}` says why it
 does not, with exit code 1. Settings with a wrong value or an unknown field are refused before anything starts.

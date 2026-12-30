@@ -6,8 +6,8 @@
 //	node gate.js <directory> <relay host> <relay port> <Chrome's debugging port>
 //
 // with its settings on stdin, the secret among them: arguments and environments are where a secret would be read. It says
-// `{"proxy": <url>, "relay": <port>}` once both listen, `{"ready": true}` once Chrome's DevTools answer, and `{"failed"}`
-// with why otherwise. It ends with its stdin, which main.ts holds open: a gate never outlives its supervisor.
+// `{"proxy": <url>, "relay": <port>}` once both listen, `{"ready": true}` once Chrome's DevTools answer and its page has
+// its size, and `{"failed"}` with why otherwise. It ends with its stdin, which main.ts holds open: a gate never outlives its supervisor.
 import { isIPv6 } from "node:net";
 import { join } from "node:path";
 import { startBrowserEgress } from "../browser-egress.js";
@@ -17,7 +17,7 @@ import { isCommand } from "../entry.js";
 import type { ListedBrowserConfig } from "./config.js";
 import { startDevToolsRelay } from "./devtools-relay.js";
 
-export type GateSettings = Pick<ListedBrowserConfig, "only" | "secret">;
+export type GateSettings = Pick<ListedBrowserConfig, "only" | "secret" | "window">;
 export type GateLine = { proxy: string; relay: number } | { ready: true } | { failed: string };
 
 /** Names resolve to the addresses their maker gave, and to nothing else: no DNS question is ever asked. */
@@ -30,7 +30,41 @@ export function givenAddresses(only: GateSettings["only"]): EgressLookup {
 	};
 }
 
-export async function openGate({ only, secret }: GateSettings, dir: string, relay: { host: string; port: number }, devtoolsPort: number, say: (line: GateLine) => void): Promise<void> {
+/**
+ * Makes a page in the window Chrome opened `width` x `height` pixels, and so every tab made after it there: --window-size is
+ * the outer window's, which Chrome's own bar takes some of and which is never under 500 wide. It sizes a new tab and closes
+ * the first, where alone Chrome also shows a bar about the fence's flags: a window sized with that one gives later tabs a
+ * page higher by it. False while there is no page yet; throws in words when Chrome refuses.
+ */
+async function sizePage(url: string, { width, height }: GateSettings["window"]): Promise<boolean> {
+	const refused = (why: string) => new Error(`Chrome could not make its page ${width}x${height} pixels (${why})`);
+	const socket = new WebSocket(url);
+	const closed = new Promise<never>((_, failed) => (socket.onerror = socket.onclose = () => failed(refused("its DevTools socket closed"))));
+	closed.catch(() => undefined);
+	/** One command at a time and no events asked for, so the next message is its answer. */
+	const ask = async (method: string, params = {}): Promise<Record<string, unknown>> => {
+		const answer = new Promise<MessageEvent>((done) => (socket.onmessage = done));
+		socket.send(JSON.stringify({ id: 1, method, params }));
+		const { result, error } = JSON.parse(String((await Promise.race([answer, closed])).data)) as { result: Record<string, unknown>; error?: { message: string } };
+		if (error) throw refused(`${method}: ${error.message}`);
+		return result;
+	};
+	try {
+		await Promise.race([new Promise((done) => (socket.onopen = done)), closed]);
+		const { targetInfos } = (await ask("Target.getTargets")) as { targetInfos: { targetId: string; type: string }[] };
+		const first = targetInfos.find(({ type }) => type === "page");
+		if (first === undefined) return false;
+		const { targetId } = await ask("Target.createTarget", { url: "about:blank" });
+		const { windowId } = await ask("Browser.getWindowForTarget", { targetId });
+		await ask("Browser.setContentsSize", { windowId, width, height });
+		await ask("Target.closeTarget", { targetId: first.targetId });
+		return true;
+	} finally {
+		socket.close();
+	}
+}
+
+export async function openGate({ only, secret, window }: GateSettings, dir: string, relay: { host: string; port: number }, devtoolsPort: number, say: (line: GateLine) => void): Promise<void> {
 	const egress = await startBrowserEgress({
 		socketPath: join(dir, "egress.sock"),
 		logPath: join(dir, "egress.log"),
@@ -44,7 +78,8 @@ export async function openGate({ only, secret }: GateSettings, dir: string, rela
 	// Read once, before any page has loaded: main.ts bounds the wait.
 	for (;;) {
 		const found = await answeringPath(devtoolsPort);
-		if (found !== null && /^\/devtools\/browser\/[A-Za-z0-9-]{1,64}$/.test(found)) {
+		// The page has its size before the relay knows the path, so before any client can open another.
+		if (found !== null && /^\/devtools\/browser\/[A-Za-z0-9-]{1,64}$/.test(found) && (await sizePage(`ws://127.0.0.1:${devtoolsPort}${found}`, window))) { // key-gate: loopback-rule the sandbox's Chrome listens on its loopback alone
 			path = found;
 			return say({ ready: true });
 		}
