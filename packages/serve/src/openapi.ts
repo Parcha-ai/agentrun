@@ -2064,9 +2064,12 @@ const RUN_WAKE: Json = {
   }, {
     pull_requests: { type: "array", minItems: 1, items: WATCHED_PULL, description: "Every pull request the run's live wakes wait for, as the run named it, also while the next wake is one set for a time. Absent when it waits for none.", "x-agentrun-serve": "runwake/2" },
   }),
-  description: "On a completed run that will wake by itself: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
+  description: "On a run that will wake by itself, a completed one or one whose turn failed or broke off and that its wake opens again: the next wake it set, the soonest by time, else one that waits on an event. The run opens again with it, under the same id, for one more turn. Absent when it has none (none set, or each spent, removed, or put to rest), and on a server without AGENTRUN_RUN_WAKES.",
   "x-agentrun-serve": "runwake/1",
 };
+/** On Run, RunSummary and Trigger alike (run-wake-view.ts). */
+const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wakeheld/1" };
+const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closed({
@@ -2241,7 +2244,7 @@ const TRIGGER_FIELDS = closed({
   last_firing: { oneOf: [TRIGGER_FIRING, { type: "null" }] },
 }, "A trigger. A firing while its last run is active (working, or waiting on a person) is skipped, and recorded as a skipped firing with why: never queued, since a firing queued behind a run parked on a person would wait as long as the person does. A webhook trigger with `accept` is the exception: each event it takes starts its own run.");
 /** A trigger's view: its fields, all there, and `hook_url`, a pushed source's alone. */
-const TRIGGER = { ...TRIGGER_FIELDS, properties: { ...TRIGGER_FIELDS.properties, last_check: { oneOf: [closed({ at: DATE_TIME, ok: { type: "boolean" }, message: { type: "string" } }), { type: "null" }], description: "A polled source's (an email's or a feed's) last check of its mailbox or its feeds: when, whether it read, and in words (\"Read INBOX: 2 messages new.\", \"Read 2 feeds: 1 new.\", or why not: a server that couldn't be reached is said here and tried at the next time). Null before its first; absent for any other source.", "x-agentrun-serve": "email/1" }, hook_url: { type: "string", description: "Where its sender posts, for a pushed source alone (absent for a schedule): a webhook's own hook, `/v2/hooks/{id}`, at this server's public URL (AGENTRUN_PUBLIC_URL) when it has one, else the path." } } };
+const TRIGGER = { ...TRIGGER_FIELDS, properties: { ...TRIGGER_FIELDS.properties, wake_held: { ...(WAKE_HELD as object), description: "`true` on a wake whose run was interrupted (the run's `wake_held`): whatever `next_at` says, it opens nothing until a person writes to that run. Absent otherwise." }, last_check: { oneOf: [closed({ at: DATE_TIME, ok: { type: "boolean" }, message: { type: "string" } }), { type: "null" }], description: "A polled source's (an email's or a feed's) last check of its mailbox or its feeds: when, whether it read, and in words (\"Read INBOX: 2 messages new.\", \"Read 2 feeds: 1 new.\", or why not: a server that couldn't be reached is said here and tried at the next time). Null before its first; absent for any other source.", "x-agentrun-serve": "email/1" }, hook_url: { type: "string", description: "Where its sender posts, for a pushed source alone (absent for a schedule): a webhook's own hook, `/v2/hooks/{id}`, at this server's public URL (AGENTRUN_PUBLIC_URL) when it has one, else the path." } } };
 const TRIGGER_WRITE = {
   name: { type: "string", minLength: 1, maxLength: 200, description: "Default the trigger's id." },
   enabled: { type: "boolean", default: true, description: "Off, it fires nothing; on again, it goes on from now: the time it was off is skipped, never caught up." },
@@ -6342,6 +6345,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     takes_wakes: { type: "boolean", enum: [true], description: "On the run read alone, never a list's, beside `idle_paused`: `true` while a wake the run set on itself may open it, so its host may deliver that wake as a message (`trigger_firing`, `expect_mode` `steer`), one turn on the keys the run holds. Absent: it opens no pause, as after a person's stop, or it is not known. It tells what the read found; the delivery decides, and one refused is 409 `not_continuable` with `details.reason` `run_working`: the wake waits. After a person's stop it is 422 `not_due`: the stop put the wake to rest.", "x-agentrun-serve": "runwake/1" },
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,
+    wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
     waiting: {
       type: "object",
@@ -6458,6 +6462,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     idle_paused: IDLE_PAUSED,
     wake: RUN_WAKE,
     wake_missed: RUN_WAKE_MISSED,
+    wake_held: RUN_WAKE_HELD,
     team: RUN_TEAM,
     computer: RUN_COMPUTER,
     sdk: SDK_RUN,
@@ -7472,6 +7477,8 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   fields.push("Capabilities.budgets.pane_ceiling");
   // rates/1: a run's rates, inside its budgets (RUN_LIMITS, on RunCreate and Cost), and the capability that says so.
   fields.push("Capabilities.budgets.rates", "Cost.limits.rates", "RunCreate.limits.rates");
+  // wakeheld/1: a wake that its interrupted run holds back, on the trigger's row (TRIGGER).
+  fields.push("Trigger.wake_held");
   // runwake/2: the pull requests a sleeping run waits for, inside its next wake (RUN_WAKE).
   fields.push("Run.wake.pull_requests", "RunSummary.wake.pull_requests");
   // email/1: the email read tools' scope, inside an agent's own tool settings (AGENT_TOOL_SETTINGS).

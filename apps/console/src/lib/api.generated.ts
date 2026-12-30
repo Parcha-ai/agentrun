@@ -1391,6 +1391,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -2042,6 +2043,7 @@ export interface components {
       at: string;
       reason: string;
     };
+    wake_held?: true;
     team?: {
       workers?: number;
       lead?: string;
@@ -3443,6 +3445,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -5968,6 +5971,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;
@@ -8260,6 +8264,7 @@ export interface operations {
           start_by?: string;
           catch_up?: true;
         } | null;
+        wake_held?: true;
         last_check?: {
           at: string;
           ok: boolean;
@@ -10983,6 +10988,7 @@ export interface operations {
         start_by?: string;
         catch_up?: true;
       } | null;
+      wake_held?: true;
       last_check?: {
         at: string;
         ok: boolean;

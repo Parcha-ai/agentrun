@@ -547,6 +547,7 @@ export type RunSummary = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -1133,6 +1134,7 @@ export type Run = {
     at: string;
     reason: string;
   };
+  wake_held?: true;
   team?: {
     workers?: number;
     lead?: string;
@@ -9213,6 +9215,7 @@ export type CreateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9506,6 +9509,7 @@ export type GetTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
@@ -9742,6 +9746,7 @@ export type ListTriggersResponse = {
       start_by?: string;
       catch_up?: true;
     } | null;
+    wake_held?: true;
     last_check?: {
       at: string;
       ok: boolean;
@@ -10166,6 +10171,7 @@ export type UpdateTriggerResponse = {
     start_by?: string;
     catch_up?: true;
   } | null;
+  wake_held?: true;
   last_check?: {
     at: string;
     ok: boolean;
