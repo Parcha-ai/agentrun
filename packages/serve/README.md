@@ -7977,6 +7977,12 @@ answered in words.
 A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted or
 offered.
 
+A question whose `wants` was left out, of a kind this server has switched on, is told of where the agent reads the
+person's answer (`answers`): a line under that question starts `Server: asked in words, without wants:` and gives the
+first of these that holds: something in it was covered, it was too long, other questions were added to it (or it came
+after the fourth question of its round), it had choices. The line holds those fixed words alone. The person's question
+and the row of their answer don't show it, and what learning keeps of the message is their own words.
+
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
 folders kept, before the run's process starts, whatever its harness; a name already taken gets a suffix (`notes-2.txt`,
