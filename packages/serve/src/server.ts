@@ -252,6 +252,7 @@ import { type HostRead, hostAddressesOnce, noHostAddresses, retryHostAddresses, 
 import { DOCUMENTS_ENV } from "./pdf-pages.js";
 import { type Blocker, blockersOf, deniedComputer, harnessDrops, issueOf, NOT_SET_UP, type RevisionComputer, type RevisionShape } from "./runnable.js";
 import { computerDeniedWords, learningOffWords } from "./refusal-words.js";
+import { holdOpenRouterData } from "./openrouter-data.js";
 import { handedSecret, hostSecrets, SECRET_NAMES, secret, type StoredKeys, withSecrets } from "./secrets.js";
 import { isSecretWriteOperation, type SecretRequest, secretPageFor, secretRefusalWords, secretsWritableFields, secretWriteRefusal, secretWriterFacts, writesSecretFor, writesSecretsAllowed } from "./secret-writes.js";
 import { ChatGPTPlan, planOf, RENEWAL_DRAIN_MS, stopRenewals, withPlan } from "./chatgpt-plan.js";
@@ -1391,6 +1392,8 @@ export async function startServe(options: ServeOptions): Promise<Serve> {
   // A list of the harnesses it offers that names none refuses the start (harness-allow.ts), before anything opens.
   listedHarnesses(process.env);
   jevOperatorLimit(process.env);
+  // Which of OpenRouter's hosts its own requests may reach, read once: an unknown word refuses the start.
+  holdOpenRouterData(process.env, handedSecret);
   // Where this server listens, and whether that is loopback alone (serves-others.ts loopbackBind: a name counts only when
   // every address it resolves to is loopback), decided once here.
   const lookup = keptLookup(options.hostLookup ?? systemLookup);
@@ -5231,7 +5234,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getOwnedComputer":
       case "deleteOwnedComputer":
       case "withdrawOwnedComputers": {
-        if (!servesOwned) throw new ApiError("not_found", "A person's own computers are not served here.");
+        // Their removal is served with the switch off too: a computer paired before is still in the store.
+        if (!servesOwned && found.name !== "withdrawOwnedComputers") throw new ApiError("not_found", "A person's own computers are not served here.");
         const [workspace, person] = [workspaceNow(), personOf(callerNow())];
         if (workspace === undefined || person === undefined || !workspaceTokens.has(tokenUsed.get(req) ?? "")) {
           throw new ApiError("forbidden", `A person's own computers are asked for by the backend that names them: a token listed in AGENTRUN_WORKSPACE_TOKENS, ${WORKSPACE_NAME}, and ${CALLER_NAME} user:<name>.`);

@@ -19,6 +19,8 @@ export type GrokPin = { readonly id: string; readonly version: string; readonly 
 
 /** What serve reads of the package. */
 export type AcpPackage = {
+  /** Whether a turn's error says its model's service did not answer. Absent from a package older than it. */
+  readonly saysNotAnswering?: (error: string) => boolean;
   readonly gooseFacts: AdapterFacts;
   readonly GOOSE_PIN: AcpPin;
   readonly GOOSE_INSTALL: string;
@@ -109,7 +111,7 @@ function withDebug(pkg: AcpPackage): AcpPackage {
 }
 
 /** The package's harness facts alone (its `harness-facts` entry): what the harness table lists at load. */
-export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "museFacts" | "grokFacts">;
+export type AcpFacts = Pick<AcpPackage, "gooseFacts" | "cursorFacts" | "agyFacts" | "museFacts" | "grokFacts" | "saysNotAnswering">;
 let facts: AcpFacts | null | undefined;
 
 /** The ACP harnesses' facts, or undefined where the package is not installed beside serve: from its `harness-facts`

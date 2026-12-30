@@ -158,6 +158,28 @@ test("a lead whose computer has no network starts no worker", { timeout: 240_000
   assert.deepEqual(await one.workers(lead), []);
 });
 
+test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const done = await one.worker("done", calls([["write", { path: "out/notes.txt", content: "notes" }]]), { agentId: "w3" });
+  await one.is(done);
+  const hold = join(one.dir, "never");
+  const held = calls([team({ action: "list" })], `Hold until ${hold}.`);
+  const [busy, halted] = [await one.worker("busy", held), await one.worker("halted", held)];
+  for (const run of [busy, halted]) await follow(one.api, run, ["working"], { deadlineMs: 60_000 });
+  await one.call({ action: "stop", name: "halted" });
+  await one.stands("halted", "ended: stopped");
+  const said = {};
+  for (const name of ["busy", "done", "halted"]) {
+    const read = await one.call({ action: "read", name });
+    said[name] = { fields: Object.keys(read).slice(0, 3), read: read.state, list: await one.state(name) };
+  }
+  const as = (state) => ({ fields: ["name", "run_id", "state"], read: state, list: state });
+  assert.deepEqual(said, { busy: as("working"), done: as("ended: completed"), halted: as("ended: stopped") });
+  const part = await one.call({ action: "read", name: "done", path: "out/notes.txt" });
+  assert.deepEqual([part.text, "state" in part], ["notes", false]);
+  await writeFile(hold, "");
+});
+
 test("a worker whose turn broke off sleeps while a wake of its own is to open it: its lead hears of it once, when that wake is taken away", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w1: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });

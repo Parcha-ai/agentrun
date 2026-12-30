@@ -2,7 +2,7 @@
 // run's own process is started without the route and without a key, so its runner tells it. Each row starts the real
 // program of a run's process (runner/run-child.js) through childLoops and reads the answer inside that process.
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,18 @@ const SERVER = ["jev", "typesafe"];
 /** How long from a row's start it waits for its run's processes to end: under the row's own 60 s, so one that does not
  *  end fails the row with what it waited for and what was said meanwhile, not with the time alone. */
 const ENDED_BY_MS = 55_000;
+
+/** What each thread of the processes from `root` down is at, as Linux tells it: a process that does not end says so here,
+ *  waiting on a lock (futex), on its events (epoll) or on a child. "" where there is no /proc. */
+function threadsOf(root) {
+  const read = (path) => { try { return readFileSync(path, "utf8").trim(); } catch (error) { return error.code; } };
+  const list = (path) => { try { return readdirSync(path); } catch { return []; } };
+  return list(`/proc/${root}/task`).flatMap((id) => {
+    const at = `/proc/${root}/task/${id}`;
+    const children = read(`${at}/children`).split(" ").filter((pid) => /^\d+$/.test(pid));
+    return [`${root}/${id} ${read(`${at}/comm`)}: ${/^State:\s+(.*)$/m.exec(read(`${at}/status`))?.[1]}, in ${read(`${at}/wchan`)}, syscall ${read(`${at}/syscall`)}`, ...children.map(threadsOf)];
+  }).join("\n");
+}
 
 /** Whether `work` settles, either way, before the time `by` (ms). */
 async function settlesBy(work, by) {
@@ -63,7 +75,7 @@ process.on("exit", () => writeFileSync(${JSON.stringify(out)}, JSON.stringify({ 
     const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
     const started = loop.start(claim);
     if (!(await settlesBy(started, by))) {
-      const state = loop.processRoot() === undefined ? "no process of the run was running" : "the run's process was still running";
+      const state = loop.processRoot() === undefined ? "no process of the run was running" : `the run's process was still running, its threads:\n${threadsOf(loop.processRoot())}\n`;
       loop.killNow();
       assert.fail(`waited ${ENDED_BY_MS / 1000} s from the row's start for the run's process to end and its claim to settle: ${state}. Its runner had said:\n${said.join("\n")}`);
     }

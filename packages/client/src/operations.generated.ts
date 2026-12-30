@@ -7745,6 +7745,7 @@ export type GetRunTraceResponse = {
     result_preview: string | null;
     result_size_bytes: number | null;
     billable_units?: number | null;
+    tools_offered?: Array<string> | null;
   }>;
   dropped: number;
 };

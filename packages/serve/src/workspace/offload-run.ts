@@ -39,6 +39,8 @@ export type OffloadRunDeps = {
   readonly redact: Redact;
   readonly signal?: AbortSignal | undefined;
   readonly log?: ((line: string) => void) | undefined;
+  /** Told what the call waits for, as each wait begins. */
+  readonly say?: (words: string) => void;
   /** Where the repository goes on the second computer. */
   readonly there?: string;
   readonly limits?: { readonly bytes?: number; readonly files?: number; readonly back?: number; readonly runMs?: number };
@@ -315,14 +317,17 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
   try {
     await backFolder(own, root, signal);
     const copy = await packed(deps, ask.folder ? `${root}/${ask.folder}` : root, behind, notes, (at) => (tmp = at), checks);
+    deps.say?.(`Waiting for a second computer of ${ask.size} processors to start…`);
     const begun = Date.now();
     const had = await second.take(ask.size, signal, deps.check);
     if (!had.ok) return no(had.words);
     const { client } = had.computer;
     gone = had.computer.gone;
     const until = signal ? AbortSignal.any([signal, gone]) : gone;
+    deps.say?.("The second computer is there. Copying the repository to it…");
     value(await pushTar(client, there, tarStream(sent(own, copy, until)), { signal: until }), "the repository could not be copied");
 
+    deps.say?.("Waiting for the command on the second computer to end…");
     const ranAt = Date.now();
     const logFile = `${there}.log`;
     started = true;

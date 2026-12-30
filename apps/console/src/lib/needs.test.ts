@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, pollSettled, rerunBody } from "./needs";
+import { choicesOf, failureGroups, hasOwnRun, mergeNeeds, needsPerson, pollSettled, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -7,6 +7,19 @@ const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_
   created_at: "2026-11-03T16:08:00Z", ended_at: "2026-11-03T16:08:30Z", result: null, error: null, cost: { usd: null, basis: "estimate", charge_state: null, cap_usd: null }, archived_at: null, ...over,
 });
 const failed = (id: string, message: string, over: Partial<Run> = {}) => run(id, { error: { code: "run_failed", message, retryable: false }, ...over });
+
+describe("needsPerson", () => {
+  it("takes an open run that asks or that nothing wakes, and leaves one that rests", () => {
+    const wake = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
+    const open = (pending: object | null, over: object = {}) => needsPerson(run("r", { status: "input_required", state: "idle", error: null, pending, ...over } as unknown as Partial<Run>));
+    expect(open({ kind: "question", question: "Which?", asked_at: "2026-11-03T16:08:00Z" }, { state: "waiting" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true })).toBe(true);
+    expect(open({ kind: "stopped", reason: "plan_limit_reached" })).toBe(true);
+    expect(open({ kind: "stopped", broke_off: true }, { wake })).toBe(false);
+    expect(open({ kind: "stopped" })).toBe(false);
+    expect(open({ kind: "stopped", by_team: true })).toBe(false);
+  });
+});
 
 // The answers a question offers, as one-tap choices: only when it plainly offers them.
 describe("choicesOf", () => {

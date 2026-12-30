@@ -160,7 +160,7 @@ const pause = (ms: number, signal: AbortSignal): Promise<boolean> =>
 export interface RunEndComputersDeps {
   /** The run's row and launch (its revision and place) and the agent's revision, where its computer setting is; the
    *  computer ledger, for a provider that keeps one. */
-  readonly store: Pick<Store, "agents" | "computerLedger" | "settings" | "sealedKeys"> & { readonly runs: Pick<Store["runs"], "get" | "launch">; readonly computerIntervals?: Store["computerIntervals"] };
+  readonly store: Pick<Store, "agents" | "computerLedger" | "settings" | "sealedKeys"> & { readonly runs: Pick<Store["runs"], "get" | "launch"> & Partial<Pick<Store["runs"], "workspace">>; readonly computerIntervals?: Store["computerIntervals"] };
   /** The runs' environment and the server's seal key, as the janitor is handed them: with them, a machine kept on Archil
    *  that this end deletes has its park's mount credential removed (computer-janitor.ts keptMountRevoke) before its row
    *  is marked ended. Absent `env`: that row is left ending, for the janitor's kept pass. */
