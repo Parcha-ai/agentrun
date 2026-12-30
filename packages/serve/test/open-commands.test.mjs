@@ -8,21 +8,35 @@ import { RunnerClosing } from "../dist/workspace/index.js";
 
 const tick = (ms = 1) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A computer's client. `sent`: every call that reached it, in order. `startMs`: how long a start takes to answer.
+/** A computer's client. `sent`: every call that reached it, in order. `startMs`: how long a start takes. As the
+ *  daemon's: one cancelled meanwhile is answered \`aborted\` at once and its program never runs, which \`late\` is told of;
+ *  \`quick\`, its program runs before the cancel is there, and \`late\` is told its id.
  *  `deaf`: a KILL is answered and ends nothing. `mute`: no signal is ever answered. */
-function computer({ startMs = 0, deaf = false, mute = false } = {}) {
+function computer({ startMs = 0, quick = false, deaf = false, mute = false } = {}) {
   const all = new Map();
   const sent = [];
   const runs = [];
   const ok = (value) => ({ ok: true, value });
   const end = (one, how) => { if (one.running) Object.assign(one, { running: false }, how); for (const wake of one.waiting.splice(0)) wake(); };
   const methods = {
-    "process.start": async ({ argv }) => {
-      const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, exitCode: null, signal: null, waiting: [] };
-      all.set(one.id, one);
-      if (startMs) await tick(startMs);
-      return ok({ id: one.id, pid: one.pid });
-    },
+    "process.start": ({ argv }, signal, late) => new Promise((resolve) => {
+      let cancelled = false;
+      const began = () => {
+        const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, exitCode: null, signal: null, waiting: [] };
+        all.set(one.id, one);
+        return ok({ id: one.id, pid: one.pid });
+      };
+      if (!startMs) return resolve(began());
+      setTimeout(() => {
+        if (!cancelled) return resolve(began());
+        if (!mute) late?.(quick ? began() : { ok: false, error: { code: "aborted", message: "process.start was cancelled" } });
+      }, startMs);
+      signal?.addEventListener("abort", () => {
+        cancelled = true;
+        sent.push("process.start cancelled");
+        resolve({ ok: false, error: { code: "aborted", message: "process.start was aborted" } });
+      }, { once: true });
+    }),
     "process.signal": async ({ id, signal }) => {
       if (mute) return await new Promise(() => {});
       const one = all.get(id);
@@ -56,7 +70,7 @@ function computer({ startMs = 0, deaf = false, mute = false } = {}) {
       if (signal?.aborted) return { ok: false, error: { code: "aborted", message: `${method} was aborted before it was sent` } };
       if (method === "exec.run") return await exec(params, signal, late);
       sent.push(params?.id ? `${method} ${params.id}${params.signal ? ` ${params.signal}` : ""}` : method);
-      return await methods[method](params);
+      return await methods[method](params, signal, late);
     },
     close: async () => {},
   };
@@ -158,13 +172,47 @@ test("nothing starts once the commands are being ended: a caller that starts ano
   assert.equal((await commands.client.call("file.read", { path: "a" })).ok, true);
 });
 
-test("a command whose start was cut before it answered is known all the same, and ended", async () => {
+test("a start not answered yet as its runner closes is cancelled: its program never runs, and nothing is waited for past that", async () => {
   const one = computer({ startMs: 30 }), held = claim(), commands = openCommands(one.client, machine, held.of);
+  const [cut, uncut] = [run(commands.client, "sleep 60", {}, { signal: held.signal }), run(commands.client, "sleep 61")];
+  await tick(5);
+  held.close();
+  const at = performance.now();
+  assert.deepEqual(await commands.end(), []);
+  assert.ok(performance.now() - at < 1_000);
+  assert.deepEqual([(await cut).error.code, (await uncut).error.code], ["aborted", "aborted"]);
+  assert.deepEqual([one.all.size, one.sent.filter((call) => call === "process.start cancelled").length], [0, 2]);
+});
+
+test("one whose program ran before the cancel was there is known all the same, and ended", async () => {
+  const one = computer({ startMs: 30, quick: true }), held = claim(), commands = openCommands(one.client, machine, held.of);
   const started = run(commands.client, "sleep 60", {}, { signal: held.signal });
   await tick(5);
   held.close();
   assert.equal((await started).error.code, "aborted");
   assert.deepEqual((await commands.end()).map(({ id, ended }) => [id, ended]), [["p1", "stopped"]]);
+});
+
+for (const quick of [false, true]) {
+  test(`a start its caller gives up (a person's stop, a tool's time limit) ${quick ? "whose program ran before the cancel was there is ended: nobody else knows its id" : "is cancelled in the computer, and its program never runs"}`, async () => {
+    const one = computer({ startMs: 30, quick }), own = new AbortController(), commands = openCommands(one.client, machine, claim().of);
+    const started = run(commands.client, "sleep 60", {}, { signal: own.signal });
+    await tick(5);
+    own.abort();
+    assert.equal((await started).error.code, "aborted");
+    await tick(60);
+    assert.deepEqual([...one.all.values()].map(({ running }) => running), quick ? [false] : []);
+    assert.deepEqual(one.sent, ["process.start", "process.start cancelled", ...(quick ? ["process.signal p1 KILL"] : [])]);
+  });
+}
+
+test("a start given up as its claim is lost sends the computer nothing more, whatever it answers", async () => {
+  const one = computer({ startMs: 30, quick: true }), held = claim(), commands = openCommands(one.client, machine, held.of);
+  void run(commands.client, "sleep 60", {}, { signal: held.signal });
+  await tick(5);
+  held.lose();
+  await tick(60);
+  assert.deepEqual(one.sent, ["process.start", "process.start cancelled"]);
 });
 
 test("a command that ended by itself before the stop reached it is said so, with its exit code", async () => {
@@ -260,4 +308,25 @@ test("a run whose end the computer never tells is not said to have ended, and ho
   await tick(120);
   later.close();
   assert.deepEqual(await quiet.end(), []);
+});
+
+test("the call that makes the run's first computer is ended there as any other", async () => {
+  const one = computer(), held = claim();
+  let on;
+  const commands = openCommands(one.client, () => on, held.of);
+  const going = shell(commands.client, "first");
+  on = "c1";
+  held.close();
+  assert.deepEqual((await commands.end()).map(({ argv, ended }) => [argv.at(-1), ended]), [["first", "stopped"]]);
+  assert.equal((await going).error.code, "aborted");
+});
+
+test("where no computer was made yet, a command that waits for one is given up at once", async () => {
+  const one = computer({ mute: true }), held = claim(), commands = openCommands(one.client, () => undefined, held.of);
+  const going = shell(commands.client, "waits");
+  held.close();
+  const at = performance.now();
+  assert.deepEqual(await commands.end(), []);
+  assert.ok(performance.now() - at < 1_000);
+  assert.equal((await going).error.code, "aborted");
 });

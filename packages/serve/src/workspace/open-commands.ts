@@ -43,8 +43,13 @@ export type OpenCommands = {
 };
 
 type Started = { readonly on: string | undefined; readonly id: string; readonly pid: number; readonly argv: readonly string[]; readonly at: number };
-/** An exec.run not over yet. The daemon ends it when its call is cancelled, and answers that call once it has: `over`. */
-type Run = Pick<Started, "on" | "argv" | "at"> & { readonly cancel: () => void; readonly over: Promise<Result<unknown>> };
+/** A call the daemon ends when it is cancelled. */
+type Sent = { readonly answer: Promise<Result<unknown>>; readonly cancel: () => void };
+/** A process.start not answered yet. `over`: it was, or was given up. */
+type Starting = { readonly cancel: () => void; readonly over: Promise<void> };
+/** An exec.run not over yet. The daemon ends it when its call is cancelled, and answers that call once it has: `over`,
+ *  absent where it answered nothing. Its call is on the computer it was sent to, so none is asked for it. */
+type Run = Pick<Started, "argv" | "at"> & { readonly cancel: () => void; readonly over: Promise<Result<unknown> | undefined> };
 type Call = (method: string, params: unknown, options?: CallOptions) => Promise<Result<unknown>>;
 
 /** `client`'s commands, ended within `withinMs` as `close` says. `machine`: the computer its calls reach now, another once a
@@ -54,49 +59,54 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   const send = client.call.bind(client) as Call;
   const running = new Map<string, Started>();
   const runs = new Set<Run>();
-  /** Starts not answered yet. */
-  const starting = new Set<Promise<unknown>>();
+  const starting = new Set<Starting>();
   let ending: Promise<readonly CutCommand[]> | undefined;
   const refused = (method: string): Result<never> => ({ ok: false, error: { code: "aborted", message: `${method} was not sent: the run's runner is stopping` } });
+
+  /** Sends a call the daemon ends when it is cancelled, by its caller's signal or by `cancel`. `over` is told what the
+   *  daemon answered, `late` where the call had been given up on this side; nothing where it gave no answer by this step's
+   *  own bound for ending it, so a computer that never answers a cancelled call holds up only a close that comes right after. */
+  const sendEnding = (method: string, params: unknown, signal: AbortSignal | undefined, over: (answer?: Result<unknown>, late?: true) => void): Sent => {
+    const own = new AbortController();
+    const cancel = (): void => own.abort(signal?.reason);
+    signal?.addEventListener("abort", cancel, { once: true });
+    const answer = send(method, params, { signal: own.signal, late: (given) => over(given, true) })
+      .finally(() => signal?.removeEventListener("abort", cancel))
+      .then((given) => {
+        if (!given.ok && (given.error.code === "aborted" || given.error.code === "timeout")) setTimeout(over, withinMs).unref();
+        else over(given);
+        return given;
+      }, (error: unknown) => { over(); throw error; });
+    return { answer, cancel };
+  };
 
   const start: Call = (method, params, options) => {
     const { argv } = params as DaemonMethods["process.start"]["params"];
     const at = Date.now();
-    // Its answer is read here even where its caller is cut meanwhile, so a command that did start is known.
-    const answer = send(method, params);
-    const noted = answer.then((started) => {
-      if (!started.ok) return;
-      const { id, pid } = started.value as DaemonMethods["process.start"]["result"];
-      running.set(id, { on: machine(), id, pid, argv: [...argv], at });
-    }, () => undefined);
-    starting.add(noted);
-    void noted.finally(() => starting.delete(noted));
-    const signal = options?.signal;
-    if (!signal) return answer;
-    return new Promise((resolve, reject) => {
-      const onAbort = (): void => resolve({ ok: false, error: { code: "aborted", message: `${method} was aborted` } });
-      if (signal.aborted) onAbort();
-      else signal.addEventListener("abort", onAbort, { once: true });
-      answer.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    let done!: () => void;
+    const over = new Promise<void>((resolve) => (done = resolve));
+    const { answer, cancel } = sendEnding(method, params, options?.signal, (started, late) => {
+      starting.delete(one);
+      if (started?.ok) {
+        const { id, pid } = started.value as DaemonMethods["process.start"]["result"];
+        running.set(id, { on: machine(), id, pid, argv: [...argv], at });
+        // It ran before the cancel reached the daemon, and its caller was never told its id: nobody else can end it.
+        if (late && !closing() && !gone?.aborted) void send("process.signal", { id, signal: "KILL" }).catch(() => undefined);
+      }
+      done();
     });
+    const one: Starting = { cancel, over };
+    starting.add(one);
+    return answer;
   };
 
-  const exec: Call = async (method, params, options) => {
+  const exec: Call = (method, params, options) => {
     const { argv } = params as DaemonMethods["exec.run"]["params"];
-    const [own, signal] = [new AbortController(), options?.signal];
-    const cancel = (): void => own.abort(signal?.reason);
-    let tell!: (answer: Result<unknown>) => void;
-    const run: Run = { on: machine(), argv: [...argv], at: Date.now(), cancel, over: new Promise((resolve) => (tell = resolve)) };
+    let tell!: (answer?: Result<unknown>) => void;
+    const over = new Promise<Result<unknown> | undefined>((resolve) => (tell = resolve));
+    const { answer, cancel } = sendEnding(method, params, options?.signal, (given) => { runs.delete(run); tell(given); });
+    const run: Run = { argv: [...argv], at: Date.now(), cancel, over };
     runs.add(run);
-    void run.over.then(() => runs.delete(run));
-    signal?.addEventListener("abort", cancel, { once: true });
-    const answer = await send(method, params, { signal: own.signal, late: tell })
-      .catch((error: unknown) => { runs.delete(run); throw error; })
-      .finally(() => signal?.removeEventListener("abort", cancel));
-    // Given up on this side alone: over once the daemon says so. One it says nothing of by its own bound for ending it is
-    // no longer waited for, so a computer that never answers a cancelled call holds up only a close that comes right after.
-    if (!answer.ok && (answer.error.code === "aborted" || answer.error.code === "timeout")) setTimeout(() => runs.delete(run), withinMs).unref();
-    else tell(answer);
     return answer;
   };
 
@@ -115,9 +125,17 @@ export function openCommands(client: ComputerClient, machine: () => string | und
   };
 
   const endAll = async (): Promise<readonly CutCommand[]> => {
-    const over = AbortSignal.timeout(withinMs);
+    // A start not answered yet is cancelled as a run is: the daemon ends it before its program runs, or answers that it
+    // runs, and it is ended with the others.
+    const going = [...runs];
+    for (const { cancel } of [...starting, ...going]) cancel();
+    // No computer was made yet: no call has reached one, and none will.
+    if (machine() === undefined) return [];
+    const over = new AbortController();
+    // Holds the process until the commands have ended, or their time is over.
+    const timer = setTimeout(() => over.abort(), withinMs);
     const by = Date.now() + withinMs;
-    const cut = gone ? AbortSignal.any([over, gone]) : over;
+    const cut = gone ? AbortSignal.any([over.signal, gone]) : over.signal;
     const cutOff = new Promise<undefined>((resolve) => { if (cut.aborted) resolve(undefined); else cut.addEventListener("abort", () => resolve(undefined), { once: true }); });
     /** A call past the claim's cut, answered by nothing once the time is over, whatever the client heeds. */
     const ask = async <M extends "process.signal" | "process.wait">(method: M, params: DaemonMethods[M]["params"]): Promise<DaemonMethods[M]["result"] | undefined> => {
@@ -125,10 +143,9 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       const answer = await Promise.race([send(method, params, { signal: cut }).catch(() => undefined), cutOff]);
       return answer?.ok ? (answer.value as DaemonMethods[M]["result"]) : undefined;
     };
-    if (starting.size > 0) await Promise.race([Promise.all(starting), cutOff]);
+    if (starting.size > 0) await Promise.race([Promise.all([...starting].map((one) => one.over)), cutOff]);
     const here = machine();
-    const cancelled = [...runs].filter(({ on }) => on === here).map(async ({ argv, at, cancel, over: ended }): Promise<CutCommand> => {
-      cancel();
+    const cancelled = going.map(async ({ argv, at, over: ended }): Promise<CutCommand> => {
       const answer = await Promise.race([ended, cutOff]);
       const seen = { argv, ranMs: Date.now() - at };
       // Any other error (the connection ended) says nothing of the program.
@@ -145,7 +162,7 @@ export function openCommands(client: ComputerClient, machine: () => string | und
       running.delete(id);
       return exit.exitCode === null ? { ...seen, ended: "stopped" } : { ...seen, ended: "itself", exitCode: exit.exitCode };
     });
-    return await Promise.all([...killed, ...cancelled]);
+    return await Promise.all([...killed, ...cancelled]).finally(() => clearTimeout(timer));
   };
 
   return {
