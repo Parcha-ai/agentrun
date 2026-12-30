@@ -28,6 +28,7 @@ const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { releaseBoundMs } = await import("../dist/runner/loop-contract.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
@@ -218,7 +219,8 @@ async function stoppedRun(t, { where, files, putMs = 0, landed, land, refuse = 0
     assert.equal(puts.givenUp, true, "the last copy was given up");
     land();
   }
-  await until(() => events.some((event) => event.type === "released"), "its claim is let go", 20_000);
+  // After the run rests, the runner still gives its process the release bound to exit before letting the claim go.
+  await until(() => events.some((event) => event.type === "released"), "its claim is let go", releaseBoundMs() + REST_MS);
   await until(() => box.seen.gone, "the computer is deleted", 60_000).catch((error) => { throw new Error(`${error.message}: ${box.seen.deletes} deletes\n${lines.join("\n")}`); });
   await until(async () => (await server.computerIntervals.forRun(RUN)).every((one) => one.endedAt !== null), "its interval ended", 20_000);
   const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
