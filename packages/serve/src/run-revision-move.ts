@@ -11,6 +11,7 @@ import type { AgentEntry } from "./agents-store.js";
 import type { Revision } from "./agent-rows.js";
 import { type ComputerSetting, computerOfPlace, type Definition, type PlaceView, sameComputer, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
+import { existingComputerBody } from "./existing-computer-start.js";
 import { harnessOfBody } from "./harness.js";
 import { harnessOf } from "./harness-table.js";
 import type { McpPin } from "./mcp-gateway.js";
@@ -142,9 +143,11 @@ export async function revisionMoveOf(
     ...(effort !== undefined ? { effort } : {}),
     ...(launch.toolSettings ? { tool_settings: launch.toolSettings as Json } : {}),
     ...(disk ? { archil_disk: { disk_id: disk.diskId } } : {}),
+    // It stays on the computer its host named, whatever computer either version has.
+    ...(launch.existingComputer ? { computer: existingComputerBody(launch.existingComputer) } : {}),
   };
   const { launch: prepared } = await prepareLaunch(asRun, entry, body, { revision: { ...next, body: cap === undefined ? uncapped : next.body } as Revision, keys, ...(ownModelKey ? { ownModelKey: true as const } : {}) });
-  if (!sameMachine(computerOf(from.body, launch), computerOf(next.body, prepared))) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version runs on another computer. Start a new run on the new version.");
+  if (!launch.existingComputer && !sameMachine(computerOf(from.body, launch), computerOf(next.body, prepared))) throw refused(REVISION_CODES.computer, "This run stays on the version it is on: that version runs on another computer. Start a new run on the new version.");
 
   const moves = from.id !== next.id;
   // What its host asked of its learning at its start is the run's own; any other is its version's, and ends with it. A run

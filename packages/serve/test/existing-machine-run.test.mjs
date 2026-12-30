@@ -1,17 +1,19 @@
 // A whole run on a machine somebody else made (serve/src/workspace/existing-for-claim.ts, machine-disk.ts): the server,
 // a runner beside it and the agent's own loop, its model a script (fixtures/faux-turn-calls.mjs) and the machine a stand-in
-// whose commands run for real (existing-machine.mjs), so a path the agent was told is one its shell opens. No request
-// names a machine yet, so each test names it in its run's launch, before a runner takes the run.
+// whose commands run for real (existing-machine.mjs), so a path the agent was told is one its shell opens. Each run's start
+// names the machine (RunCreate `computer`); who may, and what a start may not ask beside it: existing-computer-start.test.mjs.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { API_KEY, ID, machineOf } from "./existing-machine.mjs";
-import { raw } from "./store-target.mjs";
-import { agent, answerFlow, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const { computerDepsFrom } = await import("../dist/workspace/computer-deps.js");
+const { mintSecret } = await import("../dist/standard-webhooks.js");
+const { uuidv7 } = await import("../dist/ids.js");
+const { EXISTING_COMPUTER_FLOOR } = await import("../dist/runner/presence.js");
 const { existingComputerKey } = await import("../dist/workspace/existing-computer.js");
 const { machineFilesOf } = await import("../dist/workspace/existing-for-claim.js");
 
@@ -27,8 +29,9 @@ const until = async (ready, what) => {
  *  `asked`: its questions; `claimed`: each claim that asked for its computer; `copies()`: what the runners' log says of each
  *  copy of files to and from the machine, without how long it took. */
 async function world(t, { machine = machineOf({ real: true }), definition = {}, skills, host = ["waiting"], bounds = {}, timing = {} } = {}) {
-  withEnv(t, { AGENTRUN_MESSAGE_FILES: "1" });
-  const server = await serve(t, { runner: false, faux: CALLS });
+  withEnv(t, { AGENTRUN_MESSAGE_FILES: "1", ARCHIL_API_KEY: API_KEY, AGENTRUN_COMPUTER_ARCHIL_REGION: "aws-us-east-1", E2B_API_KEY: "not-a-secret", DAYTONA_API_KEY: "not-a-secret", OPENROUTER_API_KEY: "not-a-secret" });
+  // The provider's own registry, not --faux's: only the runner's model is a script.
+  const server = await serve(t, { runner: false, faux: undefined, harnesses: false, existingComputerTokens: ["default"], launchHook: { url: "http://127.0.0.1:9/hook", secret: mintSecret() } });
   t.after(() => machine.endAll());
   const [asked, claimed, lines] = [[], [], []];
   const copies = () => lines.flatMap((line) => line.match(/ step=computer\.(copy_\w+) ms=\d+ (.*)$/)?.slice(1).join(" ") ?? []);
@@ -53,24 +56,16 @@ async function world(t, { machine = machineOf({ real: true }), definition = {}, 
   };
   const start = async (calls = () => [], body = {}) => {
     const name = `mender-${++agents}`;
-    const made = await server.api("POST", "/agents", { ...(skills ? { skills } : {}), ...agent(name, { harness: "pi", place: { mode: "runner" }, tools: ["read", "write", "edit"], ...definition }) });
+    // A computer setting of its own, which none of these runs may open.
+    const { tools = ["read", "write", "edit"], ...rest } = definition;
+    const made = await server.api("POST", "/agents", { ...(skills ? { skills } : {}), ...agent(name, { harness: "pi", computer: { kind: "sandbox", provider: "e2b" }, tools: [...new Set([...tools, "bash", "bash_background"])], ...rest }) });
     assert.equal(made.status, 201, JSON.stringify(made.body));
-    const { body: sent, status } = await server.api("POST", `/agents/${name}/runs`, { input: { content: "wait" }, ...body });
-    assert.equal(status, 202, JSON.stringify(sent));
-    const [id, files] = [sent.run_id, machineFilesOf(sent.run_id)];
+    const id = uuidv7();
+    const files = machineFilesOf(id);
     t.after(() => rmSync(files, { recursive: true, force: true }));
-    const db = await raw(join(server.data, "store.sqlite"));
-    const launch = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", id)).body);
-    launch.input = { content: `Calls ${JSON.stringify(calls(files))}` };
-    launch.existing_computer = { provider: "archil", id: ID, folder: machine.repo };
-    assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), id)).changes, 1);
-    // This server has no sandbox to give an agent, so no request can save one with a shell: added here, with a computer
-    // setting of its own, which none of these runs may open.
-    const revision = await db.get("SELECT id, body FROM revisions WHERE id = (SELECT revision_id FROM runs WHERE id = ?)", id);
-    const saved = JSON.parse(revision.body);
-    await db.run("UPDATE revisions SET body = ? WHERE id = ?", JSON.stringify({ ...saved, tools: [...new Set([...saved.tools, "bash", "bash_background"])], place: undefined, computer: { kind: "sandbox", provider: "e2b" } }), revision.id);
-    await db.close();
-    return { id, files };
+    const { body: sent, status } = await server.api("POST", `/agents/${name}/runs`, { run_id: id, input: { content: `Calls ${JSON.stringify(calls(files))}` }, computer: { kind: "sandbox", provider: "archil", existing: ID, folder: machine.repo }, ...body });
+    assert.equal(status, 202, JSON.stringify(sent));
+    return { id, files, name };
   };
   const upload = async (path, text) => {
     const answer = await fetch(`${server.baseUrl}/files?path=${encodeURIComponent(path)}`, { method: "POST", headers: { authorization: `Bearer ${server.token}`, "content-type": "text/plain" }, body: text });
@@ -78,10 +73,15 @@ async function world(t, { machine = machineOf({ real: true }), definition = {}, 
     return (await answer.json()).file.file_id;
   };
   const fetchFile = (id, path) => fetch(`${server.baseUrl}/runs/${id}/files/${path}`, { headers: { authorization: `Bearer ${server.token}` } });
-  /** A message to the run that makes those tool calls, once a runner has taken the run for it. This build's version is a release's before files on messages. */
+  /** Every runner says a version that takes what a message brings: this build's is a release's before files on messages, a
+   *  run's move to a version of its agent, and a run's computer. */
+  const known = async () => {
+    for (const runner of await server.store.runners.live(30_000)) await server.store.runners.put({ ...runner, version: EXISTING_COMPUTER_FLOOR });
+  };
+  /** A message to the run that makes those tool calls, once a runner has taken the run for it. */
   const message = async (id, calls, body = {}) => {
     const before = claimed.length;
-    for (const runner of await server.store.runners.live(30_000)) await server.store.runners.put({ ...runner, version: "0.1.0-beta.1479" });
+    await known();
     const { body: sent, status } = await server.api("POST", `/runs/${id}/messages`, { content: `Calls ${JSON.stringify(calls)}`, ...body });
     assert.equal(status, 202, JSON.stringify(sent));
     await until(() => claimed.length > before, "a runner takes the message");
@@ -93,7 +93,7 @@ async function world(t, { machine = machineOf({ real: true }), definition = {}, 
     assert.equal(run.status, as, JSON.stringify(run.error));
     return { run, ...(as === "completed" ? JSON.parse(run.result.final_answer) : {}) };
   };
-  return { server, api: server.api, machine, asked, claimed, copies, claims, start, message, upload, fetchFile, ended, row: () => server.store.settings.get(existingComputerKey("archil", ID)) };
+  return { server, api: server.api, machine, asked, claimed, copies, claims, start, known, message, upload, fetchFile, ended, row: () => server.store.settings.get(existingComputerKey("archil", ID)) };
 }
 
 test("a run works in its owner's folder and keeps its own files apart: what it was given is there, what it puts in outputs/ is saved, and its programs run on after it", async (t) => {
@@ -132,7 +132,41 @@ test("a run works in its owner's folder and keeps its own files apart: what it w
   assert.deepEqual((await machine.running()).map((one) => one.command ?? one.argv?.at(-1)).filter((command) => /sleep 300/.test(command)).length, 1);
   assert.deepEqual([machine.touched, machine.opens.length, machine.closed, asked], [[], 1, 1, []]);
   assert.equal((await row()).in_use, false);
-  assert.equal(JSON.stringify([run, (await api("GET", `/runs/${id}/timeline`)).body]).includes(ID), false, "the machine's id is its owner's to tell");
+  for (const path of ["", "/timeline", "/export", "/usage", "/files"]) assert.equal(JSON.stringify((await api("GET", `/runs/${id}${path}`)).body).includes(ID), false, `the machine's id is its owner's to tell, not ${path || "the run's"}`);
+  assert.equal(JSON.stringify(run).includes(ID), false);
+});
+
+test("a run's read says whether its turn works on the machine and when that last answered, so its owner knows when to pause it; nobody reaches the machine but the run's agent", async (t) => {
+  const { api, machine, claims, start, ended, row } = await world(t);
+  const from = Date.now();
+  const { id } = await start(() => [["bash", { command: "sleep 30" }]]);
+  const read = async () => (await api("GET", `/runs/${id}`)).body.computer;
+  assert.deepEqual(await read(), { kind: "sandbox", provider: "archil", existing: true, state: "starting", in_use: false });
+  await claims();
+  await until(async () => (await read()).answered_at !== undefined && machine.sent.includes("process.start"), "its command runs there");
+  const { answered_at, ...going } = await read();
+  assert.deepEqual(going, { kind: "sandbox", provider: "archil", existing: true, state: "ready", in_use: true });
+  assert.ok(Date.parse(answered_at) >= from && Date.parse(answered_at) <= Date.now(), answered_at);
+  const [listed] = (await api("GET", "/runs?scope=active")).body.runs;
+  assert.deepEqual([listed.run_id, listed.computer?.in_use], [id, true]);
+
+  // Not even by this server's own token, which calls and lets go of the computers this server makes.
+  const sent = machine.sent.length;
+  for (const [path, body] of [["call", { method: "ping" }], ["release", {}]]) {
+    const refused = await api("POST", `/runs/${id}/computer/${path}`, body);
+    assert.ok([404, 409].includes(refused.status), `${path}: ${refused.status} ${JSON.stringify(refused.body)}`);
+  }
+  assert.equal(machine.sent.length, sent);
+
+  assert.ok((await api("POST", `/runs/${id}/stop`, {})).status < 300);
+  await until(async () => (await row()).in_use === false, "a stopped turn lets go of the machine");
+  const waits = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(waits.status, "input_required");
+  assert.deepEqual(waits.computer, { ...going, state: "released", in_use: false, answered_at: (await row()).answered_at });
+
+  assert.ok((await api("POST", `/runs/${id}/cancel`, {})).status < 300);
+  await ended(id, "cancelled");
+  assert.deepEqual(await read(), { ...going, state: "ended", in_use: false, answered_at: (await row()).answered_at });
 });
 
 test("a message goes on where the run stopped: a new claim of the same machine, the files it brings beside the first ones, what the last turn left running ended and told", async (t) => {
@@ -154,12 +188,36 @@ test("a message goes on where the run stopped: a new claim of the same machine, 
   assert.ok(machine.opens[1].holder > machine.opens[0].holder);
 });
 
+test("a message that moves a run to another version of its agent leaves it on its machine, whatever computer that version has; a version that can't work there is refused", async (t) => {
+  const { api, machine, claimed, claims, start, known, message, ended } = await world(t);
+  const { id, name } = await start(() => [["bash", { command: "echo one > made.txt" }]]);
+  await claims();
+  await ended(id);
+  const edit = async (change) => {
+    const { version: _version, place: _place, ...definition } = (await api("GET", `/agents/${name}`)).body.definition;
+    const saved = await api("PUT", `/agents/${name}/definition`, { definition: { ...definition, ...change } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    return (await api("GET", `/agents/${name}`)).body.revision;
+  };
+  const barred = await edit({ tools: ["read", "bash", "web_save"] });
+  await known();
+  const refused = await api("POST", `/runs/${id}/messages`, { content: "Go on.", revision: barred });
+  assert.equal(refused.status, 422, JSON.stringify(refused.body));
+  assert.match(refused.body.error.fields[0].message, /can't have web_save/);
+  const moved = await edit({ tools: ["read", "bash"], computer: { kind: "sandbox", provider: "daytona" } });
+  await message(id, [["bash", { command: "cat made.txt" }]], { revision: moved });
+  assert.deepEqual((await ended(id)).answers, ["one\n"]);
+  assert.equal((await api("GET", `/runs/${id}`)).body.computer.provider, "archil");
+  assert.deepEqual([claimed.length, machine.opens.length, machine.touched], [2, 2, []]);
+});
+
 test("a run cancelled while its machine is waited for stops at once; the machine is never opened after it", async (t) => {
   const { api, machine, asked, claims, start, ended, row } = await world(t, { bounds: { everyMs: 60_000 } });
   machine.state = "paused";
   const { id } = await start();
   await claims();
   await until(() => asked.length === 1, "its host is asked for the machine");
+  assert.deepEqual((await api("GET", `/runs/${id}`)).body.computer, { kind: "sandbox", provider: "archil", existing: true, state: "starting", in_use: true });
   const [opens, from] = [machine.opens.length, Date.now()];
   const stopped = await api("POST", `/runs/${id}/cancel`, {});
   assert.ok(stopped.status < 300, JSON.stringify(stopped.body));
@@ -284,19 +342,4 @@ test("a run cancelled while it works, and one that is deleted, leave the machine
   assert.deepEqual([await server.store.computerLedger.list("archil"), await server.store.computerIntervals.forRun(id)], [[], []]);
   assert.ok((await api("DELETE", `/runs/${id}`)).status < 300);
   assert.deepEqual([(await machine.running()).length, machine.opens.length, machine.touched], [1, 1, []]);
-});
-
-test("a workflow never runs on such a machine: it ends in words that say so, and opens none", async (t) => {
-  const { server, api, machine, claims, ended } = await world(t);
-  assert.equal((await api("POST", "/agents", { definition: { ...agent("flow").definition, instructions: undefined, tools: undefined, skills: undefined, workflow: answerFlow() } })).status, 201);
-  const { body: { run_id: id } } = await api("POST", "/agents/flow/runs", { input: { question: "How many?" } });
-  const db = await raw(join(server.data, "store.sqlite"));
-  const launch = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", id)).body);
-  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...launch, existing_computer: { provider: "archil", id: ID, folder: machine.repo } }), id);
-  await db.close();
-  await claims();
-  const { run } = await ended(id, "failed");
-  assert.equal(run.error.code, "computer_unavailable");
-  assert.match(run.error.message, /was not opened: a workflow runs on this server/);
-  assert.deepEqual([machine.opens, machine.touched], [[], []]);
 });

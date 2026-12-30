@@ -32,6 +32,15 @@ function readRow(value: unknown): ExistingRow | undefined {
   return typeof row === "object" && row !== null && row.v === 1 && typeof row.run === "string" && Number.isSafeInteger(row.epoch) && Number.isSafeInteger(row.holder) ? (row as ExistingRow) : undefined;
 }
 
+/** Whether a claim of `run` works on the machine now, and when the machine last answered it: what the run's reader, the
+ *  machine's owner among them, is told. `live`: the run's claim holds it still, since a runner that died leaves the row as
+ *  it was. Another run's row says nothing of this one. */
+export async function existingUse(settings: Pick<Store["settings"], "get">, { provider, id }: { readonly provider: string; readonly id: string }, run: { readonly id: string; readonly epoch: number }, live: boolean): Promise<{ readonly in_use: boolean; readonly answered_at?: string }> {
+  const row = readRow(await settings.get(existingComputerKey(provider, id)));
+  if (row?.run !== run.id) return { in_use: false };
+  return { in_use: live && row.in_use && row.epoch === run.epoch, ...(row.answered_at === undefined ? {} : { answered_at: row.answered_at }) };
+}
+
 /** A claim's hold of a machine. */
 export interface ExistingHold {
   /** The number the claim opens the machine with, each time it does (openExisting's `holder`): higher than every earlier

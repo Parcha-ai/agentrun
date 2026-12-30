@@ -6,9 +6,8 @@
 // trigger may touch and what each refusal answers with.
 import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
-import { RUN_EGRESS_OPEN } from "./run-egress.js";
 import type { GoalRow } from "./goal-says.js";
-import { heldEgressOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { WITHHELD_MESSAGE } from "./handed-values.js";
 import { RunKeyNeeded, type FiringHooked, type LaunchSealed, type MessageFiring, RunFinal, type Store } from "./store/index.js";
@@ -220,13 +219,19 @@ export type TriggerTargets = {
   runOf(key: string): Promise<{ run_id: string } | null>;
 };
 
-/** Why a trigger's firing messages no run whose computer has open egress (RunCreate `egress`). */
-const OPEN_RUN_TRIGGER = "This run's computer has open egress, which takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host, or target a run held to this server's list.";
+/** Why a trigger's firing messages no run that is its host's to drive. */
+const HOST_DRIVEN_TRIGGER: Readonly<Record<HostDriven, string>> = {
+  open_egress: "This run's computer has open egress, which takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host, or target a run held to this server's list.",
+  existing_computer: "This run works on a computer its host named, so it takes its messages from this server's token alone; a trigger's firing is not one. Message it from the host.",
+};
 
 /** The trigger target policy over `store`, with its reads and the run-start leaves injected. */
 export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps): TriggerTargets {
-  /** Whether run `runId`'s launch recorded open egress (heldEgressOf: a launch that cannot be read is a retryable 503). */
-  const openRunOf = async (runId: string): Promise<boolean> => (await heldEgressOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`)) === RUN_EGRESS_OPEN;
+  /** Why a firing messages run `runId` not, or undefined (hostDrivenOf: a launch that cannot be read is a retryable 503). */
+  const barredOf = async (runId: string): Promise<string | undefined> => {
+    const driven = await hostDrivenOf(store.runs, runId, `Run ${runId}'s launch could not be read just now, so whether its computer has open egress is unknown: send it again.`);
+    return driven && HOST_DRIVEN_TRIGGER[driven];
+  };
   /** Under the run-keys setting, the 409 for a trigger whose firings could never bring the keys its runs owe (firingsOwe):
    *  at its create or move, and again at each message_run firing, since one made before the setting was on, or while this
    *  server held the key, would open a turn with none. */
@@ -352,9 +357,10 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         if (!run) return [{ field: "target.run_id", reason: "not_found", message: `no run ${target.run_id}` }];
         if (run.kind === "workflow") return [{ field: "target.run_id", reason: "not_allowed", message: "A workflow run takes no messages here." }];
         if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return [{ field: "target.run_id", reason: "not_allowed", message: RECIPE_MESSAGE_PERSON_ONLY }];
-        // A run whose computer has open egress takes its messages from a server token alone: with no launch hook a firing
+        // A run that is its host's to drive takes its messages from a server token alone: with no launch hook a firing
         // is delivered as the trigger's own, which is none.
-        if (!deps.hooked && (await openRunOf(target.run_id))) return [{ field: "target.run_id", reason: "not_allowed", message: OPEN_RUN_TRIGGER }];
+        const barred = deps.hooked ? undefined : await barredOf(target.run_id);
+        if (barred) return [{ field: "target.run_id", reason: "not_allowed", message: barred }];
         return run.maxCostUsd === undefined && !wakeOf(target) && !teamOf(target) ? [{ field: "target.run_id", reason: "not_allowed", message: NO_CAP }] : [];
       }
       const entry = await deps.getAgent(target.agent_id);
@@ -433,7 +439,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (run.harness !== undefined && deps.planRecipe?.(run.harness)) return { skipped: RECIPE_MESSAGE_PERSON_ONLY };
       // Checked again at each firing the host did not deliver (`handed`, a server token's): a trigger made before the run
       // was known open, or moved onto it, never messages it.
-      if (!options?.handed && (await openRunOf(target.run_id))) return { skipped: OPEN_RUN_TRIGGER };
+      const barred = options?.handed ? undefined : await barredOf(target.run_id);
+      if (barred) return { skipped: barred };
       // Never an uncapped turn, nor an answer to a person's question, an approval or a budget pause: a run that waits on its
       // person is told nothing by a trigger (skipped, never queued behind the person). A conversation's event is the
       // exception for a question alone: the conversation is the run's person, so its event answers the question.
