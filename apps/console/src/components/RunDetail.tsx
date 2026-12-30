@@ -31,6 +31,7 @@ import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
 import { isEscalated, type MessageFeatures, type RunView, runState } from "@/lib/runState";
+import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { isMedia, latest, NO_ANSWER, pendingQuestion, viewKind } from "@/lib/viewing";
@@ -368,6 +369,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const bannerRaise = !!(view.needsYou && budget && typeof budget.cap_usd === "number" && actions?.onRaiseCap);
   const bannerShown = tab !== "graph" && tab !== "team" && !(tab === "trace" && readTrace);
   const bannerRaiseRef = useRef<HTMLDivElement>(null);
+  const column = useRef<HTMLDivElement>(null);
+  const still = useStill(column);
   const [raiseAsked, setRaiseAsked] = useState(0);
   const toBannerRaise = () => { if (!bannerShown) setTab("timeline"); setRaiseAsked((n) => n + 1); };
   // After the render that shows the form (the tab may have just changed), bring it into view with the cursor in its amount.
@@ -394,7 +397,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
         {/* The reading column, then the Screen tab's panel in a box of its own: it is wider than the column when the
             run's steps sit beside its screen. A column with nothing in it takes no room above the panel. */}
         <div className="flex flex-col gap-6 py-8">
-        <div className="mx-auto w-full max-w-4xl space-y-6 px-5 empty:hidden md:px-8">
+        <div ref={column} {...still} className="mx-auto w-full max-w-4xl space-y-6 px-5 empty:hidden md:px-8">
           {native && <NativeRun native={native} agentId={run.agent_id} />}
           {cli && <CliLearningRun cli={cli} ended={view.final} />}
           {run.status === "failed" && run.error && <RunError error={run.error} title={isEscalated(run.status, run.error) ? "The run escalated" : undefined} />}
@@ -415,12 +418,12 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
                 <li key={one.message_id}><p className="break-words text-body">{one.reason}</p>
                   <p className="mt-1 break-all font-mono text-small text-muted-foreground">Message {one.message_id}, {new Date(one.refused_at).toLocaleString()}</p></li>))}</ul></section>
           )}
-          {approval ? <ApprovalCard key={approval.id} pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} />
-            : ask ? <ComputerAskCard key={askKey} ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
-                open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} />
+          {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
+            : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
+                open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
             : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
-          {bannerRaise && <div ref={bannerRaiseRef}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
+          {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
           {/* What learning did on the run, in the server's one line (its learning receipt): none until the run settles. */}
           {tab === "report" && run.learning_receipt?.text && <p className="text-small text-muted-foreground" aria-label="What learning did">{run.learning_receipt.text}</p>}

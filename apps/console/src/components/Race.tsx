@@ -14,6 +14,7 @@ import { costOfCap, markdown, runEnded, runTitle } from "@/lib/format";
 import { problem } from "@/lib/problem";
 import { LANE_KEY, LANE_WAIT_MS, laneStats, raceFilter, readRace } from "@/lib/race";
 import { compareHref, MIN_COMPARED } from "@/lib/traceCompare";
+import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import type { Run, TimelineRow } from "@/lib/v2";
 import { latest, pause, TRIES_MS } from "@/lib/viewing";
@@ -114,6 +115,8 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
   // (LiveRun). An answer is queued, so the read after it may still name the call answered, and the agent's next approval
   // leaves the run input_required and waiting, which the state check alone never reads again.
   const approvals = useRef("");
+  const box = useRef<HTMLElement>(null);
+  const still = useStill(box);
   // Only the newest read of the run lands: an older one answering last never puts a finished run back to Working.
   const runReads = useRef(latest()).current;
   const live = useRef<AbortSignal | null>(null);
@@ -172,7 +175,7 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
     return refused;
   };
   return (
-    <section data-race-lane={run.run_id} className="flex min-w-0 flex-col border bg-card">
+    <section ref={box} {...still} data-race-lane={run.run_id} className="flex min-w-0 flex-col border bg-card">
       <header className="border-b px-4 py-3">
         <div className="flex items-center gap-2">
           <a href={`#/runs/${encodeURIComponent(run.run_id)}`} className="min-w-0 truncate font-mono text-small font-semibold hover:underline">
@@ -195,7 +198,7 @@ export function RaceLane({ v2, first, now, answer: pinAnswer = true, onRun }: { 
         )}
       </header>
       {pending && (
-        <div className="border-b p-2">
+        <div data-still={pending.id} className="border-b p-2">
           <ApprovalCard key={pending.id} compact pending={pending} onAnswer={(decision, note, confirmed) => answer(pending.id, decision, note, confirmed)} />
         </div>
       )}
