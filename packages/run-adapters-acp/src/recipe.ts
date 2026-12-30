@@ -167,8 +167,10 @@ export interface AcpRecipe {
    *  runs on (Antigravity 1.5.14: its shell, file, workflow and subagent tools), whose settings cannot turn them off
    *  over ACP (its permissions.deny is not held there). Absent: the host's gate answers each request. */
   readonly ownTools?: "refused";
-  /** The agent is started with a machine's stop signals (TERM, INT, HUP) blocked, so its turn, and a call of ours under
-   *  way in it, goes on while its host drains; the host ends it with SIGKILL as ever. For an agent measured to keep the
+  /** The agent is started with a machine's stop signals (TERM, INT, HUP) blocked, so its turn,
+   *  and a call of ours that runs on another machine, goes on while its host drains; a command its host runs beside it
+   *  gets the signals itself. The host ends it with SIGKILL as ever. A field of the adapter's own recipes: a server's
+   *  recipe file has none. For an agent measured to keep the
    *  block in its one process (Muse 1.5.1). Not for one that clears it (Antigravity 1.5.14), nor one whose helper does
    *  (Grok 2.0.25's agent host, a Node): it would run on beside a dead helper. */
   readonly holdStops?: boolean;

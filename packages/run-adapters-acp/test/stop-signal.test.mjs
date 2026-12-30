@@ -209,7 +209,7 @@ for (const [name, [installed, originOf, adapterOf]] of Object.entries(REAL)) {
   });
 }
 
-test('holdStops is true or false, and refused for a command env would read as a variable', () => {
+nodeTest('holdStops is true or false, and refused for a command env would read as a variable', () => {
   const base = { id: 'x', command: '/bin/true', declares: { load: false, mcp: 'http' }, billing: { kind: 'plan', maxTurns: 1, maxToolCalls: 0 } };
   assert.deepEqual(recipeProblems({ ...base, holdStops: true }), []);
   assert.deepEqual(recipeProblems({ ...base, command: '/opt/a=b/agent' }), []);
