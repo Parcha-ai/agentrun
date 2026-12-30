@@ -82,7 +82,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     }
     // A message on its way opens it again: it counts as open until it is there.
     if (await onItsWay(store, incoming ?? [], now)) return { state: "working", open: true };
-    // Its turn is over, and it waits for a sign-in or a key: only its person opens it.
+    // Its turn is over, and it waits for a sign-in, a key or a raise: only its person opens it.
     if (run.state === "stopped" && (await waitsForPerson(store, run.id))) return { state: "waits", open: false };
     return { state: `ended: ${run.outcome ?? (run.state === "ended" ? "completed" : run.state)}`, open: false };
   }
@@ -93,7 +93,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
 
 /** What run `id` waits for its person for now: one its model login stopped, or whose key is spent, too, whose turn is over.
  *  Undefined where it does not wait. */
-const waitOf = async (store: Workers, id: string): Promise<WaitsFor | undefined> => (await momentOverStore(store as Store, id))?.waitsFor;
+export const waitOf = async (store: Workers, id: string): Promise<WaitsFor | undefined> => (await momentOverStore(store as Store, id))?.waitsFor;
 
 /** Whether run `id` waits for its person now. One that can't be read now is not said to. */
 const waitsForPerson = async (store: Workers, id: string): Promise<boolean> => (await waitOf(store, id).catch(() => undefined)) !== undefined;

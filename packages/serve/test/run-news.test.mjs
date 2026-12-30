@@ -417,6 +417,7 @@ test("every wait of a run for its person has a mark of its own, one whose card c
     of({}, { waitingApprovalId: "tool_1" }), of({ budget: { kind: "budget", cap_usd: 2 } }), of({ browserAsk: { id: "ask_1" } }), of({ computerAsk: { asked_at: "t" } }), of({}, { asksSince: "q" }),
     of({ keySpent: { at: "k" } }, { awaitingAnswer: false, waitsOnPerson: false }), of({}, { awaitingAnswer: false, waitsOnPerson: false }, true),
   ].map(({ kind, mark }) => [kind, mark]), [["approval", "tool_1"], ["budget", "2"], ["browser", "ask_1"], ["computer", "t"], ["question", "q"], ["model_key_spent", "k"], ["model_login", "5"]]);
+  assert.deepEqual(of({ stoppedAtCap: { cap_usd: 2 } }, { awaitingAnswer: false, waitsOnPerson: false }), of({ budget: { kind: "budget", cap_usd: 2 } }), "stopped at its cap, it is the same wait");
   assert.deepEqual([of({}), of({}, { awaitingAnswer: false })], [{ mark: "5 msg_1" }, { mark: "5 msg_1" }], "a pause whose row was lost");
   assert.notEqual(of({ afterMessageId: "msg_2" }).mark, of({}).mark, "another message, another wait");
   assert.equal(of({}, { awaitingAnswer: false, waitsOnPerson: false }), undefined, "it waits for nobody");
@@ -441,6 +442,29 @@ test("a worker its person stopped is told as that, once; the wait of the last on
   const [, , second, ...more] = await one.messages(3);
   assert.ok(more.length === 0 && second.includes("agent-3 waits for its person: a tool call waits for approval.") && !second.includes("agent-2"), second);
   assert.equal((await one.firings()).length, 2, "each once");
+});
+
+test("a worker stopped as it stands at its spend cap is told as that wait, once, and its list says it waits", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, { faux: FAUX_PRICED, leadCap: 0, cap: 0.05 });
+  const gate = join(await scratch(t), "go");
+  const works = await one.worker([], { hold: gate, cap: 5 });
+  const capped = await one.worker();
+  await follow(one.api, capped, ["input_required"], { deadlineMs: 60_000 });
+  assert.ok((await one.owner("POST", `/runs/${capped}/stop`)).status < 300);
+  await until(async () => (await one.store().runs.get(capped))?.state === "stopped", 60_000, "its paused turn is over");
+  await sleep(1_500);
+  assert.deepEqual(await one.firings(), [], "one still works");
+  assert.equal((await one.tool({ action: "list" })).workers.find((worker) => worker.run_id === capped).state, "waits");
+  await writeFile(gate, "");
+  await one.done(works);
+  await one.heard(2);
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.ok(more.length === 0 && told.includes(`Run ${works} ended: completed.`) && !told.includes("stopped"), told);
+  assert.equal(told.split("agent-3 waits for its person: its spend cap is reached.").length, 2, told);
+  await one.restart();
+  await sleep(3_000);
+  assert.equal((await one.firings()).length, 2, "each once, over a restart too");
 });
 
 test("while one worker can't be read, another's wait is not told; once it can, it is told, once", { timeout: 300_000 }, async (t) => {

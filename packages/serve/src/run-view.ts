@@ -383,6 +383,14 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   return park;
 }
 
+/** The cap a stopped run stood paused at as its last turn was ended: a host ends a paused turn so. None once the cap was
+ *  raised since. */
+export function stoppedAtCapOf(entries: readonly JournalEntry[], { meta }: Pick<RunView, "meta">): { readonly cap_usd: number } | undefined {
+  const paused = activeBudget(entries.slice(0, Math.max(0, entries.findLastIndex(({ kind }) => kind === KINDS.end))))?.pending.cap_usd;
+  const cap = meta.max_cost_usd ?? paused;
+  return paused !== undefined && cap !== undefined && cap <= paused ? { cap_usd: cap } : undefined;
+}
+
 /** The committed cancellation phase, shared by the renderer and the timeline cursor. */
 export const CANCEL_PHASE_ID = "run:cancelled";
 

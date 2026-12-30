@@ -59,7 +59,7 @@ import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "./team-workers.js";
+import { anyOpen, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, waitOf } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -978,6 +978,8 @@ export class Triggers {
     if (!told) return;
     const { wake, name } = told;
     if (waits !== undefined && !wakesLead(waits, news.pending?.reason)) return this.tellTeam(wake);
+    // One stopped as it stood at its cap waits for a raise still: told as that wait, and once.
+    if (waits === "stopped" && (await waitOf(this.store, news.run_id))?.kind === "budget") return this.tellTeam(wake);
     // One whose last turn broke off is told as a wait (held-waits.ts), and waits for nobody while a wake of its own is to
     // open it.
     const run = await this.store.runs.get(news.run_id);
