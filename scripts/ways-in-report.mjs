@@ -22,6 +22,7 @@ export const ROWS = [
   { job: 'railway-hosted', name: 'Railway (hosted)', walks: "the README's Deploy on Railway template as published, on Railway: deploy, setup with the token, a first run on a capped key, deleted (deploy/railway/publish-and-walk.sh --walk)" },
   { job: 'render-hosted', name: 'Render (hosted)', walks: "render.yaml's service, made through Render's API, on Render: deploy, setup with the token, a first run on a capped key, deleted (deploy/render/walk.mjs)" },
 ];
+export const LIST_ISSUES = ['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title'];
 const PREFIX = 'ways in: ';
 const SUFFIX = ' broke';
 
@@ -82,7 +83,7 @@ if (isMain(import.meta)) {
   const { broken, title, table } = summarize(JSON.parse(process.env.NEEDS), readReports(dir), run);
   if (flag === '--issue') {
     const gh = (args) => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
-    const open = JSON.parse(gh(['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title']));
+    const open = JSON.parse(gh(LIST_ISSUES));
     for (const args of issuePlan({ broken, title, open, body: table, run })) console.log(gh(args).trim() || `gh ${args.slice(0, 3).join(' ')}`);
   } else if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, table);
   else process.stdout.write(table);

@@ -123,6 +123,7 @@ export function report(tag, sha, byFile) {
   return { red: broken.length > 0, broken, pending: rows.some(({ said }) => said === 'running'), table };
 }
 
+export const LIST_ISSUES = ['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title'];
 const PREFIX = 'walks at ';
 const SUFFIX = ' not green';
 
@@ -173,7 +174,7 @@ if (isMain(import.meta)) {
   process.stdout.write(said.table);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, said.table);
   if (flag === '--issue') {
-    const open = JSON.parse(cli(['issue', 'list', '--state', 'open', '--author', 'app/github-actions', '--limit', '100', '--json', 'number,title']));
+    const open = JSON.parse(cli(LIST_ISSUES));
     const latest = latestTag(allPages(gh, `${repo}/tags`));
     const plan = issuePlan({ ...said, tag, latest, open, run: process.env.RUN_URL ?? '' });
     if (tag !== latest) console.log(`${tag} is not the newest release (${latest}): the issue follows that one.`);
