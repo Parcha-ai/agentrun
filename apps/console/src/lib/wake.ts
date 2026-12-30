@@ -32,15 +32,18 @@ const OVERDUE_MS = 120_000;
 
 type SleepPart = string | { label: string; href: string };
 
-/** Until when it sleeps, and why, with each pull request it waits for as a link. A time that has come (an event sets its
+/** The server's own reason on the wake that brings a lead its workers' news (serve's team-workers.ts). */
+export const TEAM_NEWS = "Your workers' news.";
+
+/** When it wakes next, and why, with each pull request it waits for as a link. A time that has come (an event sets its
  *  own) says that the run wakes now, and once it is overdue, when it was due. */
 export function sleepParts({ at, why, pull_requests: pulls = [] }: Wake): SleepPart[] {
   const late = at === null ? -1 : Date.now() - Date.parse(at);
   if (at !== null && late >= 0) return [`${late <= OVERDUE_MS ? "Waking now" : `Was due ${when(at)}, not woken yet`}: ${why}`];
-  const until = at === null ? "Until " : `Until ${when(at)}`;
-  if (pulls.length === 0) return [`${until}${at === null ? "something happens" : ""}: ${why}`];
+  if (at === null && pulls.length === 0) return [why === TEAM_NEWS ? "Wakes when a worker has news." : `Wakes when something happens: ${why}`];
+  if (pulls.length === 0) return [`Wakes at ${when(at!)}: ${why}`];
   const named = pulls.flatMap(({ repository, number }, i): SleepPart[] => [...(i > 0 ? [" or "] : []), { label: `PR #${number} of ${repository}`, href: `${repoHref(repository)}/pull/${number}` }]);
-  return [at === null ? until : `${until}, or until `, ...named, ` changes: ${why}`];
+  return [at === null ? "Wakes when " : `Wakes at ${when(at)}, or when `, ...named, ` changes: ${why}`];
 }
 
 /** `sleepParts` as plain text. */

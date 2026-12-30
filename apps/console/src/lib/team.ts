@@ -13,11 +13,11 @@ import { teamOf, workerOf } from "./worker";
 // lead started. The label below narrows a list to a lead's runs and proves nothing: a caller may have written it.
 const STARTED_BY = "started_by";
 
-export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "asleep" | "done" | "stopped" | "cancelled";
+export type TeamState = "needs_you" | "failed" | "not_started" | "working" | "starting" | "between" | "asleep" | "done" | "paused" | "stopped" | "cancelled";
 /** The states in the order the wall shows them: what a person can act on first. */
-export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "asleep", "done", "stopped", "cancelled"];
+export const TEAM_STATES: readonly TeamState[] = ["needs_you", "failed", "not_started", "working", "starting", "between", "asleep", "done", "paused", "stopped", "cancelled"];
 /** The word a person reads for each, as on every run (lib/runState): one that rests may have a wake ahead or none. */
-export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Needs you", not_started: "Needs you", working: "Working", starting: "Starting", asleep: "Resting", done: "Resting", stopped: "Resting", cancelled: "Cancelled" };
+export const STATE_WORDS: Record<TeamState, string> = { needs_you: "Needs you", failed: "Needs you", not_started: "Needs you", working: "Working", starting: "Starting", between: "Resting", asleep: "Resting", done: "Resting", paused: "Paused", stopped: "Resting", cancelled: "Cancelled" };
 
 export { workerOf };
 export const workerName = (run: Run): string => workerOf(run)?.name ?? run.title;
@@ -38,14 +38,14 @@ export function teamState(run: Run): TeamState {
   if (run.status === "input_required") return run.state === "waiting" ? "needs_you" : run.pending?.kind === "stopped" && run.pending.broke_off ? "failed" : "stopped";
   if (run.status === "failed") return "failed";
   if (run.status === "cancelled") return "cancelled";
-  if (run.status === "paused") return "stopped";
+  if (run.status === "paused") return "paused";
   if (run.status === "queued") return "starting";
-  if (run.status === "working") return "working";
+  if (run.status === "working") return run.kind === "agentic" && run.state === "idle" ? "between" : "working";
   return wakeOf(run) ? "asleep" : "done";
 }
 /** Whether a worker still has something to do by itself, or waits for somebody: what stopping its team would end. */
-export const isOpen = (run: Run): boolean => ["needs_you", "working", "starting", "asleep"].includes(teamState(run));
-const moving = (run: Run) => ["working", "starting"].includes(teamState(run));
+export const isOpen = (run: Run): boolean => ["needs_you", "working", "starting", "between", "asleep"].includes(teamState(run));
+const moving = (run: Run) => ["working", "starting", "between"].includes(teamState(run));
 /** Whether the team may change by itself soon: its page then reads it often. */
 export const teamMoves = (workers: readonly Run[]): boolean => workers.some(moving);
 

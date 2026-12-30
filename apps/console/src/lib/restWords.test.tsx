@@ -4,6 +4,8 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { madeRun } from "./team.fixture";
 import { stateWords } from "./runState";
 import type { Run } from "./v2";
+import { TEAM_NEWS } from "./wake";
+import teamWorkers from "../../../../packages/serve/src/team-workers.ts?raw";
 
 const run = (over: object) => madeRun("one", over as Partial<Run>);
 const WAKE = { trigger_id: "t", why: "look again", at: "2099-01-01T09:00:00Z" };
@@ -22,6 +24,9 @@ const ROWS: [string, object, string, string | null][] = [
   ["it failed", { status: "failed", state: "idle", error: { code: "harness_error", message: "The model refused the key." } }, "Needs you", "The model refused the key."],
   ["it failed and says nothing", { status: "failed", state: "idle", error: null }, "Needs you", "It failed, and gave no reason."],
   ["to be reviewed", { status: "completed", state: "idle", review: { reason: "Two totals differ." } }, "Needs you", "Two totals differ."],
+  ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", "A message wakes it."],
+  ["leading workers", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null } }, "Resting", "Wakes when a worker has news."],
+  ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Paused", null],
   // Nothing wakes a cancelled run, and one in line does not work yet: no other word is true of them.
   ["cancelled", { status: "cancelled", state: "idle" }, "Cancelled", null],
   ["in line", { status: "queued", state: "idle" }, "Queued", null],
@@ -35,3 +40,5 @@ describe("how a run stands, in a person's words", () => {
     else expect(stateWords(one)).toContain(why);
   });
 });
+
+it("knows a lead's wake by the reason the server writes on it", () => expect(teamWorkers).toContain(`reason: ${JSON.stringify(TEAM_NEWS)}`));

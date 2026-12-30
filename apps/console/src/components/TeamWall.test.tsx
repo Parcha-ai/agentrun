@@ -272,11 +272,14 @@ describe("the page of a run that leads a team", () => {
   it("counts its workers by three words, and a word shows all it stands for", async () => {
     history.replaceState(null, "", "#/runs/lead");
     const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
-    await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." })]);
+    await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." }),
+      { ...t.working, run_id: "run-paused-one", team: { lead: "lead", name: "paused-one" }, status: "paused", state: "idle" } as unknown as Run,
+      { ...t.working, run_id: "run-idle-one", team: { lead: "lead", name: "idle-one" }, state: "idle", idle_paused: true } as unknown as Run]);
     await tile("cart-totals");
     const counts = () => [...document.querySelectorAll('[aria-label="Workers by state"] button')];
-    expect(counts().map((b) => b.textContent)).toEqual(["7 all", "3 needs you", "1 working", "3 resting"]);
+    expect(counts().map((b) => b.textContent)).toEqual(["9 all", "3 needs you", "1 working", "4 resting", "1 paused"]);
     await says("broken-one", "The model stopped answering.");
+    await says("idle-one", "A message wakes it.");
     await press(counts()[1]!);
     expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-refund-copy", "run-tax-rounding"]);
   });

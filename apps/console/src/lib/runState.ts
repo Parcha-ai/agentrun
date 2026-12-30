@@ -105,12 +105,13 @@ export function runState(status: RunStatus, state: RunState, kind: Run["kind"], 
 
 /** Why a run stands as it does, in one sentence: until when it rests, who stopped it, or what went wrong. Null where the
  *  word alone says it, and for what is asked, which stands beside its answer. */
-export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & { error?: Run["error"]; review?: Run["review"]; wake?: Wake | null }): string | null {
+export function stateWords(run: Pick<Run, "status" | "state" | "kind" | "pending"> & { error?: Run["error"]; review?: Run["review"]; wake?: Wake | null; idle_paused?: boolean }): string | null {
   const { cause } = runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review, null, run.pending);
   const wake = wakeOf(run), stop = run.pending?.kind === "stopped" ? run.pending : null;
   if (cause === "review") return run.review!.reason;
   if (cause === "failed" || cause === "escalated") return run.error?.message?.trim() || "It failed, and gave no reason.";
   if (cause === "broke_off") return stop?.message?.trim() || "Its turn broke off, and gave no reason.";
   if (cause === "stopped") return stop ? `Stopped by ${stop.by_team ? "its lead" : "a person"}. A message goes on.` : null;
+  if (cause === "between" && run.idle_paused) return "A message wakes it.";
   return wake && sleepWords(wake);
 }

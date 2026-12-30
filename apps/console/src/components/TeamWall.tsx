@@ -1,4 +1,4 @@
-import { Ban, CircleAlert, CircleSlash, Loader, MessageCircleQuestion, Moon } from "lucide-react";
+import { Ban, CircleAlert, CirclePause, CircleSlash, Loader, MessageCircleQuestion, Moon } from "lucide-react";
 import { type FocusEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { Face } from "@/components/Face";
 import { FactorySession } from "@/components/FactorySession";
@@ -17,8 +17,8 @@ import { cn } from "@/lib/utils";
 import { stateWords } from "@/lib/runState";
 import type { Run, TimelineRow } from "@/lib/v2";
 
-const ICON = { needs_you: MessageCircleQuestion, failed: CircleAlert, not_started: CircleSlash, working: Loader, starting: Loader, asleep: Moon, done: Moon, stopped: Moon, cancelled: Ban } as const;
-const TONE: Record<TeamState, string> = { needs_you: "", failed: "text-destructive-text", not_started: "text-destructive-text", working: "text-run-active", starting: "text-run-active", asleep: "text-muted-foreground", done: "text-muted-foreground", stopped: "text-muted-foreground", cancelled: "text-muted-foreground" };
+const ICON = { needs_you: MessageCircleQuestion, failed: CircleAlert, not_started: CircleSlash, working: Loader, starting: Loader, between: Moon, asleep: Moon, done: Moon, paused: CirclePause, stopped: Moon, cancelled: Ban } as const;
+const TONE: Record<TeamState, string> = { needs_you: "", failed: "text-destructive-text", not_started: "text-destructive-text", working: "text-run-active", starting: "text-run-active", between: "text-muted-foreground", asleep: "text-muted-foreground", done: "text-muted-foreground", paused: "text-warning-text", stopped: "text-muted-foreground", cancelled: "text-muted-foreground" };
 /** How many of its last steps a large tile holds: as many of them as it has room for show, the newest at the bottom. */
 const LAST_STEPS = 14;
 
@@ -167,14 +167,16 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
 /** How long ago a worker began, or how long one that is through ran: nothing where its end has no time, as when its
  *  lead stopped it. */
 const took = (run: Run, state: TeamState, now: number): string =>
-  !["done", "failed", "stopped", "cancelled"].includes(state) ? ago(run.created_at, now) : run.ended_at ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : "";
+  !["done", "failed", "paused", "stopped", "cancelled"].includes(state) ? ago(run.created_at, now) : run.ended_at ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : "";
 const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS);
 
 /** A tile's one sentence: why it stands as it does, what it does now, or what it said last. */
 function line(run: Run, task: string, state: TeamState, rows: readonly TimelineRow[]): ReactNode {
   if (state === "failed" || state === "asleep" || state === "stopped") return stateWords(run) ?? "Stopped.";
   if (state === "cancelled") return "It was cancelled.";
-  if (state === "done") return lastWords(rows, run) ?? plainWords(task);
+  if (state === "paused") return "It is paused.";
+  if (state === "between" && stateWords(run)) return stateWords(run);
+  if (state === "done" || state === "between") return lastWords(rows, run) ?? plainWords(task);
   const last = newest(rows).at(-1);
   return last ? <RowTitle row={last.row} /> : plainWords(task);
 }
@@ -182,11 +184,11 @@ function line(run: Run, task: string, state: TeamState, rows: readonly TimelineR
 /** What a large tile has room for: a worker at work shows its last steps, one asleep until when and why over its last
  *  words, one that is done its last words and the files it wrote. All of it is text: no picture and no page is loaded. */
 function Large({ run, task, state, rows, files }: { run: Run; task: string; state: TeamState; rows: readonly TimelineRow[]; files: readonly string[] }) {
-  if (state === "failed" || state === "stopped" || state === "cancelled") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, task, state, rows)}</p>;
-  if (state === "asleep" || state === "done") {
+  if (state === "failed" || state === "stopped" || state === "paused" || state === "cancelled") return <p className={cn("break-words text-lead", state === "failed" && "text-destructive-text")}>{line(run, task, state, rows)}</p>;
+  if (state === "asleep" || state === "done" || state === "between") {
     const said = lastWords(rows, run);
     return <>
-      {state === "asleep" && <p className="flex gap-2 break-words text-lead"><Moon className="mt-0.5 size-4 shrink-0" aria-hidden />{line(run, task, state, rows)}</p>}
+      {(state === "asleep" || (state === "between" && stateWords(run))) && <p className="flex gap-2 break-words text-lead"><Moon className="mt-0.5 size-4 shrink-0" aria-hidden />{line(run, task, state, rows)}</p>}
       {said && <div className="relative min-h-24 flex-1 overflow-hidden"><p className={cn("absolute inset-0 overflow-hidden whitespace-pre-line break-words text-lead leading-relaxed", state === "asleep" && "text-muted-foreground")}>{said}</p></div>}
       {files.length > 0 && <p className="truncate font-mono text-small" title={files.join("\n")}>{files.slice(0, 3).join(" · ")}{files.length > 3 && ` · ${files.length - 3} more`}</p>}
     </>;
