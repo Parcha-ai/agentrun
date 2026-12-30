@@ -206,6 +206,7 @@ const firstJson = (content) => {
   }
 };
 const errorText = (json) => (typeof json.refused === "string" && json.refused) || (typeof json.error === "string" && json.error) || "failed";
+const OMITTED = /^\[\d+ characters, not shown again here: read them in the console\]$/;
 const fetchBytes = (json) => {
   if (typeof json.text === "string") return Buffer.byteLength(json.text);
   if (Array.isArray(json.found)) return json.found.reduce((sum, chunk) => sum + (typeof chunk?.text === "string" ? Buffer.byteLength(chunk.text) : 0), 0);
@@ -276,7 +277,7 @@ export function shownAs(message, tools) {
     if (results.length === 1 && !results[0].is_error) {
       const only = results[0];
       const call = tools.get(only.tool_use_id);
-      if (call?.name === "Write" && typeof call.input.content === "string") {
+      if (call?.name === "Write" && typeof call.input.content === "string" && !OMITTED.test(call.input.content)) {
         return { ...next, tool_use_result: { type: "create", filePath: call.input.file_path, content: call.input.content, structuredPatch: [], originalFile: null } };
       }
       if (call?.name === "WebFetch") {

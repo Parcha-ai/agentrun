@@ -351,6 +351,7 @@ test("display of results: Write, WebFetch, WebSearch, ok: false errors, and mess
   const call = (id, name, input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } }, tools);
   call("w", "mcp__hands__write", { path: "notes.txt", content: "one\ntwo\nthree\n" });
   call("w_bad", "mcp__hands__write", { path: "notes.txt", content: 42 });
+  call("w_omitted", "mcp__hands__write", { path: "big.txt", content: "[140000 characters, not shown again here: read them in the console]" });
   call("f", "mcp__hands__web_fetch", { url: "https://example.org/start" });
   call("s", "mcp__hands__web_search", { queries: ["alpha", "beta"] });
   call("save", "mcp__hands__web_save", { url: "https://example.org/file.bin" });
@@ -362,11 +363,13 @@ test("display of results: Write, WebFetch, WebSearch, ok: false errors, and mess
   assert.deepEqual(shownAs(msg("w", "Wrote 14 bytes to notes.txt"), tools).tool_use_result, {
     type: "create", filePath: "notes.txt", content: "one\ntwo\nthree\n", structuredPatch: [], originalFile: null,
   });
-  // A written file whose call failed, or whose content is no string: unchanged.
+  // A written file whose call failed, whose content is no string, or whose content history omitted: unchanged.
   const writeFailed = msg("w", "Permission denied", true);
   assert.equal(shownAs(writeFailed, tools), writeFailed);
   const writeNonString = msg("w_bad", "Wrote");
   assert.equal(shownAs(writeNonString, tools), writeNonString);
+  const writeOmitted = msg("w_omitted", "Wrote 140000 bytes to big.txt");
+  assert.equal(shownAs(writeOmitted, tools), writeOmitted);
 
   // A page that came.
   assert.deepEqual(shownAs(msg("f", JSON.stringify({ ok: true, status: 200, url: "https://example.org/final", text: "hello world" })), tools).tool_use_result, {
