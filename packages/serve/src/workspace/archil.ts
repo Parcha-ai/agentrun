@@ -174,8 +174,9 @@ const NO_TELL: ProviderTell = { runId: "(unknown)", log: stderrLog };
 const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
-const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+/** What a read of a link says. */
+const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 
 /** A call Archil refused 409 for the whole of the workspace's wait (queueMs): another client held the folder, a
  *  computer's mount of it (Archil's write delegation) or an exec (its checkout). `words` name no path: Archil's own
