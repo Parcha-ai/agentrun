@@ -1,0 +1,282 @@
+// A command an agent runs in its computer, at its runner's stop: it is ended in the computer before the claim lets the
+// computer go or keeps it for the next runner, so nothing of it runs on in the computer the next claim has. The computer
+// is a stand-in whose processes live by themselves, as computerd's do: a
+// closed connection ends none of them. Through the runner, its store and the spec builder pi really uses.
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { readBackOf } from "@parcha/agentrun-computer";
+import { archilControlFetch } from "./archil-control-fake.mjs";
+import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { linkHarnesses } from "./support.mjs";
+import { sleep, until } from "./runner-support.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+// No host model setting or model key from this process reaches the runs below: their model is the loopback gateway's.
+for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
+
+const { openSqliteStore } = await import("../dist/store/index.js");
+const { startRunner } = await import("../dist/runner/runner.js");
+const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
+const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
+const { childLoops } = await import("../dist/runner/run-child-host.js");
+const { routeOf } = await import("../dist/runner/model-route.js");
+const { callComputer } = await import("../dist/computer-channel.js");
+const { ARCHIL_API_KEY_ROW, claimComputer } = await import("../dist/workspace/index.js");
+const { putSealedKey } = await import("../dist/server-keys.js");
+const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
+const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+
+const RUN = "run-1";
+const SEAL_KEY = Buffer.alloc(32, 7);
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const ARCHIL = { diskId: "dsk-0000000000000005", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
+after(closeOpenSessions);
+
+const b64 = (text) => Buffer.from(text).toString("base64");
+
+/** The stand-in's processes: `slow MS NAME` runs MS ms, writes a line to NAME in the run's folder and says "ran NAME";
+ *  `every MS NAME` writes one each MS ms until it is ended; any other command ends at once. Each lives to its own end or a KILL, whoever is connected. `log`: what happened, in order. */
+function processes(root, log) {
+  const all = new Map();
+  const waiting = new Set();
+  const changed = () => { for (const wake of [...waiting]) wake(); };
+  const over = (one, how) => {
+    if (!one.running) return;
+    Object.assign(one, { running: false, endedAt: Date.now() }, how);
+    clearTimeout(one.timer);
+    clearInterval(one.timer);
+    log.push(`${one.id} ${how.signal ? `ended by ${how.signal}` : "ran to its end"}`);
+    changed();
+  };
+  const waitFor = async (done, ms) => {
+    const end = Date.now() + ms;
+    while (!done() && Date.now() < end) await new Promise((resolve) => { const wake = () => { waiting.delete(wake); clearTimeout(timer); resolve(); }; const timer = setTimeout(wake, Math.max(1, end - Date.now())); waiting.add(wake); });
+  };
+  return {
+    all,
+    methods: {
+      "process.start": ({ argv }) => {
+        const one = { id: `p${all.size + 1}`, pid: 40 + all.size, argv, running: true, startedAt: Date.now(), out: "", exitCode: null, signal: null };
+        all.set(one.id, one);
+        const [, how, ms, name] = /(slow|every) (\d+) (\w+\.txt)/.exec(argv.join(" ")) ?? [];
+        log.push(`${one.id} starts${name ? ` ${name}` : ""}`);
+        if (how === "every") {
+          one.timer = setInterval(() => appendFileSync(join(root, name), "a line\n"), Number(ms));
+          return { id: one.id, pid: one.pid };
+        }
+        const run = () => { if (name) { appendFileSync(join(root, name), "ran\n"); one.out = `ran ${name}\n`; } over(one, { exitCode: 0 }); };
+        one.timer = setTimeout(run, Number(ms ?? 1));
+        return { id: one.id, pid: one.pid };
+      },
+      "process.read": async ({ id, stream, offset, waitMs = 0 }) => {
+        const one = all.get(id);
+        await waitFor(() => !one.running, waitMs);
+        const text = stream === "stdout" ? one.out.slice(offset) : "";
+        return { data: b64(text), nextOffset: offset + text.length, dropped: 0, exited: !one.running, size: one.out.length };
+      },
+      "process.signal": ({ id, signal }) => { log.push(`${signal} to ${id}`); const one = all.get(id); if (signal === "KILL") setTimeout(() => over(one, { signal: "KILL" }), 5); return {}; },
+      "process.wait": async ({ id, timeoutMs }) => { const one = all.get(id); await waitFor(() => !one.running, timeoutMs); return { running: one.running, exitCode: one.exitCode, signal: one.signal }; },
+      "process.list": () => ({ processes: [...all.values()].map(({ id, argv, running, exitCode, signal, startedAt, endedAt }) => ({ id, argv, running, exitCode, signal, startedAt, endedAt: endedAt ?? null, pty: false })), truncated: false, next: all.size }),
+    },
+  };
+}
+
+/** A sandbox any runner reaches (Daytona's stand-in), the run's folder copied into it, kept at a runner's stop. */
+function sandboxes(log) {
+  const held = new Map();
+  const box = { held, made: [], roots: new Map() };
+  const gone = { ok: false, error: { code: "gone", message: "the connection was closed" } };
+  box.provider = {
+    id: "fake",
+    version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [],
+    prepareImage: async () => ({ ok: true, value: "agentrun/computer:prepared" }),
+    async list(labels) {
+      const listed = [...held.values()].filter((one) => Object.entries(labels).every(([name, value]) => one.labels[name] === value));
+      return { ok: true, value: listed.map((one) => ({ ref: one.ref, labels: one.labels, state: "running", network: "none" })) };
+    },
+    async create(spec) {
+      const ref = { id: `c${box.made.length + 1}`, name: `c${box.made.length + 1}` };
+      box.made.push(ref.id);
+      const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-command-box-"));
+      box.roots.set(ref.id, root);
+      const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } });
+      const running = processes(root, log);
+      Object.assign(computer.overrides, running.methods);
+      held.set(ref.id, { ref, labels: spec.labels, computer, processes: running.all });
+      return { ok: true, value: ref };
+    },
+    async connect(ref) {
+      let closed = false;
+      const close = async () => { if (!closed) log.push(`connection to ${ref.id} closed`); closed = true; };
+      // As the real client (computer/src/client.ts): a call whose signal is aborted is refused before it is sent, and one in
+      // flight is given up at the abort.
+      const aborted = (method, sent) => ({ ok: false, error: { code: "aborted", message: `${method} was aborted${sent ? "" : " before it was sent"}` } });
+      const call = async (method, params, { signal } = {}) => {
+        if (closed) return gone;
+        if (signal?.aborted) { log.push(`${method} refused: its signal was aborted`); return aborted(method, false); }
+        const answer = held.get(ref.id).computer.client.call(method, params);
+        if (!signal) return await answer;
+        let onAbort;
+        const cut = new Promise((resolve) => { onAbort = () => resolve(aborted(method, true)); signal.addEventListener("abort", onAbort, { once: true }); });
+        try { return await Promise.race([answer, cut]); } finally { signal.removeEventListener("abort", onAbort); }
+      };
+      return { ok: true, value: { client: { call, close }, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close } };
+    },
+    async attach(ref) {
+      const read = await held.get(ref.id).computer.readBack();
+      return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
+    },
+    async release(ref) {
+      log.push(`${ref.id} deleted`);
+      for (const one of held.get(ref.id)?.processes.values() ?? []) if (one.running) { clearTimeout(one.timer); one.running = false; }
+      held.delete(ref.id);
+      return { ok: true, value: undefined };
+    },
+  };
+  return box;
+}
+
+/** What each harness is run on here, and its name for bash. Codex's model is asked at the server's own gateway: one of
+ *  its classic ones, which calls bash by name and so needs no jail for its code mode. */
+const CLAUDE = { model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, env: (url) => ({ ANTHROPIC_BASE_URL: url }) };
+const HARNESSES = {
+  pi: { ...CLAUDE, bash: "bash" },
+  "claude-agent": { ...CLAUDE, bash: "mcp__hands__bash" },
+  codex: {
+    model: { provider: "agent-model", modelId: "gpt-test" }, bash: "bash",
+    env: (url) => ({ AGENT_MODEL_BASE_URL: `${url}/v1`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: "not-a-secret", AGENT_MODEL_PRICE: "1,2,0.5" }),
+  },
+};
+/** What a request to the model holds of its calls' answers, in either API's form. */
+const answersIn = (body) => [
+  ...(body?.messages ?? []).flatMap(({ content }) => (Array.isArray(content) ? content : [])).filter((block) => block?.type === "tool_result").map(({ content }) => (typeof content === "string" ? content : (content ?? []).map(({ text }) => text).join(""))),
+  ...(Array.isArray(body?.input) ? body.input : []).filter((item) => /_call_output$/.test(item?.type ?? "")).map(({ output }) => (typeof output === "string" ? output : JSON.stringify(output))),
+];
+
+/** run-1 in a sandbox any runner reaches, its folder copied into it. The model asks for each of `commands` in turn, the
+ *  next once it was sent the last one's answer, then says "done". `where` runs it: the runner's own loop ("runner"), or a
+ *  process of its own ("process"), as any harness of HARNESSES. */
+async function opened(t, { where, commands, harness = "pi" }) {
+  const log = [], times = [];
+  log.push = (line) => { times.push(Date.now()); return Array.prototype.push.call(log, line); };
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-command-"));
+  // Claude Code and Codex as their first-use installs lay them, from this checkout's own packages: no install runs.
+  await linkHarnesses(dir);
+  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  const [stores, runners, lines, told] = [[server], [], [], []];
+  const { model, env: modelEnv, bash } = HARNESSES[harness];
+  const gw = await startFauxGateway({ call: ({ body }) => {
+    const had = answersIn(body);
+    if (had.length > 0) told.push(had);
+    // A request of the harness's own (a title, a summary) is offered no bash, and is none of the run's.
+    const offered = JSON.stringify(body?.tools ?? []).includes(`"${bash}"`);
+    return offered && had.length < commands.length ? { name: bash, input: { command: commands[had.length] } } : undefined;
+  }, text: "done" });
+  const docker = sandboxes(log);
+  t.after(async () => {
+    for (const runner of runners) await runner.close().catch(() => {});
+    await gw.close();
+    for (const store of stores.reverse()) await store.close().catch(() => {});
+    rmSync(dir, { recursive: true, force: true });
+    // A program left running on purpose ends with the row, before its folder goes.
+    for (const { processes: left } of docker.held.values()) for (const one of left.values()) clearTimeout(one.timer);
+    for (const root of docker.roots.values()) rmSync(root, { recursive: true, force: true });
+  });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } } });
+  await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", `not-a-secret-${"stopped-command"}`);
+  await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
+  await saveArchilSettings(server, ARCHIL);
+  await storeAgentDisk(server, "agent-1", { diskId: ARCHIL.diskId });
+  await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness, model } });
+  await server.flush?.();
+  const disk = Object.assign(new FakeArchilDisk(), { id: ARCHIL.diskId });
+  const control = archilControlFetch();
+  const say = (line) => void lines.push(String(line));
+  const env = { PATH: process.env.PATH, TMPDIR: dir, ...modelEnv(gw.url), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
+  const computerDeps = { kinds: KINDS, providers: { daytona: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none" }), check: { readBackOf }, log: say };
+  const start = async (name) => {
+    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    stores.push(store);
+    const deps = { env, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch }, log: say };
+    const createLoop = where === "process"
+      ? childLoops({ deps, isolation: { kind: "process", why: "a test's runner" }, log: say })
+      : createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) });
+    const runner = startRunner({ store, name, ...TIMING, createLoop, onEvent: () => {} });
+    runners.push(runner);
+    return runner;
+  };
+  const ended = () => until(async () => { const row = await server.runs.get(RUN); return !["queued", "running"].includes(row.state) && row.runner === null && row; }, "the run ends", 60_000)
+    .catch(async (error) => { throw new Error(`${error.message}: ${JSON.stringify(await server.runs.get(RUN))}\n${log.join("\n")}\n${lines.join("\n")}`); });
+  return { log, times, gw, server, docker, disk, start, ended, told, lines };
+}
+
+for (const [where, harness] of [["runner", "pi"], ["process", "pi"], ["process", "claude-agent"], ["process", "codex"]]) {
+  test(`a command still running as its runner stops is ended in the kept computer before the computer is let go of (${harness}, ${where})`, { timeout: 120_000 }, async (t) => {
+    const run = await opened(t, { where, harness, commands: ["slow 8000 once.txt"] });
+    const first = await run.start("runner-a");
+    await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 45_000).catch(async (error) => { throw new Error(`${error.message}\nrun: ${JSON.stringify(await run.server.runs.get(RUN))}\nasked: ${run.gw.requests.map(({ path, body }) => `${path} ${body?.model} ${JSON.stringify([...(body?.tools ?? []), ...(Array.isArray(body?.input) ? body.input : [])].map((one) => one.name ?? one.type))}`).join("; ")}\n${run.lines.join("\n")}`); });
+    const startedAt = Date.now();
+    await first.close();
+    const closed = [...run.log];
+    const closeMs = Date.now() - startedAt;
+    assert.deepEqual((({ state, runner }) => [state, runner])(await run.server.runs.get(RUN)), ["running", null], "handed on once, never failed");
+    await run.start("runner-b");
+    const row = await run.ended();
+    await sleep(Math.max(0, startedAt + 8_500 - Date.now()));
+    t.diagnostic(JSON.stringify({ closeMs, at: run.log.map((line, n) => `${run.times[n] - startedAt} ${line}`), closed, log: run.log, told: run.told.at(-1), lines: run.lines }));
+    assert.equal(row.state, "ended");
+    assert.deepEqual(run.docker.made, ["c1"], "the next runner took the same computer back");
+    assert.ok(!run.log.includes("p1 ran to its end"), "the cut command did not go on");
+    const ended = closed.indexOf("p1 ended by KILL");
+    assert.ok(ended >= 0 && ended < closed.indexOf("connection to c1 closed"), "it was ended before the runner let go of the computer");
+  });
+}
+
+test("a command that writes until it is ended: the runner's stop ends it before the folder's last save, which holds all it wrote", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t, { where: "process", commands: ["every 5 lines.txt"] });
+  const first = await run.start("runner-a");
+  const box = () => join(run.docker.roots.get("c1"), "lines.txt");
+  await until(() => run.log.includes("p1 starts lines.txt"), "the command runs", 60_000);
+  await until(() => existsSync(box()) && readFileSync(box(), "utf8").length > 200, "the command writes", 60_000);
+  await first.close();
+  assert.ok(run.log.includes("p1 ended by KILL"));
+  const saved = [...run.disk.files].find(([key]) => key.endsWith("/lines.txt"))?.[1];
+  assert.equal(Buffer.from(saved ?? "").toString().length, readFileSync(box(), "utf8").length);
+});
+
+for (const where of ["runner", "process"]) {
+  test(`a program the computer's owner started through the API runs on over the runner's stop, which ends the run's own command (${where})`, { timeout: 120_000 }, async (t) => {
+    const run = await opened(t, { where, commands: ["slow 60000 once.txt"] });
+    const first = await run.start("runner-a");
+    await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 60_000);
+    const answer = await callComputer(run.server, RUN, { method: "process.start", params: { argv: ["/bin/sh", "-c", "slow 60000 owner.txt"] } }, { sealKey: SEAL_KEY });
+    assert.deepEqual([answer.ok, answer.value?.id], [true, "p2"], JSON.stringify(answer));
+    await first.close();
+    assert.deepEqual(run.log.filter((line) => /^p\d (starts|ended|ran)|^KILL/.test(line)).slice(-2), ["KILL to p1", "p1 ended by KILL"]);
+    assert.equal(run.docker.held.get("c1").processes.get("p2").running, true);
+  });
+}
+
+test("two stops, one right after the other: the command each one cuts is ended before the next claim's starts", { timeout: 120_000 }, async (t) => {
+  const run = await opened(t, { where: "process", commands: ["slow 20000 one.txt", "slow 20000 two.txt"] });
+  const first = await run.start("runner-a");
+  await until(() => run.log.includes("p1 starts one.txt"), "the first command runs", 60_000);
+  await first.close();
+  const second = await run.start("runner-b");
+  await until(() => run.log.includes("p2 starts two.txt"), "the second command runs", 60_000);
+  await second.close();
+  await run.start("runner-c");
+  assert.equal((await run.ended()).state, "ended");
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.deepEqual(run.log.filter((line) => /^p\d (starts|ended|ran)/.test(line)), ["p1 starts one.txt", "p1 ended by KILL", "p2 starts two.txt", "p2 ended by KILL"]);
+});

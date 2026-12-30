@@ -496,7 +496,7 @@ export async function startInProcessRunner(data, { faux, githubApi, githubWeb, g
   // env then the store's sealed rows; a Docker computer's mounts by where the Docker has the data directory, as the CLI's
   // runner reads it (box-paths.ts dockerPathsForRuns). `computers`: a test's kind registry and provider loader.
   const sealKey = seal.key;
-  const computers = runnerComputers(store, env, sealKey, { dockerPaths: () => dockerPathsForRuns(env, data), hostAddresses: () => hostAddressesOnce(env), ...own });
+  const computers = runnerComputers(store, env, sealKey, { data, dockerPaths: () => dockerPathsForRuns(env, data), hostAddresses: () => hostAddressesOnce(env), ...own });
   let runner;
   let beats = 0;
   try {

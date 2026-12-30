@@ -16,7 +16,9 @@ import type { Context } from "@earendil-works/chord/context";
 import { configure, defineTool, type ModelRef, ROOT_CONVERSATION_ID, type ToolRegistration } from "@earendil-works/pi-durable";
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import { tierModelOf } from "../model.js";
+import { TEAM_TOOL } from "../team.js";
 import { ASK_TOOL } from "../tools.js";
+import { WAKE_TOOL } from "../wake-names.js";
 import { slots } from "../slots.js";
 import { tooLongWords } from "../too-long.js";
 import { durableWait } from "../workflow/pi-versions.js";
@@ -42,8 +44,14 @@ export function routedSubagentTiers(body: { readonly modelTiers?: unknown }, env
 }
 /** How many of a run's children work at once; a call past it waits for a slot. */
 export const SUBAGENT_PARALLEL = 4;
-/** Tools no child is given: a subagent of its own (depth 1), and the person, whom only the run's own conversation asks, and where they are. */
-const NEVER_GIVEN: readonly string[] = [SUBAGENT_TOOL, ASK_TOOL, LIVE_TOOL];
+/** Tools no child is given, each with why: a subagent of its own (depth 1), and what the run's own conversation alone does. */
+const NEVER_GIVEN: ReadonlyMap<string, string> = new Map([
+  [SUBAGENT_TOOL, "subagents go one level deep"],
+  [ASK_TOOL, "only the run itself asks its person"],
+  [LIVE_TOOL, "only the run itself reads where its person is"],
+  [WAKE_TOOL, "only the run's main agent can set a wake: have it say in its answer what to wait for"],
+  [TEAM_TOOL, "only the run's main agent can lead a team: have it say in its answer what another agent should do"],
+]);
 /** A child's instructions: the call's prompt is its whole task. The host supplies the operator section and environment separately. */
 export const SUBAGENT_INSTRUCTIONS = "You are a subagent. The message you are given is your whole task: do it with the tools you have, then answer. Your last message is returned, as it is, to the agent that called you.";
 
@@ -83,9 +91,9 @@ export function boundedAnswer(text: string): string {
 export function chosenTools(asked: readonly string[], options: Pick<SubagentOptions, "granted" | "sessionNames">): { catalog: string[]; names: string[] } | { refused: string } {
   const catalog: string[] = [];
   const names: string[] = [];
-  const offered = options.granted.filter((name) => !NEVER_GIVEN.includes(name));
+  const offered = options.granted.filter((name) => !NEVER_GIVEN.has(name));
   for (const name of asked) {
-    if (NEVER_GIVEN.includes(name)) return { refused: `subagent: a subagent is never given ${name}${name === SUBAGENT_TOOL ? " (subagents go one level deep)" : " (only the run itself asks its person)"}. Nothing ran.` };
+    if (NEVER_GIVEN.has(name)) return { refused: `subagent: a subagent is never given ${name} (${NEVER_GIVEN.get(name)}). Nothing ran.` };
     const found = options.granted.find((granted) => granted === name || options.sessionNames(granted).includes(name));
     if (found === undefined) return { refused: `subagent: ${name} is not one of this agent's tools, so no subagent may have it. A subagent may be given ${offered.length ? offered.join(", ") : "no tool here"}. Nothing ran.` };
     if (!catalog.includes(found)) catalog.push(found);
