@@ -31,6 +31,7 @@ import { RUN_ENDED } from "../dist/runner/codex-front.js";
 import { ChannelBroken, ChannelClosed, ChannelRefused } from "../dist/runner/run-channel.js";
 import { CLAUDE_FRAME_MAX, claudeClient, claudeFrameIn, claudeFrameOut, HISTORY_WITHHELD, withheldMessage } from "../dist/runner/claude-run-screen.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { cliStoppedTurns, openedBy } from "../dist/runner/loop/computer-notes.js";
 import { journalEntries, journalRecords } from "../dist/runner/journal-reader.js";
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
@@ -1080,6 +1081,32 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     await tui.close();
   });
 }
+
+test("out: a history's stopped answers are built again from their fields and each redacted whole; none go with a history withheld", () => {
+  const of = (frame, cut = redact) => JSON.parse(claudeFrameOut({ history: [], open: false, ...frame }, cut, WITHHELD_ANSWER));
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "the key is hold-me", steered: ["u-2", 3], cwd: "/data" }, { id: "u-3", text: 5 }, "words"] }).stopped, [{ id: "u-1", text: "the key is [redacted]", steered: ["u-2"] }]);
+  assert.equal(Object.hasOwn(of({ stopped: [] }), "stopped"), false);
+  // One the redactor leaves no longer JSON has its words withheld.
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "a hold-me b" }] }, (text) => text.replaceAll("hold-me", '"')).stopped, [{ id: "u-1", text: "[redacted]" }]);
+  // A value found only once two are side by side: the frame goes with no conversation at all.
+  const across = (text) => (text.includes("left-half") && text.includes("right-half") ? text.replace(/left-half[\s\S]*right-half/, "[redacted]") : text);
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "left-half" }, { id: "u-2", text: "right-half" }] }, across), { history: [], open: false, error: HISTORY_WITHHELD });
+});
+
+test("the run's record: a person's stop alone leaves a stopped answer, under the first message its turn placed or carried again", () => {
+  const rows = (...all) => all.map(([kind, data], at) => ({ id: at * 10 + 10, kind, data }));
+  const turn = (words, end) => [[KINDS.message, { role: "person", text: "go" }], [KINDS.turnStart, {}], ...(words === undefined ? [] : [[KINDS.message, { role: "model", text: words }]]), [KINDS.turnEnd, end]];
+  const byPerson = { status: "interrupted", byPerson: true };
+  // Its cap (a stop no person made), an error, an answer that ended whole, and a stop before a word: none.
+  const record = rows(...turn("one", byPerson), ...turn("capped", { status: "interrupted", stop: { code: "cap" } }), ...turn("failed", { status: "failed" }), ...turn("whole", { status: "completed" }), ...turn(undefined, byPerson), ...turn("two", byPerson));
+  const turns = cliStoppedTurns(record);
+  assert.deepEqual(turns.map((one) => one.text), ["one", "two"]);
+  const effect = (id, name, ids) => ({ id, kind: "kernel.start", data: { name, input: { ids } } });
+  const [one, two] = turns;
+  // Between the end of the turn before and its own: the first placed; a recovery's carried ids where it placed none.
+  assert.deepEqual(openedBy(turns, [effect(two.at - 1, "place", ["late"]), effect(one.after + 1, "place", ["first"]), effect(one.after + 2, "place", ["steer"]), effect(two.after + 1, "covers", ["carried"])]).map((each) => each.submission), ["first", "carried"]);
+  assert.deepEqual(openedBy(turns, [effect(one.after + 1, "date", ["no"]), effect(two.at + 1, "place", ["after"])]), []);
+});
 
 // An answer a person stops while it is written is not in Claude Code's transcript, so a history names it in a field of its
 // own, off the run's record.
