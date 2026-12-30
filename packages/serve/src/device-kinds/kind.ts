@@ -14,6 +14,9 @@ export interface DeviceKindSpec<Asks extends object = object> {
    *  a question like that. The tool then asks nobody and tells the agent what the kind `needs`.
    *  `redact` covers what a question must not show: words of the agent that it changes are not carried. */
   readonly asks?: { readonly needs?: string; readonly tool: Json; readonly served: Json; read(item: Json, redact: (words: string) => string): Asks | undefined };
+  /** The answer is to the question's own words. One the person can't read whole, for it was covered, cut or run together
+   *  with another, goes out without `wants`, to be answered in words. */
+  readonly whole?: true;
   /** What the answer gives, as the served document says it. */
   readonly given: Json;
   /** The most characters a `given` has as JSON, where the kind needs more than GIVEN_MAX. */

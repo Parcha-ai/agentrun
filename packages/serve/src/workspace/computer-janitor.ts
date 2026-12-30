@@ -66,6 +66,7 @@ import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.j
 import type { ComputerDeps } from "./computer-deps.js";
 import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptPastEnd, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
+import { sweepOffload } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
 import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js";
 import { providerKeys } from "./resolve-computer.js";
@@ -858,6 +859,9 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   const once = (): Promise<void> =>
     alone(async (secrets) => {
       await keptPass(secrets);
+      // Before the sweep: a second computer's own row is closed by its own pass (offload-computer.ts).
+      const { settings } = deps.store;
+      if (settings) await sweepOffload(deps as typeof deps & { readonly store: { readonly settings: typeof settings } }).catch((error: unknown) => deps.log(`the computer janitor could not look for second computers: ${redactedProviderText(error instanceof Error ? error : String(error), [...secrets])}`));
       // An empty disk scan shouldn't keep a finished provider sweep open through the next tick.
       // Start both together and wait for both even if one fails, so passes never overlap.
       const [disks, boxes] = await Promise.allSettled([

@@ -169,7 +169,7 @@ describe("Race: the runs one race:<label> label groups, side by side", () => {
     for (let i = 0; i < 100 && calls < 2; i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     for (let i = 0; i < 40; i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     expect(calls).toBe(2);
-    expect(host.querySelector("[data-race-lane='r1'] header")?.textContent).toContain("Completed");
+    expect(host.querySelector("[data-race-lane='r1'] header")?.textContent).toContain("Resting");
   });
 
   it("a lane whose run fails to read after three tries says so, and reads again when asked", async () => {
@@ -187,7 +187,7 @@ describe("Race: the runs one race:<label> label groups, side by side", () => {
     await act(async () => { note()!.querySelector("button")!.click(); });
     for (let i = 0; i < 20 && note(); i++) await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
     expect(note()).toBeNull();
-    expect(host.querySelector("[data-race-lane='r1'] header")?.textContent).toContain("Completed");
+    expect(host.querySelector("[data-race-lane='r1'] header")?.textContent).toContain("Resting");
   });
 
   it("a lane's cost shows against its cap", async () => {

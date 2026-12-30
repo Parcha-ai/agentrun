@@ -6,7 +6,7 @@
 import { CapRefused } from "./errors.js";
 import type { InputRead } from "../../booking.js";
 import { cachedOf, FIT_TOLERANCE, inputBound, mostOutput, outputAsked, outputLeast, pricingOf, readInputPrice, requestPrice, STOP_ALLOWANCE_TOKENS, thinkingWithin } from "./price.js";
-import { capReachOf, typicalCost, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
+import { capReachOf, typicalCost, typicalForWork, workNeedsFor, WRAP_UP_STEP0_ANSWER_TOKENS, wrapUpDue, wrapUpWords } from "./wrap-up.js";
 import { allowanceRefusal, noCeiling, noPrice, noToolPrice, paidRefusal, roomLeftUsd, roomRefusal, unknownHeld, unknownSpend, unmeasured } from "./words.js";
 import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js";
 
@@ -15,7 +15,7 @@ import type { AllowanceRoom, ModelCapRequest, ToolCapRequest } from "./types.js"
  *  streams (serve's wrap-up reserve: one typical step and one least answer); judgeModel says how it limits the output.
  *  `room`: on a run with allowances, what the step may draw (its provider's allowance left, then the pool left): what is
  *  left to it in place of the cap less the run's spend and holds, and refused in allowanceRefusal's words. */
-export type JudgeState = { capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom; spentAtMost?: true };
+export type JudgeState = { costs?: readonly number[]; capUsd: number; spentUsd: number | null; heldUsd: number | null; keepUsd?: number; room?: AllowanceRoom; spentAtMost?: true };
 /** The state once both figures are known. */
 type Known = JudgeState & { spentUsd: number; heldUsd: number };
 
@@ -51,14 +51,13 @@ export function priced(request: ModelCapRequest) {
 
 /** RefusalFigures.freshNeedsUsd: `request` at its bounds by itself, none of its input cached, on the price tier that input
  *  reaches. */
-function freshNeeds({ alone, cachedInputTokens: _cached, ...request }: ModelCapRequest, needsUsd: number): number | undefined {
+function freshNeeds({ alone, cachedInputTokens: _cached, ...request }: ModelCapRequest, needsUsd: number) {
   if (alone === undefined) return undefined;
-  const p = priced({ ...request, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }), ...(alone.outputTokensAsked === undefined ? {} : { outputAsked: alone.outputTokensAsked }) });
-  const usd = p?.cost(p.least);
-  return isFigure(usd) ? Math.max(usd, needsUsd) : undefined;
+  const p = requestFigures({ ...request, inputTokens: alone.inputTokensMax, ...(alone.outputTokensLeast === undefined ? {} : { outputTokensLeast: alone.outputTokensLeast }), ...(alone.outputTokensAsked === undefined ? {} : { outputAsked: alone.outputTokensAsked }) });
+  return p && isFigure(p.leastUsd) ? { ...p, leastUsd: Math.max(p.leastUsd, needsUsd) } : undefined;
 }
 
-function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost }: Known): Judged {
+function judgeModel(request: ModelCapRequest, { costs = [], capUsd, spentUsd: spent, heldUsd: held, keepUsd, room, spentAtMost: atMost }: Known): Judged {
   // A request on a person's subscription plan (CapModel.plan) is billed to the plan, never in dollars: held at $0, its
   // output never limited (the plan's own limits apply), and admitted at any known spend, even one at the cap. Whatever else the run pays for (a
   // paid tool, a model on a key) is judged as ever, so the cap still holds every dollar.
@@ -90,7 +89,11 @@ function judgeModel(request: ModelCapRequest, { capUsd, spentUsd: spent, heldUsd
   if (output === undefined) {
     const { text, figures } = room ? allowanceRefusal(capUsd, spent, held, room, p.cost(p.least)) : roomRefusal(capUsd, spent, held, p.cost(p.least), atMost);
     const fresh = freshNeeds(request, p.cost(p.least));
-    throw new CapRefused(text, { forGood: false, spentUsd: spent, figures: fresh === undefined ? figures : { ...figures, freshNeedsUsd: fresh } });
+    if (!fresh) throw new CapRefused(text, { forGood: false, spentUsd: spent, figures });
+    const work = workNeedsFor(fresh, typicalForWork(costs, fresh), spent, held);
+    throw new CapRefused(text, { forGood: false, spentUsd: spent, figures: {
+      ...figures, freshNeedsUsd: fresh.leastUsd, ...(work === undefined ? {} : { freshStep0Usd: fresh.step0Usd, workNeedsUsd: work }),
+    } });
   }
   const heldUsd = p.cost(output);
   // A stop counts what streamed and the allowance, with its input: as its answer reported it when it did (its cache read

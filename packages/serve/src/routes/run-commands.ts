@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
-import { BODY_FIELDS, MESSAGE_FIELDS } from "../body-fields.js";
+import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
@@ -25,8 +25,7 @@ import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
-import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
-import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
+import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
@@ -123,13 +122,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
-    // The host's own stop, no person's: the run's goal stays (going-on.ts).
-    const said = kind === "stop" ? url.searchParams.get("by_host") : null;
-    if (said !== null && said !== "true" && said !== "false") throw invalid([{ field: "by_host", reason: "wrong_type", message: "by_host is true or false" }]);
-    if (said !== null && !byHost(req)) throw goalHostOnly();
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(said === "true" ? { by_host: true } : {}) };
+    // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
+    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(said === "true" ? { byHost: true as const } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -147,7 +143,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
     // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
     const trigger = await store.triggers.get(origin.trigger_id);
-    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && (text.startsWith(WAKE_WORDS) || text.startsWith(GOAL_OPENS)))) return undefined;
+    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
     if (request.lastMessageId !== undefined) return end(now, request);
     try {
       return await end(now, { ...request, lastMessageId: messageId });
@@ -157,7 +153,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked, or its host (`request.byHost`). */
+  /** Ends `run`'s turn and its wakes, for the person who asked. */
   async function stopRun(run: RunMoment, request: EndRequest) {
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
@@ -260,15 +256,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (hostFiring && req.headers["idempotency-key"] !== undefined) throw invalid([{ field: "trigger_firing", reason: "not_allowed", message: "A message for a trigger firing is keyed by the firing, and a second delivery answers its message: send it without Idempotency-Key." }]);
     // Resolution may fence an absent key without entering the write callback. Check the
     // message shape first, leaving turn eligibility and launch secrets to a fresh write.
-    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
+    const extra = [...unknownFields(body, [...MESSAGE_FIELDS, ...PASSED_OVER, "trigger_firing", ...(byHost(req) ? ["expected_turn_id"] : [])]), ...(hostFiring ? (["said", "learn"] as const).filter((field) => body[field] !== undefined).map((field) => ({ field, reason: "not_allowed", message: `A message for a trigger firing is the trigger's, and learning keeps it as the trigger's: send it without ${field}.` })) : [])];
     if (extra.length) throw invalid(extra);
     // `revision`: the run goes on with that version of its agent, the host's decision alone.
     const versioned = body.revision !== undefined;
     if ((versioned || body.effort !== undefined) && !byHost(req)) throw new ApiError("forbidden", HOST_REVISION_ONLY, { fields: [{ field: versioned ? "revision" : "effort", reason: "forbidden", message: HOST_REVISION_ONLY }] });
-    if (body.goal !== undefined && !byHost(req)) throw goalHostOnly();
-    const goalSaid = goalIssues(body.goal, sent.model_key !== undefined);
-    if (goalSaid.length) throw invalid(goalSaid);
-    const says = goalRow(body.goal, sent.model_key !== undefined);
     const versionIssues = revisionBodyIssues(body);
     if (versionIssues.length) throw invalid(versionIssues);
     // `model_access`: the run leaves its host's model login for the key this message hands, or goes on at a newer sign-in
@@ -358,7 +350,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const now = versioned ? await needRun(run.id) : run;
           const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
           const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
-          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
         });
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
@@ -438,7 +430,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           env,
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
-          ...(secrets.model !== undefined ? { newKey: { beside } } : {}), says,
+          ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),

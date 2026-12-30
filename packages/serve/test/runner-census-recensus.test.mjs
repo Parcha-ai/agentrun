@@ -1,9 +1,9 @@
 // A run whose end made no census (none within censusMs, or one that failed) writes "unscanned" in the place of the
 // secrets it erased, and its files are withheld from a cut read after it. That marker is recoverable: it holds a keyed
-// MAC of each value the end erased (never a value) and the census before it (run-census.ts CensusMarker). Three paths
+// MAC of each value the end erased (never a value) and the census before it (run-census.ts CensusMarker). Two paths
 // count the files again and write the census in the marker's place: the runner's one retry in the background, with the
-// values it opened before the end erased them; an operator's `agentrun-serve recensus` (recensusRun), with the values
-// handed again; and a continued run's next end, with the values its message handed. Each is written only while the
+// values it opened before the end erased them; and an operator's `agentrun-serve recensus` (recensusRun), with the values
+// handed again. A continued run's next end leaves the marker. Each is written only while the
 // launch still holds that exact marker and no sealed secrets (Runs.recensus). Over a real store and the Archil fake (a
 // Mode 2 run, as in the incident this answers); nothing leaves this machine.
 import assert from "node:assert/strict";
@@ -89,7 +89,7 @@ async function mode2Run(t) {
   });
   // The server's log of Archil's own words, which the cut read's and the census's workspace say, kept off the test's.
   const options = { data: dir, sealKey, env: ENV, makeDisk: () => disk, log: () => {} };
-  return { store, dir, sealKey, gate, options, census: runCensus(store, options) };
+  return { store, dir, sealKey, gate, disk: fake, options, census: runCensus(store, options) };
 }
 
 /** Runs run-1 to its end on a runner under `census` (censusMs `censusMs`), and the runner's events, collected until
@@ -350,17 +350,22 @@ test("markerOver keeps the last census and every value no census counted since; 
   assert.equal(first.includes(TOOL_KEY), false);
 });
 
-test("a continued run whose earlier end left the marker takes a full census at its next end when its message hands the same values", { timeout: 30_000 }, async (t) => {
+test("a continued run whose earlier end left the marker is not counted at its next end, though its message hands the same values: the marker stays, not locked, and an operator counts it", { timeout: 60_000 }, async (t) => {
   const run = await endedUnscanned(t);
-  await run.store.runs.reopen("run-1", { kind: "steer", body: { text: "Go on." } }, { launchSealed: sealRunLaunch(run.sealKey, "run-1", { keys: { TOOL_KEY } }) });
-  const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
-  const made = events.find((event) => event.type === "census");
-  assert.ok(made, JSON.stringify(events.filter((event) => event.type.startsWith("census"))));
-  await turnEnded(run);
-  assert.equal(made.retry, undefined, "its end's own census");
-  const launch = await run.store.runs.launchWithCensus("run-1");
-  assert.ok(JSON.parse(launch.census).files[pathMac(run.sealKey, "notes.md")], `a real census: ${launch.census}`);
+  run.disk.files.set(`${runKey("agent-1", "run-1")}/other.txt`, Buffer.from(`other ${OTHER_KEY}\n`));
+  for (const text of ["Go on.", "And on."]) {
+    await run.store.runs.reopen("run-1", { kind: "steer", body: { text } }, { launchSealed: sealRunLaunch(run.sealKey, "run-1", { keys: { TOOL_KEY } }) });
+    const events = await endRun(t, run, { completes: true, censusMs: 5_000, done: (events) => events.some((event) => event.type === "census" || event.type === "census-failed") });
+    assert.deepEqual(events.filter((event) => event.type.startsWith("census")).map((event) => [event.type, event.cause]), [["census-failed", "uncounted"]], "no census and no retry");
+    await turnEnded(run);
+    const { census } = await run.store.runs.launchWithCensus("run-1");
+    assert.deepEqual(JSON.parse(census), { unscanned: 1, held: [heldMac(run.sealKey, TOOL_KEY)], prior: null });
+    for (const path of ["notes.md", "other.txt"]) assert.deepEqual(await cutRead(run, path), [403, "forbidden"], path);
+  }
+  const done = await recensusRun(run.store, "run-1", recensusValues(JSON.stringify({ keys: { TOOL_KEY }, values: [OTHER_KEY] })), run.options);
+  assert.equal(done.written, true, JSON.stringify(done));
   assert.deepEqual(await cutRead(run, "notes.md"), [200, "key [redacted] end\n"]);
+  assert.deepEqual(await cutRead(run, "other.txt"), [200, "other [redacted]\n"]);
 });
 
 test("a continued run whose message hands other values than the marker held writes the marker again, holding both and locked, and says why; a later message can't count it, even with the right values: only an operator can", { timeout: 60_000 }, async (t) => {

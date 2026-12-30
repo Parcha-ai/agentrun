@@ -42,6 +42,11 @@ export const noneInPlaceWords = (why: string): string => `The computer was lost,
 export const cutInCallWords = (replaced: boolean): string =>
   `The connection to the computer was cut while this call ran. ${MAY_HAVE_RUN} The next call goes on once the connection is back. ${replaced ? CHECK_FIRST : LOOK_AGAIN}`;
 
+/** The answer of a call that changes something, sent on a connection that stood and answered nothing until another took
+ *  its place: the computer runs what reached it, whoever listens, so nobody knows how far this one came. */
+export const unansweredInCallWords = (replaced: boolean): string =>
+  `No answer to this call came back from the computer. It may have run to its end, it may still be running, and it was not run again. The computer is the same one, on a new connection. ${replaced ? "Look at what this call did before you run it again." : LOOK_AGAIN}`;
+
 /** The answer of a call outside the run's tool calls while the claim waits for the connection to `name`. */
 export const waitingWords = (name: string): string => `the connection to the computer ${name} was cut, and it is not back yet`;
 

@@ -19,7 +19,6 @@ import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { ApiError } from "./errors.js";
-import { GOAL_OPENS } from "./run-wakes.js";
 import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
 import { type CallContext, callContexts, effectContext, rowOutput } from "./share-context.js";
@@ -243,13 +242,15 @@ const RUNNER_NAMED: readonly (readonly [RegExp, string])[] = [
 ];
 
 const GOES_ON = "The run goes on.";
+/** How the message of a wake that an earlier version's server set opens. */
+const GOAL_OPENS = "The server woke you because the goal you were given is still open. ";
 
 function rowsShared(rows: readonly unknown[]): unknown[] {
   return rows.flatMap((row) => {
     if (row === null || typeof row !== "object" || Array.isArray(row)) return [row];
     const { kind, summary, origin, text } = row as Record<string, unknown>;
     if (kind !== "phase" || typeof summary !== "string") return [row];
-    // The server's own wake: a share says that the run goes on, not why, which is the owner's alone.
+    // Such a wake: a share says that the run goes on, not why, which is the owner's alone.
     if (origin === "trigger" && typeof text === "string" && text.startsWith(GOAL_OPENS)) return [{ ...row, summary: `${summary.split(": ", 1)[0]}: ${GOES_ON}`, text: GOES_ON }];
     const named = RUNNER_NAMED.find(([pattern]) => pattern.test(summary));
     // Sandbox policy is for the owner. Keep the anonymized claim row and omit standalone

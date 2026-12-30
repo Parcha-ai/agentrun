@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDrive } from "../dist/kernel/index.js";
-import { clip, failureText, placeSubmissions, recoveryNote, toolBridge } from "../dist/process/index.js";
+import { clip, contextNote, failureText, NativeJournal, placeSubmissions, recoveryNote, toolBridge } from "../dist/process/index.js";
 import { memorySessionStore } from "../dist/testing.js";
 
 const FACE = "\u{1F600}";
@@ -23,13 +23,71 @@ test("an interrupted call's partial output ends at a whole character", () => {
 test("a recovery note's prompt and tool output end at whole characters", async () => {
   const store = memorySessionStore();
   const first = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
-  await first.submit({ id: "s1", kind: "prompt", text: `pppp${FACE}qqq` });
+  await first.submit({ id: "s1", kind: "prompt", text: `${'p'.repeat(995)}${FACE}qqq` });
   await placeSubmissions(first, [first.pending()[0]]);
   const read = { name: "read_page", description: "read", inputSchema: { type: "object" }, replay: "safe", execute: async () => `oooo${FACE}rrr` };
   await toolBridge(first, [read], { live: false }).call("read_page", {}, "c1");
   const next = await openDrive({ writer: await store.open("cut"), signal: new AbortController().signal });
-  const { text } = recoveryNote(next.state(), { clipChars: 5, prompts: true });
+  const { text } = recoveryNote(next.state(), { clipChars: 5, prompts: true, maxBytes: 2_000 });
   assert.ok(text.isWellFormed(), JSON.stringify(text));
-  assert.match(text, /> pppp… \[5 more characters\]/);
+  assert.match(text, /> p{995}… \[5 more characters\]/);
   assert.match(text, /oooo… \[5 more characters\]/);
+});
+
+test("a recovery note says whose each message is when the user did not write it", async () => {
+  const store = memorySessionStore();
+  const first = await openDrive({ writer: await store.open("whose"), signal: new AbortController().signal });
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  await first.submit({ id: "s1", kind: "prompt", text: "a new order", origin: outside });
+  await placeSubmissions(first, [first.pending()[0]]);
+  await first.submit({ id: "s2", kind: "followUp", text: "the cap was raised", origin: { kind: "server", reason: "cap_raised" } });
+  await first.submit({ id: "s3", kind: "followUp", text: "count the herons" });
+  const next = await openDrive({ writer: await store.open("whose"), signal: new AbortController().signal });
+  const { text } = recoveryNote(next.state(), { prompts: true, maxBytes: 2_000 });
+  assert.ok(text.includes("The messages in that turn:\n(brought by a trigger, not the user's words:)\n> a new order\n"), text);
+  assert.ok(text.endsWith("New messages since then:\n(from the host, not the user's words:)\n> the cap was raised\n(from the user:)\n> count the herons"), text);
+});
+
+test("a recovery note sets each message under its own writer, and names none when the user wrote them all", async () => {
+  const outside = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: false };
+  const mixed = [["the cap was raised", { kind: "server", reason: "cap_raised" }], ["count the herons"], ["a new order", outside], ["and the storks"]];
+  const told = [
+    "(from the host, not the user's words:)\n> the cap was raised",
+    "(from the user:)\n> count the herons",
+    "(brought by a trigger, not the user's words:)\n> a new order",
+    "(from the user:)\n> and the storks",
+  ].join("\n");
+  const noteOf = async (id, messages) => {
+    const store = memorySessionStore();
+    const first = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+    for (const [n, [text, origin]] of messages.entries()) await first.submit({ id: `placed-${n}`, kind: n ? "followUp" : "prompt", text, ...(origin && { origin }) });
+    await placeSubmissions(first, first.pending());
+    for (const [n, [text, origin]] of messages.entries()) await first.submit({ id: `since-${n}`, kind: "followUp", text, ...(origin && { origin }) });
+    const next = await openDrive({ writer: await store.open(id), signal: new AbortController().signal });
+    return recoveryNote(next.state(), { prompts: true, maxBytes: 4_000 }).text;
+  };
+  const text = await noteOf("mixed", mixed);
+  assert.ok(text.includes(`The messages in that turn:\n${told}\n\n`), text);
+  assert.ok(text.endsWith(`New messages since then:\n${told}`), text);
+  const own = await noteOf("own", [["count the herons"], ["and the storks"]]);
+  assert.ok(own.includes("The user's message in that turn:\n> count the herons\n> and the storks\n\n"), own);
+  assert.ok(own.endsWith("New messages since then:\n> count the herons\n> and the storks"), own);
+});
+
+test("a note of many short messages between long results stays within its bound, what it says is left out counted", async () => {
+  const store = memorySessionStore();
+  const drive = await openDrive({ writer: await store.open("many"), signal: new AbortController().signal });
+  const read = { name: "read_page", description: "read", inputSchema: { type: "object" }, replay: "safe", execute: async () => "o".repeat(1_900) };
+  const tools = toolBridge(drive, [read], { live: false });
+  for (let i = 0; i < 600; i++) {
+    await drive.submit({ id: `s${i}`, kind: "prompt", text: `short ${i}.` });
+    await placeSubmissions(drive, [drive.pending()[0]]);
+    await tools.call("read_page", {}, `c${i}`);
+  }
+  const journal = new NativeJournal(drive);
+  journal.message({ type: "turn", status: "completed" });
+  await journal.flush();
+  const note = contextNote(drive.state());
+  assert.ok(Buffer.byteLength(note) <= 81_000, `${Buffer.byteLength(note)} bytes`);
+  assert.ok(note.includes("- user: short 0.\n") && note.includes("- user: short 599."), "the first and the newest are there");
 });

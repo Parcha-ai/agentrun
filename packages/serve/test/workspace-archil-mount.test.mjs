@@ -165,7 +165,7 @@ test("archil attach across the run channel: the run's process hands its check to
   }
 });
 
-test("archil attach: only a copied folder's command past its limit answers before its end is seen; a mounted folder's waits for it", { timeout: 60_000 }, async () => {
+test("archil attach: a command past its limit answers before its end is seen, in a copied folder and in a mounted one, and the log says what the wait behind the answer met", { timeout: 60_000 }, async () => {
   /** A command with a limit of 500 ms whose end the computer says 8 seconds after its start; a wait for it asked before
    *  that fails. */
   const run = async (back, check) => {
@@ -198,11 +198,11 @@ test("archil attach: only a copied folder's command past its limit answers befor
     run(() => ({ kind: "sync", epoch: EPOCH }), { readBackOf: copyReadBackOf, epoch: EPOCH, sync: true }),
     run((disk) => ({ kind: "archil", disk: disk.id, region: REGION, folder: runKey(AGENT, RUN), exclusive: true, epoch: EPOCH }), CHECK),
   ]);
-  assert.ok(mount.took >= 7_900, `a mounted folder answered after ${mount.took} ms, before the command's end`);
-  assert.deepEqual([mount.signal, mount.timedOut, mount.note, mount.lines], ["SIGKILL", true, undefined, []]);
-  assert.ok(copy.took < 7_500, `a copied folder answered after ${copy.took} ms`);
-  assert.deepEqual([copy.signal, copy.timedOut], [null, true]);
-  assert.match(copy.note, /has not confirmed that it ended/);
-  assert.equal(copy.lines.length, 1, "what the wait behind the answer met is said on the run's log");
-  assert.match(copy.lines[0], new RegExp(` event=command_end_sync_failed run=${RUN} code=gone level=warn$`));
+  for (const [folder, one] of Object.entries({ copied: copy, mounted: mount })) {
+    assert.ok(one.took < 7_500, `a ${folder} folder answered after ${one.took} ms`);
+    assert.deepEqual([one.signal, one.timedOut], [null, true], folder);
+    assert.match(one.note, /has not confirmed that it ended/, folder);
+    assert.equal(one.lines.length, 1, `${folder}: what the wait behind the answer met is said on the run's log`);
+    assert.match(one.lines[0], new RegExp(` event=command_end_sync_failed run=${RUN} code=gone level=warn$`));
+  }
 });

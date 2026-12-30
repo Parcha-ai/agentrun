@@ -46,6 +46,7 @@ import { ownWords } from "./provider-error-words.js";
 import { existingComputerIssues } from "../existing-computer-rules.js";
 import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
+import { besideOffload, offloadComputers, type OffloadComputers, withOffload } from "./offload-computer.js";
 import { filesKeepWords } from "./own-disk.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork, NetworkRefused } from "../computer-network.js";
@@ -311,10 +312,14 @@ export function computerSpecOf(env: KeyEnv): ComputerForClaimDeps["spec"] {
     }
     // The setting's configuration's image (Orgo's `windows`), else the kind's; none for a vendor that prepares its own.
     const image = configured ?? imageOf(entry, kind);
+    // Give the runner a minute to release a hosted phone before its provider ends it.
+    const lifetimeMs = kind === "phone" && entry.calls && run.holdSeconds !== undefined
+      ? Math.min(run.holdSeconds + 60, entry.calls.maxSessionSeconds) * 1000
+      : COMPUTER_LIFETIME_MS;
     return {
       ...(image === undefined ? {} : { image }),
       // The leak bound, within the longest the provider makes (E2B's is an hour): a longer one it refuses at create.
-      lifetimeMs: Math.min(COMPUTER_LIFETIME_MS, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
+      lifetimeMs: Math.min(lifetimeMs, run.maxLifetimeMs ?? COMPUTER_LIFETIME_MS),
       network,
       // The size of a computer on this machine's container engine, the operator's (dockerLimitsOf), with an agent's own
       // listed image's size over it (listedImagesOf); a vendor's sizes itself.
@@ -447,15 +452,23 @@ export const computerReachNote = ({ kind, reach }: { readonly kind: "sandbox" | 
  *  launch row when the claim does not say, then computerForClaim. A run whose row is gone has no computer. */
 export const claimComputer = async (
   launch: Omit<ClaimLaunch, "server" | "startedAt">,
-  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch"> },
+  store: Parameters<typeof computerForClaim>[1] & { readonly settings: Store["settings"]; readonly runs: Pick<Store["runs"], "get" | "launch" | "workspace"> },
   deps: ComputerForClaimDeps,
-): Promise<ClaimComputer> => {
+): Promise<ClaimComputer & { readonly offload?: OffloadComputers }> => {
+  // The run's second computer (offload-computer.ts) beside its own: what an earlier claim left of one is let go from here on.
+  let second: OffloadComputers | undefined;
+  // The run's own computer alone is made with its hold's duration (below).
+  let claimDeps: ComputerForClaimDeps = deps;
+  const beside = async (own: ClaimLaunch) => {
+    second = offloadComputers(own, store, deps);
+    return withOffload(await computerForClaim(own, store, besideOffload(claimDeps, () => second)), second);
+  };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
   const identified: ClaimLaunch = { ...launch, server: await serverIdOf(store), startedAt: row.startedAt };
   const kept = (await store.runs.launch(launch.runId)).body;
-  // A machine somebody else made, in place of the agent's own setting. A launch that names one this server can't read
-  // gets no computer: never another in its place.
+  // A machine somebody else made, in place of the agent's own setting, and with no second computer beside it (offload).
+  // A launch that names one this server can't read gets no computer: never another in its place.
   const named = readLaunchBody(kept);
   if (named?.existingComputer) {
     const revision = await store.agents.revision(row.revisionId);
@@ -468,15 +481,20 @@ export const claimComputer = async (
     return existingForClaim(identified, named.existingComputer, row, store, deps);
   }
   if ((kept as { existing_computer?: unknown } | null)?.existing_computer !== undefined) throw refused(`Run ${launch.runId}'s launch names a computer this server can't read, so no computer is made for it.`);
-  if (identified.boxAllow !== undefined) return computerForClaim(identified, store, deps);
+  // Use the original duration on every retry of a create, even when its deadline is close.
+  const holdSeconds = named?.hold?.cap?.seconds;
+  if (holdSeconds !== undefined) claimDeps = {
+    ...deps,
+    spec: (entry, kind, run, image) => deps.spec(entry, kind, { ...run, holdSeconds }, image),
+  };
+  if (identified.boxAllow !== undefined) return beside(identified);
   // An egress there that this server does not read (a later server's value, or a damaged field: run-egress.ts
   // egressUnread) makes no computer: readLaunchBody reads it as none, and the list in its place is not what the run asked.
   if (egressUnread(kept)) throw refused(`Run ${launch.runId}'s launch names an egress this server does not read, so no computer is made for it: a server that reads it can run it.`);
-  const body = readLaunchBody(kept);
-  const boxAllow = body?.boxAllow;
+  const boxAllow = named?.boxAllow;
   // Its egress is read from the same launch (run-launch.ts egress): "open" only where a server token's start set it.
-  const egress = body?.egress ? { egress: body.egress } : {};
-  return computerForClaim(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(body?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress }, store, deps);
+  const egress = named?.egress ? { egress: named.egress } : {};
+  return beside(boxAllow === undefined ? { ...identified, ...egress } : { ...identified, boxAllow, ...(named?.boxAllowSet ? { boxAllowSet: true as const } : {}), ...egress });
 };
 
 /** The kind registry a claim composed with `options` resolves a setting against: a test's own, else the computer

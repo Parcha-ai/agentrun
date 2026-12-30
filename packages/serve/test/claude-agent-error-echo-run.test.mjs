@@ -469,7 +469,7 @@ for (const [what, press, marked] of [
       attached: { held: () => false },
       ...(press ? {} : { closing: async ({ escape }) => escape() }),
       drive: async (at) => { await hung; await press?.(at); await at.interrupt(); },
-      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end" || kind === "agentrun.going_on").map(({ kind, data }) => [kind, data.state, data.brokeOff, data.byItself]); },
+      read: async (dir) => { ends = (await journalOf(dir, "run-1")).filter(({ kind }) => kind === "agentrun.end").map(({ kind, data }) => [kind, data.state, data.brokeOff, data.byItself]); },
     });
     assert.deepEqual([out.state, ends], ["stopped", [["agentrun.end", "stopped", marked ? true : undefined, marked ? true : undefined]]]);
   });
