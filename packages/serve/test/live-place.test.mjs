@@ -21,7 +21,8 @@ import { attachCheck, attachMessage, attachWrote } from "../dist/runner/codex-ru
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { withoutFaux } from "../dist/model.js";
-import { ofStore, runnerLoop, startRunnerProcess } from "../dist/runner/main.js";
+import { runnerBeside } from "../dist/runner/beside.js";
+import { besideRunEnv, ofStore, runnerLoop, startRunnerProcess } from "../dist/runner/main.js";
 import { fauxEnvOf } from "../dist/server.js";
 import { askPersonWith } from "../dist/tools.js";
 import { momentOverStore } from "../dist/store-view.js";
@@ -928,7 +929,8 @@ for (const times of [0, 4]) test(`an answer that shares, taken by a runner not t
   await run.share();
   assert.ok(await run.kept());
   await apart(t, { data, store }, {}, failing(times));
-  await until(async () => !(await run.kept()), LONG_MS);
+  await until(async () => (await store.runs.get(run.id)).runner === "runner-apart", LONG_MS);
+  await until(async () => !(await run.kept()));
   await over(run.put({ latitude: 52.51, at: at(10) }), "other");
   await run.step("heard");
   await follow(api, run.id, ["completed"]);
@@ -980,10 +982,35 @@ test("a sharing begun under a runner told that its server offers it ends as one 
   assert.ok(await run.kept());
   // Its store fails as it claims the run, and it tries again.
   await apart(t, { data, store }, {}, failing(2));
-  await until(async () => !(await run.kept()), LONG_MS);
+  await until(async () => (await store.runs.get(run.id)).runner === "runner-apart", LONG_MS);
+  await until(async () => !(await run.kept()));
   await over(run.put({ latitude: 52.5, at: at(60_000) }), "other");
   await run.step("Bye.");
   await follow(api, run.id, ["completed"]);
+});
+
+test("a runner beside its server that can't read that server's facts as it claims the run ends the sharing, and the person's client is told", { timeout: 300_000 }, async (t) => {
+  const { api, data, serverFacts, start } = await setup(t, { ...ON, runner: false });
+  let gone = false;
+  const facts = () => {
+    if (gone) throw new Error("the facts are not there");
+    return serverFacts();
+  };
+  const runner = await runnerBeside(data, { env: besideRunEnv(withoutFaux(process.env), fauxEnvOf({ faux })), serverFacts: facts });
+  t.after(() => runner.close());
+  const run = await start(live);
+  await run.share();
+  await run.works();
+  await run.step("ask");
+  await follow(api, run.id, ["input_required"]);
+  assert.ok(await run.kept(), "a claim with facts, and the question after it, end nothing");
+  gone = true;
+  await answered(run.post([{ question: 0, text: "Left." }]), 202);
+  // Its loop reads the facts too: the run fails there, which alone would end the sharing as done.
+  await follow(api, run.id, ["completed", "failed"]);
+  assert.equal((await run.view()).status, "failed");
+  assert.equal(await run.kept(), undefined);
+  await over(run.put({ latitude: 52.51, at: at(60_000) }), "other");
 });
 
 test("a runner still told so, beside a server that has it off: the question reaches the person as one for a single place, and nothing begins", { timeout: 120_000 }, async (t) => {
