@@ -16,7 +16,7 @@ import xterm from "@xterm/headless";
 import { runLocal } from "../lib/cli.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PI, PI_MODEL } from "../lib/pi.mjs";
-import { checkout } from "./pane-support.mjs";
+import { checkout, terminalEnds } from "./pane-support.mjs";
 import { scratch } from "./support.mjs";
 
 const TOKEN = "pi-cli-test-token-0123456789";
@@ -90,7 +90,10 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
       if (onCreate) return onCreate(entry, { req, res, json, seen });
       return json(201, { run_id: "run-7", status: "queued" });
     }
-    if (req.method === "GET" && req.url === "/v2/runs/run-7") return json(200, reads?.(++seen.reads, seen) ?? run);
+    if (req.method === "GET" && req.url === "/v2/runs/run-7") {
+      const read = reads?.(++seen.reads, seen);
+      return read === null ? json(503, { error: { message: "read refused" } }) : json(200, read ?? run);
+    }
     if (req.method === "GET" && req.url.startsWith("/v2/runs/run-7/timeline?")) {
       const after = Number(new URL(req.url, "http://x").searchParams.get("after"));
       if (timeline) return timeline(after, { json, res });
@@ -133,6 +136,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     if (closeWith && seen.upgrades.length > 1 && !(closeOnce && closes++)) {
       setTimeout(() => {
         if (!socket.writable) return;
+        seen.closed = true;
         if (closeWith.code === 1006) return void socket.destroy();
         socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
       }, 300);
@@ -277,6 +281,15 @@ test("the server's close of the TUI's socket is said with its reason made inert,
   assert.match(ended.err(), /^agentrun pi: run run-7 ended \(completed\): its pi session with it$/m);
   assert.match(ended.err(), /^  To go on with it: agentrun pi --run run-7 --base-url http:\S+$/m);
   assert.equal(over.seen.cancels, 0);
+});
+
+terminalEnds("pi", "pi", async (t, run, watch) => {
+  const { base } = await standIn(t, {
+    closeWith: watch ? undefined : { code: 1000, reason: "the run ended" },
+    reads: (_, seen) => watch || seen.closed ? run : undefined,
+  });
+  const command = pi(t, ["--run", "run-7", "--base-url", base]);
+  return { code: await within(command.code), err: command.err(), base };
 });
 
 test("a run with no session to dial again is read for why: one that waits for an approval keeps the TUI, which says so and attaches once it goes on; at its cap, the raise is said; ended, its end", { timeout: 60_000 }, async (t) => {

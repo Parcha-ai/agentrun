@@ -3,6 +3,7 @@
 // server (the agent's read, the run's create, read and cancel, and the attach route's WebSocket). Then the pin: the
 // platform package fetched from a stand-in registry and checked, the cache, the PATH rule, and the harness's own pin.
 import assert from "node:assert/strict";
+import { terminalEnds } from "./pane-support.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -956,6 +957,17 @@ test("a call a stop cut is drawn as interrupted once the run reads idle or stopp
     await closed;
   };
   await Promise.all([attached("idle"), attached("working"), attached("waiting", "input_required"), attached("working", "working", { status: "completed", state: "idle" }), attached("working", "stopped", { status: "input_required", state: "idle", pending: { kind: "stopped" } })]);
+});
+
+terminalEnds("claude", "Claude Code", async (t, run, watch) => {
+  const { dir, claude, env } = setUp("claude-last");
+  // A normal close without the end marker lets a completed or stopped run close instead of waiting for input.
+  const reason = run?.status === "failed" || !run ? "the run ended" : "";
+  const { base } = await standIn(t, watch ? { first: run } : {
+    closeWith: { code: 1000, reason, afterMs: 300 }, endsWith: run, runAnswers: run ? [] : Array(100).fill(403),
+  });
+  const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
+  return { ...out, base };
 });
 
 test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {

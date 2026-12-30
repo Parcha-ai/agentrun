@@ -2,6 +2,7 @@
 // program, fetched from its vendor and checked; and the whole command on a stand-in server and a stand-in Grok, which
 // starts an agent of its own on this machine whenever the real one would. The command killed at any moment leaves neither.
 import assert from "node:assert/strict";
+import { terminalEnds } from "./pane-support.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -374,6 +375,16 @@ test("the command killed outright with a cache folder too long for a Unix socket
   await until(() => gone(tui.pid) && gone(tui.guard), "Grok's end", 5_000);
   assert.deepEqual([existsSync(short), readdirSync(join(env.XDG_CACHE_HOME, "agentrun"))], [false, ["grok", "last"]], "neither folder left, only which run was open");
   clean();
+});
+
+terminalEnds("grok", "Grok Build", async (t, run, watch) => {
+  const { seen, base } = await standIn(t, "grok");
+  const { dir, env, saw } = setUp("stay");
+  const running = cli(env, ["grok", "--agent", "grok", "--base-url", base], { cwd: dir });
+  await until(() => seen.reads > 0 && saw(), "Grok on its run");
+  seen.last = run;
+  if (!watch) seen.end(0);
+  return { ...await running, base };
 });
 
 test("the guard killed alone, or the run ended: the command ends Grok, says how it went, and leaves nothing", { timeout: 60_000 }, async (t) => {
