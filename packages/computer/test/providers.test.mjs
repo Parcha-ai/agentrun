@@ -201,9 +201,10 @@ test("every provider's descriptor declares network beside mounts: the network fo
 	}
 	// Which provider takes this server's allowlist, read from the descriptors alone: Docker and Local Chrome, each through
 	// its egress proxy, and the hosted computers whose init starts one (Daytona, Modal, E2B, Agent37, Morph, Cloudflare,
-	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil, Tensorlake);
+	// Fly Machines, Render, smol cloud, Groundbox, Vercel, Fly Sprites, InstaBox, Northflank, Maritime, Freestyle, Archil, Tensorlake),
+	// and the Archil browser, which takes nothing else;
 	// Orgo's adapter starts none, so Orgo declares none alone.
-	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "tensorlake"]);
+	assert.deepEqual(lists, ["docker", "daytona", "modal", "e2b", "agent37", "lambda", "morph", "cloudflare", "fly", "render", "local-chrome", "smolcloud", "groundbox", "vercel", "sprites", "instabox", "northflank", "maritime", "freestyle", "archil", "archil-browser", "tensorlake"]);
 	assert.deepEqual(index.descriptorOf("orgo").network, ["none"]);
 });
 

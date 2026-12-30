@@ -121,6 +121,13 @@ test("a setting the registry does not give is refused in words that name the set
       refused: `Morph gives no desktop computer: ${why}. Pick one of Docker, Daytona, Modal, E2B, Agent37, Cloudflare, Fly Machines, Orgo, boxd, Groundbox for this agent's computer in Settings → Computers.`,
     });
   }
+  // The browser that reaches the hosts of a list alone, as the registry ships it: a setting can give it no list, so its key
+  // saved, its region named and its capabilities serving the kind change nothing.
+  for (const mode of [1, 2]) {
+    const { refused } = await resolve({ kind: "browser", provider: "archil-browser" }, mode, scratch(), { "archil-browser": { ARCHIL_API_KEY: "ak" } }, KIND_REGISTRY);
+    assert.match(refused, /^Archil browser gives no browser computer: it reaches the hosts of a list alone, and no setting gives it one\. Pick one of /);
+    assert.doesNotMatch(refused, /Pick one of .*Archil browser/, "nor is it named as one to pick");
+  }
   assert.deepEqual(await resolve({ kind: "phone", provider: "nokia" }, 2), { refused: "\"nokia\" is no computer provider this server knows: pick one of Phone harness for this agent's computer in Settings → Computers." });
 });
 

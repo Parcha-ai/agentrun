@@ -139,7 +139,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   const seen = useSeen(box);
   const rows = useSteps(v2, run, seen && size !== "small" && !needs);
   const files = useHandedIn(v2, run, seen && size === "large" && state === "done");
-  const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), ago(run.created_at, now)].filter(Boolean).join(" · ");
+  const about = [agent, cost(run.cost, { ended: runEnded(run.status) }), took(run, state, now)].filter(Boolean).join(" · ");
   return (
     <li ref={box} data-worker={run.run_id} data-state={state}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",
@@ -152,7 +152,8 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
       <div className="min-w-0">
         {/* The name opens the worker, and its press reaches over the whole tile; what is answered on the tile lies above it. */}
         <button type="button" data-open-worker={run.run_id} aria-expanded={open} onClick={onOpen} className={cn("block max-w-full truncate text-left font-mono font-semibold after:absolute after:inset-0", size === "small" ? "text-label md:text-small" : "text-lead")} title={name}>{name}</button>
-        {size === "large" && <p className={cn("mt-1 line-clamp-3 break-words text-body", !needs && "text-muted-foreground")} title={task}>{plainWords(task)}</p>}
+        {/* On a phone a question stands before its worker's task, which its own page has. */}
+        {size === "large" && <p className={cn("mt-1 line-clamp-3 break-words text-body", needs ? "max-sm:hidden" : "text-muted-foreground")} title={task || undefined}>{plainWords(task)}</p>}
       </div>
       {needs ? <div className="relative min-w-0"><NeedsAnswer v2={v2} run={run} name={name} mayAnswer={mayAnswer} onAnswered={onAnswered} /></div>
         : size === "large" ? <Large run={run} task={task} state={state} rows={rows} files={files} />
@@ -162,6 +163,9 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   );
 }
 
+/** How long ago a worker began, or how long one that is through ran. */
+const took = (run: Run, state: TeamState, now: number): string =>
+  run.ended_at && ["done", "failed", "stopped"].includes(state) ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : ago(run.created_at, now);
 const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS);
 const failure = (run: Run) => run.error?.message?.trim() || "It failed, and gave no reason.";
 const stopped = (run: Run) => (run.pending?.kind === "stopped" && run.pending.by_team ? "Stopped by its lead" : run.status === "cancelled" ? "Cancelled" : "Stopped");

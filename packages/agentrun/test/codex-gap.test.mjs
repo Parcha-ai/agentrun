@@ -11,7 +11,7 @@ import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps, NOT_SENT, redialMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
 import { messagePost, serversClose } from "../lib/codex.mjs";
-import { cli, scratch as scratchOf } from "./support.mjs";
+import { cli, onTerminal, scratch as scratchOf } from "./support.mjs";
 
 const TOKEN = "cli-test-token-0123456789";
 const BUDGET_MS = 1_500;
@@ -229,7 +229,7 @@ async function attach(t, name, options, codexEnv = {}) {
   const { seen, base } = await standIn(t, options);
   const log = join(dir, "log.json");
   const started = Date.now();
-  const out = await cli({ ...env, ...codexEnv, AGENTRUN_API_KEY: TOKEN, LOG: log }, ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, ...(options.input ? { input: options.input } : {}) });
+  const out = await cli(onTerminal({ ...env, ...codexEnv, AGENTRUN_API_KEY: TOKEN, LOG: log }), ["codex", "--run", "run-7", "--base-url", base, "--codex", codex], { cwd: dir, ...(options.input ? { input: options.input } : {}) });
   const events = existsSync(log) ? JSON.parse(readFileSync(log, "utf8")) : [];
   const got = events.filter((event) => event.got).map((event) => event.got);
   const woken = existsSync(`${log}.woken`) ? JSON.parse(readFileSync(`${log}.woken`, "utf8")) : undefined;
