@@ -5,6 +5,9 @@ billing included. This page says what Cloud serves today: its harnesses, built-i
 commands, and which commands run only on a server of your own. The section between the markers below is generated
 from Cloud's own public answers, so it says what Cloud said on the date it names.
 
+Those are the answers anyone gets, signed out. Your workspace's own list of harnesses can be longer: signed in,
+`agentrun server capabilities` lists the harnesses it can use, with each one's default model and the models it runs.
+
 ## Sign in
 
 Create an account in the [console](https://console.agentrun.ai/). If you don't have the `agentrun` command yet, install
