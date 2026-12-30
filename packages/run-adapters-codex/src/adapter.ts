@@ -798,8 +798,10 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const stops = session.haltEpoch;
           stopped = false;
           return session.inLine(async () => {
+            // A message that came first started the turn: it carries what the stopped one left unread too. Asked before ready(),
+            // which waits for a turn that runs to its end: one that waits for an approval may not get there while this waits.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came meanwhile started the turn: it carries what the stopped one left unread too.
             if (session.state !== "open_turn") return;
             if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
             void run();
@@ -808,8 +810,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async settleOpenTurn(options = {}) {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to settle");
           return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came first took the turn up, or another settled it.
             if (session.state !== "open_turn") return;
             // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
             // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that Codex never
@@ -832,8 +835,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
           return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came first took the turn up, or another settled it.
             if (session.state !== "open_turn") return;
             const rollout = await resumedRollout(new NativeJournal(drive), spec);
             await answerStoppedCalls(drive, rollout);
@@ -848,6 +852,8 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
           return session.inLine(async () => {
+            // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
+            if (session.phase === "turning") return;
             await ready();
             const rollout = await resumedRollout(new NativeJournal(drive), spec);
             await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));

@@ -920,8 +920,10 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;
           return session.inLine(async () => {
+            // A message that came first started the turn: it carries what the stopped one left unread too. Asked before ready(),
+            // which waits for a turn that runs to its end: one that waits for an approval may not get there while this waits.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came meanwhile started the turn: it carries what the stopped one left unread too.
             if (session.state !== "open_turn") return;
             // Another stop, while the drive opened again, stops this turn too.
             if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
@@ -931,8 +933,9 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async settleOpenTurn(options = {}) {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to settle");
           return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came first took the turn up, or another settled it.
             if (session.state !== "open_turn") return;
             // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
             // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that the CLI never
@@ -952,8 +955,9 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
           return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
             await ready();
-            // A message that came first took the turn up, or another settled it.
             if (session.state !== "open_turn") return;
             const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
             await answerStopped(transcript);
@@ -964,6 +968,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
           return session.inLine(async () => {
+            // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
+            if (session.phase === "turning") return;
             await ready();
             const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
             await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));

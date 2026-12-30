@@ -180,6 +180,51 @@ for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by o
   assert.equal(systems.length, 2, 'one start of the CLI for each turn');
 });
 
+// The turn it starts may wait for its person (an approval): what comes up behind the message is not held up until it ends.
+for (const act of ['recover', 'stopCalls', 'settleOpenTurn', 'stopUnread']) test(`${act} right behind a message that starts the turn returns while that turn is at work`, async (t) => {
+  const { session, search, users } = await atWork(t);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  const steered = session.steer('what is new', 'second');
+  await soon(session[act](act === 'stopUnread' ? ['none'] : {}), act);
+  await steered;
+  while (search.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(session.state, 'idle', 'the turn is not open: it runs');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted', 'it was at work until now');
+  assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
+});
+
+test('a stop while a second message waits for the turn: the turn ends at once, and the message is the next one', async (t) => {
+  const { session, search, users } = await atWork(t);
+  const second = session.send('what is new');
+  await soon(session.interrupt(), 'the stop');
+  await second;
+  while (search.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(users.filter((text) => text.includes('what is new')).length, 1);
+  await soon(session.interrupt(), 'the second stop');
+});
+
+/** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does. */
+async function atWork(t) {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const { adapter, users } = await claude(t, { script: () => 'call search {"q":"x"}', sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const spec = { key: 'chat:behind', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  return { session, search, users };
+}
+
+/** `work` within seconds: long before a turn at work ends by itself. */
+async function soon(work, name) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(reject, 20_000, new Error(`${name} was held up by the turn`)); });
+  await Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 for (const settle of ['first', 'second']) test(`a message sent into a turn that is stopped before the CLI has it, the settle asked ${settle}: no turn begins by itself, and the next message carries it, once`, async (t) => {
   const store = memorySessionStore();
   const search = paidSearch(60_000);
