@@ -11,6 +11,8 @@ import Glibc
 public enum Control {
 	/// computerd.pair {server, code, name?} -> the AttachSettings kept. The app then dials the server.
 	public static let pair = "computerd.pair"
+	/// computerd.owner {server, code} -> PairOwner: whose computer the code would make this Mac. Nothing is paired.
+	public static let owner = "computerd.owner"
 	/// computerd.unpair {} -> {}: the token and the server forgotten, the socket to it closed.
 	public static let unpair = "computerd.unpair"
 }
@@ -20,11 +22,14 @@ public struct PairParams: Sendable, Codable, Equatable {
 	public var server: String
 	public var code: String
 	public var name: String?
+	/// Whom the person said yes to (PairOwner.owner). Without it the server is one that keeps no person's computers.
+	public var owner: String?
 
-	public init(server: String, code: String, name: String? = nil) {
+	public init(server: String, code: String, name: String? = nil, owner: String? = nil) {
 		self.server = server
 		self.code = code
 		self.name = name
+		self.owner = owner
 	}
 }
 
@@ -45,15 +50,40 @@ public struct Pairer: Sendable {
 		self.settingsPath = settingsPath
 	}
 
+	private static func code(_ typed: String) throws -> String {
+		guard let code = Attach.pairingCode(typed) else {
+			throw RPCError.invalid("\(typed) is not a pairing code: it is eight letters and digits, as K7PD-W3QX")
+		}
+		return code
+	}
+
+	/// Whose the code is. A server that keeps no person's computers answers as for a wrong code (401), so there nobody is
+	/// named and the person decides about the server. AgentRun's own always names one: there it is a wrong code.
+	public func owner(_ p: PairParams) async throws -> PairOwner {
+		let code = try Self.code(p.code)
+		let base = try AttachSettings.base(p.server)
+		let (status, data) = try await post(try AttachSettings.pairURL(p.server, Attach.ownerPath), try Coders.encode(["code": code]))
+		if status == 200 {
+			struct Answer: Decodable { var owner: String, account: String, place: String }
+			guard let said = try? JSONDecoder().decode(Answer.self, from: data) else {
+				throw RPCError.invalid("\(base.absoluteString)'s answer does not say whose the code is")
+			}
+			return PairOwner(server: base.absoluteString, owner: said.owner, account: PairOwner.line(said.account), place: PairOwner.line(said.place))
+		}
+		guard status == 401 || status == 404 else { throw RPCError.denied("\(base.absoluteString) did not say whose the code is (\(status)): \(Self.words(data))") }
+		guard !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("This code is wrong, used, or has run out. Make a new one.") }
+		return PairOwner(server: base.absoluteString)
+	}
+
 	/// name: what to call this Mac when the params name nothing. Once the server answered 200 or 201 it has spent the
 	/// code and recorded the computer: a token that cannot be kept then is said so, with what the person does next.
 	public func pair(_ p: PairParams, name defaultName: String, hello: HelloResult) async throws -> AttachSettings {
-		guard let code = Attach.pairingCode(p.code) else {
-			throw RPCError.invalid("\(p.code) is not a pairing code: it is eight letters and digits, as K7PD-W3QX")
-		}
+		let code = try Self.code(p.code)
 		let base = try AttachSettings.base(p.server)
+		guard p.owner != nil || !AttachSettings.isOwn(base.absoluteString) else { throw RPCError.denied("nobody was asked whose computer this becomes") }
 		let name = p.name ?? defaultName
-		let (status, data) = try await post(try AttachSettings.pairURL(p.server), try Coders.encode(PairRequest(code: code, name: name, hello: hello)))
+		let path = p.owner == nil ? Attach.pairPath : Attach.ownedPairPath
+		let (status, data) = try await post(try AttachSettings.pairURL(p.server, path), try Coders.encode(PairRequest(code: code, name: name, hello: hello, owner: p.owner)))
 		guard status == 200 || status == 201 else {
 			throw RPCError.denied("\(base.absoluteString) refused the code (\(status)): \(Self.words(data))")
 		}
@@ -63,7 +93,7 @@ public struct Pairer: Sendable {
 		} catch {
 			throw RPCError.invalid("\(base.absoluteString)'s answer is not a pairing: \(error)")
 		}
-		let settings = AttachSettings(server: base.absoluteString, computer: result.computer)
+		let settings = AttachSettings(server: base.absoluteString, computer: result.computer, account: result.account.map(PairOwner.line), place: result.place.map(PairOwner.line))
 		do {
 			try keep(result.token, result.computer)
 			try settings.save(settingsPath)
@@ -82,6 +112,25 @@ public struct Pairer: Sendable {
 			if let error = object["error"] as? String { return error }
 		}
 		return String(String(decoding: data, as: UTF8.self).prefix(300))
+	}
+}
+
+/// `computerd pair`: the window's two steps in a terminal. The line may have been sent to somebody to paste, so a server
+/// that isn't AgentRun's own is named and asked about too, also where it says nobody's name.
+public enum PairByLine {
+	/// yes: `--yes`, for who sets up a server of their own by script; at AgentRun's own a person is asked all the same.
+	/// read: the answer typed, nil without a terminal. call: a control call on the app's socket.
+	public static func run(_ typed: PairParams, yes: Bool, read: (() -> String?)?, say: (String) -> Void, call: (String, PairParams) throws -> JSON) throws -> JSON {
+		var params = typed
+		let whose = try Coders.decoder().decode(PairOwner.self, from: Coders.encode(try call(Control.owner, params)))
+		say([whose.warning, whose.question, PairOwner.hint].compactMap(\.self).joined(separator: "\n"))
+		if !yes || whose.warning == nil {
+			guard let read else { throw RPCError.denied("not added: nobody can answer here\(whose.warning == nil ? "" : ", and --yes was not given")") }
+			say("Add this Mac? [y/N]")
+			guard ["y", "yes"].contains((read() ?? "").trimmingCharacters(in: .whitespaces).lowercased()) else { throw RPCError.denied("not added") }
+		}
+		params.owner = whose.owner
+		return try call(Control.pair, params)
 	}
 }
 
