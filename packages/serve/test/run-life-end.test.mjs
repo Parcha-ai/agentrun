@@ -98,11 +98,15 @@ async function record(d) {
 // The turn a guarded reopen takes, whole: a completed one, or one the run's model login stopped under one of these two codes.
 const FOLLOWABLE = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped' AND (substr(summary, 1, 24) = 'model_login_plan_limit: ' OR substr(summary, 1, 27) = 'model_login_token_refused: ')))";
 
+// The failed end every reopen by a message takes beside those: of a run that could not have the machine it was given.
+const MACHINE_FAILED = " OR (state = 'failed' AND substr(summary, 1, 53) = 'computer_unavailable: the machine this run was given ')";
+const TAKEN = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')";
+
 // The plain launch read a reopen makes: no census (Runs.launch).
 const LAUNCH_READ = "SELECT run_id, body, sealed, created_at FROM run_launch WHERE run_id = ?";
 const LAUNCH_READ_FIRST = "SELECT run_id, body, sealed, census, created_at FROM run_launch WHERE run_id = ?";
 
-// Digests of the calls with only completed turns taken and the launch read with its census, as they first were (each is asserted apart, exact), including SQL whitespace, ordered binds,
+// Digests of the calls with only completed turns taken, no failed end and the launch read with its census, as they first were (each is asserted apart, exact), including SQL whitespace, ordered binds,
 // the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
 // Each reopen that lands also reads, after the usage head, the run's messages (whether the caller answers an older stop)
 // and, with no launch secrets handed, the launch (whether the run spends only its caller's keys).
@@ -116,6 +120,8 @@ for (const [dialect, expected] of [
     assert.ok(updates[2][1].endsWith(` AND epoch = ? AND ${FOLLOWABLE}`), updates[2][1]);
     assert.ok(updates[3][1].endsWith(` AND ended_at = ? AND epoch = ? AND ${FOLLOWABLE}`), updates[3][1]);
     assert.deepEqual(updates[3].slice(2), [runId, T0, 4], "bind the end time before the epoch");
+    assert.equal(updates.length, 5);
+    for (const [, sql] of updates) assert.ok(sql.includes(` AND ${TAKEN}${MACHINE_FAILED}) AND imported_from IS NULL`), sql);
     const order = [];
     for (const [op, sql] of calls) {
       if (op === "lockKey" && sql === "commands:" + runId) order.push("lock");
@@ -151,7 +157,7 @@ for (const [dialect, expected] of [
     ]);
     const launches = calls.filter(([, sql]) => typeof sql === "string" && /^SELECT run_id, body, sealed\b.* FROM run_launch/.test(sql)).map(([, sql]) => sql);
     assert.ok(launches.length > 0 && launches.every((sql) => sql === LAUNCH_READ), JSON.stringify(launches));
-    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
+    const before = calls.map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
     assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }
