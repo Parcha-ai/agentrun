@@ -34,6 +34,27 @@ test("a park of a claim whose desktop is on keeps it, as before: no tools' end, 
   assert.deepEqual(asked, ["park approval", "release"]);
 });
 
+// A park or a lost claim that ends up keeping nothing lets the computer go itself: it is handed the step to run first.
+for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["leave", undefined, () => true]]) {
+  test(`a ${what} that keeps nothing runs the step before it lets the computer go: the tools end, then the checkout's removal, each once`, async () => {
+    const asked = [];
+    const holds = new SpecHolds();
+    const keepsNothing = async (beforeLetGo) => {
+      await beforeLetGo();
+      asked.push("let go");
+      return false;
+    };
+    holds.hold({
+      tools: { end: async () => void asked.push("tools") },
+      checkout: { end: async () => void asked.push("checkout") },
+      computer: { keeps: "sandbox", park: async (_cause, beforeLetGo) => keepsNothing(beforeLetGo), leave: keepsNothing, release: async () => void asked.push("release") },
+      ...(lost ? { lost } : {}),
+    });
+    assert.deepEqual(await holds.release(how), { kind: "released" });
+    assert.deepEqual(asked, ["tools", "checkout", "let go", "release"]);
+  });
+}
+
 test("a fulfilled computer release reports success even when it returns a value", async () => {
   const holds = new SpecHolds();
   const lines = [];

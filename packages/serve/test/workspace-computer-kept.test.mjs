@@ -2276,6 +2276,72 @@ test("a pinned box isn't moved at its runner's shutdown: a Docker sandbox, on th
   await resumed.release();
 });
 
+// A claim's release through its spec (SpecHolds), the run's tools ending as theirs do, on the computer: where a park or a
+// lost claim ends up keeping nothing, they end before the computer is let go.
+/** The claim `claimedBy` makes on `one`, released through SpecHolds (`how`, and `lost`: the runner lost the claim). Its
+ *  tools' end asks the computer, whose connection is cut once it is deleted (`dead`: from the start), as a container's
+ *  is. `ends`: what each tools' end was answered, and what had been deleted by then. */
+async function releasedAsking(one, claimedBy, { how, lost, dead } = {}) {
+  const client = one.account.computer.client;
+  const send = client.call.bind(client);
+  client.call = async (...args) => (!dead && one.account.computers.has("c1") ? send(...args) : { ok: false, error: { code: "gone", message: "the connection to the computer was cut" } });
+  const claimed = await claimedBy();
+  const ends = [], lines = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => void lines.push(line));
+  holds.hold({ computer: claimed, stillHolds: () => true, ...(lost ? { lost: () => true } : {}), tools: { end: async () => {
+    const answer = await claimed.computer.computer.client.call("process.list", {});
+    ends.push({ answered: answer.ok, deleted: deletes(one.account) });
+    if (!answer.ok) throw new Error(answer.error.message);
+  } } });
+  const outcome = await holds.release(how);
+  return { outcome, ends, lines };
+}
+
+const ENDED_FIRST = { outcome: { kind: "released" }, ends: [{ answered: true, deleted: [] }], lines: [] };
+const SHUTDOWN = { parked: "shutdown" };
+
+test("a pinned box its runner's shutdown lets go: the run's tools end on it before it is deleted, once, and nothing says their end failed", async () => {
+  const one = await server(SANDBOX);
+  assert.deepEqual(await releasedAsking(one, () => one.claim(3, {}, { holder: RUNNER_A }), { how: SHUTDOWN }), ENDED_FIRST);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a park that finds only late that it can't keep, no row written: the run's tools end before the computer is deleted", async () => {
+  const one = await server();
+  one.store.settings.putIfAbsent = async () => { throw new Error("store down"); };
+  assert.deepEqual(await releasedAsking(one, () => one.claim(3, {}, { holder: RUNNER_A }), { how: SHUTDOWN }), ENDED_FIRST);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.equal(await one.store.settings.get(keptKeyOf("run-1")), undefined, "no row");
+});
+
+test("a lost claim with no runner named on it can leave nothing: the run's tools end before the computer is deleted", async () => {
+  const one = await server(SANDBOX);
+  assert.deepEqual(await releasedAsking(one, () => one.claim(3), { lost: true }), ENDED_FIRST);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a computer that died before its runner's shutdown: the tools' end that fails on it is said once, and it is let go after", async () => {
+  const one = await server(SANDBOX);
+  const { outcome, ends, lines } = await releasedAsking(one, () => one.claim(3, {}, { holder: RUNNER_A }), { how: SHUTDOWN, dead: true });
+  assert.deepEqual([outcome, ends], [{ kind: "released" }, [{ answered: false, deleted: [] }]]);
+  assert.equal(lines.length, 1, lines.join("\n"));
+  assert.match(lines[0], /^the run's tools' end failed: /);
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("a lost claim whose written keep the next claim has: its release ends no tools on that claim's computer before letting it go", async () => {
+  const one = await server();
+  const claimed = await one.claim(3);
+  assert.equal(await claimed.keepRow(), true);
+  await one.store.settings.put(keptKeyOf("run-1"), { ...(await one.store.settings.get(keptKeyOf("run-1"))), epoch: 4 });
+  const closedAtEnd = [];
+  const holds = new SpecHolds();
+  holds.hold({ computer: claimed, lost: () => true, tools: { end: async () => void closedAtEnd.push(one.account.calls.some(([verb]) => verb === "close")) } });
+  await holds.release();
+  assert.deepEqual([closedAtEnd, deletes(one.account)], [[true], []], "asked only once this claim's connection was closed, as before");
+});
+
 // A sandbox that dials, handed over at its runner's shutdown (dial-handover.ts). The account is a vendor's whose machines
 // dial: one is reached only by the runner that holds it (`on`), once it has dialed there (`dialsAfter` tries of connect).
 const DIALS = { setting: { kind: "sandbox", provider: "render" }, groups: ["exec", "files", "processes"], keys: { RENDER_API_KEY: "fake-test-key", RENDER_WORKSPACE_ID: "tea-fake" } };
