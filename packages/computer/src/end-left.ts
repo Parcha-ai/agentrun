@@ -25,9 +25,9 @@ while [ "$now" -lt "$until" ]; do
     left=0; looks=$((looks + 1))
     for d in /proc/[0-9]*; do
       q=\${d#/proc/}
-      if over "$q" && [ "$g" != "$own" ] && parent "$q"; then
+      if over "$q" && [ "$g" != "$own" ]; then
         left=1
-        case "$apart" in *" $r "*) ;; *) kill -9 "-$r" 2>/dev/null;; esac
+        if parent "$q"; then case "$apart" in *" $r "*) ;; *) kill -9 "-$r" 2>/dev/null;; esac; fi
         kill -9 "$q" 2>/dev/null
       fi
     done
