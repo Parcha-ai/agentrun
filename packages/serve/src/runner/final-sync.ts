@@ -184,16 +184,21 @@ export function keepOf(computer: Pick<ClaimComputer, "keeps" | "keepRow" | "fina
 }
 
 /** A claim's computer's part of the run's release: the wait for the syncs behind commands answered early (beforeEnd,
- *  before any of the copies below, whose bounds then start), its synced folder's final sync on the spec's beforeRelease, a copy of
- *  that folder before a job's end is kept for the run's look-back (beforeJobEnd: every reader serves the run as ended
- *  from then, and its final sync comes only after the look-back, so a run read as ended says a copy that failed), the note
- *  of a final sync the release's cut left (releaseCut), and its
+ *  before any of the copies below, whose bounds then start), the end of the commands still running in it where this runner
+ *  closes (endCommands, first: the copy then waits on nothing they still write), its synced folder's final sync on the
+ *  spec's beforeRelease, a copy of that folder before a job's end is kept for the run's look-back (beforeJobEnd: every
+ *  reader serves the run as ended from then, and its final sync comes only after the look-back, so a run read as ended
+ *  says a copy that failed), the note of a final sync the release's cut left (releaseCut), and its
  *  time booked up to now on its settle (`settle`, compute-cost.ts), registered after the final sync and run after it,
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "finalSync" | "settle" | "ending">, told: Told): void {
-  const { finalSync, settle, ending } = computer;
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending">, told: Told): void {
+  const { endCommands, finalSync, settle, ending } = computer;
+  if (endCommands) register.beforeRelease(async () => {
+    const cut = await endCommands();
+    if (cut.length > 0) told.log(`run ${told.runId}: its runner stops: ${cut.filter(({ ended }) => ended).length} of the ${cut.length} commands it had running in its computer ended before the computer is let go of`);
+  });
   if (finalSync) {
     if (finalSync.open) register.beforeEnd?.(() => finalSync.open!());
     const spare: Spare = { ms: SPARE_MS };
