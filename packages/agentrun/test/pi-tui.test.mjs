@@ -1289,6 +1289,7 @@ test("a stop for a just-sent message precedes a line typed during the cut", asyn
   await term.type("\x1b");
   await term.type("next task");
   await term.type("\r");
+  assert.equal(hub.got.length, 1, "no stop before history");
   hub.send({ history: [user("earlier"), user("new task")], open: true });
   await until(() => hub.got.length >= 2, "replay");
   await settle();
@@ -1345,4 +1346,26 @@ test("Sending survives an unrelated queue update while the streaming answer fini
   const screen = await term.screen();
   assert.equal(count(screen, "Blue sky"), 1);
   assert.match(screen, /Sending: another task/);
+});
+
+test("Esc with no socket keeps one stop and sends it only after the next history", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  let resume;
+  const attach = async () => {
+    if (hub.sockets.length) await new Promise((resolve) => (resume = resolve));
+    return hub.attach();
+  };
+  const { term } = await tuiOf(t, hub, { attach });
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  hub.drop(1006);
+  await until(() => resume, "no socket");
+  await term.type("\x1b");
+  await term.type("\x1b");
+  const waiting = await term.screen();
+  resume();
+  await until(() => hub.sockets.length === 2, "redial");
+  await settle();
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+  assert.equal(count(waiting, keptStop), 1);
+  assert.doesNotMatch(await term.screen(), /not connected to the run/);
 });
