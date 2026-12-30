@@ -224,7 +224,8 @@ describe("RunDetail, a run that needs somebody", () => {
 // model_key_required), and the message box sends none: between turns and once ended, a sentence stands in its place.
 describe("RunDetail, a run that spends only its caller's model keys", () => {
   const stopped = runFixture("run.input_required.idle.1");
-  const completed = runFixture("run.completed.idle.1");
+  // The recorded completed runs are workflows', which take no follow-up: an agent's run that completed is made from one.
+  const completed = { ...runFixture("run.completed.idle.1").run, kind: "agentic" } as Run;
   const asking = runFixture("run.input_required.waiting.1");
   const ONLY_BY_KEY = "It takes a message only with a new model key. Send it through the API, with model_key.";
   const SPENT = { kind: "model_key_spent", said: "The key has no budget left.", at: "2026-11-04T20:08:05Z" };
@@ -239,7 +240,7 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     ["its model key is spent", { ...stopped.run, pending: SPENT } as Run],
     ["it was stopped", stopped.run],
     ["between its turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
-    ["it has completed", completed.run],
+    ["it has completed", completed],
   ];
 
   it.each(RESTS)("says in place of the box how a message reaches it: %s", (_, run) => {
@@ -286,7 +287,7 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   it("points at no box below: not before an answer, not after a turn with none, not after one that broke off", () => {
     const before = words(html(keyed(stopped.run, { result: null }), { tab: "report" }));
     expect(before).toContain("Stopped before it wrote an answer.");
-    const none = words(html(keyed(completed.run, { result: null }), { tab: "report" }));
+    const none = words(html(keyed(completed, { result: null }), { tab: "report" }));
     expect(none).toContain("The agent finished without writing an answer.");
     const broke = words(html(keyed(stopped.run, { pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } })));
     expect(broke).toContain("The model stopped answering.");
@@ -294,7 +295,7 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   });
 
   it("says it beside the wake a resting run sleeps for", () => {
-    const shown = html(keyed(completed.run, { wake: WAKE }));
+    const shown = html(keyed(completed, { wake: WAKE }));
     expect(boxed(shown)).toBe(false);
     expect(words(shown)).toContain(ONLY_BY_KEY);
     expect(words(shown)).toMatch(/Wakes .*: look again/);
