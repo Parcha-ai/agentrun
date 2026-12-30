@@ -143,7 +143,7 @@ export function runListRoutes({
         runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx, existing: factory.existingComputer })) });
       }
       return runs;
-    });
+    }, Date.now, wakes && runCut);
     const { limit, offset } = pageOf(url);
     const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
@@ -246,7 +246,8 @@ export function runListRoutes({
   /** `page` with each run's next wake and missed one (run-wake-view.ts), and how many workers it leads or whose it is
    *  (run-team-view.ts), each read once for them all. */
   async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
-    const [next, led] = await Promise.all([wakes ? runWakesOf(store, page.runs, runCut) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
+    // needs_person already read the wakes that determined membership.
+    const [next, led] = await Promise.all([wakes && !("scope" in page && page.scope === "needs_person") ? runWakesOf(store, page.runs, runCut) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
     if (!next?.size && !led?.size) return page;
     return { ...page, runs: page.runs.map((run) => ({ ...run, ...next?.get(String(run.run_id)), ...led?.get(String(run.run_id)) })) };
   }

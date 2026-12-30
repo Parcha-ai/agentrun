@@ -210,6 +210,12 @@ question (`question_asked_at`), and after an end the run is read once more befor
 gone on meanwhile, nothing is sent and the terminal says so. At an approval a message is refused in words. A run that
 failed, was cancelled or expired, or that waits at its cap, closes the terminal.
 
+A question with choices opens Claude Code's own picker (a `can_use_tool` request for `AskUserQuestion`, which the run never
+sees). What is picked, and the person's own words, go in as the message's `answers`; Esc goes back to typing, and so does an
+answer the run refused. After a pick the server gave no answer to, the picker opens again, and the same pick is still one
+answer. The picker closes when the run goes on without this terminal. It draws no previews: what the agent shows of its
+choices stands above it, in the conversation. A question without choices, or two with the same words, are asked in words.
+
 The terminal keeps how the person's own Claude Code looks and types (its theme, `auto` when none is set, editor mode, key
 bindings, motion and screen reader settings), and nothing else of its settings: never hooks, a status line, `env`,
 permissions, plugins, the login or the model.
