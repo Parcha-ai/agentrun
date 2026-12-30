@@ -2560,7 +2560,13 @@ export async function computerForClaim(
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
   const lastHeard = new Map<string, number>();
   /** Its time on the run's ledger (compute-cost.ts), while this claim holds it; none with no ledger here. */
-  const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed: intervals.owed, custody: intervals.custody } : {}), now, silentFor: async (provider, providerId) => signs.get(signOf(provider, providerId))?.(), ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
+  /** Up to when time this claim's ledger refused, run to `to`, is owed: `to` itself until a keep can be written. */
+  let owedTo = async (to: number): Promise<number> => to;
+  const owed: IntervalWrites["owed"] = async (provider, providerId, from, to, priced) => {
+    const until = await owedTo(to);
+    if (until > from) await written.owed(provider, providerId, from, until, priced);
+  };
+  const meterOn = (ledger: ComputeLedger, intervals?: Pick<IntervalWrites, "booked" | "owed" | "custody">) => computeMeter({ env: deps.compute!.env, ledger, runId: launch.runId, ...(intervals ? { booked: intervals.booked, owed, custody: intervals.custody } : {}), now, silentFor: async (provider, providerId) => signs.get(signOf(provider, providerId))?.(), ...(deps.compute!.every ? { every: deps.compute!.every } : {}), ...(deps.log ? { log: deps.log } : {}) });
   // The interval's booked and owed time is the run's ledger's meter's to write, as it was; the runner's own meter books on
   // its ledger alone.
   const meter = deps.compute ? (deps.compute.runner ? teeMeter(meterOn(deps.compute.runner), meterOn(deps.compute.ledger, written)) : meterOn(deps.compute.ledger, written)) : undefined;
@@ -3575,6 +3581,18 @@ export async function computerForClaim(
     await meter?.stopAll();
     await Promise.all(recordings.map((one) => one.kept()));
   };
+  /** This claim took its keep's row off itself: no later claim has the computer. */
+  let withdrawn = false;
+  const nextHasIt = async (row: Kept): Promise<boolean> => !(withdrawn = await keepWithdrawn(store.settings!, launch.runId, row));
+  // A later claim that took the kept computer back counts its time from there. What this one's ledger refused is owed up
+  // to when its row was last written, while it held the run: each second of the computer is one claim's.
+  owedTo = async (to) => {
+    const reserved = await closing.reserved();
+    if (!reserved || !store.settings || withdrawn) return to;
+    const row = await readKept(store.settings, launch.runId).catch(() => undefined);
+    const own = row?.id === reserved.row.id && row.until === reserved.row.until && row.taking === undefined;
+    return own ? to : Math.min(to, reserved.stamped);
+  };
   const release = (why: ViewEnd = "released"): Promise<void> =>
     closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
@@ -3582,7 +3600,7 @@ export async function computerForClaim(
       // claim's park from keeping anything (keepKept).
       // One no longer this claim's (the next claim has the machine) lets nothing go.
       const reserved = await closing.reserved();
-      if (reserved && store.settings && !(await keepWithdrawn(store.settings, launch.runId, reserved.row))) return leftToNext(why);
+      if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
@@ -3765,7 +3783,7 @@ export async function computerForClaim(
       const close = closing.publish((async () => {
         // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
         const reserved = await closing.reserved();
-        if (reserved && settings && !(await keepWithdrawn(settings, launch.runId, reserved.row))) {
+        if (reserved && settings && (await nextHasIt(reserved.row))) {
           gone = true;
           return leftToNext("released");
         }

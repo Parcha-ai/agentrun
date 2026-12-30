@@ -3900,12 +3900,13 @@ test("a run that ends as its runner stops keeps no computer: the row written fir
 });
 
 /** A's release begun as its runner closes: the row that keeps the computer written, before any copy of the folder. */
-async function closingFirst(launch = {}) {
+async function closingFirst(launch = {}, deps = {}, ran = 0) {
   const { RunnerClosing } = await import("../dist/workspace/archil-claim.js");
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const one = await syncedServer();
-  const a = await one.claim(3, { close: runnerCloseOf(AbortSignal.abort(new RunnerClosing())) }, { holder: RUNNER_A, ...launch });
+  const a = await one.claim(3, { close: runnerCloseOf(AbortSignal.abort(new RunnerClosing())), ...deps }, { holder: RUNNER_A, ...launch });
   one.account.computer.plant.file("/workspace/late.txt", "whole\n");
+  one.clock.now += ran;
   await a.endCommands();
   assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1");
   return { one, a };
@@ -3923,6 +3924,28 @@ for (const how of ["release", "leave"]) test(`a runner whose computer the run's 
   assert.equal(text(one.disk.files.get(`${RUN_ROOT}/after.txt`)), "b's\n");
   await b.release();
   assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+for (const how of ["settle", "release", "leave"]) test(`the time of a computer the run's next claim took back, its stopping runner's ${how} after that, is booked up to that runner's keep and then from the next claim's start`, async () => {
+  const { ledger } = ledgerOf();
+  const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+  let lost = false;
+  // A claim that lost the run books nothing: its ledger refuses every step.
+  const paid = { ...ledger.paid, admit: async (step) => (lost ? Promise.reject(new Error("the claim lost the run")) : ledger.paid.admit(step)) };
+  const [first, next] = [ticker(), ticker()];
+  const { one, a } = await closingFirst({}, { spec: SIZED, compute: { ledger: { ...ledger, paid }, env, every: first.every } }, 30_000);
+  one.clock.now += 10_000;
+  lost = true;
+  const b = await one.claim(5, { hadComputer: async () => true, spec: SIZED, compute: { ledger, env, every: next.every } }, { holder: RUNNER_B });
+  assert.equal(b.savedWhole, "c1");
+  one.clock.now += 20_000;
+  await a[how]();
+  await a.release();
+  one.clock.now += 5_000;
+  await b.settle();
+  await b.release();
+  assert.deepEqual((await intervalsOf(one)).map((row) => [row.providerId, row.bookedMs]), [["c1", 55_000]], "30 s before the keep and 25 s of the next claim's");
+  assert.equal(one.store.computerIntervals.owed.size, 0);
 });
 
 test("the time a stopping runner's computer is kept counts from the end of its last copy; a park with its own end, as the runner closes, makes its copy and keeps it no longer than that", async () => {
