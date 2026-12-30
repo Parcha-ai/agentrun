@@ -37,7 +37,7 @@ import { commandRequest } from "./runner/loop.js";
 import { type JournalRecords, journalRecords, requestsOf } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
-import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
+import { callCutsOnce, piShaped, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { FINAL_STATES, type Command, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
@@ -118,7 +118,9 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
   // What stands after the server's line (the names of files), out of the whole message: the row's own cut may have taken it.
   const namesAfter = (row: TimelineEvent, { words, added }: { words: string; added: string }): string => {
     const entry = records.entries.find(one => `${one.conversationId}:${one.id}` === row.id);
-    const whole = withoutPersonDay(redact(textOf(entry?.model?.[0])));
+    // As its row was read: a CLI harness keeps a message in a shape of its own.
+    const [shaped] = entry ? piShaped([entry as never]) : [];
+    const whole = withoutPersonDay(redact(textOf(shaped?.model?.[0])));
     return whole.startsWith(words + added) ? whole.slice(words.length + added.length) : "";
   };
   return rows.map(served => {

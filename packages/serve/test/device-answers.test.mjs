@@ -21,6 +21,7 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { messagesOf, ownerWords, traceOf } from "../dist/runner/learning-end.js";
 import { shownMessage } from "../dist/timeline/timeline.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
+import { fauxTable } from "./fixtures/faux-table.mjs";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { agentOf, box, OFFERS } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
@@ -834,6 +835,23 @@ test("a long answer in plain words with a file still names the file in its row, 
     const heard = (await heardIn(store, run.id)).text;
     assert.ok(heard.startsWith(`${content}\n\nFiles `) && !heard.includes("Not confirmed"), heard.slice(-300));
   }
+});
+
+for (const harness of ["claude-agent", "codex"]) test(`${harness}: an answer in plain words with a file names the file in its row, short or long`, { timeout: 120_000 }, async t => {
+  await serverStoreOnTarget();
+  const goesOn = new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname, calls = `Calls ${JSON.stringify([["ask_person", { questions: [pay] }]])}`;
+  const { api, baseUrl, token, store } = await serve(t, { faux: goesOn, harnessTable: fauxTable(goesOn), deviceAnswers: "confirm", messageFiles: true });
+  await answered(api("POST", "/agents", agent("asks", { harness, instructions: calls, tools: ["ask_person"] })), 201);
+  const { file } = await (await fetch(`${baseUrl}/files?path=plan.md`, { method: "POST", body: "# Plan\n", headers: { authorization: `Bearer ${token}`, "content-type": "application/octet-stream" } })).json();
+  await Promise.all(["Yes.", "Yes, delete both. ".repeat(200).slice(0, 1_799) + "!"].map(async content => {
+    const { run_id: id } = (await answered(api("POST", "/agents/asks/runs", { input: { content: `Go.\n${calls}` } }), 202)).body;
+    await follow(api, id, ["input_required"], { deadlineMs: 60_000 });
+    const { message_id } = (await answered(api("POST", `/runs/${id}/messages`, { content, file_ids: [file.file_id] }), 202)).body;
+    const { rows } = await follow(api, id, ["completed"], { done: all => all.filter(one => one.kind === "user_message").length > 1 });
+    assert.ok((await store.commands(id, 0)).at(-1).body.added.includes("Not confirmed"), "the server's line is with it");
+    const { text } = rows.findLast(one => one.kind === "user_message");
+    assert.ok(text.startsWith(`${content}\n\nFiles `) && text.includes(`inputs/${message_id}/plan.md`) && !text.includes("Not confirmed"), text.slice(-300));
+  }));
 });
 
 test("words that quote the server's line stay as the person wrote them, but for the one the server added", () => {
