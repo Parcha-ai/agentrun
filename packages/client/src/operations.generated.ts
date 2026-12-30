@@ -543,7 +543,6 @@ export type RunSummary = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;
@@ -1130,7 +1129,6 @@ export type Run = {
       number: number;
     }>;
   };
-  goes_on?: true;
   wake_missed?: {
     at: string;
     reason: string;

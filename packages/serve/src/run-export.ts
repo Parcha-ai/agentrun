@@ -19,7 +19,6 @@ import { createHash } from "node:crypto";
 import { packageSha256 } from "./agent-package.js";
 import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
 import { ApiError } from "./errors.js";
-import { GOAL_OPEN, GOAL_WAITS } from "./going-on.js";
 import { GOAL_OPENS } from "./run-wakes.js";
 import { type Cut, type ScrubCount, SCRUB_BUDGET_MS, SCRUB_RULES, scrubFailure, ScrubOverBudget, scrubWith, type ScrubLimits, type ScrubOptions, type ScrubResult } from "./secret-cut.js";
 import { type CommandFacts, commandFacts, isPlaceholder } from "./secret-rules.js";
@@ -141,9 +140,6 @@ type CutContext = CallContext & { readonly flattened?: true };
 function runOf(view: Readonly<Record<string, unknown>>): Record<string, unknown> {
   const run: Record<string, unknown> = {};
   for (const field of SHARE_RUN_FIELDS) if (Object.hasOwn(view, field)) run[field] = view[field];
-  // A run that waits for its person says so; what the server's reader made of its goal is no part of a share.
-  const review = view.review as { kind?: unknown } | null | undefined;
-  if (review?.kind === GOAL_OPEN) run.review = { ...review, reason: GOAL_WAITS };
   const imported = view.imported_from as { source?: unknown } | null | undefined;
   run.imported_from = imported && typeof imported.source === "string" ? { source: imported.source } : null;
   return run;

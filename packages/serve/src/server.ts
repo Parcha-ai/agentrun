@@ -181,7 +181,6 @@ import { createRunChangeFeed } from "./jobs/run-change-feed.js";
 import { createRunNotices } from "./jobs/run-notices.js";
 import { goalHostOnly, goalIssues } from "./goal-says.js";
 import { goalTold } from "./goal-told.js";
-import { goesOn } from "./run-wake-view.js";
 import { startAttachTicks } from "./jobs/attach-ticks.js";
 import { startLocalSync } from "./jobs/local-sync.js";
 import { startRefusedSweep } from "./jobs/refused-sweep.js";
@@ -5921,7 +5920,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     timeline: (id) => timelineOverStore(store, id, viewDepsFor(ownOriginOf()), true),
     computer: (id, summary) => runComputerRead(store, id, summary),
     endComputer: (run) => computerEnd(heldComputers, run),
-    ...(runWakes(env) ? { goesOn: (run) => goesOn(store, run) } : {}),
     rereadMs: heldWaitRereadMsOf(process.env),
   });
   const usageFeed = options.usageAdapters && !options.shareHost

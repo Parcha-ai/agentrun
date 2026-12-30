@@ -5547,38 +5547,6 @@ For whoever runs the server:
 - **What the run reads** is a sentence of the server's. Its own reason and the names in an event stand in a block marked
   untrusted, so they never pass for a person's words.
 
-#### Runs that go on until their goal is reached: `AGENTRUN_RUN_GOES_ON`
-
-Off by default, and only with `AGENTRUN_RUN_WAKES=1`. A run may end its turn, set no wake, and still not be done. With
-`AGENTRUN_RUN_GOES_ON=wakes` the server looks at every such end of a run that ever set a wake on itself; with `granted`, of
-every run whose agent has the tool `wake`.
-
-One model request that did not do the work reads the person's messages and what the run did in its last turn. It has no
-tools and sees nothing else of the session. It says whether that turn came nearer to the goal, and one of three:
-
-- the goal is reached: the run ends;
-- something is left: the server sets a wake on the run, which begins with the person's messages and says why;
-- only the person can go on: the run waits for their message.
-
-The first wake comes at once, the next after 5 and after 30 minutes while no turn comes nearer. After three such wakes
-in a row, or 30 wakes in all, the server sets no more: the run's `review` (kind `goal_open`) says that it waits for the
-person. Both counts start anew when a person writes, or when a wake that the run set itself has come. A turn that failed
-because the model's service did not answer, that gave no answer or that broke off by itself is not read; the wake comes
-all the same, and the turn counts as no nearer. A turn that ends at the spend cap, or that a person ends at a terminal
-(Esc), gets no wake and takes away one that still stands; the goal stays. A person's stop ends the goal: only what they
-write afterwards counts. A run nobody wrote in, one that a webhook began for example, is left as it is.
-
-What the server's host does by its own decision is not the person's: a stop with `?by_host=true`, a message or a start with
-`goal: {"by_host": true}`. Such words are no part of the goal, and such a stop leaves it as it was; neither starts
-the counts of the server's wakes anew. Without the word a stop or a message is a person's.
-
-The request is paid as the run's own requests are, under its cap. `AGENTRUN_GOAL_READERS` names the models that may
-read, by comma: a run on one of them is read by its own model, any other by the first
-(`anthropic/claude-opus-5-6,openai/gpt-6.3-astra`). A run on a person's own key is never read by another model, and one
-on their sign-in by none: its ends count as unread, and the wake comes. A key a run brings counts as the person's own
-unless what brought it says that the host made it (`goal.host_key`). After three ends in a row that nobody could read the
-server says so in the run's `review` and sets no more wakes.
-
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of

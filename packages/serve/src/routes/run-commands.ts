@@ -27,7 +27,7 @@ import type { Triggers } from "../triggers.js";
 import { endTeam } from "../team-stop.js";
 import { goalHostOnly, goalIssues, goalRow } from "../goal-says.js";
 import { GOAL_OPENS, RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runGoesOn, runWakes } from "../env-switch.js";
+import { runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
@@ -51,7 +51,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   serverSecrets(): readonly string[];
   readonly keyedMessage: ReturnType<typeof createIdempotency>["keyedMessage"];
   apiOnly(): boolean | undefined;
-  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes" | "stoppedAsleep">;
+  readonly triggers: Pick<Triggers, "handedMessage" | "restWakes">;
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
@@ -159,11 +159,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
 
   /** Ends `run`'s turn and its wakes, for the person who asked, or its host (`request.byHost`). */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    let { stopped, replayed, atRest } = await stopRunOverStore(store, run, request);
+    let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
     await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
-    if ((!stopped || atRest) && !request.byHost && run.importedSource === undefined && runGoesOn(env)) await triggers.stoppedAsleep(run.agentId, run.id);
     // A lead's workers end with it (team-stop.ts).
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });

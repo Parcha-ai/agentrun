@@ -1392,7 +1392,6 @@ export interface components {
         number: number;
       }[];
     };
-    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;
@@ -2052,7 +2051,6 @@ export interface components {
         number: number;
       }[];
     };
-    goes_on?: true;
     wake_missed?: {
       at: string;
       reason: string;

@@ -5,28 +5,26 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { goalTarget, needsOwnKey, wakeTarget } from "../dist/run-wakes.js";
+import { needsOwnKey, wakeTarget } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { goalRowId } from "../dist/store/goal-row.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { server as goingServer } from "./goes-on-support.mjs";
 import { chatgptServer, CHATGPT_ACCESS } from "./host-login-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
 
 const KEYS = { one: `not-a-secret-${"own-key-one"}-5c1e`, two: `not-a-secret-${"own-key-two"}-7a90`, server: `not-a-secret-${"server-key"}-31bd` };
-const NAMES = ["AGENTRUN_RUN_GOES_ON", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY"];
+const NAMES = ["AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY"];
 const ERASED = "This run has a model key of its own, which its last turn's end erased: send model_key with a message that starts a turn.";
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** A server with a model key of its own and a run of `harness`, started with `key` (null: none), its first turn over. */
-async function ranOnce(t, { harness = "pi", key = KEYS.one, goes, hook, up } = {}) {
+async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up } = {}) {
   await serverStoreOnTarget();
-  const gateway = await startFauxGateway({ text: "Answered.", call: ({ body }) => ((body?.tools ?? []).some(({ name }) => name === "answer") ? { name: "answer", input: { reason: "The list is old.", nearer: false, answer: "not_yet" } } : undefined) });
+  const gateway = await startFauxGateway({ text: "Answered." });
   t.after(() => gateway.close());
   const model = harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "openai/gpt-6.3-astra";
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex", ...(goes ? { AGENTRUN_RUN_GOES_ON: "granted" } : {}) }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, NAMES);
   const lines = [];
   const server = await serve(t, { faux: undefined, childRuns: { log: (line) => void lines.push(line) }, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
   const { api, store } = server;
@@ -116,39 +114,6 @@ test("a run that never had one is opened by its wake, as ever; so is one with it
   });
 });
 
-test("a goal still open there: the end sets no wake and tells the person, once, what the run needs", { timeout: 200_000 }, async (t) => {
-  const at = await ranOnce(t, { goes: true });
-  const { status, review, goes_on } = await at.view();
-  assert.deepEqual([status, review?.kind, goes_on], ["completed", "goal_open", undefined]);
-  assert.ok(JSON.stringify(review).includes("The goal is still open. This run was started with its own model key: write to it with a key to go on."), JSON.stringify(review));
-  assert.notEqual((await at.store.triggers.get(goalRowId(at.run)))?.enabled, true);
-  assert.deepEqual([...new Set(at.paid())], ["one"], "the reader's request is on the run's own key too");
-  // A wake of the server's that stands all the same, as an earlier build left it, opens nothing.
-  const due = Date.now() + 500;
-  const row = { enabled: true, source: { kind: "schedule", at: new Date(due).toISOString() }, target: goalTarget(at.run, "The list is old.", false), nextAt: due };
-  if (await at.store.triggers.get(goalRowId(at.run))) await at.store.triggers.update(goalRowId(at.run), row);
-  else await at.store.triggers.create({ id: goalRowId(at.run), agentId: "keeper", name: "goal", catchupWindowS: 3_600, ...row });
-  assert.equal((await at.fired(goalRowId(at.run)))[0].reason, ERASED);
-  assert.deepEqual([...new Set(at.paid())], ["one"]);
-});
-
-test("a turn there that failed on an outage keeps its own error: no wake is set and the run doesn't go on; without a key of its own it does", { timeout: 200_000 }, async (t) => {
-  // A key of the run's own needs a model behind the gateway. The scripted harness fails the turn, so nothing is asked of it.
-  withEnv(t, { AGENT_MODEL_BASE_URL: "http://127.0.0.1:9", AGENT_MODEL: "openai/gpt-6.3-astra", AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_SERVE_HARNESSES: "pi,codex" }, NAMES);
-  const { api, store, answers } = await goingServer(t, { answer: "not_yet", reason: "x" }, { faux: undefined });
-  assert.equal((await api("POST", "/agents", agent("keeper", { instructions: "Keep the list.\nFail with unexpected status 503 Service Unavailable: the service is overloaded", harness: "codex", tools: ["wake"] }))).status, 201);
-  for (const key of [KEYS.one, undefined]) {
-    const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep the price list current." }, max_cost_usd: 1, ...(key ? { model_key: key } : {}) });
-    assert.equal(began.status, 202, JSON.stringify(began.body));
-    const run = began.body.run_id;
-    await until(async () => (await store.runs.get(run)).endedAt !== null, 90_000, "the turn's end");
-    const { status, error, review, goes_on } = (await api("GET", `/runs/${run}`)).body;
-    assert.deepEqual([status, review ?? undefined, goes_on, (await store.triggers.get(goalRowId(run)))?.enabled], ["failed", undefined, key ? undefined : true, key ? undefined : true]);
-    assert.match(JSON.stringify(error), /503/);
-    assert.deepEqual((await answers(run)).map(({ answer }) => answer).slice(0, 1), ["unanswered"]);
-  }
-});
-
 /** A launch hook's host that delivers each wake with the key `bring.model_key` says, if any; `sent`: what it was answered, `hands`: what it was handed. */
 async function keyHost(t) {
   const bring = { api: undefined, model_key: undefined };
@@ -163,13 +128,11 @@ async function keyHost(t) {
   return { bring, sent, hands, hook, up: (server) => (bring.api = server) };
 }
 
-test("a host that brings a key with the wake opens it on that key, and the server sets its wake there; without one it is refused", { timeout: 200_000 }, async (t) => {
+test("a host that brings a key with the wake opens it on that key; without one it is refused", { timeout: 200_000 }, async (t) => {
   const { bring, sent, hook, up } = await keyHost(t);
   bring.model_key = KEYS.two;
-  // The hook may be asked as the first turn ends, before ranOnce returns.
-  const at = await ranOnce(t, { goes: true, hook, up });
-  assert.equal((await at.store.triggers.get(goalRowId(at.run))).enabled, true, "its host may bring a key, so the goal's wake is set");
-  assert.equal((await at.view()).review ?? null, null);
+  const at = await ranOnce(t, { hook, up });
+  await at.wake("first");
   await until(() => sent.some(({ status }) => status === 202), 60_000, "the host's delivery");
   await until(() => at.paid().includes("two"), 60_000, "a request on the key it brought");
   assert.ok(!at.paid().includes("server"));

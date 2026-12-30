@@ -112,13 +112,6 @@ test("golden: the bundle of a synthetic run with a planted secret of every kind 
   assert.equal(actual, readFileSync(GOLDEN, "utf8"));
 });
 
-test("a run that waits for its person on an open goal is shared with that alone, never why the goal is open", async () => {
-  const view = { ...viewOf(), review: { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on. Still open: The offer to the bakery is not sent." } };
-  const { doc } = await build({ view });
-  assert.deepEqual(doc.run.review, { kind: "goal_open", reason: "The goal is still open, and the run waits for you: write to it to go on." });
-  assert.ok(!JSON.stringify(doc).includes("bakery"));
-});
-
 test("a shared run shows that the server keeps it going, not why; a wake the run set itself as it is", async () => {
   const at = { times: ["2026-12-29T10:05:00Z"], source: "schedule" };
   const server = wakeInput([{ id: "trg_1", goal: true, reason: "The offer to the bakery is not sent.", ...at }], { messages: [{ text: "Write to the bakery." }], before: [], missing: 0 }).content;
