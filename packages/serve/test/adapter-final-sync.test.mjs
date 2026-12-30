@@ -88,6 +88,7 @@ async function lastCopy(before, now, shut) {
       if (method === "files.list") return { ok: true, value: { entries: state.entries, truncated: false } };
       if (method === "files.stat" && path.includes("/.not-there-")) return { ok: false, error: { code: shut === "" ? "denied" : "not_found", message: "no" } };
       if (method === "files.stat" && path === "/workspace") return { ok: true, value: { type: "dir", size: 1, mode: 0o644, mtimeMs: 1 } };
+      if (method === "files.stat" && !state.entries.some((one) => one.path === path)) return { ok: false, error: { code: "not_found", message: "no" } };
       if (method === "files.stat") return { ok: true, value: { ...state.entries.find((one) => one.path === path), mode: 0o700 } };
       if (method === "files.read") return { ok: true, value: { data: "eA==", size: 1, eof: true } };
       return { ok: false, error: { code: "unsupported", message: method } };
