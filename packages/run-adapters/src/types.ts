@@ -359,6 +359,9 @@ export interface ModelRequest {
    *  ProviderPolicy.effortOf), when the body names one. What its least output was read at, so words that name its
    *  figures can name it too. */
   effort?: string;
+  /** The names of the tools its body offers (host/offered.ts), names alone: kept on its record when they are not its
+   *  conversation's last ones. Absent: not read (a paid step, a list past the most noted). */
+  offered?: readonly string[];
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;

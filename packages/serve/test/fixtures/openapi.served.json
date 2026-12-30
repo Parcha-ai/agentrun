@@ -7189,6 +7189,13 @@
                             ],
                             "minimum": 0,
                             "description": "On a call of the built-in `fal` tool alone: the units fal billed its job, as fal's answer to the job's result read stated them (`X-Fal-Billable-Units`) and the tool's answer carried them (its `billable_units`, beside its `request_id`). Null where fal stated none (a model that reports no units) or none that reads as a number, and on a call with no answer yet. Absent on every other span. A record of fal's own figure: `usd` is what the run was charged, never worked out from this."
+                          },
+                          "tools_offered": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "On a model request the run's booking recorded: the names of the tools it offered its model, sorted. Names alone, whether or not one was called. Empty where it offered none; absent where the record does not say, and on every other span."
                           }
                         }
                       }

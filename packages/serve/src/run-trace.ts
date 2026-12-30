@@ -15,7 +15,7 @@ import { redacted } from "./key-refusal.js";
 import { runCutValues } from "./run-cut.js";
 import { type ServedTimelineDeps, servedTimelineRows } from "./run-timeline-served.js";
 import { type ApprovalAnswer, answersOf, asksOf, WITHHELD_SIGN_IN } from "./run-view.js";
-import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { offeredKey, offeredOf, RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { costIsBooked } from "./runner/metrics.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { childrenOf, isCliRecord, piShaped, runEntries } from "./store-reads/journal.js";
@@ -85,6 +85,9 @@ export type TraceSpan = {
    *  `X-Fal-Billable-Units`, fal-gateway.ts); null where it carried none, or the call has no answer. Absent on every other
    *  span. A record of fal's own figure: `usd` is what was booked, never this. */
   billable_units?: number | null;
+  /** On a model request the run's booking recorded: the names of the tools it offered its model, sorted, names alone.
+   *  Empty where it offered none; absent where the record does not say, and on every other span. */
+  tools_offered?: string[];
 };
 
 export type RunTrace = {
@@ -228,6 +231,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
       tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
       usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
+      ...(request.offered === undefined ? {} : { tools_offered: request.offered.map(said) }),
     });
   }
 
@@ -384,6 +388,7 @@ export function traceSpans(given: readonly TimelineEvent[], entries: readonly En
       tokens: request.status === "interrupted" && request.cut ? null : tokensOf(request.usage, request.status === "failed"),
       usd: request.cut || request.usd === undefined || request.usd < 0 ? null : noiseOff(request.usd), decision: false,
       charged: false, not_metered: false, tool_use_id: null, input_preview: null, result_preview: null, result_size_bytes: null,
+      ...(request.offered === undefined ? {} : { tools_offered: request.offered.map(said) }),
     });
   }
 
@@ -428,17 +433,23 @@ function learnedNodesOf(entries: readonly EntryLike[]): Map<string, LearnedNode[
 }
 
 /** `child`: the sub-agent of the harness's own that asked it (its id), where one did. */
-type BookedRequest = { child?: string; conv: number; turn: number; model: string; host?: string; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
+type BookedRequest = { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[]; at: number; end?: number; status: "ok" | "failed" | "interrupted"; cut: boolean; usage: unknown; usd?: number };
 
 /** A run's model requests from its booking's records (run-adapters runner.ts: `runner.request` when a request left,
  *  `runner.turn` once it was booked), booked, in the order they left: the session's model's own, and each the host sent
  *  beside them under a side key (`host`, its label: a learned workflow's model node, a grader). Its cost is what the
  *  run was charged for it (`bookedUsd`), else its price; a cut one's is not known (booked at its hold, a bound). */
 function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
-  const sent = new Map<string, { child?: string; conv: number; turn: number; model: string; host?: string; at: number }>();
+  const sent = new Map<string, { child?: string; conv: number; turn: number; model: string; host?: string; offered?: string[]; at: number }>();
+  // A record names its tools when they are not its conversation's last ones, so each list stands until the next.
+  const offeredBy = new Map<string, string[]>();
   for (const entry of entries) {
     if (entry.kind !== RUNNER_RECORDS.request) continue;
     const d = obj(entry.data) ?? {};
+    const by = `${entry.conversationId ?? 0}:${offeredKey(d.host, d.conversation)}`;
+    const noted = offeredOf(d.offered);
+    if (noted !== undefined) offeredBy.set(by, noted);
+    const offered = offeredBy.get(by);
     const at = typeof d.at === "string" ? Date.parse(d.at) : Number.NaN;
     const turn = count(d.turn);
     if (!Number.isFinite(at) || turn === undefined || typeof d.model !== "string" || d.model.startsWith("decision:")) continue;
@@ -448,7 +459,7 @@ function bookedRequests(entries: readonly EntryLike[]): BookedRequest[] {
     const host = typeof d.host === "string" && d.host ? d.host : undefined;
     if (host === undefined && (d.side === true || d.host !== undefined)) continue;
     const conv = entry.conversationId ?? 0;
-    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, ...(host === undefined ? {} : { host }), ...(typeof d.conversation === "string" ? { child: d.conversation } : {}), at });
+    sent.set(keyOf(conv, turn), { conv, turn, model: d.model, ...(host === undefined ? {} : { host }), ...(typeof d.conversation === "string" ? { child: d.conversation } : {}), ...(offered === undefined ? {} : { offered }), at });
   }
   const booked: BookedRequest[] = [];
   for (const entry of entries) {

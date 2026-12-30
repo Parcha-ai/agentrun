@@ -283,6 +283,28 @@ test("a CLI harness's requests are its booking's: each answered one is a model s
   ]);
 });
 
+test("a request's span names the tools it offered: its record's list, else its conversation's last one, and none where no record says", () => {
+  const request = (turn, data = {}, conversationId = 5) => [
+    { id: turn * 2, conversationId, kind: "runner.request", data: { turn, model: "gpt-6.1-terra", at: at(turn * 100), ...data } },
+    { id: turn * 2 + 1, conversationId, kind: "runner.turn", data: { turn, usd: 0.001, usage: { input: 9, output: 1, cacheRead: 0, cacheWrite: 0 }, bookedUsd: 0.001, rule: "answered", at: at(turn * 100 + 50) } },
+  ];
+  const entries = [
+    { id: 1, conversationId: 0, kind: "agentrun.message", data: { role: "person", text: "Look it up.", at: T0 } },
+    ...request(1),
+    ...request(2, { offered: ["web_fetch", "web_search"] }),
+    ...request(3),
+    ...request(4, { conversation: "child", offered: ["read"] }),
+    ...request(5),
+    // A side call is no span, and its list stands for the next request all the same.
+    ...request(6, { side: true, offered: [] }),
+    ...request(7),
+    ...request(8, { offered: "not a list" }, 6),
+  ];
+  const { spans } = traceSpans(rowsOf(entries), entries, { redact: (text) => text.replace("web_fetch", "[cut]") });
+  assert.deepEqual(spans.map((s) => s.tools_offered), [undefined, ["[cut]", "web_search"], ["[cut]", "web_search"], ["read"], ["[cut]", "web_search"], [], undefined]);
+  assert.ok(spans.every((s) => s.tools_offered !== undefined || !("tools_offered" in s)));
+});
+
 test("a CLI request's status is how its path saw it end (its booking's rule): an HTTP error, a broken stream and an error answer failed; a stop with no hold and one out at a crash interrupted; one that never left is no span", () => {
   const booking = (id, kind, data) => ({ id, conversationId: 5, kind, data });
   const request = (id, turn, ms) => booking(id, "runner.request", { turn, model: "gpt-6.1-terra", at: at(ms) });
@@ -478,7 +500,7 @@ test("GET /runs/{id}/trace: a run that read a file is two requests and the call 
 for (const harness of ["codex", "claude-agent"]) {
   test(`GET /runs/{id}/trace: a ${harness} run's model requests are spans, each from when it left the session's proxy to when it was booked, after the run was made`, { timeout: 120_000 }, async (t) => {
     const { api } = await serve(t, { harnessTable: fauxTable(FAUX_HARNESS) });
-    assert.equal((await api("POST", "/agents", agent(harness, { harness, instructions: "Answer the question." }))).status, 201);
+    assert.equal((await api("POST", "/agents", agent(harness, { harness, instructions: "Answer the question.", tools: ["read"] }))).status, 201);
     const started = await api("POST", `/agents/${harness}/runs`, { input: { content: "What is six times seven?" } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     const runId = started.body.run_id;
@@ -494,6 +516,8 @@ for (const harness of ["codex", "claude-agent"]) {
       assert.ok(span.ended_at !== null && Date.parse(span.started_at) <= Date.parse(span.ended_at), JSON.stringify(span));
       assert.ok(Date.parse(span.started_at) >= made, `${span.started_at} is after the run was made (${new Date(made).toISOString()})`);
       assert.ok(span.tokens && span.tokens.input + span.tokens.cache_read + span.tokens.cache_write > 0, JSON.stringify(span));
+      // The tools the harness listed to the model, though it called none.
+      assert.ok(span.tools_offered?.includes("read"), JSON.stringify(span));
     }
     // The run's first span is its first model request: what a bench reads as the time to it.
     assert.equal(trace.spans[0].kind, "model");
