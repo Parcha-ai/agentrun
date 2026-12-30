@@ -25,6 +25,7 @@ import { FINAL_STATES, type RunRow, CENSUS_UNSCANNED, type Store, StoreLaunchMis
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "./timeline/timeline.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { earlierFolderKey, folderFinished, folderGoingKey } from "./workspace/earlier-folder-row.js";
+import { runFolderMounted } from "./workspace/folder-mounted.js";
 
 const FIELD = "files_from_run";
 /** Whether `run`, or its folder, was deleted, whole or in part. */
@@ -71,7 +72,7 @@ const refused = (reason: string, message: string, retryable: boolean): ApiError 
 
 export type EarlierRuns = {
   /** The run a start names, as its launch keeps it; refused in words when it can't be taken. */
-  readonly named: (agentId: string, id: string) => Promise<FilesFromRun>;
+  readonly named: (agentId: string, id: string, options?: { /** The new run goes on with its conversation (RunCreate `same_conversation`). */ readonly sameConversation?: boolean }) => Promise<FilesFromRun>;
   /** For a message to run `runId`: what the earlier runs its files came from said, that a turn before was sealed with. */
   readonly saidFor: (runId: string) => Promise<Readonly<Record<string, readonly string[]>>>;
   /** The launch row's sealed part and census for run `runId` started with `from`'s files, over what the start sealed. */
@@ -110,7 +111,7 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
   };
   return {
     saidFor: async (runId) => saidBy(saidRuns(await store.runs.launchWithCensus(runId).then((row) => row.census, () => null))),
-    named: async (agentId, id) => {
+    named: async (agentId, id, { sameConversation = false } = {}) => {
       const run = await store.runs.get(id);
       const same = run !== undefined && run.purgedAt === null && run.agentId === agentId && !(await outOfScope(id)) && ((await store.runs.workspace(id)) ?? null) === ((await store.agents.workspace(agentId)) ?? null);
       if (!same) throw invalid([{ field: FIELD, reason: "not_found", message: `This agent has no run ${id} here to take files from.` }]);
@@ -124,7 +125,8 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
       if (await holdsPlace(store, id)) throw refused("earlier_run_not_exportable", `Run ${id} can't be exported, so no run can be started from it.`, false);
-      return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
+      const mounted = sameConversation ? await runFolderMounted(store, id) : false;
+      return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}), ...(mounted === "before" || mounted === "continued" ? { before: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);

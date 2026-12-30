@@ -1540,6 +1540,7 @@ export type RunCreateInline = {
     folder: string;
   };
   files_from_run?: string;
+  same_conversation?: true;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1553,6 +1554,10 @@ export type RunCreateInline = {
   model_key?: string;
   keys?: Record<string, string>;
   onepassword_token?: string;
+  cover?: Array<{
+    onepassword_token?: string;
+    mcp_auth?: Record<string, unknown>;
+  }>;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -1639,6 +1644,11 @@ export type MessageCreate = {
     firing_id: string;
   };
   onepassword_token?: string;
+  cover?: Array<{
+    onepassword_token?: string;
+    mcp_auth?: Record<string, unknown>;
+  }>;
+  earlier_turns?: "none_valid";
   keys?: Record<string, string>;
   answers?: never;
 };
@@ -1677,6 +1687,11 @@ export type QuestionAnswerCreate = {
     firing_id: string;
   };
   onepassword_token?: string;
+  cover?: Array<{
+    onepassword_token?: string;
+    mcp_auth?: Record<string, unknown>;
+  }>;
+  earlier_turns?: "none_valid";
   keys?: Record<string, string>;
   said?: never;
   content?: never;
@@ -1740,6 +1755,7 @@ export type RunCreate = {
     folder: string;
   };
   files_from_run?: string;
+  same_conversation?: true;
   model_access?: {
     kind: "host_login";
     provider: "claude" | "chatgpt" | "opencode";
@@ -1753,6 +1769,10 @@ export type RunCreate = {
   model_key?: string;
   keys?: Record<string, string>;
   onepassword_token?: string;
+  cover?: Array<{
+    onepassword_token?: string;
+    mcp_auth?: Record<string, unknown>;
+  }>;
   mcp_auth?: Record<string, {
     headers: Record<string, string>;
   } | ComposioRunBinding>;
@@ -2309,6 +2329,10 @@ export type Features = {
   egress_open?: boolean;
   files_from_run?: boolean;
   files_from_run_any_folder?: boolean;
+  earlier_turns_header?: boolean;
+  cover_values?: boolean;
+  earlier_turns?: boolean;
+  same_conversation?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
   run_mcp_grants?: boolean;

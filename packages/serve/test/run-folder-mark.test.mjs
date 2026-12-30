@@ -20,7 +20,7 @@ function setup({ rows = [], startedAt = 100, now = 50 } = {}) {
     remove: async (key) => void map.delete(key),
   };
   const store = { settings, runs: { get: async () => ({ startedAt }) }, computerIntervals: { forRun: async () => rows.map(([provider, gpuType = null, kind = "sandbox"]) => ({ provider, gpuType, kind })) } };
-  return { map, store, marks: (epoch = 1) => folderMarks(settings, "r", epoch, () => now), mounted: () => runFolderMounted(store, "r"), fail: (is) => (down = is) };
+  return { map, store, marks: (epoch = 1) => folderMarks(settings, "r", epoch, () => now, async () => startedAt), mounted: () => runFolderMounted(store, "r"), fail: (is) => (down = is) };
 }
 
 test("files checked as read, 18", async () => {
@@ -78,7 +78,29 @@ test("files checked as read, 22", async () => {
   await older.marks(2).opened();
   assert.equal(await older.mounted(), "before");
   await older.marks(3).computer();
-  assert.equal(await older.mounted(), true);
+  assert.equal(await older.mounted(), "continued");
+});
+
+test("a run begun before marks were written says so in the mark a later claim writes, and no other run does", async () => {
+  for (const write of ["computer", "exec"]) {
+    const months = setup({ rows: [["e2b"]], startedAt: 40 - 90 * 86_400_000 });
+    assert.equal(await months.mounted(), "before");
+    await months.marks(2)[write]();
+    assert.equal(await months.mounted(), "continued", write);
+    for (const again of ["exec", "computer"]) await months.marks(3)[again]();
+    assert.equal(await months.mounted(), "continued", `${write}, and again`);
+    // Its own first claim, a start past that hour, and a first claim that marked it.
+    const first = setup({ rows: [["e2b"]], startedAt: 40 });
+    await first.marks(1)[write]();
+    assert.equal(await first.mounted(), true);
+    const later = setup({ rows: [["e2b"]], startedAt: LATER });
+    await later.marks(2)[write]();
+    assert.equal(await later.mounted(), true);
+    const marked = setup({ rows: [["e2b"]], startedAt: 40 });
+    await marked.marks(1).opened();
+    await marked.marks(2)[write]();
+    assert.equal(await marked.mounted(), true);
+  }
 });
 
 test("files checked as read, 23", async () => {

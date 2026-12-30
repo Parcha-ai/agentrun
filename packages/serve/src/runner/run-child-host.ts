@@ -1137,7 +1137,7 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
     stepMarks(claim.runId, log)("claim.archil.settings", at);
     if (settings === undefined) return undefined;
     const minted = stepNow();
-    const marks = folderMarks(deps.store.settings, claim.runId, claim.epoch);
+    const marks = folderMarks(deps.store.settings, claim.runId, claim.epoch, Date.now, async () => (await deps.store.runs.get(claim.runId))?.startedAt, launch.filesFromRun?.before === true);
     const beforeMount = launch.pane ? () => markAgentFolder(deps.store.settings, agentId) : marks.computer;
     const made = await archilClaim({ settings, beforeMount, ...(launch.pane ? {} : { beforeExec: marks.exec }), keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
     // The disk's check (made where the run has none); its mount credential is minted at its first use.

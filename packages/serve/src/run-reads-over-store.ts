@@ -77,6 +77,8 @@ export interface RunReadsDeps {
   /** Whether the run's folder was mounted in its computer (workspace/folder-mounted.ts): its files are then checked for
    *  the run's held values as they are read (run-file-checked.ts). Unset: none was. */
   mounted?(store: RunReadsStore, runId: string): Promise<FolderMounted>;
+  /** Whether the request says its host reads EARLIER_TURNS_HEADER (run-file-checked.ts); unset, none does. */
+  readsEarlier?(req: IncomingMessage): boolean;
   /** What that check searches and cuts with, and its time, where a test names its own. */
   readonly search?: CheckDeps["search"];
   readonly cutHeld?: CheckDeps["cutHeld"];
@@ -130,17 +132,17 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
     if (res.destroyed) return;
     if (!workspace) throw new ApiError("not_found", "no such file");
     if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
-    return sendFile(req, res, url, recording === undefined ? await runFileSource(store, runId, workspace, rel, deps) : workspace, recording ?? rel, "a tool in the run's box");
+    return sendFile(req, res, url, recording === undefined ? await runFileSource(store, runId, workspace, rel, deps, deps.readsEarlier?.(req)) : workspace, recording ?? rel, "a tool in the run's box");
   });
 }
 
 /** What file `rel` of run `runId`'s folder `workspace` is sent from: the folder as it is, or, where the run's folder was
  *  mounted in its computer, the file as checked (run-file-checked.ts checkedFile). */
-export async function runFileSource(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, deps: RunReadsDeps): Promise<SentFrom> {
+export async function runFileSource(store: RunReadsStore, runId: string, workspace: Workspace, rel: string, deps: RunReadsDeps, reads = false): Promise<SentFrom> {
   const mounted = await deps.mounted?.(store, runId);
   if (!mounted) return workspace;
   const { sealKey, search, cutHeld, checkMs } = deps;
-  return checkedFile(store, runId, workspace, rel, { cutValues: (id) => deps.cutValues(store, id), sealKey, ...(mounted === "before" ? { uncounted: true } : {}), ...(search ? { search } : {}), ...(cutHeld ? { cutHeld } : {}), ...(checkMs === undefined ? {} : { checkMs }) });
+  return checkedFile(store, runId, workspace, rel, { cutValues: (id) => deps.cutValues(store, id), sealKey, ...(mounted === "before" ? { uncounted: true } : mounted === "continued" ? { uncounted: true, continued: { reads } } : {}), ...(search ? { search } : {}), ...(cutHeld ? { cutHeld } : {}), ...(checkMs === undefined ? {} : { checkMs }) });
 }
 
 /** `read` of run `runId`'s files, as a purge of it allows (GREP-3P2): refused with the purge's 410 (deps.gone) when one

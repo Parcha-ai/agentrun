@@ -348,6 +348,8 @@
         "MessageCreate.mcp_auth",
         "MessageCreate.trigger_firing",
         "MessageCreate.onepassword_token",
+        "MessageCreate.cover",
+        "MessageCreate.earlier_turns",
         "MessageCreate.keys",
         "Cost.free",
         "Cost.so_far_usd",
@@ -384,6 +386,7 @@
         "RunCreate.egress",
         "RunCreate.computer",
         "RunCreate.files_from_run",
+        "RunCreate.same_conversation",
         "RunCreate.model_access",
         "RunCreate.cap_pricing",
         "RunCreate.ceiling_usd",
@@ -392,6 +395,7 @@
         "RunCreate.model_key",
         "RunCreate.keys",
         "RunCreate.onepassword_token",
+        "RunCreate.cover",
         "RunCreate.mcp_auth",
         "RunCreate.labels",
         "RunCreate.workflow_first",
@@ -631,6 +635,10 @@
         "Features.egress_open",
         "Features.files_from_run",
         "Features.files_from_run_any_folder",
+        "Features.earlier_turns_header",
+        "Features.cover_values",
+        "Features.earlier_turns",
+        "Features.same_conversation",
         "Features.existing_computer",
         "Features.run_files_incomplete",
         "Features.run_mcp_grants",
@@ -68537,6 +68545,26 @@
             "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1760 or later. Earlier servers omit this feature.",
             "x-agentrun-serve": "filesfromrun/2"
           },
+          "earlier_turns_header": {
+            "type": "boolean",
+            "description": "Whether a read of a run's file takes the request header `AgentRun-Earlier-Turns: read` from a server token: where what a run's earlier turns were handed isn't known, a file is sent to the run's own person alone, whose reader says so with that header, and the answer says `AgentRun-Earlier-Turns: not-said`. Without it such a file is refused (403).",
+            "x-agentrun-serve": "earlierturns/1"
+          },
+          "cover_values": {
+            "type": "boolean",
+            "description": "Whether a message and a run's start take `cover` (MessageCreate `cover`) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1780 or later.",
+            "x-agentrun-serve": "earlierturns/1"
+          },
+          "earlier_turns": {
+            "type": "boolean",
+            "description": "Whether a message takes `earlier_turns` (MessageCreate `earlier_turns`) from a server token: true as `cover_values` is.",
+            "x-agentrun-serve": "earlierturns/1"
+          },
+          "same_conversation": {
+            "type": "boolean",
+            "description": "Whether a start takes `same_conversation` beside `files_from_run` from a server token: true as `cover_values` is.",
+            "x-agentrun-serve": "earlierturns/1"
+          },
           "existing_computer": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
@@ -72635,6 +72663,14 @@
             "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "same_conversation": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "Beside `files_from_run`: this run goes on with the earlier run's conversation, so its files are read as that one's are. Only a server token may send it (403 `forbidden`). Earlier servers refuse it (422).",
+            "x-agentrun-serve": "earlierturns/1"
+          },
           "model_access": {
             "type": "object",
             "additionalProperties": false,
@@ -72740,6 +72776,25 @@
             "pattern": "^(?:[\\x21-\\x7e]{8,})?$",
             "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
+          },
+          "cover": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "onepassword_token": {
+                  "type": "string"
+                },
+                "mcp_auth": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            },
+            "description": "Values that earlier turns were handed and this one isn't, up to 16 entries, each in the shape it was handed in: `onepassword_token`, `mcp_auth`, or both. The run's files are checked for them too, and its answers are cut of them, until the turn's end. No run, computer, tool or model is given one, and none opens a connection. A server's name in it need name none saved here. Only a server token may send it (403 `forbidden`). Left out of the comparison of a repeat under the same Idempotency-Key.",
+            "x-agentrun-serve": "earlierturns/1"
           },
           "mcp_auth": {
             "type": "object",
@@ -80575,6 +80630,33 @@
             "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; an empty one (`\"\"`) leaves the run with no token from that claim on (`capabilities.features.empty_run_secrets`), taken whatever runner is there, and the run is then as one started without a token: a self-hosted server reads its 1Password references with the server's own; a message without the field keeps the token the run holds, which is none once the run ended.",
             "x-agentrun-serve": "runonepassword/1"
           },
+          "cover": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "onepassword_token": {
+                  "type": "string"
+                },
+                "mcp_auth": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            },
+            "description": "Values that earlier turns were handed and this one isn't, up to 16 entries, each in the shape it was handed in: `onepassword_token`, `mcp_auth`, or both. The run's files are checked for them too, and its answers are cut of them, until the turn's end. No run, computer, tool or model is given one, and none opens a connection. A server's name in it need name none saved here. Only a server token may send it (403 `forbidden`). Left out of the comparison of a repeat under the same Idempotency-Key.",
+            "x-agentrun-serve": "earlierturns/1"
+          },
+          "earlier_turns": {
+            "type": "string",
+            "enum": [
+              "none_valid"
+            ],
+            "description": "`none_valid`: the run's host says that nothing the run's earlier turns were handed is valid any more, so a file written from here on does not wait for what they were handed where this server can't name it. Only a server token may send it (403 `forbidden`). It stands until the turn's end, and is left out of the comparison of a repeat under the same Idempotency-Key.",
+            "x-agentrun-serve": "earlierturns/1"
+          },
           "keys": {
             "type": "object",
             "propertyNames": {
@@ -81925,6 +82007,14 @@
             "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there.",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "same_conversation": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "Beside `files_from_run`: this run goes on with the earlier run's conversation, so its files are read as that one's are. Only a server token may send it (403 `forbidden`). Earlier servers refuse it (422).",
+            "x-agentrun-serve": "earlierturns/1"
+          },
           "model_access": {
             "type": "object",
             "additionalProperties": false,
@@ -82030,6 +82120,25 @@
             "pattern": "^(?:[\\x21-\\x7e]{8,})?$",
             "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token.",
             "x-agentrun-serve": "runonepassword/1"
+          },
+          "cover": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "onepassword_token": {
+                  "type": "string"
+                },
+                "mcp_auth": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            },
+            "description": "Values that earlier turns were handed and this one isn't, up to 16 entries, each in the shape it was handed in: `onepassword_token`, `mcp_auth`, or both. The run's files are checked for them too, and its answers are cut of them, until the turn's end. No run, computer, tool or model is given one, and none opens a connection. A server's name in it need name none saved here. Only a server token may send it (403 `forbidden`). Left out of the comparison of a repeat under the same Idempotency-Key.",
+            "x-agentrun-serve": "earlierturns/1"
           },
           "mcp_auth": {
             "type": "object",

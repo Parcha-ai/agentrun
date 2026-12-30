@@ -171,7 +171,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
-import { existingComputerKnown, filesFromRunAnyFolderKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { earlierTurnsKnown, existingComputerKnown, filesFromRunAnyFolderKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
@@ -216,7 +216,7 @@ import { modelLoginCheck } from "./model-login-claim.js";
 import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { checkedFile } from "./run-file-checked.js";
+import { checkedFile, EARLIER_TURNS_HEADER } from "./run-file-checked.js";
 import { runFileSource, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
@@ -1208,6 +1208,13 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files_from_run: false as boolean,
       /** `files_from_run` takes an earlier run's folder of any kind (filesfromrun/2). The capabilities route answers it. */
       files_from_run_any_folder: false as boolean,
+      /** A run's file read takes EARLIER_TURNS_HEADER (run-file-checked.ts; earlierturns/1). */
+      earlier_turns_header: true,
+      /** A message and a start take `cover`, a message `earlier_turns`, a start `same_conversation` (earlierturns/1): every
+       *  runner there counts by them. The capabilities route answers it. */
+      cover_values: false as boolean,
+      earlier_turns: false as boolean,
+      same_conversation: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
       run_mcp_grants: true,
@@ -3008,6 +3015,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     withheld: (_store, runId) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf())),
     cutValues: (_store, runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     mounted: (_store, runId) => runFolderMounted(store, runId),
+    readsEarlier: (req) => byServerToken(req) && req.headers[EARLIER_TURNS_HEADER] === "read",
     context: ctx,
     sealKey,
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
@@ -4356,6 +4364,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     issues.push(...runIdIssues(body.run_id, Date.now()));
     if (body.repo !== undefined && !(typeof body.repo === "string" && REPO_NAME.test(body.repo))) issues.push({ field: "repo", reason: "wrong_type", message: "repo is a GitHub repository as owner/name, one the agent is bound to" });
     if (body.files_from_run !== undefined && !(typeof body.files_from_run === "string" && ID.test(body.files_from_run))) issues.push({ field: "files_from_run", reason: "wrong_type", message: "files_from_run is the id of an earlier run of this agent." });
+    if (body.same_conversation !== undefined && !(body.same_conversation === true && body.files_from_run !== undefined)) issues.push({ field: "same_conversation", reason: body.same_conversation === true ? "not_allowed" : "wrong_type", message: "same_conversation is true when sent, beside files_from_run." });
     if (body.archil_disk !== undefined) {
       const disk = body.archil_disk;
       const extra = isObject(disk) ? Object.keys(disk).filter((key) => key !== "disk_id") : [];
@@ -4757,7 +4766,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), files_from_run_any_folder: await filesFromRunAnyFolderKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const turnsKnown = await earlierTurnsKnown(store.runners).catch(() => false);
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), files_from_run_any_folder: await filesFromRunAnyFolderKnown(store.runners).catch(() => false), cover_values: turnsKnown, earlier_turns: turnsKnown, same_conversation: turnsKnown, ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)

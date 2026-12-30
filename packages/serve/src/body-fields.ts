@@ -5,10 +5,13 @@
 
 /** The launch secrets a run's start and a message take beside their own fields (routes/run-launch-secrets.ts handedLaunchSecrets), taken
  *  off the body before its fields are checked. */
-export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token"] as const;
+export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token", "cover"] as const;
+
+/** The most entries one `cover` has (routes/run-launch-secrets.ts coverOf). */
+export const COVER_MAX = 16;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
-export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "files_from_run", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "files_from_run", "same_conversation", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
 
 /** What an earlier version took on a start and a message: read over and never refused, for a host that still sends it or
  *  repeats a request that had it. */
@@ -48,7 +51,8 @@ export const BODY_FIELDS = {
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
   createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision" && field !== "mcp_grants"), ...HANDED_SECRET_FIELDS],
   // A host's message for a firing (trigger_firing), as createRun's run for one.
-  sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "trigger_firing"],
+  // `earlier_turns` is the host's alone, and is taken off the body as the launch secrets are.
+  sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, "earlier_turns", "trigger_firing"],
   raiseRunCap: ["max_cost_usd", "host_cap", "limits", "ceiling_usd", "after_message_id"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],

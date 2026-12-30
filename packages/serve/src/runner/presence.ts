@@ -730,6 +730,16 @@ export async function filesFromRunKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsFilesFromRun(row.version, build, row));
 }
 
+/** The first release whose runner counts a turn's files for what earlier turns were handed (store/seal.ts
+ *  RunLaunchSecrets.cover, earlierGone; run-launch.ts FilesFromRun.before). An earlier one leaves such a file waiting. By
+ *  OPENCODE_LOGIN_FLOOR's rule (v0.1.0-beta.1736 was the newest when this was written): it stays above every tag cut
+ *  before this landed. */
+export const EARLIER_TURNS_FLOOR = "0.1.0-beta.1780";
+/** features.cover_values, earlier_turns and same_conversation. */
+export async function earlierTurnsKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsSince(EARLIER_TURNS_FLOOR, row.version, build) || ownRunners.has(runnerKeyOf(row)));
+}
+
 /** The first release whose runner takes an earlier run's folder of any kind (runner/earlier-folder.ts). By
  *  OPENCODE_LOGIN_FLOOR's rule (v0.1.0-beta.1685 was the newest when this was written): it stays above every tag cut
  *  before this landed. */

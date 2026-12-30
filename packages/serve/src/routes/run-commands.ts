@@ -58,7 +58,7 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
-  handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
+  handedLaunchSecrets(body: Json, by: "token" | "owner", byServer?: boolean): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined>;
   byServerToken(req: IncomingMessage): boolean;
   /** The run's move from its host's model login to the model key and tool keys (by name) a message hands
@@ -248,8 +248,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-    const sent = await bodyOf(req);
-    const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
+    const { earlier_turns: earlierTurns, ...sent } = await bodyOf(req);
+    if (earlierTurns !== undefined && !byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set earlier_turns.", { details: { reason: "server_token_only", field: "earlier_turns" } });
+    if (earlierTurns !== undefined && earlierTurns !== "none_valid") throw invalid([{ field: "earlier_turns", reason: "not_an_option", message: "earlier_turns is none_valid when sent" }]);
+    const { body, handed } = handedLaunchSecrets(sent, handedBy(req), byServerToken(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
     // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
     const hostFiring = body.trigger_firing !== undefined;
@@ -335,7 +337,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       if (fileIds?.length && filesUnchecked(req)) throw unsupported("messages.files", "This server checks each message's text before it is sent, and takes files only from its own backend: send the message without file_ids.");
       if (structured) validateAnswers(run, asked, answers);
       // Checked against the servers the run calls: its workspace's (its own, else its agent's), whoever sends it.
-      const secrets = await handed((await store.runs.workspace(run.id)) ?? null);
+      const secrets = { ...await handed((await store.runs.workspace(run.id)) ?? null), ...(earlierTurns !== undefined ? { earlierGone: true as const } : {}) };
       const toVersion = (now: RunMoment): Promise<RevisionMove> => revisionMove(now, { revision: body.revision as string, content: given, ...(body.effort !== undefined ? { effort: body.effort as string } : {}), keys: Object.keys(secrets.keys ?? {}), ownModelKey: secrets.model !== undefined });
       // Between two turns alone: a run that works, waits or ended otherwise is on the version its turn has.
       if (versioned && !hostFiring && run.terminalKind !== "completed") throw modeNotExpected(modeOf(run));

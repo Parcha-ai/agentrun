@@ -284,12 +284,11 @@ test("files from an earlier run, later turns, 10", async (t) => {
   const { run, again, read, gone } = await world(t);
   await run("r1", keyed("one"), { "b.txt": "b" }, { content: `password=${SAID} for later.` });
   await again("r1", null, { "b.txt": `b ${SAID}` });
-  assert.equal(await read("r1", "b.txt"), WITHHELD);
   await run("r2", {}, {}, { from: "r1" });
   await run("r3", {}, {}, { from: "r2" });
-  for (const id of ["r2", "r3"]) assert.equal(await read(id, "b.txt"), CHECKING, id);
+  for (const id of ["r1", "r2", "r3"]) assert.equal(await read(id, "b.txt"), CHECKING, id);
   await gone("r1", long("one"));
-  for (const id of ["r2", "r3"]) assert.equal(await read(id, "b.txt"), "b [redacted]", id);
+  for (const id of ["r1", "r2", "r3"]) assert.equal(await read(id, "b.txt"), "b [redacted]", id);
 });
 
 test("files from an earlier run, later turns, 11", async (t) => {
@@ -505,7 +504,7 @@ test("files from an earlier run, later turns, 21", async (t) => {
   await run("r3", {}, {}, { from: "r2" });
   for (const id of ["r1", "r2", "r3"]) {
     assert.equal(await read(id, "a.txt"), "a", id);
-    assert.equal(await read(id, "b.txt"), id === "r1" ? WITHHELD : CHECKING, id);
+    assert.equal(await read(id, "b.txt"), CHECKING, id);
   }
 });
 

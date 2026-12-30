@@ -1,5 +1,5 @@
 import type { Revision } from "../agent-rows.js";
-import { HANDED_SECRET_FIELDS } from "../body-fields.js";
+import { COVER_MAX, HANDED_SECRET_FIELDS } from "../body-fields.js";
 import { composioMadeKey, composioPerRun } from "../composio-made.js";
 import { ownersComposioUsers, ownersUser } from "../composio-owners.js";
 import { COMPOSIO_PER_RUN, type ComposioControl, composioServerId } from "../composio-preset.js";
@@ -17,12 +17,37 @@ import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
 import { type LaunchSealed, openRunLaunch, type RunLaunchSecrets, type RunMcpAuth, sealRunLaunch, type Store } from "../store/index.js";
-import type { Json } from "../validate.js";
+import { isObject, type Json, unknownFields } from "../validate.js";
 import { inWorkspace, outsideWorkspace, workspaceNow } from "../workspace-scope.js";
 
 /** A run body's launch secrets, checked (handedLaunchSecrets): its MCP credentials, its own model key and tool keys, and
  *  its own 1Password service account token (onepassword/run-token.ts). */
-type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys; onepassword?: string };
+type Handed = { mcp?: RunMcpAuth; model?: string; keys?: RunKeys; onepassword?: string; cover?: readonly string[]; earlierGone?: true };
+
+/** The values of a body's `cover`: what earlier turns were handed, in the shape they were handed it, kept as values alone
+ *  (store/seal.ts RunLaunchSecrets.cover). A server's name in it need name none saved here. No refusal quotes a value. */
+function coverOf(value: unknown, issues: InputIssue[]): string[] {
+  if (!Array.isArray(value) || value.length > COVER_MAX) return void issues.push({ field: "cover", reason: Array.isArray(value) ? "too_many" : "wrong_type", message: `cover is a list of up to ${COVER_MAX} objects, each with onepassword_token, mcp_auth or both` }), [];
+  const out = new Set<string>();
+  for (const [at, one] of value.entries()) {
+    const field = `cover[${at}]`;
+    if (!isObject(one)) {
+      issues.push({ field, reason: "wrong_type", message: "Each entry of cover is an object with onepassword_token, mcp_auth or both." });
+      continue;
+    }
+    const found: InputIssue[] = unknownFields(one, ["onepassword_token", "mcp_auth"]);
+    const token = one.onepassword_token === undefined ? undefined : runTokenOf(one.onepassword_token, found);
+    const mcp = one.mcp_auth === undefined ? {} : mcpAuthOf(one.mcp_auth, found) ?? {};
+    issues.push(...found.map((issue) => ({ ...issue, field: `${field}.${issue.field}` })));
+    if (token) out.add(token);
+    for (const entry of Object.values(mcp)) {
+      const values = "composio" in entry ? [entry.composio.user_id, entry.composio.connected_account_id] : Object.values(entry.headers);
+      for (const each of values) if (each) out.add(each);
+    }
+  }
+  if (out.size > RETIRED_MAX) issues.push({ field: "cover", reason: "too_many", message: `cover names up to ${RETIRED_MAX} values in all` });
+  return [...out];
+}
 
 interface LaunchSecretDeps {
   readonly store: Parameters<typeof ownersComposioUsers>[0] & {
@@ -60,13 +85,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  (composio-owners.ts, read at this check) is 422 at its composio_user_id, nothing written. `handed(workspace)`: the
    *  run's workspace (its agent's: null for none), whose servers its claim reads (mcp-workspace.ts runMcp), so each entry
    *  is checked against the server the run calls by that name, whoever starts it; omitted, the request's. */
-  function handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed: (workspace?: string | null) => Promise<Handed> } {
+  function handedLaunchSecrets(body: Json, by: "token" | "owner", byServer = false): { body: Json; handed: (workspace?: string | null) => Promise<Handed> } {
     // What is taken off the body is HANDED_SECRET_FIELDS (body-fields.ts), the list body-fields.test.mjs holds to the
     // documented bodies: a field read here but not listed there stays on the body, and its field check refuses it.
     const secret = (field: string) => (HANDED_SECRET_FIELDS as readonly string[]).includes(field);
     if (HANDED_SECRET_FIELDS.every((field) => body[field] === undefined)) return { body, handed: async () => ({}) };
     const rest: Json = Object.fromEntries(Object.entries(body).filter(([field]) => !secret(field)));
-    const { mcp_auth, model_key, keys: given, onepassword_token } = body;
+    const { mcp_auth, model_key, keys: given, onepassword_token, cover: covers } = body;
+    if (covers !== undefined && !byServer) throw new ApiError("forbidden", "Only a server token can set cover.", { details: { reason: "server_token_only", field: "cover" } });
     const handed = async (workspace?: string | null): Promise<Handed> => {
       const target = workspace === undefined ? workspaceNow() : (workspace ?? undefined);
       if (target !== workspaceNow()) return target === undefined ? outsideWorkspace(() => handed()) : inWorkspace(target, () => handed());
@@ -106,13 +132,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const model = model_key === undefined ? undefined : modelKeyOf(model_key, issues);
       const keys = given === undefined ? undefined : runKeysOf(given, issues);
       const onepassword = onepassword_token === undefined ? undefined : runTokenOf(onepassword_token, issues);
+      const cover = covers === undefined ? undefined : coverOf(covers, issues);
       if (issues.length) throw invalid(issues);
       // A runner that does not know the token would claim the run without it: refused while one is there. An empty
       // one hands no token.
       if (onepassword) await refuseRunOnePassword?.();
       // An empty set (keys, mcp or the token) is kept: on a message it replaces the run's with none (on a start, none is
       // what it has).
-      return { ...(mcp_auth !== undefined ? { mcp: auth } : {}), ...(model !== undefined ? { model } : {}), ...(keys !== undefined ? { keys } : {}), ...(onepassword !== undefined ? { onepassword } : {}) };
+      return { ...(mcp_auth !== undefined ? { mcp: auth } : {}), ...(model !== undefined ? { model } : {}), ...(keys !== undefined ? { keys } : {}), ...(onepassword !== undefined ? { onepassword } : {}), ...(cover?.length ? { cover } : {}) };
     };
     return { body: rest, handed };
   }
@@ -129,14 +156,14 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
    *  an empty mcp_auth and an empty onepassword_token among it:
    *  the start's own check (runs-over-store keyedOrRefused) refuses that one where it has no key to spend. */
   function startSeal(handed: Handed): StartOptions["sealed"] {
-    if (!Object.keys(handed.mcp ?? {}).length && handed.model === undefined && handed.keys === undefined && !handed.onepassword) return undefined;
+    if (!Object.keys(handed.mcp ?? {}).length && handed.model === undefined && handed.keys === undefined && !handed.onepassword && !handed.cover) return undefined;
     return (runId, _launch, target) => {
       if (handed.model !== undefined) {
         const why = modelKeyMisfit(getEnv(), target);
         if (why) throw misfit(why);
       } else if (serverKeyMissing(getEnv(), target)) throw modelKeyRequired(false, getEnv());
       const origin = runModelOrigin(getEnv());
-      return sealRunLaunch(sealKey, runId, { ...(handed.mcp ? { mcp: handed.mcp } : {}), ...(handed.model !== undefined && origin ? { model: { key: handed.model, origin } } : {}), ...(handed.keys ? { keys: handed.keys } : {}), ...(handed.onepassword ? { onepassword: handed.onepassword } : {}) });
+      return sealRunLaunch(sealKey, runId, { ...(handed.mcp ? { mcp: handed.mcp } : {}), ...(handed.model !== undefined && origin ? { model: { key: handed.model, origin } } : {}), ...(handed.keys ? { keys: handed.keys } : {}), ...(handed.onepassword ? { onepassword: handed.onepassword } : {}), ...(handed.cover ? { cover: handed.cover } : {}) });
     };
   }
 
@@ -198,7 +225,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // spent-key end erased the last one.
     const waits = launch?.onModelKeySpent === "wait";
     const ownKeyOnly = handed.model === undefined && (launch?.learning?.settings !== undefined || waits);
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin && !on) return launch?.filesFromRun ? sealedAgain(run.id) : undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !handed.cover && !handed.earlierGone && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin && !on) return launch?.filesFromRun ? sealedAgain(run.id) : undefined;
     const origin = runModelOrigin(getEnv());
     const again = launch?.filesFromRun ? await saidFor?.(run.id) : undefined;
     return (current) => {
@@ -216,9 +243,13 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const unpaid = owed.length && revision ? keysOwed(revision, getEnv(), Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);
       const next = { ...(mcp ? { mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(onepassword ? { onepassword } : {}) };
-      const replaced = retiredValues(held, next);
+      // What the turn is counted for beside its own stands until its end, whatever a later message hands.
+      const cover = [...new Set([...(held.cover ?? []), ...(handed.cover ?? [])])].slice(0, RETIRED_MAX);
+      const { cover: _cover, ...was } = held;
+      const beside = { ...(cover.length ? { cover } : {}), ...(handed.earlierGone || held.earlierGone ? { earlierGone: true as const } : {}) };
+      const replaced = retiredValues(was, next);
       const lost = opened === undefined || held.lost === true || replaced.length > RETIRED_MAX;
-      return sealRunLaunch(sealKey, run.id, { ...next, ...(lost ? { lost: true as const } : withSaid(replaced, held.said, again)) });
+      return sealRunLaunch(sealKey, run.id, { ...next, ...beside, ...(lost ? { lost: true as const } : withSaid(replaced, held.said, again)) });
     };
   }
 

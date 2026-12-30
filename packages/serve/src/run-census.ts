@@ -21,14 +21,13 @@
 // secrets (Runs.recensus), so a stale count never replaces a newer census or marker.
 import { createHash, createHmac, type Hmac, randomBytes } from "node:crypto";
 import { launchValuesIn, launchValuesOf } from "./handed-values.js";
-import { readLaunchBody } from "./run-launch.js";
 import type { Span } from "./redact/match.js";
 import { type CensusCut, censusCutInWorker } from "./census-cut-pool.js";
 import type { FileCut } from "./census-cut-worker.js";
 import { cutsAsText, listFiles, RUN_FILE_CUT_MAX } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { type Compared, KEYS_ENDED_MAX, keysEnded, keySum, mayCompare, sha256Of } from "./run-keys-ended.js";
-import { launchFields, SAID_FIELD } from "./runner/store-secrets.js";
+import { COVER_FIELD, launchFields, SAID_FIELD } from "./runner/store-secrets.js";
 import { openRunLaunch } from "./store/seal.js";
 import { searchFile, searchHeld } from "./run-file-checked.js";
 import { FINAL_STATES, type RunLaunchCensusRow, type RunPatch, type Store, StoreLaunchMissing } from "./store/store.js";
@@ -59,7 +58,9 @@ export const CENSUS_RANGES_MAX = 256;
 export const CENSUS_JSON_MAX = 512 * 1024;
 
 /** One file as the census counted it: its bytes' MAC (fileMac, hex), and what the cut does to it for the handed secrets:
- *  the byte ranges [start, end) of its UTF-8 bytes cut in place, in order, or "whole" (the text is cut whole). */
+ *  the byte ranges [start, end) of its UTF-8 bytes cut in place, in order, or "whole" (the text is cut whole). An earlier
+ *  version read a file only up to a value it holds: such an entry has HOLDS_MAC for its MAC, which no bytes have. */
+export const HOLDS_MAC = "holds";
 export type CensusFile = { readonly mac: string; readonly cut: readonly (readonly [number, number])[] | "whole" };
 /** A census: every file counted, by the MAC of its path under the run's folder (pathMac), never the path; `partial` when files went uncounted (past a cap, a
  *  folder deeper than the list goes, a read that failed). `later`: until when (ms) a count that follows the end may still
@@ -81,10 +82,12 @@ export type HeldSum = { readonly field: string; readonly sum?: string; readonly 
 export type Waits = { readonly for: readonly string[]; readonly files: Readonly<Record<string, CensusFile>> };
 
 /** The turn an end counts for: what it was handed, by field, and the sums of the run's keys that ended. */
-export type CensusTurn = HeldBy & { readonly earlier?: ReadonlyMap<string, HeldBy & EarlierSums & { readonly compared: Compared }> };
+export type CensusTurn = HeldBy & { /** Nothing the turns before were handed is valid (RunLaunchSecrets.earlierGone): what they were handed that can't
+   *  be named is waited for no more. */ readonly earlierGone?: true; readonly earlier?: ReadonlyMap<string, HeldBy & EarlierSums & { readonly compared: Compared }> };
 /** What a turn was handed, summed for one run, and that run's keys that ended (run-keys-ended.ts): for the run itself, and
- *  in CensusTurn.earlier for each earlier run its census points at that is there. */
-type HeldBy = { readonly held: readonly HeldSum[]; readonly ended: ReadonlySet<string> };
+ *  in CensusTurn.earlier for each earlier run its census points at that is there. `cover`: the sums of what it was given to
+ *  be counted for alone (RunLaunchSecrets.cover), which the server's own caller names: compared with any field's value. */
+type HeldBy = { readonly held: readonly HeldSum[]; readonly ended: ReadonlySet<string>; readonly cover?: ReadonlySet<string> };
 /** An earlier run's own sums by their entries' ids, and its keys that ended. */
 type EarlierSums = { readonly sums: Readonly<Record<string, string>>; readonly ended: ReadonlySet<string> };
 
@@ -111,7 +114,13 @@ export function heldSums(sealKey: Buffer, runId: string, sealed: Uint8Array | nu
     const least = /^mcp_auth\..*\.connected_account_id$/.test(field) ? ACCOUNT_SUM_MIN : SUM_MIN;
     return { field, ...(value !== undefined && value.length >= least ? { sum: keySum(sealKey, by, sha256Of(value)) } : {}) };
   };
-  return [...new Map(launchFields(launch).map(one).map((held) => [JSON.stringify(held), held])).values()];
+  return [...new Map(launchFields(launch).filter(({ field }) => field !== COVER_FIELD).map(one).map((held) => [JSON.stringify(held), held])).values()];
+}
+
+/** The sums for run `by` of what run `runId`'s launch, sealed as `sealed`, is counted for and was not handed. */
+function coverSums(sealKey: Buffer, runId: string, sealed: Uint8Array | null, by = runId): ReadonlySet<string> {
+  const launch = openRunLaunch(sealKey, runId, sealed);
+  return new Set(!launch || launch.lost ? [] : launchFields(launch).flatMap(({ field, value }) => (field === COVER_FIELD && value !== undefined ? [keySum(sealKey, by, sha256Of(value))] : [])));
 }
 
 /** The fields in which run `runId` was handed the values whose sums are `sums`: by the turns that ended, and by the one it
@@ -293,7 +302,7 @@ export async function censusOf(workspace: Workspace, values: readonly string[], 
 type Listed = Awaited<ReturnType<typeof listFiles>>["files"][number];
 
 /** `files` searched with `others`, the smallest first, within `bytes` in all and `ms`: an entry with nothing to cut for
- *  each that holds none of `values`; those there was no room or time for, `left`; and whether one's search failed. */
+ *  each that holds none of `values`, one cut whole for each that holds one; those there was no room or time for, `left`; and whether one's search failed. */
 async function countOthers(workspace: Workspace, files: readonly Listed[], values: readonly string[], sealKey: Buffer, tally: CensusTally, others: typeof searchHeld, { bytes: most, ms }: { readonly bytes: number; readonly ms: number }): Promise<{ readonly counted: [string, CensusFile][]; readonly left: Listed[]; readonly failed: boolean }> {
   const counted: [string, CensusFile][] = [];
   const order = [...files].sort((a, b) => a.size_bytes - b.size_bytes);
@@ -307,11 +316,11 @@ async function countOthers(workspace: Workspace, files: readonly Listed[], value
       bytes += file.size_bytes;
       if (bytes > most) return;
       // One not read, or not searched, has no entry.
-      const found = await searchFile(workspace, file.path, file.size_bytes, values, sealKey, others, () => done).catch(() => void (failed = true));
+      const found = await searchFile(workspace, file.path, file.size_bytes, values, sealKey, others, () => done, true).catch(() => void (failed = true));
       if (done) return;
       tally.files += 1;
       tally.bytes += file.size_bytes;
-      if (found?.mac !== undefined) counted.push([pathMac(sealKey, file.path), { mac: found.mac, cut: [] }]);
+      if (found?.mac !== undefined) counted.push([pathMac(sealKey, file.path), { mac: found.mac, cut: found.holds ? "whole" : [] }]);
     }
   };
   let timer: NodeJS.Timeout | undefined;
@@ -350,6 +359,14 @@ export function censusEntry(census: string, path: string, sealKey: Buffer, ended
 function waitsFor({ held, waits }: Census, named: string, each: (one: HeldSum, id: string) => boolean): Waits | undefined {
   if (!held || !Array.isArray(waits)) return undefined;
   return (waits as readonly Waits[]).find((group) => Object.hasOwn(group.files, named) && group.for.every((id) => Object.hasOwn(held, id) && each(held[id]!, id)));
+}
+
+/** The entry of file `path` in census text `census` among those that wait (Census.waits), whatever they wait for: what the
+ *  turn that wrote it was handed is counted in it. */
+export function waitingEntry(census: string, path: string, sealKey: Buffer): CensusFile | undefined {
+  const parsed = parsedCensus(census);
+  const named = pathMac(sealKey, path);
+  return parsed && waitsFor(parsed, named, () => true)?.files[named];
 }
 
 /** Whether census text `census` has no entry for file `path` yet, and may still get one: from a count that follows its
@@ -425,10 +442,16 @@ function unionRanges(a: readonly (readonly [number, number])[], b: readonly (rea
 /** What `turn` was handed in entry `one`'s field: none for one with no field of its own. */
 const handedAgain = (one: HeldSum, turn: HeldBy): readonly HeldSum[] => (one.field === "retired" ? [] : turn.held.filter(({ field }) => field === one.field));
 
-/** What a turn that was handed `turn` leaves open of what the ones before were handed, `held` (Census.held). */
-function stillHeld(held: NonNullable<Census["held"]>, turn: CensusTurn): Record<string, HeldSum> {
+/** What stands for turns whose census doesn't say what they were handed (one an earlier version wrote). */
+const UNNAMED = (): Record<string, HeldSum> => ({ [randomBytes(6).toString("base64url")]: { field: "?" } });
+
+/** What a turn that was handed `turn` leaves open of what the ones before were handed, `held` (Census.held); and what it
+ *  was counted for though it was not handed it, which a turn after it still waits for (`covered`). */
+function stillHeld(held: NonNullable<Census["held"]>, turn: CensusTurn): { readonly open: Record<string, HeldSum>; readonly covered: Record<string, HeldSum> } {
   const open: Record<string, HeldSum> = {};
+  const covered: Record<string, HeldSum> = {};
   for (const [id, one] of Object.entries(held)) {
+    if (turn.earlierGone && one.field === "?" && one.sum === undefined && one.run === undefined) continue;
     if (one.field === SAID_FIELD) {
       if (!turn.held.some(({ field, run }) => field === SAID_FIELD && run === one.run)) open[id] = one;
       continue;
@@ -437,11 +460,15 @@ function stillHeld(held: NonNullable<Census["held"]>, turn: CensusTurn): Record<
     const by = one.run === undefined ? turn : from;
     const sum = one.run === undefined ? one.sum : from?.sums[id];
     if (sum !== undefined && canEnd(one) && by!.ended.has(sum)) continue;
+    if (sum !== undefined && by!.cover?.has(sum)) {
+      covered[id] = one;
+      continue;
+    }
     const again = handedAgain(one, by ?? turn);
     if (sum !== undefined && !one.locked && again.some((now) => now.sum === sum && (from === undefined || from.compared[sum]?.includes(sum)))) continue;
     open[id] = again.length ? { ...one, locked: 1 } : one;
   }
-  return open;
+  return { open, covered };
 }
 
 /** The census an end writes over `prior`, its launch's census before it (RunLaunchRow.census), given `next`, the one it
@@ -453,14 +480,17 @@ function stillHeld(held: NonNullable<Census["held"]>, turn: CensusTurn): Record<
  *  (Census.waits) for each of those values that did not end and that this turn was not handed again in the same field, and
  *  is counted as any other where there is none; and what this turn was handed is added to them. Past KEYS_ENDED_MAX of
  *  them, one that never ends stands for the rest.
+ *  Over a census that doesn't say (one an earlier version wrote), `turn` counts each file written or changed since for
+ *  its own values, and that file waits for a value that never ends: what those turns were handed can't be named. With
+ *  CensusTurn.earlierGone it waits for none.
  *  Undefined when `prior` is no census (a marker): countBase says what a count over a marker merges with. */
 export function censusAfter(prior: string | null, next: Census, turn?: CensusTurn): Census | undefined {
   if (prior === null && !turn) return next;
   const before: Census | undefined = prior === null ? { v: 1, files: {}, held: {} } : parsedCensus(prior);
   if (!before) return undefined;
   const files: [string, CensusFile, (readonly string[])?][] = [];
-  if (turn && before.held) {
-    const open = stillHeld(before.held, turn);
+  if (turn) {
+    const { open, covered } = stillHeld(before.held ?? UNNAMED(), turn);
     const ids = Object.keys(open);
     const union = (was: CensusFile, file: CensusFile): CensusFile => ({ mac: file.mac, cut: was.cut === "whole" || file.cut === "whole" ? "whole" : unionRanges(was.cut, file.cut) });
     for (const [path, file] of Object.entries(next.files)) {
@@ -473,8 +503,8 @@ export function censusAfter(prior: string | null, next: Census, turn?: CensusTur
       files.push(group ? [path, union(group.files[path]!, file), group.for.filter((id) => Object.hasOwn(open, id))] : [path, file, ids]);
     }
     const added = turn.held.filter((one) => !hasEnded("", one, turn.ended));
-    const room = Math.max(0, KEYS_ENDED_MAX - ids.length);
-    const held = { ...open };
+    const held = { ...open, ...covered };
+    const room = Math.max(0, KEYS_ENDED_MAX - Object.keys(held).length);
     for (const one of added.slice(0, room)) held[randomBytes(6).toString("base64url")] = one;
     // One entry that nothing ends stands for all there was no room for.
     if (added.length > room && !Object.values(open).some(({ field, sum }) => field === "?" && sum === undefined)) held[randomBytes(6).toString("base64url")] = { field: "?" };
@@ -642,40 +672,57 @@ function countsAfter(workspace: Workspace, { under, base, until, values, sealKey
   return (files: readonly Listed[], had: Readonly<Record<string, CensusFile>>, partial: boolean): CensusMore => after(files, Object.entries(had), CENSUS_OTHERS_BYTES_MAX, partial);
 }
 
+/** What the turn of a count, or of a read, is made from. */
+type TurnStore = Pick<Store, "runs"> & Partial<Pick<Store, "settings">>;
+
+/** The turn a count of run `runId` is made for, the keys that ended read as each census is made. */
+function turnFor(store: TurnStore, sealKey: Buffer, runId: string, sealed: Uint8Array | null, base: string | null): () => Promise<CensusTurn | undefined> {
+  const held = heldSums(sealKey, runId, sealed);
+  const before = base === null ? undefined : parsedCensus(base)?.held;
+  return async () => {
+    const { runs, settings } = store;
+    if (!held || !settings) return undefined;
+    const earlier = new Map<string, HeldBy & EarlierSums & { readonly compared: Compared }>();
+    for (const run of pointedAt(before)) {
+      const theirs = await sumsOf({ runs, settings }, run);
+      if (!theirs) continue;
+      const now = { ended: theirs.ended, held: heldSums(sealKey, runId, sealed, run) ?? [], cover: coverSums(sealKey, runId, sealed, run) };
+      // The number of comparisons is bounded (run-keys-ended.ts mayCompare).
+      const pairs = Object.entries(before!).flatMap(([id, one]) => {
+        const ours = one.run === run && !one.locked ? theirs.sums[id] : undefined;
+        if (ours === undefined || (canEnd(one) && theirs.ended.has(ours))) return [];
+        return handedAgain(one, now).flatMap(({ sum }) => (sum === undefined ? [] : [[ours, sum] as const]));
+      });
+      const compared = pairs.length ? await mayCompare({ runs, settings }, run, pairs) : {};
+      if (compared) earlier.set(run, { ...theirs, ...now, compared });
+    }
+    return { held, ended: await keysEnded(settings, runId), cover: coverSums(sealKey, runId, sealed), ...(openRunLaunch(sealKey, runId, sealed)?.earlierGone ? { earlierGone: true as const } : {}), earlier };
+  };
+}
+
+/** Whether a file the turn run `runId` works at now wrote or changed may be sent once it was searched for `values`, by the
+ *  rule its end counts by (censusAfter): "clear" where nothing the turns before were handed is left to wait for, "waits"
+ *  where something is, or `values` are not all this turn holds. Undefined where no turn works, or none was counted. */
+export async function whileItWorks(store: TurnStore, runId: string, sealKey: Buffer, values: readonly string[]): Promise<"clear" | "waits" | undefined> {
+  const row = await store.runs.launchWithCensus(runId).catch(() => undefined);
+  const before = row?.census == null ? undefined : parsedCensus(row.census);
+  if (!row || !before) return undefined;
+  const run = await store.runs.get(runId);
+  if (!run || FINAL_STATES.includes(run.state)) return undefined;
+  const holds = launchValuesOf(sealKey, runId, row.sealed);
+  const turn = holds === "unreadable" ? undefined : await turnFor(store, sealKey, runId, row.sealed, row.census)();
+  if (holds === "unreadable" || !turn || holds.some((value) => !values.includes(value))) return "waits";
+  return Object.keys(stillHeld(before.held ?? UNNAMED(), turn).open).length ? "waits" : "clear";
+}
+
 /** A runner's census of each run it ends (runner.ts RunnerOptions.census): run `runId`'s launch's sealed part opened with
  *  `options.sealKey` (handed-values.ts launchValuesOf), and the run's files counted for it (censusOf) through the
  *  Workspace the cut read reads them through (serverRunWorkspace), with the sealed bytes it was made under. Undefined for
- *  a run whose launch holds none, but for one started with an earlier run's files that may hold what the runs and turns
- *  before were handed, or whose sealed part doesn't open here; over an earlier end's census, what both counted
+ *  a run whose launch holds none and whose turns and earlier runs were handed none, or whose sealed part doesn't open here; over an earlier end's census, what both counted
  *  (censusAfter); over a marker, `watch.refused` (countBase) and the marker this end writes instead. A run with no folder
  *  yet has none to count. `resume` takes up a count another runner left. */
 export function runCensus(store: CensusStore, options: CensusOptions): ((runId: string, watch?: CensusWatch) => Promise<RunPatch["census"] | undefined>) & { readonly resume: CensusResume } {
   const search = options.others ?? searchHeld;
-  /** The turn a count of run `runId` is made for, the keys that ended read as each census is made. */
-  const turnFor = (sealKey: Buffer, runId: string, sealed: Uint8Array | null, base: string | null): (() => Promise<CensusTurn | undefined>) => {
-    const held = heldSums(sealKey, runId, sealed);
-    const before = base === null ? undefined : parsedCensus(base)?.held;
-    return async () => {
-      const { runs, settings } = store;
-      if (!held || !settings) return undefined;
-      const earlier = new Map<string, HeldBy & EarlierSums & { readonly compared: Compared }>();
-      for (const run of pointedAt(before)) {
-        const theirs = await sumsOf({ runs, settings }, run);
-        if (!theirs) continue;
-        const now = { ended: theirs.ended, held: heldSums(sealKey, runId, sealed, run) ?? [] };
-        // The number of comparisons is bounded (run-keys-ended.ts mayCompare).
-        const pairs = Object.entries(before!).flatMap(([id, one]) => {
-          const ours = one.run === run && !one.locked ? theirs.sums[id] : undefined;
-          if (ours === undefined || (canEnd(one) && theirs.ended.has(ours))) return [];
-          return handedAgain(one, now).flatMap(({ sum }) => (sum === undefined ? [] : [[ours, sum] as const]));
-        });
-        const compared = pairs.length ? await mayCompare({ runs, settings }, run, pairs) : {};
-        if (compared) earlier.set(run, { ...theirs, ...now, compared });
-      }
-      const turn: CensusTurn = { held, ended: await keysEnded(settings, runId), earlier };
-      return turn;
-    };
-  };
   const resume: CensusResume = async (runId, { sealed: was, until, base, files }) => {
     const sealKey = options.sealKey;
     if (!sealKey) return undefined;
@@ -694,18 +741,20 @@ export function runCensus(store: CensusStore, options: CensusOptions): ((runId: 
     if (!workspace) return undefined;
     const asked = new Set(files);
     const listed = await listFiles(workspace, CENSUS_FILES_MAX, { owned: (name) => name === RECORDINGS });
+    // What the end counted, the files that wait among it: the next census says anew which of them do.
+    const had = Object.assign({}, ...(now.waits ?? []).map((group) => group.files), now.files) as Readonly<Record<string, CensusFile>>;
     const left = listed.files.filter((file) => {
       const mac = pathMac(sealKey, file.path);
-      return !file.unreadable && asked.has(mac) && !Object.hasOwn(now.files, mac);
+      return !file.unreadable && asked.has(mac) && !Object.hasOwn(had, mac);
     });
-    return { over: { json: row.census, ...under }, more: countsAfter(workspace, { under, base, until, values, sealKey, search, turnOf: turnFor(sealKey, runId, sealed, base) })(left, now.files, now.partial === true) };
+    return { over: { json: row.census, ...under }, more: countsAfter(workspace, { under, base, until, values, sealKey, search, turnOf: turnFor(store, sealKey, runId, sealed, base) })(left, had, now.partial === true) };
   };
   const ofEnd = async (runId: string, watch: CensusWatch = newTally()): Promise<RunPatch["census"] | undefined> => {
     const row = await store.runs.launchWithCensus(runId);
     const sealKey = options.sealKey;
-    // A turn that was handed nothing, of a run started with an earlier run's files, is counted where its census says what
-    // the turns and runs before it were handed: what it wrote waits for that.
-    if (!sealKey || (row.sealed === null && !(readLaunchBody(row.body)?.filesFromRun && row.census !== null && parsedCensus(row.census)?.held))) return undefined;
+    // A turn that was handed nothing is counted where a turn before it, or a run its files came from, was: what it wrote
+    // waits for that.
+    if (!sealKey || (row.sealed === null && (row.census === null || !parsedCensus(row.census)))) return undefined;
     const sealed = row.sealed;
     const under: MadeUnder = sealed === null ? { sealed, before: row.census! } : { sealed };
     const values = launchValuesOf(sealKey, runId, sealed);
@@ -721,7 +770,7 @@ export function runCensus(store: CensusStore, options: CensusOptions): ((runId: 
     }
     if (markerPatch) watch.marker = markerPatch;
     const written = (census: Census | undefined, later?: number): RunPatch["census"] | undefined => census && { json: JSON.stringify(later === undefined ? census : { ...census, later }), ...under };
-    const turnOf = turnFor(sealKey, runId, sealed, based.base);
+    const turnOf = turnFor(store, sealKey, runId, sealed, based.base);
     const count = async (tally: CensusTally): Promise<RunPatch["census"] | undefined> => {
       const workspace = await serverRunWorkspace(store, runId, options);
       if (!workspace) return written(censusAfter(based.base, { v: 1, files: {} }, await turnOf()));

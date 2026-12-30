@@ -64,11 +64,12 @@ function storedFeatures(value: unknown): value is RunFeatures {
 }
 
 /** An earlier run as a launch names it (RunLaunch.filesFromRun). `missing`: its last files, or those of the run its own
- *  came from, may be missing from its folder (earlier-run.ts). */
-export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true };
+ *  came from, may be missing from its folder (earlier-run.ts). `before`: this run goes on with that run's conversation, whose
+ *  files are read as folder-mounted.ts UNMARKED_BEFORE says, and so are this one's. */
+export type FilesFromRun = { readonly run: string; readonly epoch: number; readonly missing?: true; readonly before?: true };
 const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
-  const { run, epoch, missing } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown };
-  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}) } : undefined;
+  const { run, epoch, missing, before } = (typeof value === "object" && value !== null ? value : {}) as { run?: unknown; epoch?: unknown; missing?: unknown; before?: unknown };
+  return typeof run === "string" && run !== "" && Number.isSafeInteger(epoch) ? { run, epoch: epoch as number, ...(missing === true ? { missing } : {}), ...(before === true ? { before } : {}) } : undefined;
 };
 
 export interface RunLaunch {

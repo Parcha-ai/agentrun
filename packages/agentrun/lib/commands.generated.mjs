@@ -4240,6 +4240,12 @@ export const COMMANDS = [
         "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there."
       },
       {
+        "name": "same_conversation",
+        "type": "boolean",
+        "required": false,
+        "description": "Beside `files_from_run`: this run goes on with the earlier run's conversation, so its files are read as that one's are. Only a server token may send it (403 `forbidden`). Earlier servers refuse it (422)."
+      },
+      {
         "name": "cap_pricing",
         "type": "string",
         "enum": [
@@ -4878,6 +4884,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The run's own 1Password service account token, for a host that keeps one service account per workspace. The runner uses it for MCP headers and named pane grants even with AGENTRUN_COMMAND_GRANTS=strict. By default each shell command of the run (bash, a background command, a pane's command, a computer's shell) gets it as `OP_SERVICE_ACCOUNT_TOKEN` in that command's own environment, so the 1Password CLI (`op read`, `op run`) signs in as that service account. The run's 1Password references (an MCP header saved as `op://...`, a pane's granted keys) are read with it, never with the server's own token (OP_SERVICE_ACCOUNT_TOKEN where the server starts, or the one saved in Settings). Sealed into the run's launch for its life, read at each claim, carried into the run's redactor before any command runs (its base64 and hex forms cut too), and erased by the write that ends the run; never in its saved body, its timeline, its view, a log, a file or an Idempotency-Key's fingerprint. A shell under a bash policy (read-only) or AGENTRUN_COMMAND_GRANTS=strict is handed none, and nor is a command that runs at the disk (a run with no computer): 1Password needs a computer there. What it can read is the service account's own vault access in 1Password. 422 `invalid` at `onepassword_token` for a value of 1 to 7 characters or with a character that is not visible ASCII. While a runner of an earlier build that does not know the field is there (a release before 0.1.0-beta.1089, other than a canary of this server's own build), a start or a message that hands one is 503 `unavailable`, nothing written (`capabilities.features.run_onepassword` false). Absent, or empty (`\"\"`) on a start: no command is handed a token. On a message it replaces the run's token in the message's own write, handed from the run's next claim on; an empty one (`\"\"`) leaves the run with no token from that claim on (`capabilities.features.empty_run_secrets`), taken whatever runner is there, and the run is then as one started without a token: a self-hosted server reads its 1Password references with the server's own; a message without the field keeps the token the run holds, which is none once the run ended."
+      },
+      {
+        "name": "earlier_turns",
+        "type": "string",
+        "enum": [
+          "none_valid"
+        ],
+        "required": false,
+        "description": "`none_valid`: the run's host says that nothing the run's earlier turns were handed is valid any more, so a file written from here on does not wait for what they were handed where this server can't name it. Only a server token may send it (403 `forbidden`). It stands until the turn's end, and is left out of the comparison of a repeat under the same Idempotency-Key."
       }
     ],
     "hasBody": true,
@@ -5204,6 +5219,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "An earlier run of this agent, in the same workspace, whose whole folder this one starts with: every file, folder, link and mode of it is copied before the agent's first step, read back and compared, and the earlier run is only read. A copy that can't be finished fails this run in words, its agent never started. Its opening message, its `.learning` folder and this server's own files under `.agentrun` stay behind. What the earlier run's reads cut of its files is cut of them here too. This run's own `file_ids` get the next free name where the earlier run has theirs. Only a server token may send it (403 `forbidden`), for a run whose reader it has checked. A run that is not there, another agent's or another workspace's is 422 at `files_from_run`, one answer for all. While the earlier run has not ended, or its computer is still being saved, 409 `agent_not_runnable`, retryable, with details.reason `earlier_run_busy` or `earlier_run_saving`; one with no whole folder of its own is `earlier_run_no_folder`; one that can't be exported (409 `not_exportable`) can't be started from: `earlier_run_not_exportable`. Not for a pane, a workflow, a native agent, a media program, a trigger's run, `computer` or a synced project (422). 503 `unavailable` while a runner earlier than 0.1.0-beta.1700 is there."
+      },
+      {
+        "name": "same_conversation",
+        "type": "boolean",
+        "required": false,
+        "description": "Beside `files_from_run`: this run goes on with the earlier run's conversation, so its files are read as that one's are. Only a server token may send it (403 `forbidden`). Earlier servers refuse it (422)."
       },
       {
         "name": "cap_pricing",

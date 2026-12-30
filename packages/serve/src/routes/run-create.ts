@@ -36,7 +36,7 @@ type RecoveredRun = NonNullable<Awaited<ReturnType<typeof runOfOrigin>>>;
 
 /** A run body's fields that a launch hook's host can't set on a firing's run (RunCreate `trigger_firing`): its trigger's
  *  target fixes them, and the server makes the run's id (a trigger keeps its last run by the newest id). */
-const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name", "computer", "files_from_run"] as const;
+const HANDED_FIXED = ["revision", "hold", "hold_minutes", "run_id", "pane", "pane_name", "computer", "files_from_run", "same_conversation"] as const;
 
 // A scope has to round-trip exactly. Refuse one that would be rewritten in storage.
 function cutStart(body: Json, values: readonly string[]): Json {
@@ -73,7 +73,7 @@ interface RunCreateDeps<Handed> {
   /** Whether a server token the operator lists opened the request (existing-computer-start.ts): it may name a computer. */
   mayNameComputer(req: IncomingMessage): boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
-  handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
+  handedLaunchSecrets(body: Json, by: "token" | "owner", byServer?: boolean): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   startSeal(handed: Handed): StartOptions["sealed"];
   carriedOf(handed: Handed): Pick<StartOptions, "keys" | "ownModelKey">;
   runBodyIssues(body: Json): InputIssue[];
@@ -195,6 +195,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body) && body.files_from_run !== undefined) {
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set files_from_run.", { details: { reason: "server_token_only", field: "files_from_run" } });
     }
+    if (isObject(body) && body.same_conversation !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set same_conversation.", { details: { reason: "server_token_only", field: "same_conversation" } });
+    }
     return body;
   }
 
@@ -218,7 +221,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     // held to its turn's guard ($1,000, learning's bound then; prepareLaunch learningNeedsCap): never a cap stored.
     const guardLater = isObject(raw) && isObject(raw.learning) && turnSwitch === true && raw.host_scope !== undefined && capOfBody(raw) === undefined;
     if (isObject(raw) && isObject(raw.learning) && (raw.model_key === undefined || (capOfBody(raw) === undefined && !guardLater))) throw new ApiError("learning_needs_cap", RUN_LEARNING_NEEDS_CAP);
-    const { body, handed } = handedLaunchSecrets(raw, handedBy(req));
+    const { body, handed } = handedLaunchSecrets(raw, handedBy(req), byServerToken(req));
     // Its mcp_auth checked against the servers its agent's runs call: the agent's workspace's, whoever starts it.
     const runIn = (await store.agents.workspace(agentId)) ?? null;
     // The host's run for a firing the launch hook handed it: the firing's own run, under the firing's key (a second start
@@ -290,7 +293,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req));
+    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req), byServerToken(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();

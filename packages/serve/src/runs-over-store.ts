@@ -1884,7 +1884,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   if (body.files_from_run !== undefined && (!ownFolder || !deps.earlierRuns)) {
     throw invalid([{ field: "files_from_run", reason: "not_allowed", message: "An earlier run's files go to an agent's run in a folder of its own: not a pane's, a workflow's, a native agent's, a media program's, a trigger's, one on a computer that exists already, nor a synced project's.", fix: "Remove files_from_run." }]);
   }
-  const filesFromRun = body.files_from_run !== undefined ? await deps.earlierRuns!.named(entry.agent.id, body.files_from_run as string) : undefined;
+  const filesFromRun = body.files_from_run !== undefined ? await deps.earlierRuns!.named(entry.agent.id, body.files_from_run as string, { sameConversation: body.same_conversation === true }) : undefined;
   const paneMcpPin = pane && body.mcp_grants !== undefined ? await deps.pinPaneMcp(revision, entry.agent.id, body.mcp_grants) : undefined;
   const runToolsGiven = { ...(runSettings ? { toolSettings: runSettings } : {}), ...(paneMcpPin ? { paneMcpPin } : {}) };
   const asRun = (one: Revision): Revision => runRevision(one, runToolsGiven);

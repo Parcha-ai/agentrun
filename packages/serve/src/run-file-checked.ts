@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import { ApiError } from "./errors.js";
 import { fileUnderCut, WITHHELD_UNCOUNTED } from "./file-under-cut.js";
-import { censusDigest, censusEntry, countingYet, endedFor, fileMacOf } from "./run-census.js";
+import { censusDigest, censusEntry, countingYet, endedFor, fileMac, fileMacOf, HOLDS_MAC, waitingEntry, whileItWorks } from "./run-census.js";
 import { type RunCut, underCut } from "./run-cut.js";
 import { fileEntry, RUN_FILE_CUT_MAX, SEND_CHUNK, type SentFrom } from "./run-files.js";
 import { WITHHELD_SIGN_IN } from "./run-view.js";
@@ -38,7 +38,17 @@ const HOLDS = "This file holds, or can't be shown not to hold, a value the run w
 /** Why an uncounted file is refused. */
 export const UNCOUNTED = "This run was handed secrets of its own, and its end erased them; this file was not counted at that end as it is now (written or changed since, past the count's limits, or the run ended with no count), so it is not sent. Ask the agent to write it again in a new run.";
 
+/** The header a host's own request says it reads this in (`read`), and the answer names such a file in (`not-said`). */
+export const EARLIER_TURNS_HEADER = "agentrun-earlier-turns";
+const NOT_SAID = "What this run's earlier turns were handed isn't known here, so it can't be looked for in this file. The person whose run it is can open it.";
+
 const COUNTING = "it is still being checked after its run's end";
+
+/** The 503 of a file the turn that works now wrote or changed, which its end may still open. */
+const working = (): ApiError => new ApiError("unavailable", "This file is still being checked. Try again in a moment.", { retry_after_ms: CHECK_RETRY_MS }, { "retry-after": String(CHECK_RETRY_MS / 1000) });
+
+/** Whether waiting entry `one` says that something is to be cut from the file, whose MAC is `mac` now. */
+const cutAsCounted = (one: NonNullable<ReturnType<typeof waitingEntry>>, mac: string | undefined): boolean => one.cut.length > 0 && (one.mac === mac || one.mac === HOLDS_MAC);
 
 const again = (why: string): ApiError =>
   new ApiError("unavailable", `This file was not checked for the values its run holds (${why}), and it is never sent unchecked: read it again.`, { retry_after_ms: CHECK_RETRY_MS }, { "retry-after": String(CHECK_RETRY_MS / 1000) });
@@ -61,8 +71,12 @@ export interface CheckDeps {
   /** `text` cut of `values` in place, or undefined when it holds one no cut covers. */
   readonly cutHeld?: typeof cutHeldText;
   readonly checkMs?: number;
-  /** The run began before marks were written (folder-mounted.ts UNMARKED_BEFORE). */
+  /** The run began before marks were written (folder-mounted.ts UNMARKED_BEFORE): a file its census doesn't say anything
+   *  of is searched for the values the run holds now and sent, and one a turn counted since holds its own of is not. */
   readonly uncounted?: boolean;
+  /** It went on since (folder-mounted.ts "continued"): a file its census can't say everything of is sent only to a reader
+   *  that `reads` EARLIER_TURNS_HEADER, and the answer says so. */
+  readonly continued?: { readonly reads: boolean };
 }
 
 const pool = new WorkerPool<HeldCutAsk, HeldCutAnswer>(serveFile("dist/workspace/held-cut-worker.js"), {
@@ -114,7 +128,7 @@ async function inTurn<T>(make: () => Promise<T>, ms: number): Promise<T> {
 }
 
 /** A file searched whole: the SHA-256 of each of its pieces, or the words it is refused in. */
-type Searched = { readonly pieces: readonly string[] } | { readonly refused: string };
+type Searched = { readonly pieces: readonly string[]; readonly notSaid?: true } | { readonly refused: string };
 
 const sha = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("base64");
 
@@ -129,22 +143,26 @@ async function pieceOf(workspace: Pick<Workspace, "read">, rel: string, size: nu
 
 /** The file of `size` bytes at `rel` read a piece at a time, each searched for `values` with the last bytes before it:
  *  its pieces' hashes, and its MAC when `sealKey` is given; undefined at the first piece that holds one, or once `stop`
- *  says so. */
-export async function searchFile(workspace: Pick<Workspace, "read">, rel: string, size: number, values: readonly string[], sealKey?: Buffer, search: typeof searchHeld = searchHeld, stop: () => boolean = () => false): Promise<{ readonly pieces: string[]; readonly mac?: string } | undefined> {
+ *  says so. With `toEnd`, one that holds a value is read on to its end, for its MAC, and `holds` says so. */
+export async function searchFile(workspace: Pick<Workspace, "read">, rel: string, size: number, values: readonly string[], sealKey?: Buffer, search: typeof searchHeld = searchHeld, stop: () => boolean = () => false, toEnd = false): Promise<{ readonly pieces: string[]; readonly mac?: string; readonly holds?: true } | undefined> {
   const pieces: string[] = [];
   const mac = sealKey && fileMacOf(sealKey);
   const tail = heldTail(values);
+  let holds = false;
   let before: Uint8Array = new Uint8Array(0);
   for (let at = 0; at * SEND_CHUNK < size; at++) {
     if (stop()) return undefined;
     const bytes = await pieceOf(workspace, rel, size, at);
     const joined = before.length ? Buffer.concat([before, bytes]) : bytes;
-    if (await search(joined, values)) return undefined;
+    if (!holds && await search(joined, values)) {
+      if (!toEnd) return undefined;
+      holds = true;
+    }
     before = Uint8Array.from(joined.subarray(Math.max(0, joined.length - tail)));
     pieces.push(sha(bytes));
     mac?.update(bytes);
   }
-  return { pieces, ...(mac ? { mac: mac.digest("hex") } : {}) };
+  return { pieces, ...(mac ? { mac: mac.digest("hex") } : {}), ...(holds ? { holds } : {}) };
 }
 
 /** Files found to hold nothing, by run, path, size and the cut they were searched under. */
@@ -154,26 +172,38 @@ const going = new Map<string, Promise<Searched>>();
 
 /** The file `entry` at `rel` of run `runId` searched under `cut`: as kept, as one under way answers, or anew. */
 function searched(store: CheckStore, runId: string, workspace: Workspace, rel: string, entry: Entry, cut: Exclude<RunCut, "unreadable">, deps: CheckDeps): { readonly key: string; readonly answer: Promise<Searched> } {
-  const key = JSON.stringify([runId, rel, entry.size, entry.mtimeMs, cut.censusDigest ?? null, sha(Buffer.from(JSON.stringify(cut.values)))]);
+  const key = JSON.stringify([runId, rel, entry.size, entry.mtimeMs, cut.censusDigest ?? null, deps.uncounted === true, sha(Buffer.from(JSON.stringify(cut.values)))]);
   const had = kept.get(key);
   if (had) return { key, answer: Promise.resolve(had) };
   const under = going.get(key);
   if (under) return { key, answer: under };
   const answer = inTurn(async (): Promise<Searched> => {
     let counted: ReturnType<typeof censusEntry>;
+    let waiting: ReturnType<typeof waitingEntry>;
+    let atWork: ReturnType<typeof waitingEntry>;
     if (cut.censusDigest !== undefined) {
       const census = await store.runs.launchWithCensus(runId).then((row) => row.census, () => null);
       const ended = census === null ? undefined : await endedFor(store, runId, census);
       counted = census !== null && deps.sealKey && censusDigest(census) === cut.censusDigest ? censusEntry(census, rel, deps.sealKey, ended) : undefined;
+      if (counted === undefined && deps.uncounted && census !== null && deps.sealKey) waiting = waitingEntry(census, rel, deps.sealKey);
       if (counted === undefined && !deps.uncounted && census !== null && deps.sealKey && countingYet(census, rel, deps.sealKey, Date.now(), ended)) throw again(COUNTING);
-      if (counted === undefined && !deps.uncounted) return { refused: UNCOUNTED };
+      if (counted === undefined && !deps.uncounted) {
+        const now = deps.sealKey && await whileItWorks(store, runId, deps.sealKey, cut.values);
+        if (now === "waits") throw working();
+        if (now === undefined) return { refused: UNCOUNTED };
+        atWork = waitingEntry(census!, rel, deps.sealKey!);
+      }
     }
-    const found = await searchFile(workspace, rel, entry.size, cut.values, counted && deps.sealKey, deps.search);
+    const found = await searchFile(workspace, rel, entry.size, cut.values, (counted ?? waiting ?? atWork) && deps.sealKey, deps.search);
     if (found === undefined) return { refused: HOLDS };
+    if (atWork && cutAsCounted(atWork, found.mac)) throw working();
+    const said = counted ?? waiting;
+    if (said && said.cut === "whole" && said.mac === HOLDS_MAC) return { refused: HOLDS };
+    if (waiting && waiting.mac === found.mac && waiting.cut.length > 0) return { refused: HOLDS };
     const asCounted = counted !== undefined && counted.mac === found.mac;
     if (counted && !asCounted && !deps.uncounted) return { refused: UNCOUNTED };
     if (counted && asCounted && !(Array.isArray(counted.cut) && counted.cut.length === 0)) return { refused: HOLDS };
-    const clear = { pieces: found.pieces };
+    const clear: Searched = { pieces: found.pieces, ...(cut.censusDigest !== undefined && !asCounted ? { notSaid: true } : {}) };
     kept.set(key, clear);
     for (const [old] of kept) {
       if (kept.size <= CHECKED_KEPT) break;
@@ -205,6 +235,12 @@ export async function checkedFile(store: CheckStore, runId: string, workspace: W
   const sent = (size: number, read: Workspace["read"]): SentFrom => ({ list: (dir) => workspace.list(dir), fileEntry: async () => entry && { ...entry, size }, read });
   if (!entry || entry.unreadable) return sent(0, () => Promise.reject(new WorkspaceError("NOT_FOUND", "no such file")));
   const readCut = () => deps.cutValues(runId);
+  /** `file`, which the census can't say everything of. */
+  const unsaid = (file: SentFrom): SentFrom => {
+    if (!deps.continued) return file;
+    if (!deps.continued.reads) throw new ApiError("forbidden", NOT_SAID);
+    return { ...file, headers: { [EARLIER_TURNS_HEADER]: "not-said" } };
+  };
   const { size } = entry;
 
   const whole = async (): Promise<SentFrom | undefined> => {
@@ -222,18 +258,44 @@ export async function checkedFile(store: CheckStore, runId: string, workspace: W
       return cut ?? "";
     });
     let shown = await under(readCut);
+    let notSaid = false;
     if (deps.uncounted && "withheld" in shown && shown.withheld === WITHHELD_UNCOUNTED) {
+      notSaid = true;
+      // What the turn that wrote it was handed is counted, though what earlier ones were is not known: not sent when it holds that.
+      const census = deps.sealKey && await store.runs.launchWithCensus(runId).then((row) => row.census, () => null);
+      const waiting = census && deps.sealKey ? waitingEntry(census, rel, deps.sealKey) : undefined;
+      if (waiting && waiting.cut.length > 0 && waiting.mac === fileMac(deps.sealKey!, bytes)) throw new ApiError("forbidden", HOLDS);
       shown = await under(async () => {
         const cut = await readCut();
         return cut === "unreadable" ? cut : { values: cut.values };
       });
     }
     if ("notText" in shown) return undefined;
-    if ("withheld" in shown && shown.withheld === WITHHELD_UNCOUNTED) await unlessCounting(store, runId, rel, deps.sealKey);
+    if ("withheld" in shown && shown.withheld === WITHHELD_UNCOUNTED) {
+      await unlessCounting(store, runId, rel, deps.sealKey);
+      let now: Awaited<ReturnType<typeof whileItWorks>>;
+      const values = async () => {
+        const cut = await readCut();
+        if (cut === "unreadable") return cut;
+        now = deps.sealKey && await whileItWorks(store, runId, deps.sealKey, cut.values);
+        return { values: cut.values };
+      };
+      const searched = await under(values);
+      if (now === "waits") throw working();
+      if (now === "clear") {
+        // The turn that wrote it was handed what this one can't name: its end cuts that as it was counted.
+        const { census } = await store.runs.launchWithCensus(runId);
+        const waiting = census === null ? undefined : waitingEntry(census, rel, deps.sealKey!);
+        if (waiting && cutAsCounted(waiting, fileMac(deps.sealKey!, bytes))) throw working();
+        shown = searched;
+      }
+      if ("notText" in shown) return undefined;
+    }
     if ("withheld" in shown) throw new ApiError("forbidden", shown.withheld === WITHHELD_SIGN_IN ? WITHHELD_SIGN_IN : UNCOUNTED);
     if (refused) throw new ApiError("forbidden", HOLDS);
     const body = shown.cut ? Buffer.from(shown.text) : bytes;
-    return sent(body.length, async (_path, range) => body.subarray(range?.offset ?? 0, range?.length === undefined ? undefined : (range.offset ?? 0) + range.length));
+    const file = sent(body.length, async (_path, range) => body.subarray(range?.offset ?? 0, range?.length === undefined ? undefined : (range.offset ?? 0) + range.length));
+    return notSaid ? unsaid(file) : file;
   };
 
   const inPieces = async (): Promise<SentFrom> => {
@@ -247,7 +309,7 @@ export async function checkedFile(store: CheckStore, runId: string, workspace: W
     if ("refused" in answer) throw new ApiError("forbidden", answer.refused);
     // One piece is kept between reads: a range's or a slow reader's next read is often in it.
     let last: { readonly at: number; readonly bytes: Uint8Array } | undefined;
-    return sent(size, async (_path, range) => {
+    const file = sent(size, async (_path, range) => {
       const offset = range?.offset ?? 0;
       const at = Math.floor(offset / SEND_CHUNK);
       if (last?.at !== at) {
@@ -261,6 +323,7 @@ export async function checkedFile(store: CheckStore, runId: string, workspace: W
       const from = offset - at * SEND_CHUNK;
       return last.bytes.subarray(from, range?.length === undefined ? undefined : from + range.length);
     });
+    return answer.notSaid ? unsaid(file) : file;
   };
 
   const check = async (): Promise<SentFrom> => (size <= RUN_FILE_CUT_MAX ? await whole() : undefined) ?? inPieces();

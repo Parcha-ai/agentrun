@@ -279,7 +279,7 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
 }
 
 /** What a file is found and read through: a Workspace, or a run's file as checked (run-file-checked.ts). */
-export type SentFrom = Pick<Workspace, "read" | "list" | "fileEntry">;
+export type SentFrom = Pick<Workspace, "read" | "list" | "fileEntry"> & { /** Headers its answer has beside the file's own. */ readonly headers?: Readonly<Record<string, string>> };
 
 /** The listing entry at `rel`, a file's or a folder's, or undefined when there is none: not there, or a link (never
  *  listed). */
@@ -354,6 +354,7 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   const type = typeOf(rel) ?? "application/octet-stream";
   const download = url.searchParams.get("download") === "1" || !INLINE_TYPES.has(type);
   res.writeHead(range ? 206 : 200, {
+    ...workspace.headers,
     "content-type": type,
     "content-length": length,
     "accept-ranges": "bytes",

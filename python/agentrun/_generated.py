@@ -1166,6 +1166,7 @@ __all__ = [
     "McpOAuthClientResponse",
     "McpServersResource",
     "MessageCreate",
+    "MessageCreateCoverItem",
     "MessageCreateMcpAuthValue",
     "MessageCreateModelAccess1",
     "MessageCreateModelAccess2",
@@ -1257,6 +1258,7 @@ __all__ = [
     "PutWorkspaceArchilResponseSecret",
     "QuestionAnswerCreate",
     "QuestionAnswerCreateAnswersItem",
+    "QuestionAnswerCreateCoverItem",
     "QuestionAnswerCreateMcpAuthValue",
     "QuestionAnswerCreateModelAccess1",
     "QuestionAnswerCreateModelAccess2",
@@ -1359,11 +1361,13 @@ __all__ = [
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
+    "RunCreateCoverItem",
     "RunCreateHostCap",
     "RunCreateHostScope",
     "RunCreateInline",
     "RunCreateInlineArchilDisk",
     "RunCreateInlineComputer",
+    "RunCreateInlineCoverItem",
     "RunCreateInlineHostCap",
     "RunCreateInlineHostScope",
     "RunCreateInlineLimits",
@@ -10954,6 +10958,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateInlineComputer
     files_from_run: str
+    same_conversation: Literal[True]
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -10962,6 +10967,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     model_key: str
     keys: dict[str, str]
     onepassword_token: str
+    cover: list[RunCreateInlineCoverItem]
     mcp_auth: dict[str, RunCreateInlineMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
@@ -11035,6 +11041,11 @@ class RunCreateInlineModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
+
+
+class RunCreateInlineCoverItem(TypedDict, total=False):
+    onepassword_token: str
+    mcp_auth: dict[str, Any]
 
 
 class RunCreateInlineMcpAuthValue(TypedDict):
@@ -11550,6 +11561,8 @@ class MessageCreate(_MessageCreateRequired, total=False):
     mcp_auth: dict[str, MessageCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: MessageCreateTriggerFiring
     onepassword_token: str
+    cover: list[MessageCreateCoverItem]
+    earlier_turns: Literal["none_valid"]
     keys: dict[str, str]
 
 
@@ -11573,6 +11586,11 @@ class MessageCreateTriggerFiring(TypedDict):
     firing_id: str
 
 
+class MessageCreateCoverItem(TypedDict, total=False):
+    onepassword_token: str
+    mcp_auth: dict[str, Any]
+
+
 class _QuestionAnswerCreateRequired(TypedDict):
     answers: list[QuestionAnswerCreateAnswersItem]
     question_asked_at: str
@@ -11593,6 +11611,8 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     mcp_auth: dict[str, QuestionAnswerCreateMcpAuthValue | ComposioRunBinding]
     trigger_firing: QuestionAnswerCreateTriggerFiring
     onepassword_token: str
+    cover: list[QuestionAnswerCreateCoverItem]
+    earlier_turns: Literal["none_valid"]
     keys: dict[str, str]
 
 
@@ -11624,6 +11644,11 @@ class QuestionAnswerCreateMcpAuthValue(TypedDict):
 class QuestionAnswerCreateTriggerFiring(TypedDict):
     trigger_id: str
     firing_id: str
+
+
+class QuestionAnswerCreateCoverItem(TypedDict, total=False):
+    onepassword_token: str
+    mcp_auth: dict[str, Any]
 
 
 SendMessageResponse: TypeAlias = "MessageResult"
@@ -11764,6 +11789,7 @@ class RunCreate(_RunCreateRequired, total=False):
     egress: Literal["open"]
     computer: RunCreateComputer
     files_from_run: str
+    same_conversation: Literal[True]
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
     ceiling_usd: float
@@ -11772,6 +11798,7 @@ class RunCreate(_RunCreateRequired, total=False):
     model_key: str
     keys: dict[str, str]
     onepassword_token: str
+    cover: list[RunCreateCoverItem]
     mcp_auth: dict[str, RunCreateMcpAuthValue | ComposioRunBinding]
     labels: dict[str, str]
     workflow_first: bool
@@ -11840,6 +11867,11 @@ class RunCreateModelAccess(TypedDict):
     provider: Literal["claude", "chatgpt", "opencode"]
     connection_id: str
     generation: int
+
+
+class RunCreateCoverItem(TypedDict, total=False):
+    onepassword_token: str
+    mcp_auth: dict[str, Any]
 
 
 class RunCreateMcpAuthValue(TypedDict):
@@ -12633,6 +12665,10 @@ class Features(_FeaturesRequired, total=False):
     egress_open: bool
     files_from_run: bool
     files_from_run_any_folder: bool
+    earlier_turns_header: bool
+    cover_values: bool
+    earlier_turns: bool
+    same_conversation: bool
     existing_computer: bool
     run_files_incomplete: bool
     run_mcp_grants: bool

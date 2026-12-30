@@ -100,10 +100,12 @@ export const credentialOf = (value: string): string => {
 
 /** The field of what the person of an earlier run typed (RunLaunchSecrets.said): one entry a run, with no value. */
 export const SAID_FIELD = "said";
+/** The field of a value the turn itself was not handed (RunLaunchSecrets.cover). */
+export const COVER_FIELD = "cover";
 
 /** Each value a launch's sealed part `launch` holds, by the field it was handed in: `model_key`, `keys.<NAME>`,
  *  `onepassword_token`, `mcp_auth.<server>.<header>` (its credential alone), `mcp_auth.<server>.composio_user_id` and
- *  `.connected_account_id`, and `retired` for one a message replaced, and SAID_FIELD. One launchSecrets lists that has no field here is
+ *  `.connected_account_id`, `retired` for one a message replaced, SAID_FIELD, and COVER_FIELD. One launchSecrets lists that has no field here is
  *  "?" with no value. */
 export function launchFields(launch: RunLaunchSecrets): { readonly field: string; readonly value?: string; readonly run?: string }[] {
   const out: { field: string; value?: string; run?: string }[] = [];
@@ -124,6 +126,7 @@ export function launchFields(launch: RunLaunchSecrets): { readonly field: string
   add("model_key", launch.model?.key);
   for (const [name, value] of Object.entries(launch.keys ?? {})) add(`keys.${name}`, value);
   add("onepassword_token", launch.onepassword);
+  for (const value of launch.cover ?? []) add(COVER_FIELD, value);
   const said = new Set(Object.values(launch.said ?? {}).flat());
   for (const value of launch.retired ?? []) {
     if (!said.has(value)) add("retired", value);
@@ -161,6 +164,8 @@ export function launchSecrets(text: string): string[] {
   if (typeof (opened as { onepassword?: unknown } | null)?.onepassword === "string") out.push((opened as { onepassword: string }).onepassword);
   // Each value a message replaced since the turn began (store/seal.ts RunLaunchSecrets.retired): cut, never used.
   if (Array.isArray((opened as { retired?: unknown } | null)?.retired)) for (const value of (opened as { retired: unknown[] }).retired) if (typeof value === "string") out.push(value);
+  // What earlier turns were handed (RunLaunchSecrets.cover): cut, never used, each as a header holds it and its credential alone.
+  if (Array.isArray((opened as { cover?: unknown } | null)?.cover)) for (const value of (opened as { cover: unknown[] }).cover) if (typeof value === "string") out.push(value, credentialOf(value));
   return out;
 }
 

@@ -23,7 +23,7 @@ function setup(files, { mounted = true, census, values = [HELD], ...rest } = {})
   const put = (path, bytes) => disk.files.set(`${ROOT}/${path}`, Buffer.from(bytes));
   for (const [path, bytes] of Object.entries(files)) put(path, bytes);
   const workspace = readOnlyWorkspace(archilWorkspace(disk, ROOT));
-  const store = { runs: { launchWithCensus: async () => ({ census: census ?? null }) } };
+  const store = { runs: { launchWithCensus: async () => ({ census: census ?? null }), get: async () => ({ state: "ended" }) } };
   const deps = {
     sealKey, withheld: async () => false, runWorkspace: async () => workspace, mounted: async () => mounted,
     cutValues: async () => ({ values, ...(census === undefined ? {} : { censusDigest: censusDigest(census) }) }), ...rest,

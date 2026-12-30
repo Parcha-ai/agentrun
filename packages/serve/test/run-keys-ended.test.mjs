@@ -84,7 +84,8 @@ test("keys ended, 5", () => {
   const first = JSON.stringify({ v: 1, files: { [pathMac(SEAL, "a.txt")]: { mac: "a", cut: [] } } });
   const second = end(first, keyed("two"), { "a.txt": "a", "b.txt": "b" });
   assert.ok(entry(second, "a.txt"));
-  assert.equal(JSON.parse(second).held, undefined);
+  // What the turns before "two" were handed was never said: a file "two" wrote waits for good.
+  assert.equal(entry(second, "b.txt", ended(long("two"))), undefined);
   assert.equal(entry(end(second, keyed("three"), { "b.txt": "b" }), "b.txt", ended(long("two"))), undefined);
   const other = randomBytes(32);
   const moved = end(end(null, keyed("one"), {}), keyed("one"), { "b.txt": "b" }, { seal: other });

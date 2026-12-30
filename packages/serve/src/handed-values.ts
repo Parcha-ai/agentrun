@@ -117,9 +117,9 @@ export const RETIRED_MAX = 256;
 
 /** The values a start or a message hands (`mcp_auth`, `model_key`, `keys`, `onepassword_token`: routes/run-launch-secrets.ts Handed), as launchValuesIn lists
  *  them from the launch they are sealed in. None when it hands none. */
-export function handedSecretValues(handed: { readonly mcp?: unknown; readonly model?: string; readonly keys?: Readonly<Record<string, string>>; readonly onepassword?: string }): string[] {
-  if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined) return [];
-  return launchValuesIn(JSON.stringify({ ...(handed.mcp !== undefined ? { mcp: handed.mcp } : {}), ...(handed.model !== undefined ? { model: { key: handed.model } } : {}), ...(handed.keys !== undefined ? { keys: handed.keys } : {}), ...(handed.onepassword !== undefined ? { onepassword: handed.onepassword } : {}) }));
+export function handedSecretValues(handed: { readonly mcp?: unknown; readonly model?: string; readonly keys?: Readonly<Record<string, string>>; readonly onepassword?: string; readonly cover?: readonly string[] }): string[] {
+  if (handed.cover === undefined && handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined) return [];
+  return launchValuesIn(JSON.stringify({ ...(handed.mcp !== undefined ? { mcp: handed.mcp } : {}), ...(handed.model !== undefined ? { model: { key: handed.model } } : {}), ...(handed.keys !== undefined ? { keys: handed.keys } : {}), ...(handed.cover !== undefined ? { cover: handed.cover } : {}), ...(handed.onepassword !== undefined ? { onepassword: handed.onepassword } : {}) }));
 }
 
 /** `value` with every string in it cut of `values` alone (each in every form redactSecrets finds it, redact/secrets.ts

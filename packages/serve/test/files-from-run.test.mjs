@@ -191,6 +191,10 @@ test("only a server token names a run, and one that is not there, another agent'
   {
     const refused = await client(baseUrl, key.body.api_key)("POST", "/agents/one/runs", { input, files_from_run: mine });
     assert.deepEqual([refused.status, refused.body.error.code, refused.body.error.details], [403, "forbidden", { reason: "server_token_only", field: "files_from_run" }]);
+    for (const [path, field, body] of [["/agents/one/runs", "same_conversation", { input, same_conversation: true }], [`/runs/${mine}/messages`, "cover", { content: "Go on.", cover: [] }], [`/runs/${mine}/messages`, "earlier_turns", { content: "Go on.", earlier_turns: "none_valid" }]]) {
+      const alone = await client(baseUrl, key.body.api_key)("POST", path, body);
+      assert.deepEqual([alone.status, alone.body.error.code, alone.body.error.details], [403, "forbidden", { reason: "server_token_only", field }], field);
+    }
   }
 });
 

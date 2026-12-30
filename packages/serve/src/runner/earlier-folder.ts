@@ -106,7 +106,7 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   if (!disk) await clearLocalCopy(folder, new Set(own));
   // The earlier run's files are read here as they are read there: where its folder was mounted, this run is marked as one
   // whose folder was, before any of them is in it.
-  if (await runFolderMounted(store, from.run)) await folderMarks(store.settings, claim.runId, claim.epoch).exec();
+  if (await runFolderMounted(store, from.run)) await folderMarks(store.settings, claim.runId, claim.epoch, Date.now, undefined, from.before === true).exec();
 
   const source = await runFolderSource(store, from.run, there);
   if (!source) {
