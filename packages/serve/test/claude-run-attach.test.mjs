@@ -248,9 +248,23 @@ test("in: a client's {event, ack} alone, its event a turn with an ack or a contr
     assert.equal(claudeFrameIn(JSON.stringify({ event: bad }), false), undefined, String(request_id));
   }
   assert.deepEqual(claudeFrameIn(JSON.stringify({ event: stop, ack: "a4" }), false), { event: stop, ack: "a4" });
+  // A turn's picks go on as they came, a list or not: the run's door refuses what is no answer, and never takes the words.
+  for (const answers of [[{ question: 0, picked: ["Blue"] }], "Blue", null]) {
+    assert.deepEqual(claudeFrameIn(JSON.stringify({ event: user, ack: "a5", question_asked_at: "then", answers }), false), { event: user, ack: "a5", question_asked_at: "then", answers });
+  }
   for (const [frame, binary] of [[JSON.stringify({ event: user, ack: "a1" }), true], ["not json", false], [JSON.stringify([user]), false], [JSON.stringify({ event: user, ack: "a b" }), false], [JSON.stringify({ event: "user", ack: "a1" }), false]]) {
     assert.equal(claudeFrameIn(frame, binary), undefined, String(frame));
   }
+});
+
+const HELD_VALUE = "hunter2-held-value";
+test("out: a held question's choices go with it, redacted; without them the frame is as before", () => {
+  const questions = [{ question: "Which colour?", multiSelect: false, options: [{ label: "Blue", description: `near ${HELD_VALUE}` }, { label: "Green" }] }];
+  const redact = (text) => text.replaceAll(HELD_VALUE, "[redacted]");
+  const out = (question) => JSON.parse(claudeFrameOut({ question }, redact, "withheld"));
+  assert.deepEqual(out({ text: "Which?", asked_at: "then", questions, extra: 1 }), { question: { text: "Which?", asked_at: "then", questions: [{ ...questions[0], options: [{ label: "Blue", description: "near [redacted]" }, { label: "Green" }] }] } });
+  assert.deepEqual(out({ text: "Which?", asked_at: "then" }), { question: { text: "Which?", asked_at: "then" } });
+  assert.equal(JSON.parse(claudeFrameOut({ history: [], open: false, questions: true, answers: true }, redact, "withheld")).answers, true);
 });
 
 // The front, with Claude's screen, on the hub as the harness makes it.
@@ -1089,25 +1103,32 @@ const ASKS = "Which colour? [Blue, Green]";
 const questions = (client) => client.got.filter((f) => f.question);
 const turnEnds = (client) => client.got.filter((f) => f.message?.type === "result").map((f) => [f.message.subtype, f.message.is_error]);
 
+/** A claude-agent run with a browser up whose model asks WHICH, so its session is held on the question. The model says
+ *  "Painted." once it has read `answered`. */
+async function heldRun(t, more, answered = "the colour is blue") {
+  const fake = await fakeAnthropic({
+    reply: (request) => request.text.includes(answered) ? { text: "Painted." } : { tool: Object.keys(request.results).length === 0 ? { name: "mcp__hands__snapshot", input: {} } : { name: "mcp__hands__ask_person", input: WHICH } },
+  });
+  t.after(() => fake.close());
+  const log = join(await scratch(t), "browser.jsonl");
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
+  // The fake browser is read only beside the fake model's switch: the runner has both, or, for a run's own process,
+  // that process alone (faux-browser-in-run.mjs). The model is the stand-in API either way.
+  const envWith = more.childRuns
+    ? { NODE_OPTIONS: `--import=${new URL("./fixtures/faux-browser-in-run.mjs", import.meta.url).href}` }
+    : { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER };
+  const { api, url, token, store } = await serve(t, { faux: undefined, ...more, envWith });
+  assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["browser", "ask_person"] }))).status, 201);
+  const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+  return { fake, api, url, token, store, id };
+}
+
 for (const [where, more, names] of [["in the runner", {}, true], ["in a run's own process", { childRuns: {} }, true], ["in the runner, by a terminal that names no question", {}, false]]) {
   test(`${where}: a question asked while the run's session is held is told each terminal once, with its choices; the turn's end is no error, and the next message is the answer, once`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-    const fake = await fakeAnthropic({
-      reply: (request) => request.text.includes("the colour is blue") ? { text: "Painted." } : { tool: Object.keys(request.results).length === 0 ? { name: "mcp__hands__snapshot", input: {} } : { name: "mcp__hands__ask_person", input: WHICH } },
-    });
-    t.after(() => fake.close());
-    const log = join(await scratch(t), "browser.jsonl");
-    withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ANTHROPIC_API_KEY: KEY, ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}`, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", FAUX_BROWSER_LOG: log }, ["AGENT_MODEL_BASE_URL", "AGENTRUN_EXPERIMENTAL_CODEX_TUI"]);
-    // The fake browser is read only beside the fake model's switch: the runner has both, or, for a run's own process,
-    // that process alone (faux-browser-in-run.mjs). The model is the stand-in API either way.
-    const envWith = more.childRuns
-      ? { NODE_OPTIONS: `--import=${new URL("./fixtures/faux-browser-in-run.mjs", import.meta.url).href}` }
-      : { AGENTRUN_SERVE_FAUX: new URL("./fixtures/faux-browse-ask-browse.mjs", import.meta.url).pathname, AGENTRUN_SERVE_FAUX_BROWSER: FAUX_BROWSER };
-    const { api, url, token, store } = await serve(t, { faux: undefined, ...more, envWith });
-    assert.equal((await api("POST", "/agents", agent("claude", { harness: "claude-agent", model: `anthropic/${MODEL}`, tools: ["browser", "ask_person"] }))).status, 201);
-    const run = await api("POST", "/agents/claude/runs", { input: { content: "" } });
-    assert.equal(run.status, 202, JSON.stringify(run.body));
-    const id = run.body.run_id;
-    await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "claude"), "the session's front handed over", 120_000);
+    const { fake, api, url, token, store, id } = await heldRun(t, more);
     const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer").length;
     const tui = await attachClaude(t, url, token, id);
     await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
@@ -1123,12 +1144,12 @@ for (const [where, more, names] of [["in the runner", {}, true], ["in a run's ow
     const read = (await api("GET", `/runs/${id}`)).body;
     assert.deepEqual([read.status, read.pending?.question], ["input_required", ASKS]);
     const asked = read.pending.asked_at;
-    assert.deepEqual(questions(tui), [{ question: { text: ASKS, asked_at: asked } }]);
+    assert.deepEqual(questions(tui), [{ question: { text: ASKS, asked_at: asked, questions: read.pending.questions } }]);
     assert.deepEqual(turnEnds(tui), [["success", false]], "the turn cut at its question");
     // One that joins while it is held is told it too.
     const second = await attachClaude(t, url, token, id);
     await until(() => questions(second).length >= 1, "the second is told", 60_000);
-    assert.deepEqual(questions(second), [{ question: { text: ASKS, asked_at: asked } }]);
+    assert.deepEqual(questions(second), questions(tui));
     if (names) {
       // Words typed before the question was shown, or as the answer to another one, never answer it.
       const before = await written();
@@ -1151,6 +1172,65 @@ for (const [where, more, names] of [["in the runner", {}, true], ["in a run's ow
     await tui.close();
     await second.close();
     await later.close();
+  });
+}
+
+// The same question answered with its choices over the line, as a terminal's picker gives them.
+for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) {
+  test(`${where}: a held question's choices picked over the line are its answer, once; another question's, or choices it does not have, are refused and nothing is written`, { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+    const { fake, api, url, token, store, id } = await heldRun(t, more, "Picked:");
+    const written = async () => (await store.commands(id, 0)).filter((row) => row.kind === "steer");
+    const tui = await attachClaude(t, url, token, id);
+    await until(() => tui.got.some((f) => Array.isArray(f.history)), "its history first");
+    assert.equal(tui.got.find((f) => Array.isArray(f.history)).answers, true, "the server says it takes picks over the line");
+    let sent = 0;
+    const send = async (client, frame) => {
+      const ack = `a${++sent}`;
+      client.send({ ...frame, ack });
+      await until(() => client.got.some((f) => f.ack === ack), `${ack} answered`, 60_000);
+      return client.got.find((f) => f.ack === ack).error;
+    };
+    const turn = (content) => ({ event: { type: "user", uuid: randomUUID(), message: { role: "user", content } } });
+    assert.equal(await send(tui, turn("paint it")), undefined);
+    await until(() => questions(tui).length >= 1, "the terminal is told the question", 120_000);
+    const read = (await api("GET", `/runs/${id}`)).body;
+    const asked = read.pending.asked_at;
+    assert.deepEqual(questions(tui)[0].question.questions, [{ question: "Which colour?", multiSelect: false, options: [{ label: "Blue" }, { label: "Green" }] }]);
+    const second = await attachClaude(t, url, token, id);
+    await until(() => questions(second).length >= 1, "the second is told", 60_000);
+    const pick = (answers, question_asked_at = asked, words = "Blue") => ({ ...turn(words), question_asked_at, answers });
+    const blue = [{ question: 0, picked: ["Blue"] }];
+    const before = (await written()).length;
+    for (const [what, frame] of [
+      ["another question", pick(blue, "2026-01-01T00:00:00.000Z")],
+      ["no question named", pick(blue, null)],
+      ["no question_asked_at", { ...turn("Blue"), answers: blue }],
+      ["a choice it does not have", pick([{ question: 0, picked: ["Red"] }])],
+      ["two where one is taken", pick([{ question: 0, picked: ["Blue", "Green"] }])],
+      ["a question it does not have", pick([{ question: 1, picked: ["Blue"] }])],
+      ["no list", pick("Blue")],
+      ["nothing picked", pick([])],
+    ]) {
+      assert.match((await send(second, frame))?.message ?? "taken", /^agentrun: /, what);
+    }
+    assert.equal((await written()).length, before, "nothing written");
+    const answer = pick(blue);
+    const [one, two] = await Promise.all([send(tui, answer), send(second, pick([{ question: 0, picked: ["Green"] }], asked, "Green"))]);
+    assert.equal([one, two].filter((error) => error === undefined).length, 1, `one answer of two: ${JSON.stringify([one, two])}`);
+    await until(() => said(tui, "assistant", "Painted.") && results(tui) >= 2, "the answer's turn", 120_000);
+    await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+    const rows = (await written()).slice(before);
+    assert.equal(rows.length, 1, "written once");
+    const color = one === undefined ? "Blue" : "Green";
+    assert.deepEqual(rows[0].body.answers, [{ question: 0, picked: [color] }]);
+    assert.ok(rows[0].body.text.includes(`Picked: "${color}"`), rows[0].body.text);
+    assert.ok(said(tui, "user", "Picked: "), "the terminal is sent the run's own copy");
+    // The same frame sent again, as after a lost answer, is one message.
+    if (one === undefined) assert.equal(await send(tui, { ...answer, again: true }), undefined);
+    assert.equal((await written()).slice(before).length, 1);
+    assert.equal(fake.messages().filter((message) => message.text.includes("Picked: ")).length, 1, "the answer reaches the model once");
+    await tui.close();
+    await second.close();
   });
 }
 

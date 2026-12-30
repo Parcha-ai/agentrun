@@ -1713,6 +1713,7 @@ test('a question the session is held on is told each client once, one that joins
   hub.join(live, host);
   await tick();
   assert.equal(live.frames[0].questions, true);
+  assert.equal(live.frames[0].answers, true);
   const result = (uuid) => ({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['[Request interrupted by user]'], uuid, session_id: 's' });
   const ends = (one) => one.frames.filter((f) => f.message?.type === 'result').map((f) => [f.message.subtype, f.message.is_error]);
   const questions = (one) => one.frames.flatMap((f) => (f.question ? [f.question] : []));
@@ -1737,4 +1738,17 @@ test('a question the session is held on is told each client once, one that joins
   await tick();
   assert.deepEqual(questions(later), []);
   assert.deepEqual(ends(live), [['success', false], ['error_during_execution', true]]);
+});
+
+test('a turn with picks goes to the door with them and the question it names, whatever its words; one with none as before', async () => {
+  const calls = [];
+  const one = client();
+  const attached = hubOn().join(one, { ...door(), submit: async (...args) => void calls.push(args) });
+  await tick();
+  const turn = (content, ack, more) => attached.receive({ event: { type: 'user', uuid: `00000000-0000-4000-8000-00000000000${ack}`, message: { role: 'user', content } }, ack: `a${ack}`, ...more });
+  const answers = [{ question: 0, picked: ['/mcp'] }];
+  turn('/mcp', 1, { question_asked_at: 'then', answers });
+  turn('plain', 2);
+  await tick();
+  assert.deepEqual(calls.map(([text, , , , asked, given]) => [text, asked, given]), [['/mcp', 'then', answers], ['plain', undefined, undefined]]);
 });
