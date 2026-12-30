@@ -15,6 +15,7 @@ import { capRun, quiet, specCap } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { until } from "./runner-support.mjs";
+import { storeOn } from "./store-helpers.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -73,7 +74,7 @@ function waitOrAbort(promise, signal) {
  *  summary answers (returning `"fail"` answers HTTP 400). `onTurn`: called when a non-summary turn reaches fetch
  *  (returning `"too long"` refuses it so). Returns
  *  the run, what each request was billed, and what the run booked. */
-async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, capUsd, during, readBooked = true, note, journalOf }) {
+async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside, onSummary, onTurn, capUsd, during, readBooked = true, note, journalOf, storesOf }) {
   const bills = [];
   let made = 0;
   let turns = 0;
@@ -124,6 +125,7 @@ async function run(t, { input, tools, calls, summaryTokens = 200, summaryBeside,
     runCap: { capUsd: () => capUsd, modelOf: () => ({ id: MODEL, api: "openai-responses", price: RATE, outputCeiling: 32_000 }) },
     ...(during ? { during } : {}),
     ...(journalOf ? { journalOf } : {}),
+    storesOf,
     ms: 60_000,
   });
   const booked = [];
@@ -336,18 +338,17 @@ test("until reports what it saw once on timeout and keeps the original error if 
   await assert.rejects(wait(() => "x".repeat(1_000)), { message: `${message} "${"x".repeat(999)}` });
 });
 
-test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
+async function stopAtSummary(t, { duringRead }) {
   let reads = 0;
-  let roundThreeDone;
-  const reachedWait = new Promise((resolve) => (roundThreeDone = resolve));
-  let summaryAsked;
-  const summaryOut = new Promise((resolve) => (summaryAsked = resolve));
+  const firstSummary = Promise.withResolvers();
+  const laterSummary = Promise.withResolvers();
+  const turnAnswered = Promise.withResolvers();
   const tools = () => hostTools({
     read: {
       name: "read",
       replaySafe: true,
-      run: async () => {
-        if ((reads += 1) === 3) roundThreeDone();
+      run: async (_args, signal) => {
+        if ((reads += 1) === 3 && duringRead) await waitOrAbort(new Promise(() => {}), signal);
         return tokens(20_000);
       },
     },
@@ -357,15 +358,37 @@ test("a person's stop while the round waits for the summary ends the turn at onc
     summaryBeside: undefined,
     readBooked: false,
     tools,
-    onSummary: async (nth, signal) => { if (nth === 1) { summaryAsked(); await waitOrAbort(new Promise(() => {}), signal); } },
+    storesOf: async () => {
+      const clock = { get now() { return Date.now(); } };
+      const { store: server, file } = await storeOn(t, { clock });
+      const { store } = await storeOn(t, { clock, file, role: "runner" });
+      return { server, store };
+    },
+    onSummary: async (nth, signal) => {
+      if (nth === 1) {
+        firstSummary.resolve();
+        await waitOrAbort(new Promise(() => {}), signal);
+      } else if (duringRead) {
+        laterSummary.resolve();
+        await waitOrAbort(turnAnswered.promise, signal);
+      }
+    },
+    onTurn: async (nth, signal) => {
+      if (duringRead && nth === 4) await waitOrAbort(laterSummary.promise, signal);
+    },
     during: async (srv) => {
-      await reachedWait;
-      await summaryOut;
+      await firstSummary.promise;
+      await until(() => reads === 3, "the third read to start", 30_000);
       await srv.command("run-1", { kind: "stop", body: {} });
     },
   });
   assert.equal(row.state, "stopped", JSON.stringify(row));
   await server.runs.reopen("run-1", { kind: "steer", body: { text: "What now?" } });
+  if (duringRead) {
+    await until(() => bills.filter((bill) => !bill.summary).length === 4, "the turn beside the summary to answer", 30_000);
+    turnAnswered.resolve();
+    await until(() => bills.some((bill) => bill.summary), "the later summary to answer", 30_000);
+  }
   let current;
   const afterReopen = await until(async () => {
     current = await server.runs.get("run-1");
@@ -377,6 +400,14 @@ test("a person's stop while the round waits for the summary ends the turn at onc
   }));
   assert.equal(afterReopen.state, "ended", JSON.stringify(afterReopen));
   assert.ok(JSON.stringify(bills.at(-1).input).includes("What now?"), "the next message reached the model");
+}
+
+test("a person's stop while the round waits for the summary ends the turn at once, and the next message is answered", { timeout: 90_000 }, async (t) => {
+  await stopAtSummary(t, { duringRead: false });
+});
+
+test("a person's stop during the third read: the next message is answered before the summary beside it", { timeout: 90_000 }, async (t) => {
+  await stopAtSummary(t, { duringRead: true });
 });
 
 /** A run whose first runner is lost, taken up by a second: while the third round waits for the summary, or (`waiting`) while
