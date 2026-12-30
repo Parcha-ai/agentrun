@@ -1695,12 +1695,13 @@ export interface Runs {
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
    *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
-   *  and wakes, including completions only for escalations and runs with their own wakes.
+   *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
+   *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
    *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -3005,6 +3006,9 @@ export interface Store {
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
    *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
   refusedMessages(runId: string): Promise<Command[]>;
+  /** The untaken messages a stop of run `runId`, asked and not yet ended, will open it again for, by id (run-patch.ts
+   *  opensAfterStop). */
+  opensAfterStop(runId: string): Promise<readonly number[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run

@@ -16,7 +16,7 @@ import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, 
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -714,6 +714,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await closeHost();
         },
       });
+      // The same receipt check as the drive's recovery, against the rollout it will resume.
+      const placedWithoutReceipt = async (id: string) => {
+        const folded = drive.state();
+        if (!folded.placed.has(id)) return false;
+        const rollout = await resumedRollout(new NativeJournal(drive), spec);
+        return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
+      };
       return {
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.ended !== true; },
@@ -788,10 +795,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         holds: (id) => holdsSubmission(drive.state(), id),
         async lost(id) {
           if (!between() || session.state !== "idle") return false;
-          const folded = drive.state();
-          if (!folded.placed.has(id)) return false;
-          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+          return placedWithoutReceipt(id);
         },
+        resendsOnRecovery: placedWithoutReceipt,
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
@@ -848,6 +854,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             // As settleOpenTurn: no client's turn starts under the carried message's id.
             hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
           });
+        },
+        // A prompt submitted after the stop may still be waiting for its first placement.
+        get stoppedOnRecord() {
+          const state = drive.state();
+          return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
