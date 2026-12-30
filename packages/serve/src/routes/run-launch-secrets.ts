@@ -16,7 +16,7 @@ import { HOST_LOGIN_KEY, type ModelKeyTarget, modelKeyMisfit, modelKeyOf, modelK
 import { MODEL_ACCESS_CODES } from "../model-access.js";
 import { runTokenOf } from "../onepassword/run-token.js";
 import type { StartOptions } from "../runs-over-store.js";
-import { type LaunchSealed, openRunLaunch, type RunLaunchSecrets, type RunMcpAuth, sealRunLaunch, type Store } from "../store/index.js";
+import { type LaunchSealed, openRunLaunch, type RunMcpAuth, sealRunLaunch, type Store } from "../store/index.js";
 import type { Json } from "../validate.js";
 import { inWorkspace, outsideWorkspace, workspaceNow } from "../workspace-scope.js";
 
@@ -38,13 +38,11 @@ interface LaunchSecretDeps {
   /** Refuses a start or a message that hands `onepassword_token` while a runner of an earlier build that does not know it
    *  is there (runner/presence.ts refuseRunOnePasswordWhileEarlierRunner). 503 unavailable, retryable: nothing written. */
   refuseRunOnePassword?(): Promise<void>;
-  /** What the earlier runs that run `runId`'s files came from said (earlier-run.ts EarlierRuns.saidFor). */
-  saidFor?(runId: string): Promise<Readonly<Record<string, readonly string[]>>>;
 }
 
 const NEEDS_KEY = "This run was started with on_model_key_spent \"wait\": it spends only its caller's model keys, so send model_key with a message that starts a turn.";
 
-export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword, saidFor }: LaunchSecretDeps) {
+export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stopping, sealKey, getEnv, refuseRunOnePassword }: LaunchSecretDeps) {
   /** A run body's launch secrets taken out of it, before anything else reads the body: `mcp_auth`, the credentials a run's
    *  caller hands its per_run MCP servers for this run alone (mcp-probe.ts mcpAuthOf), and `model_key`, the run's own model
    *  key (run-model-key.ts), such as a LiteLLM virtual key minted for it. They never reach the run's saved body, its
@@ -140,23 +138,6 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     };
   }
 
-  /** What a turn is sealed with to be cut alone: `retired`, and what the earlier runs said (`again`, over what the turn was
-   *  sealed with before, `was`), so it is cut and counted this turn too, where there is room for it (RunLaunchSecrets.said). */
-  const withSaid = (retired: readonly string[], was: RunLaunchSecrets["said"], again: RunLaunchSecrets["said"]): Pick<RunLaunchSecrets, "retired" | "said"> => {
-    const said = { ...again, ...was };
-    const both = [...new Set([...retired, ...Object.values(said).flat()])];
-    return both.length > RETIRED_MAX ? { retired, ...(was ? { said: was } : {}) } : { retired: both, said };
-  };
-  /** The same for a message that hands run `runId` nothing: what the launch holds stays as it is beside it. */
-  async function sealedAgain(runId: string): Promise<LaunchSealed | undefined> {
-    const again = await saidFor?.(runId);
-    if (!again || !Object.keys(again).length) return undefined;
-    return (current) => {
-      const held = openRunLaunch(sealKey, runId, current);
-      return !held || held.lost ? current : sealRunLaunch(sealKey, runId, { ...held, ...withSaid(held.retired ?? [], held.said, again) });
-    };
-  }
-
   /** A message's launch secrets for run `run` (its kind and launch as stored): what it hands replaces that part of the
    *  run's, inside the write that takes the message (store LaunchSealed: a function of what the launch holds then), and a
    *  part it does not hand is kept as the run holds it (none after its turn's end erased it). A model key is refused
@@ -198,9 +179,8 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
     // spent-key end erased the last one.
     const waits = launch?.onModelKeySpent === "wait";
     const ownKeyOnly = handed.model === undefined && (launch?.learning?.settings !== undefined || waits);
-    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin && !on) return launch?.filesFromRun ? sealedAgain(run.id) : undefined;
+    if (handed.mcp === undefined && handed.model === undefined && handed.keys === undefined && handed.onepassword === undefined && !needsKey && !ownKeyOnly && !owed.length && !moved?.hostLogin && !on) return undefined;
     const origin = runModelOrigin(getEnv());
-    const again = launch?.filesFromRun ? await saidFor?.(run.id) : undefined;
     return (current) => {
       const opened = openRunLaunch(sealKey, run.id, current);
       const held = opened ?? {};
@@ -216,9 +196,9 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const unpaid = owed.length && revision ? keysOwed(revision, getEnv(), Object.keys(keys ?? {})) : [];
       if (unpaid.length) throw keysOwedRefusal(unpaid);
       const next = { ...(mcp ? { mcp } : {}), ...(model ? { model } : {}), ...(keys ? { keys } : {}), ...(onepassword ? { onepassword } : {}) };
-      const replaced = retiredValues(held, next);
-      const lost = opened === undefined || held.lost === true || replaced.length > RETIRED_MAX;
-      return sealRunLaunch(sealKey, run.id, { ...next, ...(lost ? { lost: true as const } : withSaid(replaced, held.said, again)) });
+      const retired = retiredValues(held, next);
+      const lost = opened === undefined || held.lost === true || retired.length > RETIRED_MAX;
+      return sealRunLaunch(sealKey, run.id, { ...next, ...(lost ? { lost: true as const } : { retired }) });
     };
   }
 
