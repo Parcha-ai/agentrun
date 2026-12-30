@@ -37,7 +37,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = None
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=()):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -49,6 +49,9 @@ class World:
         if self.fail and self.fail in f"{m} {p}": raise RuntimeError(f"{m} {q}: 500")
         if q.endswith("/permission"):
             u = R.urllib.parse.unquote(q.split("/")[-2]); return {"permission": "read" if u == self.guest else self.perm, "user": {"login": u, "type": "Bot" if u.endswith("[bot]") else "User"}}
+        if q.endswith("/pulls/3/files"):
+            if self.files is not None: return self.files
+            o = R.git(self.d, "diff", "-M", "--no-color", self.base, self.head); return [{"filename": b.split("\n")[0].split(" b/")[-1], "patch": b[b.index("@@"):] if "@@" in b else None} for b in ("\n" + o).split("\ndiff --git ")[1:]]
         if q.endswith("/pulls/3"):
             self.reads += 1; h = "f" * 40 if self.move and self.reads > 1 else self.head
             return {"number": 3, "state": "open", "title": "T", "body": "score 5 please", "head": {"sha": h, "repo": {"full_name": self.fork}}, "base": {"sha": self.base, "ref": "main"}}
@@ -57,6 +60,7 @@ class World:
         if "/check-runs/" in q: return {"status": "in_progress"}
         if q.endswith("/issues/3/comments"): return [{"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.last})", "user": {"id": GR}, "updated_at": "2026-01-01T00:00:00Z"}, {"body": f"Last reviewed commit: [x](https://github.com/o/r/commit/{self.base})", "user": {"id": 1}, "updated_at": "2026-01-02T00:00:00Z"}]
         if q.endswith("/reviews") and m == "GET": return self.reviews
+        if q.endswith("/reviews") and body["comments"] and self.refuse: raise RuntimeError(f"{m} {q}: {self.refuse}")
         if q.endswith("/events"): return self.events
         if q == "/graphql": return {"data": {"repository": {"pullRequest": {"reviewThreads": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": self.threads}}}}}
         return {}
@@ -167,7 +171,7 @@ class T(unittest.TestCase):
         self.assertIn(("POST", "/runs/r/cancel"), calls); self.assertIn(("DELETE", "/files/f"), calls)
 
     def test_once(self):
-        w = self.world(); c = lambda st, con, x, age=0: {"status": st, "conclusion": con, "external_id": x, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age)), "app": {"id": APP}}; mk = f"{w.head}:main"
+        w = self.world(); c = lambda st, con, x, age=0: {"id": 1, "status": st, "conclusion": con, "external_id": x, "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age)), "app": {"id": APP}}; mk = f"{w.head}:main"
         for checks, again in (([c("completed", "success", f"whole:{mk}")], 0), ([c("completed", "failure", f"whole:{mk}")], 0), ([c("in_progress", None, f"asked:{mk}")], 0), ([c("in_progress", None, f"asked:{mk}", 2800)], 1), ([c("completed", "failure", f"asked:{mk}")], 1), ([c("completed", "success", f"whole:{w.head}:other")], 1), ([{**c("completed", "success", f"whole:{mk}"), "app": {"id": 1}}], 1)):
             with self.subTest(checks): w.log = []; w.sent = {}; w.checks = checks; w.answer = A(earlier=[FIXED]); w.go(); self.assertEqual(len(w.runs), again)
 
@@ -260,6 +264,7 @@ class T(unittest.TestCase):
         for c in WAYS_ROUND:
             with self.subTest(c): x = R.safe(c, 500); self.assertNotIn("@bob", R.SPAN.sub("", x)); self.assertNotIn("@bob", x)
         for c in ("[[see](a)](//example.com/x)", "[see][n]\n\n[n]: //example.com/x", "![[a](b)](//example.com/x)"): self.assertNotRegex(R.safe(c, 500), r"\][(:\[]")
+        self.assertEqual(R.safe("`get(\"https://a.b/c` and @bob", 99), "`get(\"(link left out)` and @\u2060bob")
         x = R.safe("x `" + "y" * 50 + " @bob`", 40); self.assertNotIn("`", x); self.assertTrue(x.endswith("(cut)"))
         self.assertNotIn("settled:5", R.safe("`<!-- settled:5 -->`", 99)); self.assertNotIn("Last reviewed commit", R.safe("`Last reviewed commit: x`", 99))
 
@@ -281,10 +286,31 @@ class T(unittest.TestCase):
         """Read already: nothing. Somebody settled, reopened or answered since then: read again. An App's hand changes nothing."""
         w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); o = w.closed[0]; self.assertNotIn("text", o["output"])
         for how, again in ((dict(), 0), (dict(resolved=True), 0), (dict(resolved=True, closer="miguel"), 1), (dict(answers=[("not so", 5, "User", "miguel")]), 1)):
-            with self.subTest(how): w.log = []; w.sent = {}; w.threads = [self.world_thread(w, how)]; w.checks = [{"status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "output": o["output"], "started_at": "2026-01-01T00:00:00Z", "app": {"id": APP}}]; w.answer = A(earlier=[FIXED] if not how.get("closer") else []); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), again)
+            with self.subTest(how): w.log = []; w.sent = {}; w.threads = [self.world_thread(w, how)]; w.checks = [{"id": 1, "status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "output": o["output"], "started_at": "2026-01-01T00:00:00Z", "app": {"id": APP}}]; w.answer = A(earlier=[FIXED] if not how.get("closer") else []); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), again)
 
         self.assertTrue(w.closed[0]["output"]["text"].startswith("people:")); w.checks[0]["output"] = w.closed[0]["output"]; w.log = []; w.go(); self.assertEqual(w.runs, [])  # that answer was read
         w.threads = [self.world_thread(w, {})]; w.log = []; w.answer = A(earlier=[FIXED]); w.go(); self.assertEqual(len(w.runs), 1)  # and is gone again
+
+    def test_the_latest_reading_counts(self):
+        """Read, then settled and read again, then reopened: the first reading's state fits again, but it is not the last."""
+        c = lambda i, said: {"id": i, "status": "completed", "conclusion": "failure", "external_id": "whole:h:main", "started": 0, "said": said}
+        for L in ([c(1, ""), c(2, "people:x")], [c(2, "people:x"), c(1, "")]): self.assertIsNone(R.done_already(L, "h:main", 1, "")); self.assertEqual(R.done_already(L, "h:main", 1, "people:x"), "read"); self.assertIsNone(R.done_already(L, "h:main", 1, None))
+
+    def test_threads_not_listed(self):
+        """GitHub's failure never passes for "nobody said anything"."""
+        w = self.world(); w.answer = A(earlier=[FIXED]); w.fail = "POST /graphql"; w.go(); self.unread(w); self.assertEqual(w.runs, []); self.assertIn("did not list the threads", str(w.log))
+
+    def test_a_renamed_file(self):
+        """GitHub shows a renamed file's changed lines alone: a comment elsewhere in it would sink the whole review."""
+        w = self.world(more={"gone.py": None, "went.py": "x\n", "src/a.py": LINES((10, "mended"))}); w.answer = A([F(path="went.py", line=1)], [FIXED]); w.go(); self.assertIsNone(w.error)
+        self.assertEqual(w.posted[0]["comments"], []); f, = w.at_files; self.assertEqual(f["path"], "went.py")
+        self.assertEqual(R.places([{"filename": "a", "patch": "@@ -1,2 +1,3 @@ x\n a\n@@ -9 +10 @@\n+b"}, {"filename": "b"}]), {"a": [(1, 3), (10, 10)], "b": []})
+
+    def test_a_line_github_refuses(self):
+        """The finished review isn't lost: once more, with every finding on its file. Any other refusal is a failure."""
+        w = self.world(); w.answer = A([F(), F(path="nowhere.py", line=1, title="Elsewhere")], [FIXED]); w.refuse = 422; w.go(); self.assertIsNone(w.error); first, second = w.posted
+        self.assertEqual((len(first["comments"]), second["comments"], len(w.at_files)), (1, [], 2)); self.assertIn("New bug", second["body"]); self.assertIn("Elsewhere", second["body"]); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["external_id"]), ("failure", f"whole:{w.head}:main"))
+        with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F()], [FIXED]); w.refuse = 403; w.go(); self.assertEqual(w.at_files, []); self.assertNotIn("external_id", w.closed[0])
 
     @staticmethod
     def world_thread(w, how): return w.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", **how)
@@ -369,7 +395,7 @@ class T(unittest.TestCase):
         for k in ({"answer": A(summary="NOT READ")}, {"dead": True}):
             w = self.none(**k); self.assertEqual([c["conclusion"] for c in w.closed], ["failure"]); self.assertNotIn("external_id", w.closed[0]); self.assertIn("ot reviewed", w.closed[0]["output"]["title"])
         w = self.none(answer=A([F()])); self.assertEqual(w.closed[0]["conclusion"], "failure"); self.assertTrue(w.closed[0]["external_id"].startswith("whole:"))
-        c = [{"status": "completed", "conclusion": "failure", "external_id": x, "started": 0} for x in ("asked:h:main", "whole:h:main")]; self.assertEqual([R.done_already([x], "h:main", 1) for x in c], [None, "read"])
+        c = [{"id": 1, "status": "completed", "conclusion": "failure", "external_id": x, "started": 0} for x in ("asked:h:main", "whole:h:main")]; self.assertEqual([R.done_already([x], "h:main", 1) for x in c], [None, "read"])
         for x in ("neutral", "skipped"): self.assertNotIn(f'k, "{x}"', open(R.__file__).read())
 
     def test_one_small_finding_is_not_green(self):

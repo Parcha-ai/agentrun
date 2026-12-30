@@ -49,9 +49,9 @@ def readable(pull, repo):
 def done_already(checks, mark, now, said="", late=2700):
     """This head on this base branch has a reading that counts, or one under way that is not too old. One that failed
     counts as none, so it may be asked for again; so does one after which people settled, reopened or answered something."""
-    for c in checks:
-        if c["status"] == "completed" and c["conclusion"] in ("success", "failure") and c.get("external_id") == f"whole:{mark}" and c.get("said", "") == said: return "read"
-        if c["status"] != "completed" and c.get("external_id") == f"asked:{mark}" and now - c["started"] < late: return "being read"
+    if any(c["status"] != "completed" and c.get("external_id") == f"asked:{mark}" and now - c["started"] < late for c in checks): return "being read"
+    whole = [c for c in checks if c["status"] == "completed" and c["conclusion"] in ("success", "failure") and c.get("external_id") == f"whole:{mark}"]
+    if whole and max(whole, key=lambda c: c["id"]).get("said", "") == said: return "read"  # the latest one alone tells what was seen
     return None
 
 
@@ -110,7 +110,7 @@ def lines(path, blob):
     """`path:number:text` for each line that is not blank, so that a grep says where it stands and no line can pose as
     another file's."""
     n = shown(path).encode()
-    return b"".join(b"%s:%d:%s\n" % (n, k, l.replace(b"\r", b"")) for k, l in enumerate(blob.replace(b"\0", b"?").split(b"\n"), 1) if l.strip())
+    return b"".join(b"%s:%d:%s\n" % (n, k, l.replace(b"\r", b"")) for k, l in enumerate(blob.replace(b"\0", "\u2400".encode()).split(b"\n"), 1) if l.strip())
 
 
 def blobs(d, commit, wanted):
@@ -138,7 +138,7 @@ def texts(d, base, last, head, drop, names):
         if not only: return b""
         run = lambda *how: subprocess.run(["git", "-C", d, "-c", "core.quotepath=off", "--literal-pathspecs", "diff", *how, "--no-renames", "--no-ext-diff", "--no-textconv", "--text", "--no-color", a, b, "--", *sorted(only)], capture_output=True, timeout=300, check=True).stdout
         if not all(given(os.fsdecode(p)) for p in run("--name-only", "-z").split(b"\0") if p): raise Stop("its diff holds a file the reviewer is not given")
-        return run("-U8").replace(b"\0", b"?")
+        return run("-U8").replace(b"\0", "\u2400".encode())
     out = {"code/pull.diff": diff(base, head, whole), "code/push.diff": diff(last, head, {i["path"] for i in names})}
     for name, commit in (("changed", head), ("before", base)): out[f"code/{name}.txt"] = b"".join(lines(p, b) for p, b in blobs(d, commit, mine.__contains__) if not (MEDIA.search(p) and b"\0" in b[:8000]))
     index, part, k = [], [], 1
@@ -245,7 +245,7 @@ def mended(e, o, since):
 
 
 def checked(a, open_, files, since=lambda o: {}, names=(), words=()):
-    """The answer in its fixed form, or Stop. Each finding gets `on`: its line is in this change, so it can stand beside it.
+    """The answer in its fixed form, or Stop. Each finding gets `on`: GitHub shows its line, so it can stand beside it.
     One that is not stands at a file. An earlier finding the answer does not name is not fixed.
     One said to be mended in another file, or by a file that is gone, gets `where`: it counts, but its thread stays open and it is asked about again."""
     try:
@@ -291,7 +291,7 @@ def safe(text, most):
     """Text of the answer as it may stand on GitHub: nobody is pinged, nothing links, no HTML, no hidden marks. Code stays
     sign for sign, so that it can be copied: GitHub makes nothing of what is in it. What GitHub might not read as code is no
     code here either: its backticks become quotes, so none can open code, or close it, in the text around it."""
-    t = re.sub(r"<!--.*?(-->|$)", "", re.sub(r"\r\n?", "\n", text), flags=re.S); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
+    t = re.sub(r"<!--.*?(-->|$)", "", re.sub(r"\r\n?", "\n", text), flags=re.S); t = re.sub(r"(?i)\b(?:https?|ftp)://[^\s`]+|\bwww\.[^\s`]+", "(link left out)", t)
     t = re.sub(r"(?i)(confidence score|last reviewed commit)", lambda m: m[0].replace(" ", "\u00a0"), t)
     if len(t) > most: t = t[:most].rstrip() + " (cut)"
     if t.startswith("```"): t = "\n" + t
@@ -310,6 +310,12 @@ def in_line(text, most): return safe(" ".join(text.split()), most)  # in one lin
 def as_path(p): return in_line("`" + " ".join(p.replace("`", "").split())[:300] + "`", 400)
 
 
+def places(files):
+    """{file: the lines GitHub shows of it}, from its own list: only there may a comment stand. Of a renamed file it shows
+    the changed lines alone, of a big one nothing."""
+    return {f["filename"]: [(int(a), int(a) + int(n or 1) - 1) for a, n in re.findall(r"(?m)^@@ -\S+ \+(\d+)(?:,(\d+))? @@", f.get("patch") or "")] for f in files}
+
+
 def beside(f, changed):
     """The changed file a finding off every changed line stands at: its own, else one its words name, else the first."""
     said = f["title"] + " " + f["failure"]
@@ -323,7 +329,7 @@ def review(repo, head, findings, left, fixed, summary, media=(), by_person=(), c
     off = [f for f in findings if not f["on"]]
     b = [safe(summary, 2400), f"**Confidence Score: {score(findings, left)}/5**"]
     if off and not changed: raise Stop("a finding has no changed file to stand at")
-    if off: b.append("Not on a line this pull request changes, so in a thread on a file:\n" + "\n".join(f"- **{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}**" for f in off))
+    if off: b.append("Not beside a line this pull request changes, so in a thread on a file:\n" + "\n".join(f"- **{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}**" for f in off))
     if left: b.append("Still open from before:\n" + "\n".join(map(say, left)))
     back = [o for o in fixed if o.get("why")]; done = [o for o in fixed if not o.get("why")]
     if done: b.append("Fixed since the last review:\n" + "\n".join(map(say, done)))
@@ -534,14 +540,16 @@ def main_run():
     pull = gh("GET", f"/repos/{repo}/pulls/{n}"); head = pull["head"]["sha"]; mark = f"{head}:{pull['base']['ref']}"
     try: readable(pull, repo)
     except Stop as s: return print(NOT + ":", s)
-    people = People(gh, repo, conf("BOT_APPS").split()); T = None; voices = ""
-    try: T = threads(gh, repo, n); voices = said_by_people(T, readers, people)
-    except RuntimeError: pass  # asked once more below, where a failure is said on the pull request
-    checks = [{"status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id"), "started": _t(x["started_at"]), "said": (x.get("output") or {}).get("text") or ""} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
+    people = People(gh, repo, conf("BOT_APPS").split()); T = voices = None
+    for _ in range(2):
+        try: T = threads(gh, repo, n); voices = said_by_people(T, readers, people); break
+        except RuntimeError: time.sleep(5)  # without them nothing is "read already"; the job goes on and says so on the pull request
+    checks = [{"id": x["id"], "status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id"), "started": _t(x["started_at"]), "said": (x.get("output") or {}).get("text") or ""} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
     if (w := done_already(checks, mark, time.time(), voices)): return print("this commit is", w)
     k = gh("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": head, "status": "in_progress", "external_id": f"asked:{mark}"})["id"]
     with open(env("GITHUB_OUTPUT", os.devnull), "a") as o: o.write(f"check={k}\n")
     try:
+        if T is None: raise Stop("GitHub did not list the threads")
         d = env("CODE_DIR"); known = lambda s: _have(d, s); fetch = lambda *s: git(d, "fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", *s)
         fetch(head, pull["base"]["sha"]); base = git(d, "merge-base", head, pull["base"]["sha"]).strip()
         said = sorted([(y["updated_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/issues/{n}/comments") if str(y["user"]["id"]) in readers] + [(y["submitted_at"], y["body"]) for y in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(y["user"]["id"]) in readers and y["submitted_at"]], key=lambda y: y[0])
@@ -549,9 +557,9 @@ def main_run():
         if not last: raise Stop("no earlier review of this pull request was found")
         if any(x["event"] in ("base_ref_changed", "automatic_base_change_succeeded") and _t(x["created_at"]) > _t(when) - 1800 for x in gh.pages(f"/repos/{repo}/issues/{n}/events")): raise Stop("its base branch was changed since the last review")  # half an hour: that review may have begun before
         settled = {int(i) for b in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(b["user"]["id"]) == me for i in re.findall(r"<!-- settled:(\d+) -->", b["body"] or "")}
-        open_, by_person = earlier(threads(gh, repo, n) if T is None else T, readers, me, settled, people)
+        open_, by_person = earlier(T, readers, me, settled, people)
         if len(open_) > 30: raise Stop("more than 30 earlier findings")  # the form's own limit: none is left out silently
-        names, media = pushed(d, base, last, head); whole = hunks(d, base, head); push = hunks(d, last, head); mine = {i["path"] for i in names}; drop = conf("LEAVE_OUT", "").split(); joined = git(d, "merge-base", last, base).strip() != base
+        names, media = pushed(d, base, last, head); push = hunks(d, last, head); mine = {i["path"] for i in names}; drop = conf("LEAVE_OUT", "").split(); joined = git(d, "merge-base", last, base).strip() != base
         if sum(y - x + 1 for f, P in push.items() if f in mine and not SKIP.search(f) for x, y in P) > CODE_LINES: raise Stop("the push is too large for one reviewer")
         if names or open_:
             network = conf("EGRESS", "none")  # the run's computer reaches nothing, unless the settings say in so many words that the server's own list will do
@@ -562,12 +570,19 @@ def main_run():
             in_turn(ar, agent, int(conf("DAY_RUNS", "20")), float(conf("DAY_USD", "10")), float(conf("COUNT_USD", "1")), int(conf("AT_ONCE", "2")), minutes)
             a = ask(ar, agent, revision, code, message(repo, pull, base, last, head, len(words), joined, open_, names, by_person), f"rereview-{repo.replace('/', '-')}-{n}-{head}-{k}", cap, minutes, network)
         else: a = {"summary": "This push changes nothing of the pull request itself, and nothing was open.", "findings": [], "earlier": [], "read": []}; words = ()
-        findings, left, fixed, summary = checked(a, open_, whole, lambda o: hunks(d, o["at"] if o["at"] and (known(o["at"]) or not _try(fetch, o["at"])) else last, head, gone=True), names, words)
+        files = places(gh.pages(f"/repos/{repo}/pulls/{n}/files"))  # before the look below that the head is still the same
+        findings, left, fixed, summary = checked(a, open_, files, lambda o: hunks(d, o["at"] if o["at"] and (known(o["at"]) or not _try(fetch, o["at"])) else last, head, gone=True), names, words)
         after = gh("GET", f"/repos/{repo}/pulls/{n}")
         if (after["head"]["sha"], after["base"]["ref"]) != (head, pull["base"]["ref"]): raise Stop("the branch or its base moved while it was read")
-        body, comments, at_files = review(repo, head, findings, left, fixed, summary, media, by_person, sorted(entries(d, base, head)))
-        for c in at_files: gh("POST", f"/repos/{repo}/pulls/{n}/comments", c)  # one by one, a review can't carry them; first, so that a review never stands without them
-        gh("POST", f"/repos/{repo}/pulls/{n}/reviews", {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments})
+        words_of = lambda F: review(repo, head, F, left, fixed, summary, media, by_person, sorted(files))
+        send = lambda body, comments: gh("POST", f"/repos/{repo}/pulls/{n}/reviews", {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments})
+        def on_files(F):  # one by one, a review can't carry them; first, so that a review never stands without them
+            for c in words_of([{**f, "on": False} for f in F])[2]: gh("POST", f"/repos/{repo}/pulls/{n}/comments", c)
+        on_files([f for f in findings if not f["on"]]); body, comments, _ = words_of(findings)
+        try: send(body, comments)
+        except RuntimeError as x:
+            if not comments or not str(x).endswith(" 422"): raise
+            on_files([f for f in findings if f["on"]]); send(words_of([{**f, "on": False} for f in findings])[0], [])  # a line GitHub doesn't know: all of them on files, so that a finished review is not lost
         s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark, voices)
         for o in fixed:
             if not o["mine"] or o["resolved"] or o.get("where"): continue
