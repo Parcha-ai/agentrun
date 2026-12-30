@@ -3406,7 +3406,8 @@ export async function computerForClaim(
   /** This runner's hand-over for what this claim would keep, where it is a machine that dials (never this host's). */
   const handoverOf = (keeps: ReturnType<typeof keepsNow>): DialHandover | undefined => (keeps?.pinned === true && keeps.dials ? deps.dialHandover : undefined);
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
-   *  that does not land keeps nothing, but at a runner's shutdown), then the keep's end stamped on the store's clock (the one the claim rule's pin,
+   *  that does not land keeps nothing, but at a runner's shutdown), then the keep's end stamped on the store's clock (the one
+   *  the claim rule's pin,
    *  every claim's take-back and every janitor judge it by: a runner whose clock is off from the store's never moves it)
    *  and the row written, never over a row pinned to another runner still there (keepKept: that runner's end compares
    *  it). What is written in the folder after the delta landed is the disk's only if a claim takes it back (pullFolder).
@@ -3440,7 +3441,13 @@ export async function computerForClaim(
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
           if (cause !== "shutdown") return undefined;
         }
-      } else if (started.sync && !(await started.sync()).ok && cause !== "shutdown") return undefined;
+      } else if (started.sync) {
+        const recorded = await started.sync();
+        if (!recorded.ok) {
+          if (cause !== "shutdown") return undefined;
+          (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: recorded.error.code }));
+        }
+      }
       try {
         const at = await storeClock();
         const stamped = now();

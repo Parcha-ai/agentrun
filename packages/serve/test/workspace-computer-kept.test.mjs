@@ -929,7 +929,7 @@ for (const placed of [false, true]) test(`a paused Archil agent box resumes, det
   assert.deepEqual(calls, [[region, key], [region, key], [region, key]]);
 });
 
-async function regionalBox(t) {
+async function regionalBox(t, log) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
   let disk;
@@ -947,7 +947,7 @@ async function regionalBox(t) {
   t.after(async () => { await opened.end(); claim.release(); });
   const made = [];
   const providers = { archil: options => { made.push([options.region, options.apiKey]); return one.account.provider; } };
-  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true,
+  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true, ...(log ? { log } : {}),
     settings: withArchilRegion({}, claim), ...archilMount(claim) });
   assert.deepEqual(made, [[region, key]]);
   const mount = one.account.computers.get("c1").mount;
@@ -967,10 +967,11 @@ async function parkedRegionalBox(t) {
   return box;
 }
 
-test("a runner's shutdown keeps a computer that mounts the folder also where its modes and links could not be recorded: the next claim takes the same one back, and a park for another reason keeps nothing", async t => {
+test("a runner's shutdown keeps a computer that mounts the folder also where its modes and links could not be recorded: the next claim takes the same one back, or says it was replaced where it no longer answers, and a park for another reason keeps nothing", async t => {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
-  for (const [cause, kept] of [["shutdown", true], ["approval", false]]) {
-    const { one, computer, disk, claim, workspace, providers } = await regionalBox(t);
+  for (const [cause, kept, answers] of [["shutdown", true, true], ["shutdown", true, false], ["approval", false]]) {
+    const lines = [];
+    const { one, computer, disk, claim, workspace, providers } = await regionalBox(t, (line) => lines.push(line));
     const refused = [];
     disk.putObject = async (name) => { refused.push(name); throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
     // A mode of its own, so there is something to record.
@@ -979,10 +980,14 @@ test("a runner's shutdown keeps a computer that mounts the folder also where its
     else await assert.rejects(computer.park(cause), /modes and links were not recorded/);
     assert.ok(refused.length > 0, "the record was tried");
     assert.deepEqual(deletes(one.account), kept ? [] : ["c1"], cause);
+    const said = lines.filter((line) => line.includes("event=mount_kept_unrecorded"));
+    assert.equal(said.length, kept ? 1 : 0, cause);
     if (!kept) continue;
+    assert.match(said[0], /event=mount_kept_unrecorded run=run-1 provider=archil level=warn code=[a-z_]+$/);
     delete disk.putObject;
+    if (!answers) one.account.computers.delete("c1");
     const next = await one.claim(5, { providers, workspace, startNow: true, hadComputer: async () => true, settings: withArchilRegion({}, claim), ...archilMount(claim) });
-    assert.deepEqual([creates(one.account), next.replaced], [["c1"], undefined]);
+    assert.deepEqual([creates(one.account), next.replaced], answers ? [["c1"], undefined] : [["c1", "c2"], { kind: "sandbox", folder: "archil" }]);
     await next.release();
   }
 });
