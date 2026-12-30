@@ -111,10 +111,15 @@ export const REACHES = [
     files: ['test/media-chain.test.mjs', 'test/media-http.test.mjs', ...BOOKING],
   },
   {
-    paths: /^packages\/serve\/src\/(?:model-prices|prices|turn-rates|run-limits|turn-budget|turn-limits|model-charger|absorbed|decision-cap|compute-cost|browser-cost|browser-cost-state|learning-cost|cost-heal|timeline\/legacy-cap-refusal|runner\/(?:metrics|runner-metrics|book-cut|jev-allowance|turn-limits))\.ts$/,
+    paths: /^packages\/serve\/src\/(?:model-prices|prices|turn-rates|run-limits|turn-budget|turn-limits|model-charger|absorbed|decision-cap|compute-cost|browser-cost|browser-cost-state|learning-cost|cost-heal|timeline\/legacy-cap-refusal|store\/turn-limits|runner\/(?:metrics|runner-metrics|book-cut|jev-allowance|turn-limits)|(?:.+\/)?(?:cap|cap-[^/]+|working-spend))\.ts$/,
     suite: '@parcha/agentrun-serve',
     files: [...BOOKING, 'test/cap-never-passed.test.mjs', 'test/cap-rates-cli.test.mjs', 'test/cap-key-raise-rated.test.mjs', 'test/cap-wrapup-billed.test.mjs', 'test/end-charge-reports.test.mjs'],
   },
+  // What a turn may spend also holds a media call back, and a decision's cap a workflow's.
+  { paths: /^packages\/serve\/src\/(?:turn-budget|(?:store\/|runner\/)?turn-limits)\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/media-chain.test.mjs'] },
+  { paths: /^packages\/serve\/src\/decision-cap\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/workflow-cap.test.mjs'] },
+  // What the server says of a run's budgets (GET /capabilities, the OpenAPI document) and the limits it takes.
+  { paths: /^packages\/serve\/src\/(?:run-limits|server|openapi)\.ts$/, suite: '@parcha/agentrun-serve', files: ['test/run-limits-routes.test.mjs'] },
 ];
 
 /** Near leaves a test file that takes longer than this (scripts/ci-timings.json) to the merge queue, unless it changed or REACHES names it. */
