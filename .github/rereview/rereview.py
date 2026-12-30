@@ -6,7 +6,7 @@ form. Everything written on GitHub is written here, after the answer has been ch
   rereview.py run     the tag's own job
   rereview.py close   a second job, always: closes a check the first one left open
 """
-import json, os, re, secrets, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
+import hashlib, json, os, re, secrets, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 
 NOT = "Not reviewed"
 MARK = "<!-- rereview -->"
@@ -46,11 +46,11 @@ def readable(pull, repo):
     if (pull["head"].get("repo") or {}).get("full_name") != repo: raise Stop("the branch is in another repository")
 
 
-def done_already(checks, mark, now, late=2700):
+def done_already(checks, mark, now, said="", late=2700):
     """This head on this base branch has a reading that counts, or one under way that is not too old. One that failed
-    counts as none, so it may be asked for again."""
+    counts as none, so it may be asked for again; so does one after which people settled, reopened or answered something."""
     for c in checks:
-        if c["status"] == "completed" and c["conclusion"] in ("success", "failure") and c.get("external_id") == f"whole:{mark}": return "read"
+        if c["status"] == "completed" and c["conclusion"] in ("success", "failure") and c.get("external_id") == f"whole:{mark}" and c.get("said", "") == said: return "read"
         if c["status"] != "completed" and c.get("external_id") == f"asked:{mark}" and now - c["started"] < late: return "being read"
     return None
 
@@ -60,6 +60,13 @@ def last_read(said, head, known):
     `said` is (when, text), oldest first."""
     shas = [(s, t) for t, b in said for s in re.findall(r"Last reviewed commit:.*?/commit/([0-9a-f]{40})", b or "", re.S)]
     return next(((s, t) for s, t in reversed(shas) if s != head and known(s)), (None, None))
+
+
+def said_by_people(threads, reviewers, people):
+    """A short sum over what people have done in the reviewers' threads: settled one, or answered in it."""
+    L = [(t["comments"][0]["id"], bool(t["resolved"] and people.person(t["closer"])), [x["id"] for x in t["comments"][1:] if str(x["by"]) not in reviewers and people.may_answer(x)]) for t in threads if t["comments"] and str(t["comments"][0]["by"]) in reviewers]
+    L = sorted(x for x in L if x[1] or x[2])
+    return "people:" + hashlib.sha256(json.dumps(L).encode()).hexdigest()[:16] if L else ""
 
 
 def earlier(threads, reviewers, me, settled, people):
@@ -275,40 +282,49 @@ def score(findings, left):
     return 1 if "P0" in p else 2 if "P1" in p else 3 if left else 4
 
 
-CODE = re.compile(r"(?m)(?<=\n)(`{3,})[^`\n]*\n(?:.*\n)*?\1[ \t]*$|(?<![\\`])(`+)(?!`)[^\n]*?(?<!`)\2(?!`)")  # a block between fences, or a span on one line
+# A block between two fences at the line's start, no line of it beginning with a fence of any kind; or a span on one line.
+SPAN = re.compile(r"(?m)(?<=\n)(`{3,})[\w+#.-]*[ \t]*\n(?:(?![ \t]*(?:```|~~~)).*\n)*?\1[ \t]*$|(?<![\\`])(`+)(?!`)[^\n]*?(?<!`)\2(?!`)")
+TABLE = re.compile(r"(?m)^[ \t>*+-]*\|?[ \t]*:?-+:?[ \t]*(\||$)")
 
 
 def safe(text, most):
     """Text of the answer as it may stand on GitHub: nobody is pinged, nothing links, no HTML, no hidden marks. Code stays
-    sign for sign, so that it can be copied: GitHub makes nothing of what is in it. A backtick without its pair becomes a
-    quote, so none can open code, or close it, in the text around it."""
-    t = re.sub(r"<!--.*?(-->|$)", "", text, flags=re.S); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
+    sign for sign, so that it can be copied: GitHub makes nothing of what is in it. What GitHub might not read as code is no
+    code here either: its backticks become quotes, so none can open code, or close it, in the text around it."""
+    t = re.sub(r"<!--.*?(-->|$)", "", re.sub(r"\r\n?", "\n", text), flags=re.S); t = re.sub(r"(?i)\b(?:https?|ftp)://\S+|\bwww\.\S+", "(link left out)", t)
     t = re.sub(r"(?i)(confidence score|last reviewed commit)", lambda m: m[0].replace(" ", "\u00a0"), t)
     if len(t) > most: t = t[:most].rstrip() + " (cut)"
     if t.startswith("```"): t = "\n" + t
-    out, at = [], 0
-    for m in [*CODE.finditer(t), None]:
+    out, at, table = [], 0, TABLE.search(t)
+    for m in [*SPAN.finditer(t), None]:
+        if m and table and "|" in m[0] and not m[1]: continue  # a table ends its cell at a bar, inside code too
         p = t[at:m.start() if m else len(t)]; p = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", p)
-        out.append(re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", p.replace("`", "'").replace("<", "<\u2060").replace("@", "@\u2060")))
+        out.append(re.sub(r"(?<![\w&])#(?=\d)", "#\u2060", p.replace("`", "'").replace("~~~", "~\u2060~\u2060~").replace("<", "<\u2060").replace("@", "@\u2060")))
         if m: out.append(m[0]); at = m.end()
     return "".join(out)
 
 
+def in_line(text, most): return safe(" ".join(text.split()), most)  # in one line, so that no block begins in it
+
+
+def as_path(p): return in_line("`" + " ".join(p.replace("`", "").split())[:300] + "`", 400)
+
+
 def review(repo, head, findings, left, fixed, summary, media=(), by_person=()):
     """The body of the review and its comments on lines."""
-    say = lambda o: f"- `{safe(o['path'], 300).replace('`', '')}`: {safe(o['finding'].splitlines()[0] if o['finding'] else 'a finding', 200)}" + (f" (said to be fixed in {safe(o['where'], 300)}; its thread stays open)" if o.get("where") else "")
+    say = lambda o: f"- {as_path(o['path'])}: {safe(o['finding'].splitlines()[0] if o['finding'] else 'a finding', 200)}" + (f" (said to be fixed in {in_line(o['where'], 300)}; its thread stays open)" if o.get("where") else "")
     off = [f for f in findings if not f["on"]]
     b = [safe(summary, 2400), f"**Confidence Score: {score(findings, left)}/5**"]
-    if off: b.append("Not on a line this pull request changes:\n" + "\n".join(f"- **{f['priority']}** `{safe(f['path'], 300).replace('`', '')}` line {f['line']}: **{safe(f['title'], 240)}** {safe(f['failure'], 1500)}" for f in off))
+    if off: b.append("Not on a line this pull request changes:\n" + "\n".join(f"- **{f['priority']}** {as_path(f['path'])} line {f['line']}: **{in_line(f['title'], 240)}** {safe(f['failure'], 1500)}" for f in off))
     if left: b.append("Still open from before:\n" + "\n".join(map(say, left)))
     back = [o for o in fixed if o.get("why")]; done = [o for o in fixed if not o.get("why")]
     if done: b.append("Fixed since the last review:\n" + "\n".join(map(say, done)))
-    if back: b.append("Taken back by the reviewer after an answer:\n" + "\n".join(f"{say(o)}. Why: {safe(o['why'], 600)}" for o in back))
+    if back: b.append("Taken back by the reviewer after an answer:\n" + "\n".join(f"{say(o)}. Why: {in_line(o['why'], 600)}" for o in back))
     if by_person: b.append(f"Settled by a person: {len(by_person)}\n" + "\n".join(map(say, by_person)))
-    if media: b.append("Changed, but no text a reviewer can read: " + ", ".join(f"`{safe(m, 300).replace('`', '')}`" for m in media))
+    if media: b.append("Changed, but no text a reviewer can read: " + ", ".join(f"{as_path(m)}" for m in media))
     b.append(f"Last reviewed commit: [{head[:10]}](https://github.com/{repo}/commit/{head})")
     b.append(MARK + "".join(f"<!-- settled:{o['comment']} -->" for o in fixed if not o.get("where")))
-    return "\n\n".join(b), [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": f"**{f['priority']}** **{safe(f['title'], 240)}**\n\n{safe(f['failure'], 3000)}\n\n{MARK}"} for f in findings if f["on"]]
+    return "\n\n".join(b), [{"path": f["path"], "line": f["line"], "side": "RIGHT", "body": f"**{f['priority']}** **{in_line(f['title'], 240)}**\n\n{safe(f['failure'], 3000)}\n\n{MARK}"} for f in findings if f["on"]]
 
 
 # ---- the two services
@@ -322,6 +338,7 @@ class Http:
         try:
             with urllib.request.urlopen(r, timeout=timeout) as a: t = a.read()
         except urllib.error.HTTPError as e: raise RuntimeError(f"{method} {path.split('?')[0]}: {e.code}") from None  # never the body: it can hold what was sent
+        except OSError: raise RuntimeError(f"{method} {path.split('?')[0]}: no answer 503") from None  # a line that broke is busy, too
         return json.loads(t) if t else None
 
     def pages(self, path):
@@ -483,10 +500,10 @@ def conf(k, d=None):
     return str(v) if v is not None else env(k, d)
 
 
-def close(gh, repo, check, conclusion, title, summary, mark=None):
+def close(gh, repo, check, conclusion, title, summary, mark=None, said=None):
     """`mark` only for a head that was read: a check without `whole:` in its external_id was not reviewed, whatever colour
     it has. It ends as a failure then, since GitHub lets a required check pass on "neutral" and "skipped" too."""
-    gh("PATCH", f"/repos/{repo}/check-runs/{check}", {"status": "completed", "conclusion": conclusion, "output": {"title": title, "summary": summary}, **({"external_id": f"whole:{mark}"} if mark else {})})
+    gh("PATCH", f"/repos/{repo}/check-runs/{check}", {"status": "completed", "conclusion": conclusion, "output": {"title": title, "summary": summary, **({"text": said} if said else {})}, **({"external_id": f"whole:{mark}"} if mark else {})})
 
 
 def tagged():
@@ -505,12 +522,15 @@ def main_who():
 
 def main_run():
     if not (t := tagged()): return
-    gh, repo, n = t; name = env("CHECK_NAME", "Re-review"); me = conf("BOT_USER_ID", "") or str(gh("GET", f"/users/{urllib.parse.quote(env('BOT_SLUG') + '[bot]', safe='')}")["id"]); readers = conf("REVIEWER_IDS").split() + [me]
+    gh, repo, n = t; name = env("CHECK_NAME", "Re-review"); me = conf("BOT_USER_ID", "") or str(gh("GET", f"/users/{urllib.parse.quote(conf('BOT_SLUG') + '[bot]', safe='')}")["id"]); readers = conf("REVIEWER_IDS").split() + [me]
     pull = gh("GET", f"/repos/{repo}/pulls/{n}"); head = pull["head"]["sha"]; mark = f"{head}:{pull['base']['ref']}"
     try: readable(pull, repo)
     except Stop as s: return print(NOT + ":", s)
-    checks = [{"status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id"), "started": _t(x["started_at"])} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
-    if (w := done_already(checks, mark, time.time())): return print("this commit is", w)
+    people = People(gh, repo, conf("BOT_APPS").split()); T = None; voices = ""
+    try: T = threads(gh, repo, n); voices = said_by_people(T, readers, people)
+    except RuntimeError: pass  # asked once more below, where a failure is said on the pull request
+    checks = [{"status": x["status"], "conclusion": x["conclusion"], "external_id": x.get("external_id"), "started": _t(x["started_at"]), "said": (x.get("output") or {}).get("text") or ""} for x in gh.pages(f"/repos/{repo}/commits/{head}/check-runs?filter=all&check_name={urllib.parse.quote(name)}") if x["app"]["id"] == int(conf("BOT_APP_ID"))]
+    if (w := done_already(checks, mark, time.time(), voices)): return print("this commit is", w)
     k = gh("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": head, "status": "in_progress", "external_id": f"asked:{mark}"})["id"]
     with open(env("GITHUB_OUTPUT", os.devnull), "a") as o: o.write(f"check={k}\n")
     try:
@@ -521,7 +541,7 @@ def main_run():
         if not last: raise Stop("no earlier review of this pull request was found")
         if any(x["event"] in ("base_ref_changed", "automatic_base_change_succeeded") and _t(x["created_at"]) > _t(when) - 1800 for x in gh.pages(f"/repos/{repo}/issues/{n}/events")): raise Stop("its base branch was changed since the last review")  # half an hour: that review may have begun before
         settled = {int(i) for b in gh.pages(f"/repos/{repo}/pulls/{n}/reviews") if str(b["user"]["id"]) == me for i in re.findall(r"<!-- settled:(\d+) -->", b["body"] or "")}
-        open_, by_person = earlier(threads(gh, repo, n), readers, me, settled, People(gh, repo, conf("BOT_APPS").split()))
+        open_, by_person = earlier(threads(gh, repo, n) if T is None else T, readers, me, settled, people)
         if len(open_) > 30: raise Stop("more than 30 earlier findings")  # the form's own limit: none is left out silently
         names, media = pushed(d, base, last, head); whole = hunks(d, base, head); push = hunks(d, last, head); mine = {i["path"] for i in names}; drop = conf("LEAVE_OUT", "").split(); joined = git(d, "merge-base", last, base).strip() != base
         if sum(y - x + 1 for f, P in push.items() if f in mine and not SKIP.search(f) for x, y in P) > CODE_LINES: raise Stop("the push is too large for one reviewer")
@@ -539,13 +559,13 @@ def main_run():
         if (after["head"]["sha"], after["base"]["ref"]) != (head, pull["base"]["ref"]): raise Stop("the branch or its base moved while it was read")
         body, comments = review(repo, head, findings, left, fixed, summary, media, by_person)
         gh("POST", f"/repos/{repo}/pulls/{n}/reviews", {"commit_id": head, "event": "COMMENT", "body": body, "comments": comments})
-        s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark)
+        s = score(findings, left); back = sum("why" in o for o in fixed); close(gh, repo, k, "success" if s == 5 else "failure", f"{s}/5", f"{len(findings)} new, {len(left)} still open, {len(fixed) - back} fixed, {back} taken back, {len(by_person)} settled by a person. This check is not an approval.", mark, voices)
         for o in fixed:
             if not o["mine"] or o["resolved"] or o.get("where"): continue
             try: gh("POST", "/graphql", {"query": "mutation($i:ID!){resolveReviewThread(input:{threadId:$i}){thread{id}}}", "variables": {"i": o["thread"]}})
             except RuntimeError as x: print("::warning::a settled thread stayed open:", x)  # the review stands as it is
     except Stop as s: print(NOT + ":", s); close(gh, repo, k, "failure", NOT, f"{NOT}: {s}. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: {s}. Commit {head[:12]} has not been looked at.")
-    except Exception as x: print("::error::", type(x).__name__, str(x)[:300]); close(gh, repo, k, "failure", NOT, f"{NOT}: the review failed. This commit has not been looked at."); raise
+    except Exception as x: print("::error::", type(x).__name__, str(x)[:300]); close(gh, repo, k, "failure", NOT, f"{NOT}: the review failed. This commit has not been looked at."); tell(gh, repo, n, f"{NOT}: the review failed. Commit {head[:12]} has not been looked at."); raise
 
 
 def tell(gh, repo, n, text):

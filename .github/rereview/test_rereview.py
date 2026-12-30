@@ -103,6 +103,11 @@ A = lambda findings=(), earlier=(), summary="It does X.", read=None: {"summary":
 FIXED = {"id": 1, "status": "fixed", "why": "mended", "path": "src/a.py", "line": 10}
 
 
+B3 = "`" * 3
+WAYS_ROUND = ("one ` @bob", "\\`@bob\\`", "\\`@bob`", "`a\n@bob`", "``@bob`", B3 + "\n@bob", "x\n" + B3 + "\n@bob\n``", "`a` @bob `b`", "`a`@bob`",
+              f"{B3}\nx\n  {B3}\n@bob\n{B3}", f"{B3}\nx\n{B3}`\n@bob\n{B3}", f"~~~\n{B3}\n~~~\n@bob\n{B3}", f"{B3}\n~~~\n@bob\n{B3}", "`a\r\r@bob`", "a|b\n-|-\n`c|@bob`", "| a |\n|:-:|\n| `c|@bob` |", f"- {B3}\n@bob\n  {B3}", f"{B3}|\n|:-:|\n\n@bob\n\n{B3}")
+
+
 class T(unittest.TestCase):
     def setUp(self): self.t = tempfile.TemporaryDirectory(); self.addCleanup(self.t.cleanup)
     def world(self, **k): return World(self.t.name, **k)
@@ -238,13 +243,44 @@ class T(unittest.TestCase):
         for bad in ("@miguel", "https:", "<img", "settled", "#12", "<!--"): self.assertNotIn(bad, t)
 
     def test_code_in_the_text(self):
-        """Code can be copied out sign for sign; what only looks like code is text like any other."""
-        for c in ("`if left < many:`", "`@property`", "``a ` b @x``", "`handlers[name](event)`", "text\n```python\n@property\n\nif a < b: f[x](y)  # 12\n```\nmore"):
+        """Code can be copied out sign for sign; what GitHub might not read as code is text like any other."""
+        for c in ("`if left < many:`", "`@property`", "``a ` b @x``", "`handlers[name](event)`", "`a | @b`", "text\n```python\n@property\n\nif a < b: f[x](y)  # 12\n```\nmore"):
             with self.subTest(c): self.assertEqual(R.safe(c, 500), c)
-        for c in ("one ` @bob", "\\`@bob\\`", "\\`@bob`", "`a\n@bob`", "``@bob`", "```\n@bob", "x\n```\n@bob\n``", "`a` @bob `b`", "`a`@bob`"):
-            with self.subTest(c): t = R.safe(c, 500); self.assertNotIn("@bob", t); self.assertEqual(R.CODE.sub("", t).count("`"), 0)
-        t = R.safe("x `" + "y" * 50 + " @bob`", 40); self.assertNotIn("`", t); self.assertTrue(t.endswith("(cut)"))
+        for c in WAYS_ROUND:
+            with self.subTest(c): x = R.safe(c, 500); self.assertNotIn("@bob", R.SPAN.sub("", x)); self.assertNotIn("@bob", x)
+        x = R.safe("x `" + "y" * 50 + " @bob`", 40); self.assertNotIn("`", x); self.assertTrue(x.endswith("(cut)"))
         self.assertNotIn("settled:5", R.safe("`<!-- settled:5 -->`", 99)); self.assertNotIn("Last reviewed commit", R.safe("`Last reviewed commit: x`", 99))
+
+    def test_a_title_and_a_path_are_one_line(self):
+        """Neither can begin a block or leave one open in the text that follows."""
+        f = {"priority": "P1", "title": "a\n```\nx\n```", "path": "a\n`@bob`\r`b", "line": 1, "failure": "@bob breaks", "on": False}
+        for on in (False, True): b, c = R.review("o/r", "f" * 40, [{**f, "on": on}], [], [], "s"); x = b + "".join(k["body"] for k in c); self.assertNotIn("\n```", x); self.assertNotIn("@bob breaks", x)
+        self.assertEqual(R.as_path("a\n`@bob`\r`b"), "`a @bob b`")
+
+    def test_no_name_twice(self):
+        """A second constant or function of the same name silently takes the first one's place."""
+        import ast; from collections import Counter
+        with open(R.__file__) as f: tree = ast.parse(f.read())
+        L = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))] + [x.id for n in tree.body if isinstance(n, ast.Assign) for g in n.targets for x in ast.walk(g) if isinstance(x, ast.Name)]
+        self.assertEqual([k for k, v in Counter(L).items() if v > 1], [])
+        w = self.none(); self.assertIn("in inputs/code/", w.runs[0]["input"]["content"]); self.assertNotIn("re.compile", w.runs[0]["input"]["content"])
+
+    def test_asked_again_without_a_push(self):
+        """Read already: nothing. Somebody settled, reopened or answered since then: read again. An App's hand changes nothing."""
+        w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); o = w.closed[0]; self.assertNotIn("text", o["output"])
+        for how, again in ((dict(), 0), (dict(resolved=True), 0), (dict(resolved=True, closer="miguel"), 1), (dict(answers=[("not so", 5, "User", "miguel")]), 1)):
+            with self.subTest(how): w.log = []; w.sent = {}; w.threads = [self.world_thread(w, how)]; w.checks = [{"status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "output": o["output"], "started_at": "2026-01-01T00:00:00Z", "app": {"id": APP}}]; w.answer = A(earlier=[FIXED] if not how.get("closer") else []); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), again)
+
+        self.assertTrue(w.closed[0]["output"]["text"].startswith("people:")); w.checks[0]["output"] = w.closed[0]["output"]; w.log = []; w.go(); self.assertEqual(w.runs, [])  # that answer was read
+        w.threads = [self.world_thread(w, {})]; w.log = []; w.answer = A(earlier=[FIXED]); w.go(); self.assertEqual(len(w.runs), 1)  # and is gone again
+
+    @staticmethod
+    def world_thread(w, how): return w.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", **how)
+
+    def test_every_failure_says_so(self):
+        w = self.world(); w.fail = "/events"; w.go(); self.assertIsNotNone(w.error); self.assertIn("ot reviewed", str([b for m, p, b in w.log if m == "POST" and p.endswith("/issues/3/comments")]))
+        with mock.patch.object(R.urllib.request, "urlopen", side_effect=TimeoutError("slow")), self.assertRaises(RuntimeError) as x: R.Http("http://x", "k")("GET", "/runs")
+        self.assertTrue(R.busy(x.exception)); self.assertNotIn("slow", str(x.exception))
 
     def test_code(self):
         """What the reviewer gets of a hostile pull request: plain text of our own making, each line under its file's name."""
