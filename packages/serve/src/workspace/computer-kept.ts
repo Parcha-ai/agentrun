@@ -507,6 +507,12 @@ export async function waitingKept(settings: Pick<KeptSettings, "replaceIf">, run
   return (await settings.replaceIf(keptKeyOf(runId), taking, waiting, claim)) ? waiting : taking;
 }
 
+/** Whether `runId`'s row still reads `row`, as this claim wrote it: asked before a stopped claim sends the computer
+ *  anything. False also where it can't be read, since a later claim may have the computer by then (takenOver). */
+export async function stillKept(settings: Pick<KeptSettings, "get">, runId: string, row: Kept): Promise<boolean> {
+  return settings.get(keptKeyOf(runId)).then((was) => JSON.stringify(was) === JSON.stringify(row), () => false);
+}
+
 /** That pause ended: the row marked taking again, under `claim`, before the computer is sent anything. This write and a
  *  later claim's (takeKept) are compared with the same row, so one of them wins. The row as marked, or undefined when it
  *  is no longer this claim's. */

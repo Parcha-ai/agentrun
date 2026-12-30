@@ -88,7 +88,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restoreKept, returningWords, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, dropKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restoreKept, returningWords, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -3110,9 +3110,10 @@ export async function computerForClaim(
         // A shutdown or a stop cut the wait: the box is still the run's, so its row goes back as the park wrote it. The cut can
         // come after attach resumed the box, so it is paused again first, while the row still reads taking and no claim
         // takes it. A box never resumed reads paused already, and nothing is sent.
-        // One this claim still waited for was sent nothing, and may be a later claim's by now: nothing is sent here either.
+        // One this claim still waited for was sent nothing, so there is nothing to pause; one whose row no longer reads as
+        // this claim wrote it is a later claim's, and is sent nothing.
         if (signal?.aborted && taking) {
-          if (vendor?.capabilities().parks === "pause" && !taking.taker?.waiting) {
+          if (vendor?.capabilities().parks === "pause" && !taking.taker?.waiting && (await stillKept(settings, launch.runId, taking))) {
             const paused = await vendor.release({ id: record.id, name: record.name }, "stop").catch((failed: unknown) => ({ ok: false as const, error: { message: failed instanceof Error ? failed.message : String(failed) } }));
             if (!paused.ok) (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
           }

@@ -993,6 +993,66 @@ test("a claim that has begun to wake the box: a later claim takes it over once t
   }
 });
 
+test("a claim taken over while it wakes the box, then stopped: it sends the box nothing, and the next claim goes on in it", async t => {
+  const { account, deps, claim, kept } = await pausingBox(t);
+  account.endPause(kept.id);
+  const cut = new AbortController();
+  const takes = Promise.withResolvers();
+  account.slowResume = takes.promise;
+  const older = assert.rejects(claim(5, { signal: cut.signal }, { holder: RUNNER_A }));
+  await soon();
+  assert.equal(account.named("resume").length, 1, "its resume is under way");
+  // Its runner reads gone: the next claim takes the row over.
+  const next = claim(7, {}, { holder: RUNNER_B }, { live: async () => [RUNNER_B] });
+  await soon();
+  assert.equal((await deps.store.settings.get(keptKeyOf("run-1"))).taking, 7);
+  const before = account.named("pause").length;
+  cut.abort(new Error("the runner is closing"));
+  await soon();
+  takes.resolve();
+  account.slowResume = undefined;
+  await older;
+  assert.equal((await next).replaced, undefined);
+  await soon();
+  assert.deepEqual([account.named("pause").length - before, account.named("stop").length, account.named("delete").length], [0, 0, 0]);
+  assert.equal(account.records.get(kept.id).status, "running");
+  assert.equal(account.named("create").length, 1);
+});
+
+test("two claims wait for one paused run box at the same time, each through its own provider on the server's ledger: the one still asked for it gets the same box, and nothing marks it ending", async t => {
+  const { runLabels } = await import("@parcha/agentrun-computer");
+  const { cleanupProviderOptions } = await import("../dist/workspace/computer-janitor.js");
+  const { storeLedger } = await import("../dist/workspace/index.js");
+  const { storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  const { deps, account } = await pausedArchilAccount(t, false, store, { requestMs: 300, pollMs: 10 });
+  const value = result => (assert.equal(result.ok, true, result.error?.message), result.value);
+  const provider = async () => {
+    const chosen = await cleanupProviderOptions("archil", undefined, deps, () => {});
+    return deps.computers.providers.archil(chosen.options, { ledger: storeLedger(store.computerLedger, "archil") });
+  };
+  const first = await provider();
+  const ref = value(await first.create({ image: SPEC().image, network: "none", lifetimeMs: 3_600_000, labels: runLabels("run-1", 3, await serverIdOf(store), STARTED) }, { requestId: "first" }));
+  account.holdPauses = true;
+  value(await first.release(ref, "stop"));
+  assert.equal(account.records.get(ref.id).status, "pausing");
+  const entries = await store.computerLedger.list("archil");
+  const waits = [];
+  const attach = async (name, goesOn) => (await provider()).attach({ id: ref.id }, { onParking: () => waits.push(name), onWake: async () => goesOn });
+  const older = attach("older", false);
+  await soon();
+  const newer = attach("newer", true);
+  await soon();
+  assert.deepEqual(waits, ["older", "newer"], "both are open at once: neither holds the other up");
+  account.endPause(ref.id);
+  assert.equal((await older).error?.code, "aborted");
+  assert.equal(value(await newer).id, ref.id);
+  assert.deepEqual(account.named("resume"), [["resume", ref.id]]);
+  assert.equal(account.records.get(ref.id).status, "running");
+  assert.deepEqual(await store.computerLedger.list("archil"), entries, "the ledger reads as before");
+  assert.deepEqual([account.named("stop"), account.named("delete")], [[], []]);
+});
+
 test("an idle pause that outlasts its request counts as parked, and the next message's claim waits for it and takes the same box", async t => {
   const { account, deps, claim, kept, janitor } = await pausingBox(t, {}, "idle");
   const said = [];
