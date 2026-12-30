@@ -170,34 +170,35 @@ for (const [value, token] of Object.entries({ "a token of a known shape": SHAPED
     test(`${value}, ${form}: never in a cut read, at work or after either end, and erased at the end`, { timeout: 30_000 }, async (t) => {
       const run = await mode2Run(t);
       const path = (turn) => `out-${turn}.txt`;
-      const shows = async (name) => {
-        const [status, text] = await cutRead(run, name);
-        assert.ok(status !== 200 || !String(text).includes(made(token)), `${name} is cut`);
+      const handed = (turn) => `${token}${turn}`;
+      const shows = async (turn) => {
+        const [status, text] = await cutRead(run, path(turn));
+        assert.ok(status !== 200 || !String(text).includes(made(handed(turn))), `${path(turn)} is cut`);
         return status;
       };
       let first;
       working(run, async (turn, claim) => {
         const tokens = operatorGithubTokens({
-          ask: async () => ({ token: `${token}${turn}`, expiresAt: Date.now() + HOUR }),
+          ask: async () => ({ token: handed(turn), expiresAt: Date.now() + HOUR }),
           hold: () => {},
           keep: (one) => keepValue({ store: run.store, sealKey: run.sealKey }, claim, one),
         });
         const { GH_TOKEN } = await tokens.commandEnv({});
-        assert.equal(GH_TOKEN, `${token}${turn}`);
+        assert.equal(GH_TOKEN, handed(turn));
         run.disk.files.set(`${runKey("agent-1", "run-1")}/${path(turn)}`, Buffer.from(`a ${made(GH_TOKEN)} b\n`));
         // Once an end has counted its files, a run at work shows a file written since only after its next count.
-        assert.equal(await shows(path(turn)), turn === 1 ? 200 : 403, "read while the run is at work");
+        assert.equal(await shows(turn), turn === 1 ? 200 : 403, "read while the run is at work");
         if (turn === 1) first = (await heldNow(run)).retired;
       });
       await endRun(t, run, { censusMs: 5_000, done: (events) => events.some((event) => event.type === "census") });
       await turnEnded(run);
-      assert.deepEqual(first, [`${token}1`]);
+      assert.deepEqual(first, [handed(1)]);
       assert.equal(await sealedOf(run), null, "the end erased it");
-      assert.equal(await shows(path(1)), 200, "read after the first end");
+      assert.equal(await shows(1), 200, "read after the first end");
       await nextTurn(t, run, { TOOL_KEY }, {});
       assert.equal(await sealedOf(run), null, "the second end erased it too");
-      await shows(path(1));
-      await shows(path(2));
+      await shows(1);
+      await shows(2);
     });
   }
 }
