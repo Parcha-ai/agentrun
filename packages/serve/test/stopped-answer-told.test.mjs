@@ -287,6 +287,8 @@ function toldOnce(next, after, own) {
   for (const [where, body] of [["the next request", next], ["the request after", after]]) {
     const whole = JSON.stringify(body);
     assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
+    // The person stopped it: no process was lost, and the agent is not to carry on with what was stopped.
+    assert.equal(count(whole, "[Recovery]"), 0, `${where} tells of no lost process`);
   }
   const [note] = placeOf(next, NOTE);
   assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");

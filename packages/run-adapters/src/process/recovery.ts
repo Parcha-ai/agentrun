@@ -3,7 +3,7 @@
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
 import { type EffectRecord, pendingSubmissions, type ReplayPolicy, type SessionState, type Submission } from '../kernel/index.js';
 import { NOTE_MESSAGE_BYTES, wholeMessages } from './context-note.js';
-import { type OpenTurn, openTurn } from './records.js';
+import { type OpenTurn, openTurn, stoppedOpen } from './records.js';
 import type { CutSpan } from '../types.js';
 import { clip, clipAnswer, withoutHunks } from './tools.js';
 
@@ -120,11 +120,12 @@ export function recoveryNote(state: SessionState, options: RecoveryOptions = {})
  * `above`: the other calls whose output the conversation holds, their own or that of the script that made them. The completed
  * ones are counted, not listed: the note stays in the conversation, so each line of it is paid for on every request after.
  * With neither, each call's output is not shown here, as it says.
- * `undefined` when no turn is open.
+ * `undefined` when no turn is open, or a person stopped the open one: no process was lost, its calls are answered as stopped
+ * in the conversation, and the agent is not to carry on with it.
  */
 export function recoverySystemNote(state: SessionState, shown: ReadonlySet<string> = new Set(), above: ReadonlyMap<string, 'own' | 'script'> = new Map()): string | undefined {
   const turn = openTurn(state);
-  if (!turn) return undefined;
+  if (!turn || stoppedOpen(state)) return undefined;
   const calls = turn.calls.map((e) => recoveryCall(state, e, 0));
   const words = (c: RecoveryCall): string | undefined => {
     if (c.status !== 'completed' && c.status !== 'failed') return undefined;

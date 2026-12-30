@@ -89,6 +89,26 @@ test('after a crash mid-turn, the recovery note is in the resuming drive\'s syst
   assert.ok(!/interrupted|recovery|resumed/i.test(next.users[0]), 'and the nudge says nothing of the recovery');
 });
 
+test('a turn a person stopped, left open for their next message: that message goes out with the recorded system prompt and no recovery note', async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const { adapter, systems, users } = await claude(t, { script: ['call search {"q":"x"}', 'say ok', 'say ok'], sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const spec = { key: 'chat:stopped', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  assert.equal(session.state, 'open_turn');
+  await session.send('what is new');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.deepEqual(systems.map((s) => [s.resumed, s.snapshot, s.sent.includes('[Recovery]')]), [[false, true, false], [true, true, false]]);
+  assert.ok(users.at(-1).endsWith('what is new'), users.at(-1));
+});
+
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
   const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
   const store = memorySessionStore();

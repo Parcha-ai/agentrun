@@ -162,7 +162,7 @@ test("a placed prompt and a pending one, both stopped: carried in the order they
   assert.deepEqual(sent.pending().map((s) => s.text), ['Next.'], 'a sent prompt and a steer carry nothing');
 });
 
-test("a turn stopped before its harness had the message, in a session that goes on: settleUnread carries it into the next prompt and leaves a waiting steer as it is; with nothing unread it writes nothing", async () => {
+test("a turn stopped before its harness had the message, in a session that goes on: settleUnread carries it into the next prompt and leaves a waiting steer as it is; with nothing unread it settles nothing, and says once in the log that the turn was stopped", async () => {
   const store = memorySessionStore();
   const drive = await openOn(store);
   await drive.submit({ id: 'a', kind: 'prompt', text: 'First.' });
@@ -177,11 +177,12 @@ test("a turn stopped before its harness had the message, in a session that goes 
   assert.equal(await processKit.settleUnread(drive, ['c']), true);
   await drive.submit({ id: 'd', kind: 'prompt', text: 'Third.' });
   assert.deepEqual(drive.pending().map((s) => s.text), [`First.\n\nSecond.\n\n${STOPPED_MANY}\n\nThird.`]);
-  // The harness had this one, or lost a steer it was handed: the turn stays open, and nothing is written.
+  // The harness had this one, or lost a steer it was handed: the turn stays open, and nothing of it is settled.
   await processKit.placeSubmissions(drive, drive.pending());
-  const before = (await store.read('run-carry')).length;
+  const [before, placed] = [processKit.transcriptOf(drive.state()).length, [...drive.state().placed]];
   assert.deepEqual([await processKit.settleUnread(drive, []), await processKit.settleUnread(drive, ['b', 'd'])], [false, false]);
-  assert.equal((await store.read('run-carry')).length, before);
+  assert.deepEqual(processKit.transcriptOf(drive.state()).slice(before).map((r) => r.data), [{ type: 'stopped' }]);
+  assert.deepEqual([[...drive.state().placed], drive.pending()], [placed, []], 'nothing withdrawn');
 });
 
 test("a host's follow-up prompt named to the settle (`host`) is withdrawn and never carried, pending or placed and unsent; a person's message pending beside it is left as it is", async () => {
@@ -229,4 +230,21 @@ test("a journal batch whose intent landed and whose outcome did not (a drive cut
   assert.equal(cut.length, records.length - 1, 'setup: one outcome cut');
   const state = kernel.foldSession('run-carry', cut);
   assert.deepEqual([processKit.journalBatches(state).length, processKit.journalRecords(state).length], [0, 0]);
+});
+
+test("a turn a person stopped that is left open for the next message carries no recovery note: no process was lost; one that is lost later, once that message is in it, does", async () => {
+  const store = memorySessionStore();
+  const drive = await openOn(store);
+  await drive.submit({ id: 's1', kind: 'prompt', text: 'Tell the story.' });
+  await processKit.placeSubmissions(drive, drive.pending());
+  assert.match(processKit.recoverySystemNote(drive.state()), /the process running it stopped/, 'a lost process so far');
+  assert.equal(await processKit.settleUnread(drive, []), false, 'the harness had the message: the turn stays open');
+  const next = await openOn(store);
+  for (const { state } of [drive, next]) {
+    assert.deepEqual([processKit.recoverySystemNote(state()), processKit.openTurn(state())?.placed], [undefined, ['s1']], 'here and in the next process');
+  }
+  await next.submit({ id: 's2', kind: 'prompt', text: 'Shorter.' });
+  assert.equal(processKit.recoverySystemNote(next.state()), undefined, 'a message that waits changes nothing');
+  await processKit.placeSubmissions(next, next.pending());
+  assert.match(processKit.recoverySystemNote((await openOn(store)).state()), /the process running it stopped/, 'the turn goes on: a process lost now is told');
 });
