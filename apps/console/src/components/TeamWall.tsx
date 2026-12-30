@@ -144,7 +144,7 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
     <li ref={box} data-worker={run.run_id} data-state={state}
       className={cn("relative flex min-w-0 flex-col border", size === "small" ? "gap-2 p-2 md:p-3" : "gap-3 p-4",
         needs ? "border-primary bg-primary text-primary-foreground" : cn("bg-card hover:border-border-strong", state === "failed" && "border-destructive/60"),
-        wide && (size === "small" ? "col-span-full md:col-span-2" : "col-span-2"), open && "border-foreground")}>
+        wide && { small: "col-span-full md:col-span-2", middle: "col-span-2", large: "md:col-span-2" }[size], open && "border-foreground")}>
       <div className="flex items-start justify-between gap-2">
         <Face name={name} className={cn(FACE[size], state === "asleep" && "text-muted-foreground")} />
         <Mark state={state} size={size} className={needs ? undefined : TONE[state]} />
@@ -163,9 +163,10 @@ function Tile({ v2, run, task, size, agent, open, wide, now, mayAnswer, onOpen, 
   );
 }
 
-/** How long ago a worker began, or how long one that is through ran. */
+/** How long ago a worker began, or how long one that is through ran: nothing where its end has no time, as when its
+ *  lead stopped it. */
 const took = (run: Run, state: TeamState, now: number): string =>
-  run.ended_at && ["done", "failed", "stopped"].includes(state) ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : ago(run.created_at, now);
+  !["done", "failed", "stopped"].includes(state) ? ago(run.created_at, now) : run.ended_at ? `ran ${ago(run.created_at, Date.parse(run.ended_at))}` : "";
 const newest = (rows: readonly TimelineRow[]) => stepsOf(rows).slice(-LAST_STEPS);
 const failure = (run: Run) => run.error?.message?.trim() || "It failed, and gave no reason.";
 const stopped = (run: Run) => (run.pending?.kind === "stopped" && run.pending.by_team ? "Stopped by its lead" : run.status === "cancelled" ? "Cancelled" : "Stopped");

@@ -218,6 +218,48 @@ test("archilMount: a takeover releases the lower epochs before any mount; releas
 	}
 });
 
+test("archilMount: each mount by force is told, with the older computers still being paused as listed right before it and whether the folder was held; a plain mount tells nothing", async () => {
+	const old = { id: "old", name: "old" };
+	const HELD_OUT = { exitCode: 1, output: "mount failed: dsk:/agents/a1/runs/r1/work has an outstanding delegation" };
+	const run = async ({ lists, held, machine = {} }) => {
+		const told = [];
+		const root = fakeRoot(machine);
+		const answers = [...lists];
+		const result = await archilMount({ root, mount: MOUNT, releaseOlder: async () => ok({ released: [], kept: [], unproven: [], ...(answers.length > 1 ? answers.shift() : answers[0]) }), timeoutMs: 1000, forced: { ...(held ? { held } : {}), told: (said) => told.push(said) } });
+		return { ok: result.ok, told, verbs: root.verbs() };
+	};
+	const folder = MOUNT.folder;
+	assert.deepEqual((await run({ lists: [{}] })).told, [], "a plain mount");
+	const beside = { parking: [old] };
+	for (const holds of [true, false]) {
+		assert.deepEqual((await run({ lists: [beside], held: async (asked) => (assert.equal(asked, folder), holds) })).told, [{ folder, pausing: [old], released: [], held: holds, mounted: true }]);
+	}
+	assert.deepEqual((await run({ lists: [beside] })).told, [{ folder, pausing: [old], released: [], mounted: true }], "nothing says whether it was held");
+	assert.deepEqual((await run({ lists: [beside], held: async () => { throw new Error("no answer"); } })).told, [{ folder, pausing: [old], released: [], mounted: true }], "a read that fails stops nothing");
+	// Its pause ended between the two lists, so it was let go and deleted as any other: nothing of it is lost.
+	assert.deepEqual((await run({ lists: [beside, { released: [old] }], held: async () => false })).told, [{ folder, pausing: [], released: [old], held: false, mounted: true }]);
+	assert.deepEqual((await run({ lists: [{}], machine: { mount: HELD_OUT }, held: async () => assert.fail("a plain mount found it held") })).told, [{ folder, pausing: [], released: [], held: true, mounted: true }]);
+	const failed = await run({ lists: [beside], machine: { revoke: { exitCode: 1, output: "no" } } });
+	assert.deepEqual([failed.ok, failed.told], [false, [{ folder, pausing: [old], released: [], mounted: false }]]);
+	const throws = await archilMount({ root: fakeRoot(), mount: MOUNT, releaseOlder: async () => ok({ released: [], kept: [], unproven: [], parking: [old] }), timeoutMs: 1000, forced: { told: () => { throw new Error("its own"); } } });
+	assert.deepEqual(throws, ok(undefined), "what hears of it decides nothing");
+});
+
+test("archilMount: a read of the holds that never answers keeps the force waiting 3 s at most", async (t) => {
+	const bounds = [];
+	t.mock.method(AbortSignal, "timeout", (ms) => {
+		bounds.push(ms);
+		// A timer of its own, which keeps the test's process alive until it fires: the real one's doesn't.
+		const over = new AbortController();
+		setTimeout(() => over.abort(new DOMException("over", "TimeoutError")), 20);
+		return over.signal;
+	});
+	const told = [];
+	const done = await archilMount({ root: fakeRoot(), mount: MOUNT, releaseOlder: async () => ok({ released: [], kept: [], unproven: [], parking: [{ id: "old", name: "old" }] }), timeoutMs: 1000, forced: { held: () => new Promise(() => {}), told: (said) => told.push(said) } });
+	assert.deepEqual(done, ok(undefined));
+	assert.deepEqual([bounds, told[0].held], [[3000], undefined]);
+});
+
 test("archilMount: a higher epoch that appears between the takeover and the force fences it: the listing is read again right before any revoke, and nothing is forced", async () => {
 	// Review (#1994, P2-1): two creates of one run interleave, epoch 3 lagging. Its takeover saw no higher epoch, then an
 	// epoch 4 computer was made and mounted; epoch 3's revoke must not take the folder from it.

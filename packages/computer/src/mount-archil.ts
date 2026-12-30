@@ -31,7 +31,9 @@ export const ARCHIL_TOOL_UID = 2510;
 /** The resident serve's socket (dir 0750 root:2510, socket 0660): one fixed byte asks for a sync, coalesced. It is not
  *  in computerd's own socket folder, /run/agentrun, which is the tool user's alone. */
 export const ARCHIL_SYNC_SOCKET = "/run/agentrun-archil/archil.sock";
-/** The archil client the image pins, the version the live checks ran. */
+/** The archil client the image pins, the version the live checks ran. A mount by force rests on what this client does: one
+ *  forced off a folder writes nothing there again, while the newer one holds it and once that one has let it go. Another
+ *  version is held to both on a real disk before it is used. */
 export const ARCHIL_VERSION = "0.10.1-1793222256";
 
 /** An Archil mount, as a spec gives it. */
@@ -144,6 +146,14 @@ function scrub(text: string, token: string): string {
 	}
 	return out.trim().slice(0, 500);
 }
+
+/** A run of characters long enough to hold a disk token whole, or a form of one: the helper takes none that is shorter
+ *  than 16 characters or has one outside these ("%": URL-encoded). */
+const TOKEN_LIKE = /[A-Za-z0-9._~+/=%-]{16,}/g;
+
+/** What a computer or its vendor said where no token is known to compare with (a release, which may be another process's
+ *  than the mount): every run a token could be is taken out, then cut to 300 characters. */
+const withoutTokens = (text: string): string => text.replace(TOKEN_LIKE, "[cut]").trim().slice(0, 300);
 
 let shippedSha256: string | undefined;
 /** The sha256 of the helper this package ships (box/agentrun-archil): the one an image must have. */
@@ -339,6 +349,32 @@ export interface FolderHolder {
 export const FOLDER_GONE_WAIT_MS = 20_000;
 const FOLDER_GONE_EVERY_MS = 2_000;
 
+/** A run's folder mounted by force, told once the try has ended. */
+export interface ForcedMount {
+	folder: string;
+	/** The run's older computers still being paused, listed right before the force: from the force on none of them can
+	 *  write to the folder, so what one had not saved is lost. */
+	pausing: ComputerRef[];
+	/** The older ones deleted first, each confirmed gone. */
+	released: ComputerRef[];
+	/** Whether another client held the folder right before the force: a plain mount found it held, or Archil's list says
+	 *  so (ArchilForce.held). Absent when neither answered. */
+	held?: boolean;
+	/** Whether the force mounted the folder. */
+	mounted: boolean;
+}
+
+/** What a caller hears and answers of a mount by force. */
+export interface ArchilForce {
+	/** Whether a client holds `folder` now, asked beside the last look at the run's computers and only while an older one
+	 *  is still being paused. It decides nothing: one that fails, or is slower than HELD_READ_MS, leaves `held` unsaid. */
+	held?: (folder: string, signal: AbortSignal) => Promise<boolean>;
+	/** Told after each force. One that throws is ignored. */
+	told: (forced: ForcedMount) => void;
+}
+
+const HELD_READ_MS = 3_000;
+
 export interface ArchilMountOptions {
 	root: ArchilRoot;
 	mount: ArchilMount;
@@ -357,6 +393,8 @@ export interface ArchilMountOptions {
 	holders?: () => Promise<Result<FolderHolder[]>>;
 	/** Deletes a holder that ended or failed, before boxGone reads the holders again. None, and such a one keeps the folder. */
 	deleteHolder?: (ref: ComputerRef, signal: AbortSignal) => Promise<Result<void>>;
+	/** What hears of a mount by force, never of a pane's: none is forced. */
+	forced?: ArchilForce;
 	/** How long boxGone waits for holders that are being deleted, or made after this computer (default FOLDER_GONE_WAIT_MS). */
 	goneWaitMs?: number;
 	/** Whether the provider lists another server's computer holding this folder, checked before a force. */
@@ -380,7 +418,7 @@ export interface ArchilMountOptions {
  * gateway, when one is given: the helper sets the relay and its redirect); the tools' network is init's own namespace,
  * loopback alone (computerd init --own-network), so there is no firewall to set here.
  */
-export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
+export async function archilMount({ root, mount, self: computer, releaseOlder, timeoutMs, egress, takeOver, forced, holders, deleteHolder, goneWaitMs = FOLDER_GONE_WAIT_MS, otherServerHoldsFolder, signal }: ArchilMountOptions): Promise<Result<void>> {
 	/** What the computer said, with both tokens taken out: the folder's and the view's. */
 	const scrubBoth = (text: string): string => scrub(mount.viewToken ? scrub(text, mount.viewToken) : text, mount.token);
 	const step = async (argv: readonly string[], what: string, stdin?: string) => {
@@ -405,7 +443,7 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 	const twins = twinsOf(older.value.kept);
 	// Right before any force, the run's listing is read again: a higher epoch made since (two creates of one run
 	// interleaving, this one lagging) fences it, and a twin made since stops it, so nothing is revoked from either.
-	const beforeForce = async (): Promise<Result<void>> => {
+	const beforeForce = async (): Promise<Result<{ released: ComputerRef[]; parking?: ComputerRef[] }>> => {
 		const again = await releaseOlder();
 		if (!again.ok) return failAs(again.error, `the run's computers, listed again right before the force, stop it, so nothing was revoked: ${again.error.message}`);
 		const late = twinsOf(again.value.kept);
@@ -415,7 +453,30 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 			if (!held.ok) return failAs(held.error, `the holders of folder ${mount.folder} could not be listed, so nothing was revoked: ${scrubBoth(held.error.message)}`);
 			if (held.value) return fail("refused", `the folder ${mount.folder} is held by another server, so nothing was revoked`);
 		}
-		return ok(undefined);
+		return ok(again.value);
+	};
+	/** Whether a client holds the folder, for ForcedMount.held; undefined when that was not answered in time. */
+	const heldNow = async (): Promise<boolean | undefined> => {
+		if (!forced?.held) return undefined;
+		const bound = AbortSignal.timeout(HELD_READ_MS);
+		const until = signal ? AbortSignal.any([signal, bound]) : bound;
+		const late = new Promise<undefined>((done) => until.addEventListener("abort", () => done(undefined), { once: true }));
+		return Promise.race([Promise.resolve().then(() => forced.held!(mount.folder, until)).catch(() => undefined), late]);
+	};
+	/** The folder mounted by force, the run's computers listed again right before it, and told. `found`: a plain mount
+	 *  found the folder held. */
+	const byForce = async (found: boolean) => {
+		const asked = !found && (older.value.parking?.length ?? 0) > 0 ? heldNow() : undefined;
+		const checked = await beforeForce();
+		if (!checked.ok) return checked;
+		const held = found ? true : await asked;
+		const ran = await step(helper("revoke", mount, egress), "revoke", `${mount.token}\n`);
+		try {
+			forced?.told({ folder: mount.folder, pausing: checked.value.parking ?? [], released: [...older.value.released, ...checked.value.released], ...(held === undefined ? {} : { held }), mounted: ran.ok && ran.value.exitCode === 0 });
+		} catch {
+			// What hears of it decides nothing of the mount.
+		}
+		return ran;
 	};
 	// An agent's workspace on a workspace disk (view) is never forced: only the server's takeover (a dead box's orphaned
 	// hold, the box confirmed gone) lets a hold go.
@@ -425,23 +486,18 @@ export async function archilMount({ root, mount, self: computer, releaseOlder, t
 		return viewAndServe();
 	}
 	// An older computer still being paused is left in place, and its hold is forced off like a released one's: it is frozen,
-	// and whatever it writes if it wakes is refused.
+	// and whatever it writes if it wakes is refused, also once the newer one has let the folder go. That is the client's
+	// own doing (ARCHIL_VERSION), measured on a real disk, not this package's.
 	const force = twins.length === 0 && (older.value.released.length > 0 || older.value.unproven.length > 0 || (older.value.parking?.length ?? 0) > 0);
-	if (force) {
-		const checked = await beforeForce();
-		if (!checked.ok) return checked;
-	}
 	let verb: "mount" | "revoke" = force ? "revoke" : "mount";
-	let took = await step(helper(verb, mount, egress), verb, `${mount.token}\n`);
+	let took = force ? await byForce(false) : await step(helper(verb, mount, egress), verb, `${mount.token}\n`);
 	if (!took.ok) return took;
 	if (verb === "mount" && took.value.exitCode !== 0 && took.value.output.includes(HELD) && twins.length > 0) {
 		return fail("refused", `the run's folder is held, and the run has ${twins.join(", ")} at this claim's same epoch: a create never forces off a computer of its own epoch, so nothing was revoked; release that computer, or attach to it`);
 	}
 	if (verb === "mount" && took.value.exitCode !== 0 && took.value.output.includes(HELD)) {
-		const checked = await beforeForce();
-		if (!checked.ok) return checked;
 		verb = "revoke";
-		took = await step(helper(verb, mount, egress), verb, `${mount.token}\n`);
+		took = await byForce(true);
 		if (!took.ok) return took;
 	}
 	if (took.value.exitCode !== 0) return failed(verb, took.value);
@@ -767,7 +823,7 @@ export const END_PROGRAMS = [
 export async function endPrograms(root: ArchilRoot, { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	const ran = await root.run(["sh", "-c", END_PROGRAMS, "sh", String(ARCHIL_TOOL_UID)], { timeoutMs, ...(signal ? { signal } : {}) });
 	if (!ran.ok) return ran;
-	return ran.value.exitCode === 0 ? ok(undefined) : fail("vendor", `its programs were not all ended (exit ${ran.value.exitCode}): ${ran.value.output.trim().slice(0, 300)}`);
+	return ran.value.exitCode === 0 ? ok(undefined) : fail("vendor", `its programs were not all ended (exit ${ran.value.exitCode}): ${withoutTokens(ran.value.output)}`);
 }
 
 /** What Archil answers a checkin by a client that holds no delegation there: EROFS (30), measured on 0.10.1. */
@@ -786,15 +842,15 @@ export async function archilRelease({ root, client, programsEnded, timeoutMs, si
 		? await root.run([ARCHIL_CLIENT, "sync", WORKSPACE], { timeoutMs, ...(signal ? { signal } : {}) })
 		: await client?.call("mount.sync", {}, { signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs) });
 	if (synced !== undefined) {
-		if (!synced.ok) syncWords = synced.error.message;
+		if (!synced.ok) syncWords = withoutTokens(synced.error.message);
 		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
 	}
 	const checkin = await root.run(helper("checkin"), { timeoutMs, ...(signal ? { signal } : {}) });
 	const checkinWords = !checkin.ok
-		? `checkin could not run: ${checkin.error.message}`
+		? `checkin could not run: ${withoutTokens(checkin.error.message)}`
 		: checkin.value.exitCode === 0 || checkin.value.exitCode === 3 || (checkin.value.exitCode === 1 && CHECKED_IN.test(checkin.value.output))
 			? undefined
-			: `checkin failed (exit ${checkin.value.exitCode}): ${checkin.value.output.trim().slice(0, 300)}`;
+			: `checkin failed (exit ${checkin.value.exitCode}): ${withoutTokens(checkin.value.output)}`;
 	if (syncWords === undefined && checkinWords === undefined) return ok(undefined);
 	const words = [syncWords === undefined ? undefined : `the final sync failed (${syncWords}), so writes since the last sync may be lost`, checkinWords].filter(Boolean);
 	return fail(checkin.ok ? "refused" : checkin.error.code, `the run's folder was not let go cleanly: ${words.join("; ")}`);
