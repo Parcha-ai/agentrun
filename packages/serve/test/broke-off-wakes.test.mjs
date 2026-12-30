@@ -9,12 +9,14 @@ import { goalAside } from "../dist/runner/wake-rows.js";
 import { RUN_STOPPED, wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { GOAL, runEntries, server } from "./goes-on-support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { until } from "./trigger-support.mjs";
 
 const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 3600 }]])}`;
 
 /** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
 async function broken(t, harness, more, { up, ...options } = {}) {
+  await serverStoreOnTarget();
   const at = await server(t, { answer: "done", reason: "x" }, { goes: false, ...options });
   up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
