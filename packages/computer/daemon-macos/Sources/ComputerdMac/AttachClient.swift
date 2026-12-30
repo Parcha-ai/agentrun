@@ -32,6 +32,9 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 	private var paused: Bool
 	private var untold: Bool
 	private var hurry = false
+	private var telling: Task<Bool, Never>?
+	/// What the live socket's lines go into: finished, all it works on ends.
+	private var work: AsyncStream<Line>.Continuation?
 	private var nap: Task<Void, Never>?
 	private let onTold: @Sendable () -> Void
 
@@ -48,19 +51,30 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		task?.cancel(with: .goingAway, reason: nil)
 	}
 
-	/// The person pressed Stop: the socket goes at once, which ends every step and command under way, then the server is
-	/// told on a socket of its own (TellStopped), now or at the next contact.
+	/// The person pressed Stop: every step and command under way ends at once, and nothing more is taken or answered. The
+	/// server is told meanwhile on a socket of its own (TellStopped), and only then the silent one goes: were it the first
+	/// to go, the run would read of a lost line and could take another step before the Stop comes.
 	public func stopByPerson() {
 		lock.lock()
 		paused = true
 		untold = true
 		hurry = true
-		let task = current, waiting = nap
+		_ = tell()
+		let work = work, waiting = nap
 		lock.unlock()
 		log("attach: the person at this Mac pressed Stop")
-		task?.cancel(with: .goingAway, reason: nil)
+		work?.finish()
 		waiting?.cancel()
 		Task { await Leftovers.end() }
+	}
+
+	/// One telling at a time: whoever asks while one is under way gets that one. Called with the lock held.
+	private func tell() -> Task<Bool, Never> {
+		if let telling { return telling }
+		let (settings, token) = (settings, token)
+		let started = Task { await TellStopped.tell(settings, token: token) }
+		telling = started
+		return started
 	}
 
 	/// Whether the server is not to be answered: stopped, or a Stop is still to be told.
@@ -78,12 +92,18 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		defer { session.finishTasksAndInvalidate() }
 		var attempt = 0
 		while !isStopped {
-			if lock.withLock({ untold }), await TellStopped.tell(settings, token: token) {
+			if let telling = lock.withLock({ untold ? tell() : nil }) {
+				let told = await telling.value
 				if isStopped { return }
-				log("attach: the server knows that this Mac was stopped")
-				lock.withLock { untold = false }
-				onTold()
-				attempt = 0
+				lock.withLock {
+					self.telling = nil
+					if told { untold = false }
+				}
+				if told {
+					log("attach: the server knows that this Mac was stopped")
+					onTold()
+					attempt = 0
+				}
 			}
 			if lock.withLock({ paused && !untold }) { return }
 			let started = Date()
@@ -143,9 +163,10 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		task.resume()
 
 		let driver = makeDriver()
-		let connection = Connection(router: driver.router(), output: WebSocketOutput(task: task))
+		let connection = Connection(router: driver.router(), output: WebSocketOutput(task: task, silent: { [weak self] in self?.silent ?? true }))
 		let heard = Heard()
 		let (lines, input) = AsyncStream<Line>.makeStream()
+		lock.withLock { work = input }
 		let reader = Task {
 			reading: while true {
 				let message: URLSessionWebSocketTask.Message
@@ -184,6 +205,7 @@ public final class AttachClient: NSObject, URLSessionWebSocketDelegate, @uncheck
 		pinger.cancel()
 		reader.cancel()
 		await driver.close()
+		if let telling = lock.withLock({ telling }) { _ = await telling.value }
 		if task.state == .running { task.cancel(with: .goingAway, reason: nil) }
 		return closeCode(task)
 	}
@@ -244,11 +266,16 @@ final class Heard: @unchecked Sendable {
 actor WebSocketOutput: LineOutput {
 	let task: URLSessionWebSocketTask
 
-	init(task: URLSessionWebSocketTask) {
+	/// After a Stop: what was under way ends unanswered.
+	let silent: @Sendable () -> Bool
+
+	init(task: URLSessionWebSocketTask, silent: @escaping @Sendable () -> Bool) {
 		self.task = task
+		self.silent = silent
 	}
 
 	func send(_ line: Data) async {
+		if silent() { return }
 		try? await task.send(.string(String(decoding: line, as: UTF8.self)))
 	}
 }

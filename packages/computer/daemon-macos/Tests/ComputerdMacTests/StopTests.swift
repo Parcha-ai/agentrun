@@ -13,10 +13,13 @@ private final class FakeServer: @unchecked Sendable {
 	private var listener: NWListener?
 	private var lines: [NWConnection] = []
 	private var got: [[String]] = []
+	private var order: [String] = []
 	private var held: [Data] = []
 	private(set) var port: UInt16 = 0
 
 	private var closes: UInt16?
+	/// After its first socket it takes the others and says nothing on them.
+	var deaf = false
 
 	/// first: sent on each socket as soon as it is open. closes: instead, the first socket is closed with this code.
 	func start(port wanted: UInt16 = 0, first: String, closes code: UInt16? = nil) throws {
@@ -43,7 +46,7 @@ private final class FakeServer: @unchecked Sendable {
 		line.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [self] data, _, done, error in
 			held[n].append(data ?? Data())
 			var open = open
-			if !open, let end = held[n].range(of: Data("\r\n\r\n".utf8)) {
+			if !open, !(deaf && n > 0), let end = held[n].range(of: Data("\r\n\r\n".utf8)) {
 				let asked = String(decoding: held[n][..<end.lowerBound], as: UTF8.self)
 				let key = asked.split(separator: "\r\n").first { $0.lowercased().hasPrefix("sec-websocket-key:") }!.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
 				let accept = Data(Insecure.SHA1.hash(data: Data((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").utf8))).base64EncodedString()
@@ -57,13 +60,17 @@ private final class FakeServer: @unchecked Sendable {
 				switch code {
 				case 1: got[n].append("text")
 				case 8:
+					order.append("\(n) close")
 					got[n].append("close \(body.count < 2 ? "with no code" : "\(Int(body[0]) << 8 | Int(body[1]))")")
 					if n > 0 || closes == nil { line.send(content: frame(8, Data(body)), completion: .idempotent) }
 				case 9: line.send(content: frame(10, Data(body)), completion: .idempotent)
 				default: break
 				}
 			} }
-			if done || error != nil { return got[n].append("end") }
+			if done || error != nil {
+				order.append("\(n) end")
+				return got[n].append("end")
+			}
 			hear(line, n, first, open: open)
 		}
 	}
@@ -92,6 +99,8 @@ private final class FakeServer: @unchecked Sendable {
 
 	/// What came on each socket.
 	var seen: [[String]] { queue.sync { got } }
+	/// Closes and ends of all sockets, in the order they came.
+	var ends: [String] { queue.sync { order } }
 	/// The same without the connections' ends, which come when they come.
 	var said: [[String]] { seen.map { $0.filter { $0 != "end" } } }
 
@@ -115,14 +124,14 @@ final class StopTests: XCTestCase {
 		}
 	}
 
-	private func running(_ mark: String) -> Int {
+	private func running(_ mark: String, as name: String = "sleep") -> Int {
 		let ps = Process(), out = Pipe()
 		ps.executableURL = URL(fileURLWithPath: "/bin/ps")
 		ps.arguments = ["-axo", "command="]
 		ps.standardOutput = out
 		try? ps.run()
 		let text = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-		return text.split(separator: "\n").filter { $0 == "sleep \(mark)" }.count
+		return text.split(separator: "\n").filter { $0 == "\(name) \(mark)" }.count
 	}
 
 	private func client(_ port: UInt16, paused: Bool = false, untold: Bool = false, told: @escaping @Sendable () -> Void = {}) -> AttachClient {
@@ -221,6 +230,25 @@ final class StopTests: XCTestCase {
 		XCTAssertEqual(Leftovers.of(getpid()), [], "an app that another one is responsible for ends nothing of that one's")
 	}
 
+	/// The server can't be told: the Mac is stopped all the same, and the old line goes without waiting for it for ever.
+	func testStopEndsACommandWhenTheServerHearsNothing() async throws {
+		let mark = "63\(Int.random(in: 10_000...99_999))"
+		let server = FakeServer()
+		server.deaf = true
+		try server.start(first: #"{"jsonrpc":"2.0","id":1,"method":"exec.run","params":{"argv":["/bin/sleep","\#(mark)"],"timeoutMs":60000}}"#)
+		defer { server.stop() }
+		let one = AttachClient(settings: AttachSettings(server: "http://127.0.0.1:\(server.port)", computer: "c1"), token: "t", makeDriver: { MacPlatform.driver(.local) }) { _ in }
+		one.start()
+		defer { one.stop() }
+		// What /bin/sleep is called in ps.
+		func running() -> Bool { self.running(mark, as: "/bin/sleep") == 1 }
+		await until("the command") { running() }
+		one.stopByPerson()
+		await until("its end", 3) { !running() }
+		await until("the old line's end", 8, on: server) { server.ends.contains("0 end") }
+		XCTAssertEqual(server.said.first, [], "nothing was answered on it")
+	}
+
 	/// What a command started ends with the Stop: in the background, and sent away from its shell.
 	func testStopEndsACommandAndWhatItLeftBehind() async throws {
 		let mark = "61\(Int.random(in: 10_000...99_999))"
@@ -232,6 +260,10 @@ final class StopTests: XCTestCase {
 		await until("the three commands") { self.running(mark) == 3 }
 		one.stopByPerson()
 		await until("their end", 8) { self.running(mark) == 0 }
+		// The run's call is still open there when the Stop comes, so it waits for it: nobody reads of a lost line first.
+		await until("the old line's end", on: server) { server.ends.contains("0 end") }
+		XCTAssertEqual(server.ends.first, "1 close", "\(server.ends)")
+		XCTAssertEqual(server.said, [[], ["close 4410"]], "the call that was ended is not answered")
 	}
 }
 #endif

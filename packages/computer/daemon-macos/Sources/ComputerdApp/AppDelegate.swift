@@ -88,7 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 	}
 
 	/// Stop the Agent ends what an agent does here and the run that holds this Mac. Allow Agents Again dials the server
-	/// again. The line closes first and the file is written after: nothing an agent did to the file keeps it open.
+	/// again. Its work ends first and the file is written after: nothing an agent did to the file keeps it going.
 	@objc func toggleStop() {
 		if stop.stopped {
 			stop.allow()
