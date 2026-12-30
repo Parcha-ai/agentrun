@@ -213,7 +213,7 @@ test("paths and prompt names are sent as typed, with no local file suggestions",
   const sent = [];
   const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}) });
   screen.frame({ history: [] });
-  for (const message of ["/tmp/x is broken", "/review the diff", "/hp", "see /tmp/"]) {
+  for (const message of ["/tmp/x is broken", "/review the diff", "/hi", "/hp", "see /tmp/"]) {
     await typeIn(screen.editor, message);
     assert.equal(screen.editor.isShowingAutocomplete(), false, message);
     await typeIn(screen.editor, "\r");
@@ -245,7 +245,7 @@ test("/session gives the run, model and return command from the history alone", 
 test("/changelog explains the terminal's limitation in one sentence", () => {
   const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
   screen.submit("/changelog");
-  assert.equal(chatText(screen), "agentrun pi does not show Pi’s changelog.");
+  assert.equal(chatText(screen), "agentrun pi does not show Pi's changelog.");
 });
 
 test("/copy with no answer leaves the clipboard alone", async () => {
@@ -280,6 +280,42 @@ test("/copy sends the latest answer's text to the local clipboard and reports su
   screen.frame({ history: [] });
   await screen.submit("/copy");
   assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy still has the answer after a paused run is woken, and an empty final answer brings no older one back at a pause", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  const answer = "Fixed `add` and all **12** tests pass.";
+  screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  const before = count(chatText(screen), "tests pass.");
+  screen.pause("paused", { answer });
+  assert.equal(count(chatText(screen), "tests pass."), before, "the answer drawn already is not drawn again");
+  screen.frame({ history: HISTORY });
+  screen.pause("paused", { answer });
+  screen.lastAnswer = ""; // as a message that wakes the run leaves it
+  await screen.submit("/copy");
+  assert.deepEqual(copied, [answer]);
+});
+
+test("/copy takes the answer as the screen shows it: no sign a terminal acts on, every line, tab and joined emoji whole", async (t) => {
+  const copied = [];
+  const raw = "one\x1b[2J\rtwo\u202Ethree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const clean = "one[2Jtwothree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const hub = await hubOf(t, { history: [user("Hello"), assistant([{ type: "text", text: raw }])] });
+  const { term } = await tuiOf(t, hub, { copyToClipboard: async (text) => copied.push(text) });
+  await until(async () => (await term.screen()).includes("twothree"), "the history");
+  const copy = async (count) => {
+    await term.type("/copy");
+    await term.type("\r");
+    await until(() => copied.length === count, "the copy");
+  };
+  await copy(1);
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: `live ${raw}` }]) });
+  await until(async () => (await term.screen()).includes("live one"), "the live answer");
+  await copy(2);
+  assert.deepEqual(copied, [clean, `live ${clean}`]);
+  assert.equal(parkOf({ idle_paused: true, result: { final_answer: raw } }).answer, clean, "and a paused run's answer is made inert as it is read");
 });
 
 test("/quit leaves locally", () => {

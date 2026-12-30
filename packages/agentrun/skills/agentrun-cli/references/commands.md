@@ -1281,7 +1281,7 @@ pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and 
 
 Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi`.
 
-- `--agent AGENT_ID` (string, this CLI's own): Choose a Pi agent for a new run (defaults to your workspace agent on AgentRun cloud, otherwise the repo’s agent or pi).
+- `--agent AGENT_ID` (string, this CLI's own): Choose a Pi agent for a new run (defaults to your workspace agent on AgentRun cloud, otherwise the repo's agent or pi).
 - `--run RUN_ID` (string, this CLI's own): attach to a run on the pi harness, on a sandbox, at its conversation; one that ended goes on with your next message, asked for here
 - `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one

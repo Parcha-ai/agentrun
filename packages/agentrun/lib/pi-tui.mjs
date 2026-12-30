@@ -178,7 +178,7 @@ export function commandFor(text, { working = false, followUp = false } = {}) {
   const name = /^\/([^\s/]+)(?:\s|$)/.exec(trimmed)?.[1];
   if (name === "exit") return { local: "quit" };
   if (COMMANDS.some((command) => command.name === name)) return { local: name };
-  if (name === "changelog") return { refused: "agentrun pi does not show Pi’s changelog." };
+  if (name === "changelog") return { refused: "agentrun pi does not show Pi's changelog." };
   if (NEW_RUN_COMMANDS.has(name)) return { refused: NEW_RUN };
   if (RUN_DECIDES.has(name)) return { refused: NOT_OFFERED };
   return { send: { type: followUp ? "follow_up" : working ? "steer" : "prompt", message: trimmed } };
@@ -518,6 +518,8 @@ export class PiScreen {
     /** The message whose POST is out, and the last answer drawn. */
     this.sending = undefined;
     this.lastAnswer = "";
+    /** What /copy copies: apart from lastAnswer, which says what a pause need not draw again. */
+    this.copyable = "";
     /** A message whose answer was lost (`outgoing`), until it is seen or another is sent; and how often each of the person's
      *  messages is drawn. */
     this.lost = undefined;
@@ -884,9 +886,9 @@ export class PiScreen {
   }
 
   async copyAnswer() {
-    if (!this.lastAnswer) return this.say("No answer to copy yet.", "warning");
+    if (!this.copyable) return this.say("No answer to copy yet.", "warning");
     try {
-      await this.copyToClipboard(this.lastAnswer);
+      await this.copyToClipboard(this.copyable);
       this.say("Copied the last answer to the local clipboard.");
     } catch {
       this.say("Could not copy the last answer to the local clipboard.", "warning");
@@ -1039,7 +1041,7 @@ export class PiScreen {
   history(frame) {
     this.streaming = undefined;
     this.chat.clear();
-    this.lastAnswer = "";
+    this.copyable = "";
     this.waitingQuestion = undefined;
     this.asks = [];
     this.pending.clear();
@@ -1149,8 +1151,9 @@ export class PiScreen {
           this.chat.addChild(new P.AssistantMessageComponent(message, false, this.md));
         }
         const reply = message.content.filter((part) => part.type === "text" && typeof part.text === "string").map((part) => part.text).join("").trim();
+        if (reply) this.lastAnswer = reply;
         // As in pi, an empty final answer supersedes the previous one, a tool-only message does not.
-        if (reply || message.stopReason === "stop") this.lastAnswer = reply;
+        if (reply || message.stopReason === "stop") this.copyable = reply;
         const failed = message.stopReason === "aborted" || message.stopReason === "error";
         for (const part of message.content) {
           if (part.type !== "toolCall") continue;
@@ -1253,7 +1256,7 @@ export class PiScreen {
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing, talk, talkMs = WATCH_MS }) {
+export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing, talk, talkMs = WATCH_MS, copyToClipboard }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -1266,7 +1269,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
   });
-  const screen = new PiScreen({ terminal, send, runId, back, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked), post: (sent) => post(sent, off.signal) });
+  const screen = new PiScreen({ terminal, send, runId, back, copyToClipboard, quit: (why) => finished({ left: why }), wake: (asked) => wake(asked), post: (sent) => post(sent, off.signal) });
   let leaving = false;
   const off = new AbortController();
   /** While parked: the promise of what wakes it (true: Enter to wake, object: message to POST, false: woken elsewhere). */
