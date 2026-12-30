@@ -5578,7 +5578,8 @@ launch hook's host to say, below. The agent calls it so:
 
 `size` is 4, 8 or 16 processors, with 4 GiB of memory each. The computer starts from the dev box image: Node, Python, Go,
 C compilers, pnpm, bun, uv, tmux, and PostgreSQL and Valkey, which `agentrun-dev-services start` starts. Where the provider
-can't get that image, the call is refused and none is made. The git repository the run's folder is in is copied to the
+can't get that image, the computer starts from the plain box image (Node, npm, Python and git) and the answer says so;
+where it can't get that one either, the call is refused and none is made. The git repository the run's folder is in is copied to the
 computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
 Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay

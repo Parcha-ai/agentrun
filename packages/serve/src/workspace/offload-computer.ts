@@ -212,11 +212,15 @@ export async function sweepOffload(deps: LeftDeps & { readonly store: LeftDeps["
   }
 }
 
+/** What the answer of a command on one from the plain box image says. */
+const PLAIN_IMAGE = "The image with the build tools could not be had, so the second computer started from the plain one: it has Node, npm, Python and git, and no compilers, Go, pnpm, bun, uv, tmux, PostgreSQL or Valkey.";
 /** The run's second computer while its one command runs. */
 export interface OffloadComputer {
   readonly client: ComputerClient;
   /** Aborted, its reason why, once the computer is let go or lost to the claim. */
   readonly gone: AbortSignal;
+  /** What its command's answer says of it. */
+  readonly note?: string;
 }
 export interface OffloadComputers {
   /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
@@ -357,7 +361,22 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     if (!ahead && priced.some((resource) => resource.usdPerSecond > 0)) return none("The run's spend cap can't judge a second computer yet, so none was made. Try again.");
     if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
     if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.");
-    const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    // One bound for both tries, so its row says until when either may land.
+    const until = AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]);
+    const createFrom = (from: string) => provider.create({ ...spec, image: from }, { requestId: request, signal: until }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    let created = await createFrom(image);
+    let note: string | undefined;
+    // A release publishes the dev box image last, so a server can be there before it: the plain one then, which the
+    // provider's own computers start from. The first try made nothing (noImage), so its row and its hold stand for this one.
+    if (!created.ok && created.error.noImage && spec.image === undefined) {
+      const plain = await provider.prepareImage?.().catch(() => undefined);
+      if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
+      if (plain?.ok && now() - allowedAt < OFFLOAD_YES_MS) {
+        log(`run ${runId}'s second computer starts from the plain box image: ${redactedProviderText(created.error, secrets)}`);
+        note = PLAIN_IMAGE;
+        created = await createFrom(plain.value);
+      }
+    }
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
       if (created.error.noImage) return none("The provider could not get the image a second computer starts from, so none was made.");
@@ -413,7 +432,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     one.pay = pay;
     await meter.start(entry.id, ref.id, figures, ahead, madeAt);
     await written.connected(entry.id, ref.id);
-    return { client: connected.value.client, gone: one.stop.signal };
+    return { client: connected.value.client, gone: one.stop.signal, ...(note ? { note } : {}) };
   };
 
   return {

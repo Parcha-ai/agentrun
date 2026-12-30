@@ -554,6 +554,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
     if (!had.ok) return no(had.words);
     const { client } = had.computer;
     gone = had.computer.gone;
+    if (had.computer.note) notes.push(had.computer.note);
     const until = signal ? AbortSignal.any([signal, gone]) : gone;
     lap("order");
     deps.say?.("The second computer is there. Copying the repository to it…");
