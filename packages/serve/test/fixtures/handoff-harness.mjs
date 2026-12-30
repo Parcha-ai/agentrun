@@ -14,15 +14,6 @@
 import { request } from "node:http";
 import { createServer, connect } from "node:net";
 
-/** A free TCP port on loopback. */
-export async function freePort() {
-  const server = createServer();
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
 /** GET http://127.0.0.1:`port`/v2/health on a fresh connection: its status, or 0 when nothing answered in `timeoutMs`. */
 export function healthStatus(port, timeoutMs = 1_000) {
   return new Promise((resolve) => {

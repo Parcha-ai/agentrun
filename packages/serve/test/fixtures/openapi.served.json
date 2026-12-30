@@ -44848,7 +44848,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -48868,7 +48868,7 @@
                             "type": "array",
                             "minItems": 1,
                             "maxItems": 20,
-                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message.",
+                            "description": "The messages that start a run: each rule's event is \"message\", its where reads the payload (/from, /to, /subject, /text, ...). None: every message. A From line that names no single plain address leaves /from empty, and no condition on /from or /from_name holds for it.",
                             "items": {
                               "type": "object",
                               "additionalProperties": false,
@@ -70919,9 +70919,13 @@
                               "by_team": {
                                 "const": true,
                                 "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                              },
+                              "broke_off": {
+                                "const": true,
+                                "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                               }
                             },
-                            "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                            "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                             "x-agentrun-serve": "stoppedpending/1"
                           },
                           {
@@ -75477,9 +75481,13 @@
                   "by_team": {
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                  },
+                  "broke_off": {
+                    "const": true,
+                    "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                   }
                 },
-                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {
@@ -78280,9 +78288,13 @@
                   "by_team": {
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                  },
+                  "broke_off": {
+                    "const": true,
+                    "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
                   }
                 },
-                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+                "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
                 "x-agentrun-serve": "stoppedpending/1"
               },
               {

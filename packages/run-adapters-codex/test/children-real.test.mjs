@@ -25,6 +25,32 @@ const termCodex = () => {
   return codex.length;
 };
 
+for (const [model, through] of [[CODE, 'a script'], [CLASSIC, 'another tool']]) {
+  test(`${model}: a tool a sub-agent calls through ${through} is asked about by its own name, as the sub-agent's`, { skip, timeout: 60_000 }, async (t) => {
+    const ran = [];
+    const tools = [
+      { name: 'wake', description: 'Wake the run later.', inputSchema: { type: 'object', properties: { action: { type: 'string' } } }, replay: 'safe', call: async ({ action }) => (ran.push(action), { text: 'woken' }) },
+      { name: 'tools_call', description: 'Call a tool by its name.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } } }, replay: 'safe', nests: true, call: ({ name, args }, { nested }) => nested.call(name, args, 'call') },
+    ];
+    const call = model === CODE
+      ? { type: 'custom_tool_call', name: 'exec', input: "text(await tools.wake({ action: 'set' }))" }
+      : { type: 'function_call', name: 'tools_call', arguments: JSON.stringify({ name: 'wake', args: { action: 'set' } }) };
+    const w = world(t, model, async (who, k) => (who === ROOT ? [k === 0 ? spawn('child_a') : words(`main ${k}`)] : [k === 0 ? call : words('child done')]), {
+      tools,
+      gate: async ({ tool, conversation }) => (tool === 'wake' && conversation !== undefined ? { deny: 'The main agent alone.' } : 'allow'),
+    });
+    const session = await w.open_();
+    await session.send('go');
+    const end = await session.turnEnd();
+    assert.equal(end.status, 'completed', JSON.stringify(end));
+    const { id } = w.children().get('child_a');
+    assert.deepEqual(w.gated.map(({ tool, conversation }) => [tool, conversation]), [...(model === CODE ? [] : [['tools_call', id]]), ['wake', id]]);
+    assert.deepEqual(ran, []);
+    assert.match(outputs(w.bodies.filter((one) => one.who !== ROOT).at(-1).body).join(), /The main agent alone/);
+    await session.close();
+  });
+}
+
 for (const model of [CODE, CLASSIC]) {
   test(`${model}: sub-agents are told, gated and booked apart, wake the main thread, and go on after a restart`, { skip, timeout: 120_000 }, async (t) => {
     const w = world(t, model, async (who, k, body) => {
@@ -329,6 +355,38 @@ test('a message that comes while the main thread rests reaches it, and the turn 
   assert.deepEqual(w.events.filter((e) => e.type === 'text' && e.conversation === undefined).map((e) => e.delta), ['waiting', 'told it', 'all in']);
   assert.equal(w.events.filter((e) => e.type === 'turn_end').length, 1);
   assert.equal(w.events.at(-1).type, 'turn_end');
+  await a.close();
+});
+
+for (const model of [CLASSIC, CODE]) test(`${model}: a turn whose main thread rests has not ended for its terminals until its sub-agent has`, { skip, timeout: 60_000 }, async (t) => {
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, model, async (who, k, body) => {
+    if (who !== ROOT) return await work, [words('child done')];
+    if (k === 0) return [spawn('child_a')];
+    const said = JSON.stringify(body.input);
+    return [words(said.includes('child done') ? 'all in' : said.includes('hurry') ? 'told it' : 'waiting')];
+  }, { attach: { graceMs: 200 } });
+  const a = await w.open_();
+  const ends = [];
+  let joined = false;
+  const tui = a.attach({ send: (m) => void (m.id === 1 ? (joined = true) : m.method === 'turn/completed' && ends.push([a.turning, a.ending])) }, { submit: async () => {}, interrupt: async () => {} });
+  tui.receive({ id: 1, method: 'thread/resume', params: {} });
+  await until(() => joined);
+  const says = (text) => until(() => w.events.some((e) => e.type === 'text' && e.delta === text));
+  await a.send('go');
+  await says('waiting');
+  await until(() => ends.length === 1);
+  await a.steer('hurry');
+  await says('told it');
+  await until(() => ends.length === 2);
+  assert.equal(w.children().get('child_a').state, 'running');
+  assert.deepEqual([a.turning, a.ending], [true, false], 'a stop is this turn\'s, and so is a message');
+  finish();
+  assert.equal((await a.turnEnd()).status, 'completed');
+  assert.deepEqual([a.turning, a.ending], [false, true]);
+  assert.deepEqual(ends.slice(0, 2), [[true, false], [true, false]], 'as each terminal is told that the main thread rests');
+  tui.close();
   await a.close();
 });
 

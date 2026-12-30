@@ -1,7 +1,7 @@
 import { OWNED_TEXT_MAX } from "./workspace/owned-computers.js";
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import { type DeviceKind, kindSpec } from "./device-kinds/index.js";
+import { type DeviceKind, kindSpec, STAYING } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -5782,7 +5782,8 @@ function withDeviceAnswers(schemas: Record<string, Json>, kinds: readonly Device
   run.pending = pending as unknown as Json;
   (schemas.Features as { properties: Record<string, Json> }).properties.device_answers = { type: "array", items: { type: "string", enum: [...kinds] }, description: "The kinds of answer a person can give from their device here (a question's `wants`, an answer's `given`).", "x-agentrun-serve": "deviceanswers/1" };
   if (kinds.some((kind) => kindSpec(kind).stays)) {
-    run.not_exportable = { const: "location", description: "Somebody gave the run, or a run of its team, where they are: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
+    // Every kind there is: a run keeps what it was given when a kind is switched off again.
+    run.not_exportable = { type: "string", enum: [...STAYING], description: "What a person gave the run, or a run of its team, from their device that stays with it, the first one found: GET /runs/{run_id}/export answers 409 `not_exportable`, and nothing is learned from the run. A client that shares a run in another way must not share this one.", ...mark };
     fields.push("Run.not_exportable");
   }
   return [...fields, "Features.device_answers"];
@@ -5898,8 +5899,9 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
+        broke_off: { const: true, description: "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up." },
       },
-      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind. A turn its harness ended on its own reads input_required and idle too, with `pending` null.",
+      description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
       "x-agentrun-serve": "stoppedpending/1",
     },
     {

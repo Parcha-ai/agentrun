@@ -400,6 +400,33 @@ test("an answer still being written reaches the TUI in the model's own events, c
   assert.ok(page.includes("assistant") && !page.includes("stream_event"), "a page of the session has whole messages alone");
 });
 
+test("a turn's start reaches the TUI as an answer's, with nothing of it on a page of the session; a history that says no turn runs then ends it", async (t) => {
+  const { call, events, hub } = await shimOf(t);
+  const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
+  t.after(() => res.destroy());
+  let text = "";
+  res.on("data", (chunk) => (text += chunk));
+  const seen = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => ["stream_event", "assistant", "result"].includes(one?.type));
+  await until(() => text.includes('"subtype":"init"'));
+  const from = seen().length;
+  const next = () => seen().slice(from);
+  hub.send({ live: { starts: true } });
+  await until(() => next().length === 1);
+  assert.deepEqual([next()[0].event.type, next()[0].event.message.role, next()[0].event.message.content, next()[0].parent_tool_use_id], ["message_start", "assistant", [], null]);
+  // The answer's own pieces come after it as after no start.
+  hub.send({ live: { id: "m-1", at: 0, text: "one" } });
+  hub.send({ message: { type: "result", subtype: "success", uuid: "u-1" } });
+  await until(() => next().at(-1).type === "result");
+  assert.deepEqual(next().slice(1).map(({ type, event }) => event?.type ?? type), ["message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_stop", "result"]);
+  // A turn that ended while the line was cut: the history says none runs, and the TUI is told of an end.
+  hub.send({ live: { starts: true } });
+  await until(() => next().length === 8);
+  hub.drop(1006);
+  await until(() => next().length === 9);
+  assert.equal(next()[8].type, "result");
+  assert.ok((await events("limit=500&sort_order=asc")).data.every((event) => event.event_type !== "stream_event"));
+});
+
 test("Esc in the middle of an answer: what was drawn of it stays, said to be interrupted; an answer that ends all the same is drawn once, whole", async (t) => {
   const { call, post, hub } = await shimOf(t);
   const { res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=6`, undefined, { stream: true });
@@ -1257,6 +1284,42 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   assert.deepEqual(asked, [false, false, true]);
 });
 
+const PAUSED = "agentrun: the run is paused after 10 minutes with nothing to do. A message wakes it. So does your next message here.";
+
+test("a stale wake while the run is still paused says nothing and waits for the next wake", async (t) => {
+  const { shim, run, notices } = await sessionLost(t, { paused: true });
+  run.leave(1000, "the run is paused");
+  await until(() => shim.paused);
+  shim.woken();
+  await until(() => run.dials >= 2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(run.dials, 2);
+  assert.equal(shim.paused, true);
+  assert.deepEqual(await notices(), [PAUSED]);
+
+  run.now = {};
+  run.back();
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(run.wakes, [false, false, false]);
+  assert.deepEqual(await notices(), [PAUSED]);
+});
+
+test("one wake from elsewhere retries quietly until the session is back without asking to wake", async (t) => {
+  const { shim, run, notices } = await sessionLost(t, {}, {
+    state: async () => {
+      if (run.dials === 4) run.back(); // The first attach and three missing sessions.
+      return {};
+    },
+  });
+  run.leave(1000, "the run is paused");
+  await until(() => shim.paused);
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(run.wakes, [false, false, false, false, false]);
+  assert.deepEqual(await notices(), [PAUSED]);
+});
+
 test("a wake that takes longer than the TUI waits: the turns typed are answered before that, said to go in once the run is back, and go in once and in order; one refused then is said", async (t) => {
   const hub = standIn();
   const attach = hub.attach;
@@ -1480,10 +1543,11 @@ test("a run that paused while the connection was lost: the refused dial is told 
  *  run without a session, answered by `run.answers` in turn, else taken. */
 async function sessionLost(t, now, { history, ...options } = {}) {
   const hub = standIn(history && { history, open: false });
-  const run = { now, gone: false, dials: 0, posts: [], to: [], answers: [] };
+  const run = { now, gone: false, dials: 0, wakes: [], posts: [], to: [], answers: [] };
   const attach = hub.attach;
   hub.attach = async ({ wake } = {}) => {
     run.dials += 1;
+    run.wakes.push(wake);
     if (wake && run.now.paused) run.gone = false; // woken, its session is back
     if (run.gone) throw Object.assign(new Error("Attaching a terminal to this run was refused (404)."), { status: 404 });
     return attach();

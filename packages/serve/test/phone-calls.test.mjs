@@ -79,6 +79,25 @@ test("a phone's whole life goes through the server, and the runner's side holds 
   assert.deepEqual([...answer.headers.keys()], ["content-type"], "no vendor header comes through");
 });
 
+for (const [how, endLag] of [["at once", 0], ["after a while", 3]]) {
+  test(`a released phone its vendor ends ${how} is told gone through the server, and not before`, async (t) => {
+    const w = await world(t, { endLag });
+    const provider = await w.providerFor(await w.claim("run-a"));
+    const made = await provider.create(SPEC, req());
+    assert.equal(made.ok, true, JSON.stringify(made));
+    assert.deepEqual(await provider.gone(made.value), { ok: true, value: false }, "it is up");
+    assert.equal((await provider.release(made.value, "delete")).ok, true);
+    for (let asked = 0; asked < 6; asked++) {
+      const there = w.fake.sessions.has(made.value.id);
+      const said = await provider.gone(made.value);
+      assert.equal(said.ok, true, JSON.stringify(said));
+      if (said.value) return assert.equal(w.fake.sessions.has(made.value.id), false, "gone only once the vendor has it no more");
+      assert.equal(there, true);
+    }
+    assert.fail("never told gone");
+  });
+}
+
 test("another run's session is refused for read, end and adb-on, and another run's key for a create, each with no vendor call", async (t) => {
   const w = await world(t);
   const a = await w.claim("run-a");

@@ -18,6 +18,9 @@ export const facts: AdapterFacts = Object.freeze<AdapterFacts>({
   // that may not run twice the CLI answers "[Tool call interrupted]". So rerunsStarted is not false.
   // Its own tool search defers an MCP server's tools (ENABLE_TOOL_SEARCH, on under the kernel's defersCatalog), so the host offers no tools_search or tools_call beside it.
   ownToolSearch: true,
+  // The CLI leaves an answer a stop cut while it was written out of its next request: "No response requested." stands in
+  // its place (the pinned CLI).
+  dropsCutAnswer: true,
   // An answer its output limit cut, the CLI resumes itself in the same turn ("Output token limit hit. Resume directly"),
   // up to 3 times; only a cut it no longer resumes ends the turn cut.
   recoversCutAnswers: 3,

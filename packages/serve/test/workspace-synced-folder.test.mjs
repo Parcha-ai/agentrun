@@ -169,9 +169,36 @@ test("a sync the disk fails once is made again before the call answers: the call
   await run.release();
 });
 
+test("each save that fails is one log line in the middle of a run too: the run, the provider and a code, never a path or the disk's words; one that lands on its second try is none", async () => {
+  const disk = new FakeArchilDisk();
+  // Longer each time: a file rewritten at the same size in the same millisecond is read again only a second later.
+  let writes = 0;
+  const computer = loopback(scratch(), { exec: () => (computer.plant.file("/workspace/out.txt", "x".repeat(++writes)), undefined) });
+  const lines = [];
+  const run = await (await resolveComputer(DAYTONA, 2, KINDS, claim(() => computer))).start({ ...startOf(archilWorkspace(disk, ROOT)), tell: { runId: "run-saves", log: (line) => lines.push(line) } });
+  const said = () => lines.filter((line) => line.includes("event=folder_save_failed"));
+  const put = disk.putObject.bind(disk);
+  const call = async () => (await run.computer.computer.client.call("exec.run", { argv: ["true"], timeoutMs: 10_000 })).ok;
+  let refusals = 1;
+  disk.putObject = async (key, body) => {
+    if (key === `${ROOT}/out.txt` && refusals-- > 0) throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away");
+    return put(key, body);
+  };
+  assert.equal(await call(), true);
+  assert.deepEqual(said(), [], "saved on its second try");
+  refusals = 2;
+  assert.equal(await call(), false);
+  assert.equal(said().length, 1, lines.join("\n"));
+  assert.match(said()[0], / event=folder_save_failed run=run-saves provider=daytona level=warn code=[a-z_]+$/);
+  assert.equal(await call(), true);
+  assert.equal(said().length, 1, "the next save landed");
+  await run.release();
+  assert.equal(said().length, 1);
+});
+
 test("a mounted folder's last save: asked at the run's end and once more where it failed, its failure answered; given up, it is not asked again; a park asks none", async () => {
   const mount = { kind: "archil", disk: "dsk-1", region: "aws-us-east-1", folder: ROOT, token: "fake-mount-token" };
-  for (const [exits, ok, givenUp] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1], false, true]]) {
+  for (const [exits, ok, givenUp, logThrows] of [[[0], true], [[1, 0], true], [[1, 124], false], [[1, 124], false, false, true], [[1], false, true]]) {
     const computer = fakeComputer(scratch(), { readBack: readBackOf(mount, EPOCH) });
     const left = [...exits];
     let asked = 0;
@@ -179,7 +206,11 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     const groups = DAYTONA_SANDBOX.groups;
     const side = { keysOf: async () => ({ MODAL_TOKEN_ID: "fake-test-id", MODAL_TOKEN_SECRET: "fake-test-secret" }), launch: async () => ({ id: computer.id, client, readBack: computer.readBack, groups, hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups }, release: async () => {} }) };
     const workspace = archilWorkspace(new FakeArchilDisk(), ROOT);
-    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start(startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }));
+    const lines = [];
+    const run = await (await resolveComputer({ kind: "sandbox", provider: "modal" }, 2, KINDS, side)).start({ ...startOf({ syncStore: () => workspace.syncStore(), mountSpec: async () => mount }), tell: { runId: "run-mounted", log: (line) => {
+      lines.push(line);
+      if (logThrows && line.includes("folder_save_failed")) throw new Error("the log is closed");
+    } } });
     assert.equal((await run.final()).ok, true);
     assert.equal(asked, 0, "a park keeps the computer, which holds the folder");
     const last = run.final({ last: true });
@@ -187,6 +218,7 @@ test("a mounted folder's last save: asked at the run's end and once more where i
     assert.equal((await last).ok, ok, `exits ${exits}`);
     assert.equal(asked, exits.length);
     assert.equal((await run.final()).ok, ok, "the same answer to every caller");
+    assert.equal(lines.filter((line) => line.endsWith(" event=folder_save_failed run=run-mounted provider=modal level=warn code=refused")).length, ok ? 0 : 1, lines.join("\n"));
     assert.equal(asked, exits.length);
     await run.release();
   }
@@ -552,7 +584,7 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     assert.deepEqual(readdirSync(outside), []);
   });
 
-  it("a folder one entry under the cap is saved whole and held by the next claim's new computer; the call that takes it over the cap fails in the cap's words and lands nothing", async () => {
+  it("a folder one entry under the cap is saved whole and held by the next claim's new computer; past the cap what fits is saved, and the call's answer says what is not", async () => {
     // 198 folders of 100 files in node_modules: 19,999 entries, one under SYNC_MAX_ENTRIES.
     const FOLDERS = 198, FILES = 100;
     assert.equal(FOLDERS * FILES + FOLDERS + 1, SYNC_MAX_ENTRIES - 1);
@@ -566,13 +598,33 @@ describe("a synced folder against computerd in a user namespace", { skip }, () =
     for (let d = 0; d < FOLDERS; d++) for (let f = 0; f < FILES; f++) assert.equal(readFileSync(join(next.root, `node_modules/p${d}/f${f}.js`), "utf8"), `${d}.${f}\n`);
 
     const over = await second.client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && echo a > a.txt && echo b > b.txt"], timeoutMs: 30_000 });
-    assert.equal(over.ok, false);
-    assert.equal(over.error.code, "limit");
-    assert.match(over.error.message, /^exec\.run ran, but the run's folder could not be made durable: the run's folder holds more than 20000 entries, the most a synced folder holds/);
-    assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), []);
-    // Under the cap again, the next call saves what the one before did not.
-    await sh(second.client, "rm b.txt");
-    assert.equal(text(disk.files.get(`${ROOT}/a.txt`)), "a\n");
+    assert.equal(over.ok, true, JSON.stringify(over.error));
+    assert.equal(over.value.note, "the run's folder holds 20001 entries, more than 20000, the most a synced folder holds, so this is not saved: 1 file at the top of the folder (less than 1 MiB). The rest is saved. Make it smaller, or keep it outside /workspace; until then files deleted since are kept in the saved copy");
+    assert.deepEqual(["a.txt", "b.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), ["a.txt"]);
+    // A write of a file that is left out says so itself.
+    const written = await second.client.call("files.write", { path: "/workspace/c.txt", data: Buffer.from("c").toString("base64") });
+    assert.equal(written.ok, false);
+    assert.equal(written.error.code, "limit");
+    // Under the cap again, the next call saves what the one before did not, and deletes what went.
+    await sh(second.client, "rm a.txt c.txt");
+    assert.deepEqual(["a.txt", "b.txt", "c.txt"].filter((path) => disk.files.has(`${ROOT}/${path}`)), ["b.txt"]);
+    await second.run.release();
+  });
+
+  it("20,001 files in one subfolder: a new file beside it and a new version of an older one are there after the run's end, the subfolder is not, and the next claim starts with them", async () => {
+    const disk = new FakeArchilDisk();
+    disk.pageSize = 1000;
+    const { client, run } = await started(disk, computerd());
+    await sh(client, "echo old > older.txt && echo gone > gone.txt");
+    const heavy = await client.call("exec.run", { argv: ["sh", "-c", "cd /workspace && mkdir -p app/deps && cd app/deps && seq 1 20001 | xargs touch && cd ../.. && echo r > report.md && echo m > app/main.js && echo new > older.txt && rm gone.txt"], timeoutMs: 60_000 });
+    assert.equal(heavy.ok, true, JSON.stringify(heavy.error));
+    assert.match(heavy.value.note, /so this is not saved: app\/deps\/ \(20002 entries, less than 1 MiB\)\. The rest is saved\./);
+    await assert.rejects(run.release(), /app\/deps\/ \(20002 entries/);
+    assert.equal([...disk.files.keys()].filter((key) => key.includes("/deps/")).length, 0);
+    assert.equal(text(disk.files.get(`${ROOT}/gone.txt`)), "gone\n", "nothing is deleted while something is left out");
+    const next = computerd();
+    const second = await started(disk, next);
+    assert.deepEqual(["report.md", "app/main.js", "older.txt"].map((path) => readFileSync(join(next.root, path), "utf8")), ["r\n", "m\n", "new\n"]);
     await second.run.release();
   });
 

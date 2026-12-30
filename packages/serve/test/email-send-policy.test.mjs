@@ -286,12 +286,12 @@ test("a starter's DMARC verdict reads only the topmost Authentication-Results, o
   assert.equal(authservIdOf({ preset: "gmail", imap: { host: "imap.gmail.com", port: 993 } }), "mx.google.com");
   assert.equal(authservIdOf({ preset: "other", imap: { host: "imap.gmail.com", port: 993 } }), "mx.google.com", "Gmail by its IMAP host too");
   for (const preset of ["fastmail", "icloud", "other"]) assert.equal(authservIdOf({ preset, imap: { host: `imap.${preset}.example`, port: 993 } }), undefined, preset);
-  const from = ["starter@example.com"];
+  const from = "starter@example.com";
   const unfolded = GMAIL_PASS.replace(/\r\n[ \t]+/g, " ");
-  const passes = (results, addresses = from, id = "mx.google.com") => assert.equal(dmarcPassed(results, addresses, id), true, `passes: ${JSON.stringify([results, addresses, id])}`);
-  const fails = (results, addresses = from, id = "mx.google.com") => assert.equal(dmarcPassed(results, addresses, id), false, `fails: ${JSON.stringify([results, addresses, id])}`);
+  const passes = (results, sender = from, id = "mx.google.com") => assert.equal(dmarcPassed(results, sender, id), true, `passes: ${JSON.stringify([results, sender, id])}`);
+  const fails = (results, sender = from, id = "mx.google.com") => assert.equal(dmarcPassed(results, sender, id), false, `fails: ${JSON.stringify([results, sender, id])}`);
   passes([unfolded]);
-  passes(["MX.Google.COM; dmarc=pass header.from=EXAMPLE.com"], ["Starter@Example.Com"]);
+  passes(["MX.Google.COM; dmarc=pass header.from=EXAMPLE.com"], "Starter@Example.Com");
   passes(['mx.google.com 1; dmarc = pass (p=REJECT) header.from="example.com"'], from);
   passes(["mx.google.com; dmarc=pass header.from=example.com", "mx.google.com; dmarc=fail header.from=example.com"]);
   fails([]);
@@ -305,10 +305,9 @@ test("a starter's DMARC verdict reads only the topmost Authentication-Results, o
   fails(["mx.google.com.attacker.example; dmarc=pass header.from=example.com"]);
   fails(["mx.google.com; dmarc=pass header.from=attacker.example"]);
   fails(["mx.google.com; dmarc=pass header.from=sub.example.com"]);
-  fails(["mx.google.com; dmarc=pass header.from=Kelvin.example"], ["starter@kelvin.example"]);
+  fails(["mx.google.com; dmarc=pass header.from=Kelvin.example"], "starter@kelvin.example");
   fails(["mx.google.com; dmarc=pass"]);
-  fails(["mx.google.com; dmarc=pass header.from=example.com"], ["starter@example.com", "other@example.com"]);
-  fails(["mx.google.com; dmarc=pass header.from=example.com"], []);
+  fails(["mx.google.com; dmarc=pass header.from=example.com"], "");
   // No authserv-id known for the account's provider (authservIdOf's undefined; a default argument would stand in for it).
   assert.equal(dmarcPassed(["mx.google.com; dmarc=pass header.from=example.com"], from, undefined), false, "no authserv-id, no verdict");
   fails(["mx.google.com (dmarc=pass header.from=example.com); spf=none smtp.mailfrom=example.com"]);

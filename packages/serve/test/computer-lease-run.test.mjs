@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  endingKept, finishedKept, forgetEnded, keepKept, keptTaken, readKept, restoreKept, takeKept,
+  endingKept, finishedKept, forgetEnded, keepKept, keptTaken, readKept, restoreKept, takeKept, takenOver, waitingKept, wakingKept,
 } from "../dist/workspace/computer-kept.js";
 import { storeOn, T0 } from "./store-helpers.mjs";
 import { raw } from "./store-target.mjs";
@@ -46,6 +46,42 @@ test("only one of two connections can take the same parked computer", async (t) 
   assert.equal(await keptTaken(store.settings, run, taking), true);
   await expectRow(other.settings, undefined);
   assert.equal(await keptTaken(other.settings, run, taking), false);
+});
+
+test("a claim about to wake a computer and a later claim taking its place, at the same moment: exactly one has the row", async (t) => {
+  const { store, file, clock } = await storeOn(t);
+  const { store: other } = await storeOn(t, { file, clock, role: "runner" });
+  const by = { runner: "runner-2", incarnation: "two" }, later = { runner: "runner-3", incarnation: "three" };
+  const won = { older: 0, later: 0 };
+  for (let round = 0; round < 12; round += 1) {
+    await store.settings.remove(key);
+    await keepKept(store.settings, run, parked, {});
+    const taken = await takeKept(store.settings, run, parked, 3, undefined, T0 + 1_860_000, by);
+    const waiting = await waitingKept(store.settings, run, taken);
+    assert.equal(waiting.taker.waiting, true);
+    const read = await readKept(other.settings, run);
+    assert.equal(await takenOver(read, {}), true);
+    const wake = () => wakingKept(store.settings, run, waiting), take = () => takeKept(other.settings, run, read, 5, undefined, T0 + 1_900_000, later);
+    // Each begins first in turn.
+    const [older, newer] = round % 2 ? await Promise.all([wake(), take()]) : (await Promise.all([take(), wake()])).reverse();
+    assert.equal([older, newer].filter(Boolean).length, 1);
+    won[older ? "older" : "later"] += 1;
+    await expectRow(store.settings, older ?? newer);
+    // The one that lost changes nothing: its give-back, and its own mark taken off.
+    if (newer) {
+      assert.equal(await restoreKept(store.settings, run, waiting, false), false);
+      assert.equal(await keptTaken(store.settings, run, waiting), false);
+      assert.equal(newer.taker.until, parked.until, "the row's own end is kept");
+      await expectRow(store.settings, newer);
+      // The later claim has the computer and its row is off: the older one puts none back.
+      assert.equal(await keptTaken(other.settings, run, newer), true);
+      assert.equal(await restoreKept(store.settings, run, waiting, false), false);
+      await expectRow(store.settings, undefined);
+    } else {
+      assert.equal(await takenOver(await readKept(other.settings, run), {}), false, "past its wait it is that claim's");
+    }
+  }
+  assert.ok(won.older + won.later === 12);
 });
 
 test("an interrupted take survives restart and cleanup waits for the disk revoke", async (t) => {

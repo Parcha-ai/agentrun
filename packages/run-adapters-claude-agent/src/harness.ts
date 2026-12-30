@@ -290,6 +290,9 @@ export interface ClaudeCodeHarnessOptions {
    * first (JournalSessionStore `cut`). Default none.
    */
   cut?: (text: string) => string;
+  /** The host's cut of a value said over several lines of one message (ModelPort.cutRecords; JournalSessionStore
+   *  `cutRecords`). Default none. */
+  cutRecords?: <T>(records: readonly T[]) => readonly T[];
   /** Keep the child this long after a turn, for a follow-up to skip the resume. Default 0. */
   idleMs?: number;
   /** `query()`'s `maxTurns` (model round trips per turn). */
@@ -442,7 +445,7 @@ export const CLAUDE_SAFE_BUILTINS = ['Read', 'Glob', 'Grep', 'LS', 'NotebookRead
  * deferred (the kernel's defersCatalog: more than DEFER_CATALOG_OVER of them; the host's own tools_search and tools_call
  * are never offered beside it), `true`: the CLI's own tool search is on, its ToolSearch among its tools, and those tools are
  * deferred (served through `hands`, the rest of the session's tools listed to load always: tool-server.ts listedTools),
- * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.355) leaves it off behind a
+ * each sent to the model once ToolSearch finds it. Without, `false`. The pinned CLI (2.1.358) leaves it off behind a
  * proxy unless told, and its `auto` defers only past a tenth of the model's context (on a 1M-token model, never in
  * practice); set either way, so a CLI that changes that default changes nothing here. The session's proxy admits what the
  * CLI sends with it on (anthropicPolicy `toolSearch`).
@@ -597,7 +600,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
       journalTurn(options.resultBudget?.turn, journal);
       const records = await journal.read();
       const childSummarised = (child: string) => void (ctx.signal.aborted || ctx.live({ type: 'notice', text: SUMMARISED_STEP, conversation: child }));
-      const store = new JournalSessionStore(journal, { records, onChildSummary: childSummarised, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}), ...(options.cut ? { cut: options.cut, onFailure: (error: Error) => ctx.halt?.(error) } : {}) });
+      const store = new JournalSessionStore(journal, { records, onChildSummary: childSummarised, coalesceMs: options.coalesceMs ?? 150, ...(options.barrierTimers ? { timers: options.barrierTimers } : {}), ...(options.streamIdleMs !== undefined ? { streamIdleMs: options.streamIdleMs } : {}), ...(options.cut ? { cut: options.cut } : {}), ...(options.cutRecords ? { cutRecords: options.cutRecords } : {}), ...(options.cut || options.cutRecords ? { onFailure: (error: Error) => ctx.halt?.(error) } : {}) });
       // The handler reads the credential per request, in the drive's async
       // context: on a serverless function the OIDC token comes from the request
       // that started the drive.
@@ -669,11 +672,13 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         const input = new MessageQueue<CliUserMessage>();
         /** User messages sent and not yet consumed by a turn (by `uuid`). */
         const outstanding = new Set<string>();
+        /** A turn the CLI started itself, with what was sent still unanswered: the session's turn goes on past its end. */
+        const goesOnUnasked = (end: TurnEnd) => end.unasked === true && outstanding.size > 0;
         // A turn can end with handlers still waiting for lines the CLI will never send.
         let turn = new AbortController();
         let barriers = AbortSignal.any([ctx.signal, turn.signal]);
         const transcript = new TranscriptBuilder({
-          message: (e) => store.message(e),
+          message: (e, of) => store.message(e, of),
           // A refusal is told once its answer is in the log, as a host tool's end is told once its outcome is.
           live: (e) => {
             const refused = e as { type?: string; callId?: string };
@@ -725,7 +730,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               beforeNever: ({ callId }) => logged(callId),
             }),
             // The built-ins: each call an intent before it runs, its outcome after (the hooks below).
-            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs, barriers), live: true }),
+            builtins: new BuiltinCalls(own, { replay, beforeNever: ({ callId }) => store.barrier(callId, barrierMs, barriers), live: true, ...(options.crosses ? { crosses: options.crosses } : {}) }),
             /** The WebSearch calls the gate held and a person let run that no search has taken up yet (releasedSearches, read
              *  from the transcript at the resume): the model's next search with one's input is put to the gate under its id. */
             released: [] as { callId: string; key: string }[],
@@ -1297,8 +1302,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               if (refusal) refusedWords = byToken.planRefused(refusal).message;
             }
             const end = transcript.observe(m);
-            // A turn on a login ends once its responses are booked.
             if (end) {
+              // Its clients have this end now, and the session's turn may go on past it, which is known only further down.
+              if (options.attach) options.attach.mayGoOn = children?.mayGoOn === true || goesOnUnasked(end);
+              // A turn on a login ends once its responses are booked.
               await booking?.settle();
               return refusedWords === undefined ? end : { ...end, error: refusedWords };
             }
@@ -1328,6 +1335,14 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             done.abort();
             await running;
           };
+        };
+
+        // Owed to the run's record when a message's turn failed, and said only if the run goes on to another message: with
+        // none, the run's own error says it.
+        let unanswered: string | undefined;
+        const sayUnanswered = () => {
+          if (unanswered !== undefined && !ctx.signal.aborted) ctx.live({ type: 'notice', text: unanswered });
+          unanswered = undefined;
         };
 
         const runTurn = async () => {
@@ -1365,20 +1380,25 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               // One it started itself to say what a restart cut has answered none of what was sent.
               // One that failed ends the session's turn so, and its sub-agents with it.
               const working = (await children?.goesOn()) === true;
-              const goesOn = (working && end.status !== 'failed') || (end.unasked === true && outstanding.size > 0);
+              const goesOn = (working && end.status !== 'failed') || goesOnUnasked(end);
+              if (options.attach) options.attach.mayGoOn = false;
               if (goesOn) {
                 transcript.goOn(undefined);
                 ctx.live({ type: 'text_end' });
-                // A client that joins now joins a running turn, though the CLI gave the main conversation's result.
-                options.attach?.turnStarted();
+                options.attach?.turnGoesOn();
               } else {
                 transcript.endTurn(end);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
                 if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
+                // A turn the CLI started itself (`unasked`) answered no message.
+                if (end.status === 'failed' && !end.unasked) unanswered = messageNotAnswered(end.error ?? 'the turn failed');
               }
               if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
               else if (!end.unasked) outstanding.clear();
-              if (goesOn || end.queued > 0 || outstanding.size > 0) continue;
+              if (goesOn || end.queued > 0 || outstanding.size > 0) {
+                sayUnanswered();
+                continue;
+              }
               if (working) {
                 await store.flush();
                 const error = new Error(end.error ?? 'the turn failed');
@@ -1388,8 +1408,11 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               await stopSteering();
               // A steer placed while the turn was ending starts another turn.
               if (outstanding.size === 0) break;
+              sayUnanswered();
             }
           } finally {
+            // The clients outlive this drive: one cut before it knew leaves nothing open for them.
+            if (options.attach) options.attach.mayGoOn = false;
             turn.abort();
             await stopSteering();
           }
@@ -1429,6 +1452,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           for (;;) {
             await ctx.refresh();
             let [s] = ctx.pending();
+            // One that waits as the last turn failed goes on the record after that; one that comes later did not wait.
+            if (s) sayUnanswered();
+            unanswered = undefined;
             if (!s && options.idleMs) [s] = await waitForSubmissions(ctx, { signal: AbortSignal.any([ctx.signal, AbortSignal.timeout(options.idleMs)]) });
             if (!s) break;
             await send(s.text ?? '', [s]);
@@ -1495,6 +1521,21 @@ export function summaryFailed(why: unknown, over: boolean): string {
   return over
     ? `The conversation is too long to go on and could not be summarised (${reason}), so the turn stopped here.`
     : `The conversation is long and could not be summarised to make room (${reason}). It is tried again at the next step.`;
+}
+
+/** The characters of a line a run's timeline shows whole. */
+const TIMELINE_LINE = 500;
+
+/** The timeline's line for a message whose turn failed while another waits, in the turn's own error (`why`): its first
+ *  line, as the timeline shows a failed run's, cut so that the whole line shows. Cut between words, never inside one: the
+ *  host redacts the line after, and part of a key would pass it by. */
+function messageNotAnswered(why: string): string {
+  const [head, tail] = ['This message was not answered: ', ' The run goes on with the next one.'];
+  const said = why.split('\n').map((line) => line.trim()).find(Boolean) ?? 'the turn failed';
+  const room = TIMELINE_LINE - head.length - tail.length;
+  if (said.length < room) return `${head}${said.replace(/\.+$/, '')}.${tail}`;
+  const words = said.slice(0, room - 2).replace(/\S*$/, '').trimEnd();
+  return `${head}${words}...${tail}`;
 }
 
 /** The CLI's try at which the person is told the model gives no answer (the tries before it take about four seconds
@@ -1600,7 +1641,7 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
     if (listed.length) {
       if (kept || nested) lines.push('');
       lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
-      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : RECOVERY_STATUS[c.status]}`);
+      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : (c.known ?? RECOVERY_STATUS[c.status])}`);
       if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
     }
   }

@@ -453,14 +453,14 @@ for (const [what, reads, body, expected] of [
 /** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
  *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with.
  *  `harness`: what its agent runs on, when the reads say it. */
-async function endedRun(t, { status = "completed", refuse, later = [], after = [], pending, then, unread, harness, computer, pane } = {}) {
+async function endedRun(t, { status = "completed", review, refuse, later = [], after = [], pending, then, unread, harness, computer, pane } = {}) {
   const sent = [];
   const keys = [];
   let reads = 0;
   const server = createServer(async (req, res) => {
     const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "GET" && req.url === "/v2/runs/run-9" && unread) return answer(500, { error: { code: "internal", message: unread } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), ...(pane ? { pane } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, review, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), ...(pane ? { pane } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
     if (harness && req.url === "/v2/agents/helper") return answer(200, { agent_id: "helper", revision: "rev-1", definition: { harness } });
     if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
     let body = "";
@@ -506,6 +506,28 @@ async function opened(env, base, args, keys) {
   const code = await runLocal(command, ["open", "--base-url", base, ...args], { ...env, AGENTRUN_API_KEY: TOKEN }, { stdin, stdout: { write: () => true }, stderr });
   return { code, said, over };
 }
+
+test("a completed run shows its review once as one safe, bounded line between the answer and the prompt", async (t) => {
+  const { env } = scratch("pane-review");
+  const review = { reason: "Choose\r\na\u0007port\u200b: " + "x".repeat(300) };
+  const { base } = await endedRun(t, { review });
+  const { code, said } = await opened(env, base, ["--run", "run-9"], ["go on\r"]);
+  assert.equal(code, 0, said);
+  assert.equal(said.split("Choose").length - 1, 1);
+  assert.ok(said.includes(`The first answer.\n\nagentrun claude: ${"Choose a port: ".padEnd(300, "x")}\nagentrun claude: run run-9 has ended (completed). Your next message goes on with it:\n`), said);
+});
+
+test("off a terminal the review precedes the refusal, and an absent reason adds no line", async (t) => {
+  const { env } = scratch("pane-review-refusal");
+  for (const review of [{}, { reason: "Choose a port." }]) {
+    const { base } = await endedRun(t, { review });
+    const { code, said } = await opened(env, base, ["--run", "run-9"]);
+    assert.equal(code, 1);
+    const lines = said.split("\n").filter((line) => line.startsWith("agentrun claude:"));
+    assert.deepEqual(lines, review.reason ? ["agentrun claude: Choose a port."] : []);
+    assert.ok(said.indexOf("Run run-9 has ended (completed)") > said.indexOf("Choose a port."), said);
+  }
+});
 
 test("a run that ended goes on with the message typed where its terminal is opened: its last answer above the question, a pasted text whole, and no message on Ctrl-C, an empty line, an end no message goes on from, or off a terminal", { timeout: 30_000 }, async (t) => {
   const { env } = scratch("pane-up-asked");

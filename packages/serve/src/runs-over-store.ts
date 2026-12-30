@@ -5,6 +5,7 @@ import { turnLaunchCap } from "./turn-limits.js";
 import { type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
 import { UsageCutUnavailable } from "./store/usage-snapshots.js";
 import { staleTurn, turnBudget, usageUnavailable } from "./turn-budget.js";
+import { boxAllowBoth } from "./box-settings.js";
 import { egressUnread, RUN_EGRESS_OPEN, type RunEgress, runEgressOf } from "./run-egress.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
 import { requireSavedProject } from "./source-sync/checkpoint-gate.js";
@@ -167,12 +168,16 @@ export interface EndRequest {
   readonly lastMessageId?: string;
 }
 
+/** The body of the stop or the cancel that `request` asks for. */
+const endBody = ({ key, byHost, byTeam }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) });
+
 /** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
  *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
  *  written. The key is looked up before the run's state, so a retry after the run ended or opened again still finds its
  *  command. Written only while no command it was judged on has a newer one (CommandRaced), else read again. */
-async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", { key, lastMessageId, byHost, byTeam }: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "cancel", request: EndRequest, now = Date.now()): Promise<"written" | "final" | "ended" | { readonly sentAt: number }> {
+  const { key, lastMessageId } = request;
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
@@ -189,7 +194,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? [{ kind: "steer", id: newest("steer") }] : [])];
     try {
-      await sendCommand(store, moment.id, { kind, body: { ...(key === undefined ? {} : { key }), ...(byHost ? { goal: { by_host: true } } : {}), ...(byTeam ? BY_TEAM : {}) } }, after.length ? { after } : undefined);
+      await sendCommand(store, moment.id, { kind, body: endBody(request) }, after.length ? { after } : undefined);
       return "written";
     } catch (error) {
       if (error instanceof RunFinal) return "final";
@@ -211,10 +216,10 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    // A run that waits on its spent key is final, so no command reaches it: the store keeps the stop on it (stopKeyWait),
-    // which judges that itself, since the wait may have begun after `moment` was read.
+    // A run that waits on its spent key, or whose turn broke off, is final, so no command reaches it: the store keeps the
+    // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
-      const kept = await store.runs.stopKeyWait(moment.id, request.key === undefined ? {} : { key: request.key }, after);
+      const kept = await store.runs.stopKeyWait(moment.id, endBody(request), after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;
       return { stopped: kept === true, atRest: true };
@@ -588,7 +593,8 @@ export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
 
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
- *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both).
+ *  (reopenableWhere: an agentic run that completed, or that a person stopped, as the console offers a follow-up to both; or
+ *  one that failed since the machine it was given could not be had).
  *  Any other (cancelled, failed, a workflow's, an imported or a learning run) answers 409 finished, nothing written.
  *  `firing`: marked sent in the reopen's own write (message `firing`). `queue`: the steer's write to a run that has not
  *  ended, in sendCommand's place (a conversation's: store.triggers.message, which may skip it, in words: answered).
@@ -956,7 +962,7 @@ export interface StartDeps {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet). */
   readonly boxAllowSet?: true;
-  readonly heldNetwork?: (kind: string, provider: string) => RunLaunch["heldNetwork"];
+  readonly heldNetwork?: (kind: string, provider: string, rule: Pick<RunLaunch, "boxAllow" | "boxAllowSet">) => RunLaunch["heldNetwork"];
   /** Resolve the run's model from the agent and revision at start, a pane's for its CLI (`pane`). The runner reads the
    *  pinned model from the launch record. */
   modelOf(entry: AgentEntry, revision: Revision, pane?: string): Promise<{ provider: string; modelId: string } | undefined>;
@@ -1739,7 +1745,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // is its first client's message, runner/codex-run-front.ts), is a session a person types into; a native job on one of
   // those harnesses is not (its source's own session runs it, native-loop, with no front a terminal attaches to). A
   // server-built media run already has its program, so even an empty input object is useful.
-  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string }), revision.body, place) !== undefined);
+  const typedInto = body.pane !== undefined || (!native && runAttachCliOf(harnessOfBody(revision.body as { harness?: string }), revision.body, place, false) !== undefined);
   const blank = !inlineMedia && revision.kind === "agentic" && trigger === undefined && !typedInto && fileIds.length === 0 ? blankInputIssue(input) : undefined;
   if (blank) throw deps.told(invalid([blank]));
   // The tool keys the run carries (run-keys.ts), by name: each one a tool of its revision reads, or its template declared.
@@ -1792,7 +1798,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // network, and its claim makes none.
   if (body.egress !== undefined && setting.kind === "none") throw invalid([{ field: "egress", reason: "not_allowed", message: "This agent's run has no computer (its computer resolves to none), so egress opens nothing: egress opens the run's computer's network.", fix: "Remove egress, or give the agent a computer." }]);
   const hold = holdOf(body, setting.kind);
-  const heldNetwork = agentless && setting.kind !== "none" ? deps.heldNetwork?.(setting.kind, setting.provider) : undefined;
+  // A held computer's later attempt keeps the network rule its start began with, or a stricter one.
+  const began = agentless?.startedWith;
+  const boxAllow = began === undefined ? deps.boxAllow : boxAllowBoth(began.boxAllow, deps.boxAllow ?? began.boxAllow);
+  const boxRule = {
+    ...(boxAllow !== undefined ? { boxAllow } : {}),
+    ...(deps.boxAllowSet || began?.set ? { boxAllowSet: true as const } : {}),
+  };
+  const heldNetwork = agentless && setting.kind !== "none" ? deps.heldNetwork?.(setting.kind, setting.provider, boxRule) : undefined;
   if (hold !== undefined && "field" in hold) throw invalid([hold]);
   // A workflow's loop opens no held computer and takes no start or release: its run holds nothing.
   if (hold !== undefined && revision.kind === "workflow") throw invalid([{ field: "hold", reason: "not_an_option", message: "hold is for an agent's run: a workflow run does not hold its computer for its owner." }]);
@@ -1966,8 +1979,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(deps.approvers !== undefined ? { approvers: deps.approvers } : {}),
     ...(deps.documents !== undefined ? { documents: deps.documents } : {}),
     ...(heldNetwork ? { heldNetwork } : {}),
-    ...(deps.boxAllow !== undefined ? { boxAllow: deps.boxAllow } : {}),
-    ...(deps.boxAllowSet ? { boxAllowSet: true as const } : {}),
+    ...boxRule,
     // Open egress for its computer (RunCreate `egress`, run-egress.ts): only a server token's start carries it here (the
     // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
     ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),

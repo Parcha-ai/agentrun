@@ -10,11 +10,14 @@ tools of its own. The run's journal holds the conversation; the console, the API
 
 The `claude` CLI has a thin-client mode, `claude --cloud <session>`: the UI reads a session's history and live events and
 posts the person's turns, while the loop runs elsewhere. A small shim on the person's machine (step 3) answers that
-mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.355) does in that mode, checked against a
+mode's session calls from one WebSocket to the run. What the pinned CLI (2.1.358) does in that mode, checked against a
 stand-in session with the CLI's own recorded output:
 
 - It draws an answer line by line from the model's own stream events, as with a local loop, and the whole message takes
   their place once it is there. A server that sends no pieces (see `live` below) has each block drawn once it has ended.
+- It shows that the session works, and sends Esc on, once an answer has begun or the person sent a message at rest. So the
+  hub says when a turn begins (see `live` below), and the shim gives the TUI the start of an answer: a turn somebody else
+  or a wake started, or one of a message sent as the last turn ended, can be stopped from its first moment.
 - It draws a tool call only under a name it knows (`Bash(npm test)`); a call to `mcp__hands__bash` draws nothing. The
   shim renames the run's tools for display only. The journal and the console keep their real names.
 - It draws the person's own prompt as they send it and drops a second copy with the same id. So a client's turn is sent
@@ -54,7 +57,9 @@ An adapter made with `attach: true` gives each session `attach(client, door)` (`
   under the client's id when that is a UUID no message has (else a new one); its text only (an image or a file names
   the client's machine). A client's turns go one after another, in its order. Its `interrupt` (the host's stop of the
   turn) goes at once, and again once the door has taken the turns it sent before it, so it stops what it typed. Any
-  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it.
+  attached client may stop the run's turn, as with Codex. The turns it sends after a stop wait for it. A turn is over for
+  clients once its result is sent: a message that comes after it has a turn of its own, and a stop after that message is
+  the message's, also while the session is still closing the turn before.
 - **Stopping a background command.** `x` on a command in the terminal's list (`/bashes`) is a `stop_task` with the run's
   own number for it, taken through the door's `stopTask`: whoever may stop the turn may, and a person who may not attach
   cannot. It ends that one command as the run's end ends each (TERM, then KILL 3 s later), and a turn in flight goes on.
@@ -89,6 +94,8 @@ Hub to client:
   transcript line's `mcpMeta`, and nothing else of it.
 - `{"live": {"id", "at", "text"}}`: more of the answer the model is writing now: the message's id, its block, and the text
   that follows what was sent of that block. The whole message comes as a `message` after it. A client may pass it over.
+- `{"live": {"starts": true}}`: a turn of the main conversation begins, or runs as the client joins (then after the
+  history). A client may pass it over.
 - `{"ack": A}` or `{"ack": A, "error": {"message", "data"?}}`: the answer to a client's event that carried `ack`.
 
 Client to hub: `{"event": <payload as the TUI posted it>, "ack"?: A, "again"?: true}`, where the payload is a `user`

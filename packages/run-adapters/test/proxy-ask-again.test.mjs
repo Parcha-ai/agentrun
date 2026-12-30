@@ -2,7 +2,11 @@
 // and is asked once more. One whose words and the run's spend allow it is asked again after gaps. No network.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import * as cap from '@parcha/agentrun-kernel/kernel/cap';
 import { startModelProxy } from '@parcha/agentrun-kernel/host';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { ASK_AGAIN_GAPS_MS } from '../dist/host/ask-again.js';
 
 const KEY = 'session-key-for-tests';
 const policy = {
@@ -250,17 +254,20 @@ test('the wait has an end: an open request that never ends holds the refused one
 });
 
 // The further asks: the gaps' timers are held and fired by hand, never slept. Every other timer is the real one.
-const GAPS = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+const GAPS = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 35_000];
 /** The gateway's sentence for `holder`'s budget (LiteLLM 1.112.2). */
 const over = (holder, cost = '10.0', budget = '10.0') => `Budget has been exceeded! ${holder} Current cost: ${cost}, Max budget: ${budget}`;
 const KEYS = 'Key=run-key (sk-...abcd)';
 const keyRefusal = (message = over(KEYS)) => refusal(message, 422);
-/** Holds each timer set for one of GAPS: `armed` says which wait, `fire` ends the oldest. */
+/** Holds each timer set for one of the line's gaps: `armed` says which wait, `fire` ends the oldest. */
+const holdGaps = (t) => {
+  const real = globalThis.setTimeout, held = [];
+  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => (ASK_AGAIN_GAPS_MS.includes(ms) ? (held.push({ ms, run }), { unref() {} }) : real(run, ms, ...rest)));
+  return { armed: () => held.map((timer) => timer.ms), fire: () => held.shift().run() };
+};
 const clocked = async (t, script, options) => {
   const g = await gateway(t, script, options);
-  const real = globalThis.setTimeout, held = [];
-  t.mock.method(globalThis, 'setTimeout', (run, ms, ...rest) => (GAPS.includes(ms) ? (held.push({ ms, run }), { unref() {} }) : real(run, ms, ...rest)));
-  return { ...g, armed: () => held.map((timer) => timer.ms), fire: () => held.shift().run() };
+  return { ...g, ...holdGaps(t) };
 };
 /** Fires the gaps in turn: each is the one armed, nothing is asked until it ends, and `name` is asked again then. */
 const through = async (g, name, gaps) => {
@@ -311,7 +318,7 @@ for (const [name, second] of [
   });
 }
 
-test('never accepted: after the last gap the refusal stands, told once and booked at nothing; the next refused request is not waited for', async (t) => {
+test('refused for good: 8 requests in all, after the last gap the refusal stands, told once and booked at nothing; the next refused request is not waited for', async (t) => {
   const no = keyRefusal();
   const g = await clocked(t, { d: [no, ...GAPS.map(() => no), good], e: [no, good] }, { spentUsd: 0 });
   const answer = g.send('d');
@@ -319,13 +326,39 @@ test('never accepted: after the last gap the refusal stands, told once and booke
   await through(g, 'd', GAPS);
   assert.match((await answer).text, /model_key_spent/);
   await until(() => g.booked.length === 1, 'one booking');
-  assert.deepEqual([g.asked.length, spentKey(g), g.booked.map(([usd]) => usd)], [1 + GAPS.length, 1, [0]]);
+  assert.deepEqual([g.asked.length, spentKey(g), g.booked.map(([usd]) => usd)], [8, 1, [0]]);
   assert.match((await g.send('e')).text, /model_key_spent/);
-  assert.equal(g.asked.length, 2 + GAPS.length, 'asked once, with no gap');
+  assert.deepEqual([g.asked.length, g.armed()], [9, []], 'asked once, with no gap');
 });
 
+// What a gateway set aside for a stopped request can stand in its counter for about 60 seconds.
+for (const share of [0.8, 0.4]) {
+  test(`alone, with ${share} of the budget spent, refused for 62 seconds and then accepted: the turn goes on`, async (t) => {
+    let passedMs = 0;
+    const later = () => (passedMs < 62_000 ? keyRefusal()() : good());
+    const g = await clocked(t, { d: Array(10).fill(later) }, { spentUsd: 10 * share });
+    let answer;
+    void g.send('d').then((is) => (answer = is));
+    await until(() => g.asked.length === 1, 'd');
+    while (!answer) {
+      await until(() => answer || g.armed().length === 1, 'a gap or the answer');
+      if (answer) break;
+      const before = g.asked.length;
+      passedMs += g.armed()[0];
+      g.fire();
+      await until(() => g.asked.length === before + 1, 'asked again');
+      await settle();
+    }
+    assert.equal(answer.status, 200, answer.text);
+    await until(() => g.booked.length === 1, 'one booking');
+    assert.deepEqual([g.asked.length, passedMs, spentKey(g), g.booked.map(([usd]) => usd)], [8, 65_500, 0, [1]]);
+  });
+}
+
 for (const [name, words, spentUsd] of [
-  ['the run has spent over half of the budget', undefined, 5.01],
+  ['the run has spent the whole budget', undefined, 10],
+  ['the run has spent all but a rounding tail of it', undefined, 9.999999999999],
+  ['the run has spent more than the budget', undefined, 10.2],
   ["the run's spend is not known", undefined, null],
   ['the cost is above the budget', over(KEYS, '10.4'), 0],
   ['the cost is just past rounding above it', over(KEYS, '10.0000001'), 0],
@@ -343,19 +376,72 @@ for (const [name, words, spentUsd] of [
   });
 }
 
-test('its client stops during a gap: it ends at once, is asked no more and is booked at nothing', async (t) => {
-  const g = await clocked(t, { d: [keyRefusal(), good], e: [good] }, { spentUsd: 0 });
-  const stop = new AbortController();
-  const answer = g.send('d', { signal: stop.signal });
-  await until(() => g.asked.length === 1, 'd');
+for (const passed of [0, GAPS.length - 1]) {
+  test(`its client stops during gap ${passed + 1}: it ends at once, is asked no more and is booked at nothing`, async (t) => {
+    const no = keyRefusal();
+    const g = await clocked(t, { d: [...Array(passed + 1).fill(no), good], e: [good] }, { spentUsd: 8 });
+    const stop = new AbortController();
+    const answer = g.send('d', { signal: stop.signal });
+    await until(() => g.asked.length === 1, 'd');
+    await through(g, 'd', GAPS.slice(0, passed));
+    await until(() => g.armed().length === 1, 'the gap');
+    assert.deepEqual(g.armed(), [GAPS[passed]]);
+    stop.abort();
+    assert.deepEqual(await answer, { left: true });
+    await until(() => g.booked.length === 1, 'its booking');
+    assert.equal((await g.send('e')).status, 200);
+    await settle();
+    assert.deepEqual([g.asked.filter((name) => name === 'd').length, g.asked.at(-1), g.booked.map(([usd]) => usd), spentKey(g)], [passed + 1, 'e', [0, 1], 0]);
+  });
+}
+
+// The run's own cap and booking behind the proxy: a session's model port, judged by runCap.
+const PRICED = { id: 'm', api: 'openai', price: { input: 1, output: 1 }, outputCeiling: 100, chargedBy: 'openai' };
+async function capped(t, answers, capUsd) {
+  const sessions = memorySessionStore();
+  const run = cap.runCap({ sessions, capUsd: () => capUsd, modelOf: () => PRICED });
+  // Read through the session the booking writes: opening it again would take its claim.
+  const session = await sessions.open('chat:s');
+  const booking = await modelPortFor(session, { key: 'chat:s', beforeRequest: run.before });
+  const sent = [];
+  const limited = { ...policy, outputAsked: (body) => body.max_tokens, limitOutput: (body, tokens) => ({ ...body, max_tokens: Math.min(body.max_tokens, tokens) }) };
+  const p = await startModelProxy({ policy: limited, model: 'm', origin: 'https://gateway.invalid', credential: () => 'provider-secret', hooks: booking.models, price: () => 0.00001, log: () => {}, fetch: async (_url, { body }) => (sent.push(String(body)), answers.shift()()) }, KEY);
+  t.after(() => p.close());
+  const send = (extra = {}) => fetch(`${p.url}/v1/test`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify({ model: 'm', max_tokens: 100, ...extra }) })
+    .then(async (answer) => ({ status: answer.status, text: await answer.text() }));
+  const records = async (kind) => (await session.read()).filter((record) => record.kind === kind).map((record) => record.data);
+  return { send, sent, booking, records };
+}
+
+test('over all the gaps: no model request is booked and nothing more is set aside at the run than before', async (t) => {
+  const no = keyRefusal();
+  const c = await capped(t, [no, ...GAPS.map(() => no), good], 1);
+  const g = holdGaps(t);
+  const answer = c.send();
+  await until(() => g.armed().length === 1, 'the first gap');
+  const held = c.booking.heldUsd();
+  assert.ok(held > 0, `the request's own hold: ${held}`);
+  for (const gap of GAPS) {
+    await until(() => g.armed().length === 1, `a gap of ${gap} ms`);
+    assert.deepEqual([g.armed(), c.booking.heldUsd(), (await c.records(RUNNER_RECORDS.request)).length, (await c.records('runner.turn')).length], [[gap], held, 1, 0]);
+    g.fire();
+  }
+  assert.match((await answer).text, /Budget has been exceeded/);
   await settle();
-  assert.deepEqual(g.armed(), [GAPS[0]]);
-  stop.abort();
-  assert.deepEqual(await answer, { left: true });
-  await until(() => g.booked.length === 1, 'its booking');
-  assert.equal((await g.send('e')).status, 200);
-  await settle();
-  assert.deepEqual([g.asked, g.booked.map(([usd]) => usd), spentKey(g)], [['d', 'e'], [0, 1], 0]);
+  assert.deepEqual([c.sent.length, c.booking.spentUsd(), c.booking.heldUsd(), (await c.records('runner.turn')).map((turn) => turn.usd)], [8, 0, 0, [0]]);
+});
+
+test("the run's cap holds while a request is asked again: the same admitted bytes are sent, and one with no room under the cap is refused unsent", async (t) => {
+  const c = await capped(t, [keyRefusal(), good, good], 0.001);
+  const g = holdGaps(t);
+  const first = c.send();
+  await until(() => g.armed().length === 1, 'the gap');
+  const over = await c.send({ padding: 'x'.repeat(20_000) });
+  assert.match(over.text, /spend_cap_reached/);
+  assert.equal(c.sent.length, 1, 'the one past the cap never left');
+  g.fire();
+  assert.equal((await first).status, 200);
+  assert.deepEqual([c.sent.length, c.sent[1]], [2, c.sent[0]]);
 });
 
 test('a request that comes during the gaps waits in line and goes once the first is answered', async (t) => {
