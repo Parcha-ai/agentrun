@@ -971,7 +971,8 @@ export function computeLinesOf(rows: readonly ComputerIntervalRow[], at: number,
     if (second && row.providerId.startsWith(OFFLOAD_MAKING)) continue;
     const livedMs = livedMsOf(row, at);
     const livedS = livedMs / 1000;
-    const unheldS = (livedMs - heldMsOf(row, at)) / 1000;
+    // A second computer's in whole ms, as its host is told it; any other's in seconds: the two can differ in the last digit.
+    const unheldS = second ? (livedMs - heldMsOf(row, at)) / 1000 : Math.max(0, livedS - row.bookedMs / 1000);
     // Its time is the claims' that held it, by each claim's window (a computer kept across a park is billed by the claim
     // that resumed it), so each stretch sits with the attempt whose bookings paid for it. The part no claim held is kept
     // per computer alone: it is spread over the windows by their share of its life.
