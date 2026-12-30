@@ -674,6 +674,9 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 			// will come to sync what it wrote before.
 			const pushEnded = method === "tar.push.write" && !result.ok;
 			if (!MUTATING.has(method) && !ended && !pushEnded) return result;
+			// A read that says the program ended holds the last of its output: told now to a caller that asks (serve's
+			// LandedOptions), whose own answer waits for the sync.
+			if (ended) void (async () => (options as { landed?: (answer: Result<unknown>, sinceMs: number) => void } | undefined)?.landed?.(result, 0))().catch(() => undefined);
 			// The sync is shared and goes on whatever this caller does; a caller whose signal fires stops waiting for it.
 			const shared = sync(method);
 			const signal = options?.signal;
