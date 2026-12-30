@@ -47,23 +47,30 @@ export function dayLine(now: Date, zone: string = serverZone()): string {
 }
 
 /**
+ * What an agent is told of the folder it works in, and where the run's files are: the lead in its environment line, a
+ * sub-agent as it starts. One text for both, so a change of the rule is a change here.
+ */
+export const folderWords = (folder?: string, machine?: MachineFolders): string =>
+  machine
+    ? `you work on a computer that is there before and after this run. Its folder ${machine.folder} is your working directory, and file paths are relative to it: what you change in it stays there. Your own files of this run are in ${machine.files}, outside it, so give their absolute paths. Files you are given are in ${machine.files}/${INPUTS_DIR}. Put a file the user should get in ${machine.files}/${OUTPUTS_DIR}: it is copied out when your turn ends.`
+    : folder === undefined
+    ? "your workspace is your working directory, and file paths are relative to it."
+    : `your workspace is your working directory, ${folder}, and file paths are relative to it. Only files under ${folder} are the run's files: save what the run keeps there, not in your home directory.`;
+
+/**
  * The environment line on `now`'s day in `zone` (default: this server's zone, UTC when that is not valid). `folder`, the
  * run's folder by its absolute name, is told when the shell's home is elsewhere (a computer's own home, such as /work), so
  * a file the run keeps is written in the folder rather than in the home directory, where no one reads it. `machine`: the
  * two folders of a run on a machine's own disk (workspace/machine-disk.ts), in place of the one.
  */
 export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string, machine?: MachineFolders): string {
-  const where = machine
-    ? `you work on a computer that is there before and after this run. Its folder ${machine.folder} is your working directory, and file paths are relative to it: what you change in it stays there. Your own files of this run are in ${machine.files}, outside it, so give their absolute paths. Files you are given are in ${machine.files}/${INPUTS_DIR}. Put a file the user should get in ${machine.files}/${OUTPUTS_DIR}: it is copied out when your turn ends.`
-    : folder === undefined
-    ? "your workspace is your working directory, and file paths are relative to it."
-    : `your workspace is your working directory, ${folder}, and file paths are relative to it. Only files under ${folder} are the run's files: save what the run keeps there, not in your home directory.`;
-  return `${dayLine(now, zone)} You are running on AgentRun; ${where}`;
+  return `${dayLine(now, zone)} You are running on AgentRun; ${folderWords(folder, machine)}`;
 }
 
 /**
- * What a sub-agent of the run is told as it starts, where its harness gives it a system prompt of its own: that prompt has
- * no environment line, and names the run's folder only by its path on the runner (`alias`).
+ * What a sub-agent of the run is told as it starts, where its harness gives it a system prompt of its own (Claude Code's;
+ * Codex gives its sub-agents the run's instructions, pi's have the environment line): that prompt has no environment
+ * line, and names the run's folder only by its path on the runner (`alias`).
  */
 export const subagentFolderNote = (folder: string, alias: string): string =>
-  `${SERVER_NOTE_LABEL}you work in ${folder}, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with ${folder}: only files under it are the run's files.`;
+  `${SERVER_NOTE_LABEL}you work where the agent that started you works, and what it was told of that holds for you: ${folderWords(folder)} Your environment names ${folder} by another path, ${alias}, which a command may not find: write ${folder} instead, in commands too.`;

@@ -574,7 +574,9 @@ for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(
   const { startNote, resumeNote, ...limits } = JSON.parse(failed.slice("handed ".length));
   assert.deepEqual(limits, { maxThreads: 4, maxDepth: 1 });
   const alias = scratchFolder(data, "agent-1", RUN);
-  assert.equal(startNote, `AgentRun server note: you work in /workspace, the workspace of the agent that started you. Your environment names it by another path, ${alias}, which a command may not find. Begin the paths you give, in commands too, with /workspace: only files under it are the run's files.`);
+  const { environmentLine, folderWords } = await import("../dist/environment.js");
+  assert.equal(startNote, `AgentRun server note: you work where the agent that started you works, and what it was told of that holds for you: ${folderWords("/workspace")} Your environment names /workspace by another path, ${alias}, which a command may not find: write /workspace instead, in commands too.`);
+  assert.ok(environmentLine(undefined, undefined, "/workspace").endsWith(folderWords("/workspace")), "the main conversation is told the same of the folder");
   assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.");
 });
 
