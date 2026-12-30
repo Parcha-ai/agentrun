@@ -77,6 +77,18 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
   return { state: run.state === "running" && run.runner !== null ? "working" : "waits", open: true };
 }
 
+/** The runs of lead `lead`'s workers that wait for their person now: one its model login stopped, or whose key is spent,
+ *  too, whose turn is over. */
+export async function waitingWorkers(store: Workers, lead: string): Promise<string[]> {
+  const runs = [...(await workersOf(store, lead)).values()].flatMap(({ run }) => (run && (!isFinalRunState(run.state) || run.state === "stopped") ? [run.id] : []));
+  const waits = await Promise.all(runs.map(async (id) => {
+    // One that can't be read now is not named: its lead's wake never waits for that, and list says it.
+    const moment = await momentOverStore(store as Store, id).catch(() => undefined);
+    return moment?.waitsOnPerson || moment?.loginStopped || moment?.keySpent;
+  }));
+  return runs.filter((_, n) => waits[n]);
+}
+
 /** Whether a worker of run `lead` is still open. `ended`: the run whose end is being told, which counts only for what is
  *  on its way to it. */
 export async function anyOpen(store: Workers, lead: string, now: number, ended?: string): Promise<boolean> {
