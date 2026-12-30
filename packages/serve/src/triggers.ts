@@ -54,7 +54,7 @@ import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, c
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, runWaitsLine, wakesLead } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
-import { type EndData, KINDS } from "./runner/journal-kinds.js";
+import { type EndData, KINDS, TURN_FIGURE_FIELD } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WORKER_STOPPED } from "./team.js";
@@ -309,6 +309,9 @@ export type TriggerDeps = {
   goalOf?(runId: string): Promise<GoalTold | undefined>;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
+  /** The id of the pause at a turn's figure run `runId` waits at, undefined when it waits at none. Absent: it takes no
+   *  such figure. */
+  turnPauseOf?(runId: string): Promise<string | undefined>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
    *  is inserted whole (its row and launch in one transaction), so a found run started. */
   runOf(key: string): Promise<{ run_id: string } | null>;
@@ -573,6 +576,10 @@ export class Triggers {
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
   private readonly seenFull = new Set<string>();
+  /** The wake times this server's host has been handed during a pause at a turn's figure, each once. */
+  private readonly offeredAtPause = new Set<string>();
+  /** The waiting wakes read for such a pause (parkedAtFigure), each once a claim of its run. */
+  private readonly lookedAtPause = new Set<string>();
   /** The polled triggers whose poll is running, one at a time each: true when it is a kick's (kick), which a time come
    *  meanwhile waits for (the first poll, the watching start, is never the reason a time is lost); false for a time's own,
    *  which a time come meanwhile skips (a server slower than every_s is never polled back to back). */
@@ -1387,7 +1394,7 @@ export class Triggers {
       }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.some((f) => !f.parked);
-      for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
+      for (const firing of waiting) if (firing.free || (firing.parked && (await this.parkedAtFigure(firing)))) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
       this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
@@ -1397,6 +1404,18 @@ export class Triggers {
       this.ticking = false;
     }
     await this.arm();
+  }
+
+  /** Whether waiting `firing` is a wake of a run that has since parked at its turn's figure: it waits for the turn's end,
+   *  but its host is handed it there (wakeRun), as one that came due during the pause. */
+  private async parkedAtFigure({ key, state }: FiringRow): Promise<boolean> {
+    const runId = state.kind === "due" && state.waitsOn?.startsWith("turn:") ? state.waitsOn.slice("turn:".length) : undefined;
+    if (runId === undefined || !this.deps.launchHook || !this.deps.turnPauseOf) return false;
+    const run = await this.store.runs.get(runId);
+    const looked = `${key}:${run?.epoch}`;
+    if (!run || this.lookedAtPause.has(looked)) return false;
+    this.lookedAtPause.add(looked);
+    return (await this.deps.turnPauseOf(runId)) !== undefined;
   }
 
   /** `work` on trigger `id` once every edit or removal of it asked before has settled (edits). Neither update nor remove
@@ -1957,8 +1976,16 @@ export class Triggers {
     const run = await this.store.runs.get(runId);
     if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
     const opening = new Set<string>();
+    /** This wake at the pause its run waits at, kept once its host has it. */
+    let offer: string | undefined;
     if (run.state !== "ended") for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
-    if (!isFinalRunState(run.state) && opening.size === 0) return behind();
+    if (!isFinalRunState(run.state) && opening.size === 0) {
+      // A run paused at a turn's figure is opened by a delivery that brings one, so its host is handed the wake there:
+      // once for each pause and wake time, as one it brings without a figure waits for the turn like any other.
+      const pause = this.deps.launchHook && run.state === "parked" ? await this.deps.turnPauseOf?.(runId) : undefined;
+      offer = `${pause}:${own.triggerId}:${own.nominalAt}`;
+      if (pause === undefined || this.offeredAtPause.has(offer)) return behind();
+    }
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state !== "ended" && isFinalRunState(run.state)) {
       // A goal's wake opens the failed or broken-off turn it was set at, one of the run's own a turn that broke off.
@@ -2050,6 +2077,7 @@ export class Triggers {
       const startBy = Math.min(this.clock.now() + (handed.openMs ?? LAUNCH_HOOK_LATE_START_MS), untilOf(lead));
       await later(others, startBy + 1, with_);
       await this.store.triggers.settle(lead.triggerId, lead.key, { status: "sent", runId, startBy, keepsPayload: true }, { reset: true });
+      if (offer !== undefined) this.offeredAtPause.add(offer);
       this.deps.say({ condition: "trigger_handed", trigger: lead.triggerId, firing: lead.key, run: runId });
       return;
     }
@@ -2423,7 +2451,9 @@ export class Triggers {
         // A delivery that named the mode it is sent as (expect_mode) and was refused for it leaves the firing as it was:
         // the host delivers it again as the mode the run takes it as, or as its next turn.
         const modeRefused = error instanceof ApiError && error.code === "precondition_failed" && (error.extra.details as { reason?: unknown } | undefined)?.reason === "mode_not_expected";
-        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
+        // So does one refused for the figure it brings (max_turn_cost_usd): the host delivers it again without one.
+        const figureRefused = error instanceof ApiError && (error.extra.fields as { field?: unknown }[] | undefined)?.some((one) => one.field === TURN_FIGURE_FIELD) === true;
+        if (error instanceof ApiError && !RETRYABLE.has(error.code) && !modeRefused && !figureRefused) await this.undelivered(trigger.id, firing, runId, conversation, error);
         throw error;
       }
     }

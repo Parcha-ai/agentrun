@@ -1266,6 +1266,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         checkRaise,
         followUpOf: (raised: number) => followUpOf(raised),
         lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
+        figureRows: () => deps.store.commands(claim.runId, 0),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };

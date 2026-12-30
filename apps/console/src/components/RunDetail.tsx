@@ -4,7 +4,7 @@ import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { Composer } from "@/components/Composer";
-import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap } from "@/components/NeedsYou";
+import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap, atTurnFigure } from "@/components/NeedsYou";
 import { type LeadsTeam, type LedBy, type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
 import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
@@ -162,6 +162,10 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
     const { cap_usd: cap, spent_usd: spent, held_usd: held } = run.pending;
     const capped = typeof cap === "number" && Number.isFinite(cap);
     const holding = typeof held === "number" && held > 0 ? `, and holds ${capWords(held)} for steps still running` : "";
+    if (atTurnFigure(run.pending)) {
+      const turn = capped && typeof spent === "number" ? `This turn has spent ${capWords(spent)} of the ${capWords(cap)} it may cost${holding}. ` : "";
+      return { title: "Paused at what this turn may cost", note: `${turn}Send a message below to go on.`, spin: false };
+    }
     const words = capped && typeof spent === "number" ? `It has spent ${capWords(spent)} of its ${capWords(cap)} cap${holding}.` : capped ? `Its ${capWords(cap)} cap is reached.` : "Its spend cap is reached.";
     return { title: "Paused at its spend cap", note: `${words} Raise the cap above to continue.`, spin: false };
   }
@@ -192,7 +196,8 @@ function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
 export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
-  // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it.
+  // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it. One
+  // paused at what its turn may cost takes its next message as a follow-up.
   const native = run.native;
   const sdk = backendSdkOf(run);
   const cli = cliRunOf(run);
@@ -203,7 +208,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const state = runState(run.status, run.state, run.kind, messages, harnessSteers, run.error, run.review, run.computer, !!wakeOf(run));
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
-  const view = sdk || cli || native || budget || run.pane ? { ...state, canMessage: false, messageMode: null } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  const turnFollowUp = atTurnFigure(budget) && messages.follow_up ? "follow_up" as const : null;
+  const view = sdk || cli || native || run.pane ? { ...state, canMessage: false, messageMode: null } : budget ? { ...state, canMessage: turnFollowUp !== null, messageMode: turnFollowUp } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   const defaultTab: Tab = team ? "team" : graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setPicked] = useState<Tab>(initial ?? defaultTab);
   // The team is known once the run's steps are read: its tab opens then, unless somebody chose another one by now.
@@ -366,7 +372,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A run paused at its cap shows its raise form under the banner; the header's Raise the cap goes there (one form, not two).
   // The Graph and Dev tools tabs fill the page and show no banner, so from them the button opens the Timeline first. The
   // form is then the one the run has, whatever tab the person was on: no second form whose draft a tab change would drop.
-  const bannerRaise = !!(view.needsYou && budget && typeof budget.cap_usd === "number" && actions?.onRaiseCap);
+  const bannerRaise = !!(view.needsYou && budget && !atTurnFigure(budget) && typeof budget.cap_usd === "number" && actions?.onRaiseCap);
   const bannerShown = tab !== "graph" && tab !== "team" && !(tab === "trace" && readTrace);
   const bannerRaiseRef = useRef<HTMLDivElement>(null);
   const column = useRef<HTMLDivElement>(null);

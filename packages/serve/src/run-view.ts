@@ -352,7 +352,7 @@ export function answersOf(entries: readonly JournalEntry[], { final }: { final?:
 
 /** An `agentrun.budget` entry's data: the pending budget the kernel cap parked the run with (parkOf), and the cap's words
  *  as the run row's summary says them. */
-type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; whole_ask?: true }; words: string; node?: string | null };
+type BudgetEntry = { pending: { kind: "budget"; limit?: "user" | "guard" | "turn" | "run"; ceiling?: number; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; whole_ask?: true }; words: string; node?: string | null };
 /** On a run with allowances, what the refused step could draw (the kernel's PendingAllowance). */
 export type BudgetAllowance = { provider: string | null; allowance_left_usd: number | null; pool_left_usd: number };
 
@@ -361,7 +361,7 @@ export type BudgetAllowance = { provider: string | null; allowance_left_usd: num
  *  fresh budget entry, which a raise before it does not clear, so the last of the two in log order decides. A raise entry
  *  clears the park it names (its `pause`), and only that one, as the runner reads it (raiseStateOf): a retry of an earlier
  *  raise names that raise's pause, and a raise checked against the run while it worked names none, so the park the run
- *  stands at since stays. */
+ *  stands at since stays. A turn figure's entry clears a pause at an earlier one that its message went past (`opens`). */
 function activeBudget(entries: readonly JournalEntry[]): BudgetEntry | undefined {
   return activePark(entries)?.mark;
 }
@@ -373,6 +373,7 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
     // An end ends the park, a person's stop among them: a message that opens the run again starts a turn of its own.
     if (entry.kind === KINDS.end) park = undefined;
     if (entry.kind === KINDS.budget) park = { mark: dataOf<BudgetEntry>(entry), id: String(entry.id) };
+    else if (entry.kind === KINDS.turnFigure && park && (entry.data as { opens?: unknown } | undefined)?.opens === park.id) park = undefined;
     else if (entry.kind === KINDS.raise && park) {
       const { pause: named, lowers } = (entry.data ?? {}) as { pause?: unknown; lowers?: unknown };
       if (lowers !== undefined || (named !== undefined && String(named) === park.id)) park = undefined;
@@ -388,6 +389,9 @@ export const CANCEL_PHASE_ID = "run:cancelled";
  *  its pending budget's `said`, which a client shows once as its banner, so these rows say no more (#1768). */
 export const BUDGET_PAUSED = "Paused at the run's cap";
 export const BUDGET_WAITING = "Waiting for you to raise the cap";
+/** The same two rows for a pause at a turn's figure, which a message goes on past. */
+export const TURN_PAUSED = "Paused at what this turn may cost";
+export const TURN_WAITING = "Waiting for your message";
 
 /** `rows` with each pause at the run's cap shown (its agentrun.budget entry: the cap refused the next step for room, and
  *  nothing was sent): the server's `phase` row "Paused at the run's cap" (origin server, `paused: true`, its id ending
@@ -396,7 +400,7 @@ export const BUDGET_WAITING = "Waiting for you to raise the cap";
  *  Each new row takes its time from the row before it. `ended`: the run is final (cancelled while paused, say), so it
  *  waits on nothing and shows no waiting row. */
 export function withBudgetRows(rows: readonly TimelineEvent[], entries: readonly (JournalEntry & { conversationId?: unknown })[], { ended = false }: { ended?: boolean } = {}): TimelineEvent[] {
-  const parks = entries.filter((entry) => entry.kind === KINDS.budget).map((entry) => ({ id: Number(entry.id), conversation: Number(entry.conversationId ?? 1) }));
+  const parks = entries.filter((entry) => entry.kind === KINDS.budget).map((entry) => ({ id: Number(entry.id), conversation: Number(entry.conversationId ?? 1), turn: (entry.data as BudgetEntry | undefined)?.pending?.limit === "turn" }));
   if (parks.length === 0) return [...rows];
   const active = ended ? undefined : activePauseOf(entries);
   const entryOf = (row: TimelineEvent): number => Number(row.id.split(":")[1]);
@@ -412,8 +416,9 @@ export function withBudgetRows(rows: readonly TimelineEvent[], entries: readonly
       tool_input_preview: null, tool_result_preview: null, tool_result_size_bytes: null, text: null, conversation_id: park.conversation,
       ...(base?.seq !== undefined ? { seq: base.seq } : {}), ...more,
     });
-    const shown = [row(`${park.conversation}:${park.id}${NOTE_SUFFIX}`, "phase", BUDGET_PAUSED, { origin: "server", paused: true })];
-    if (String(park.id) === active) shown.push(row(`${park.conversation}:${park.id}:waiting`, "waiting", BUDGET_WAITING, { text: BUDGET_WAITING }));
+    const shown = [row(`${park.conversation}:${park.id}${NOTE_SUFFIX}`, "phase", park.turn ? TURN_PAUSED : BUDGET_PAUSED, { origin: "server", paused: true })];
+    const waits = park.turn ? TURN_WAITING : BUDGET_WAITING;
+    if (String(park.id) === active) shown.push(row(`${park.conversation}:${park.id}:waiting`, "waiting", waits, { text: waits }));
     out.splice(at, 0, ...shown);
   }
   return out;
@@ -436,6 +441,12 @@ export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "m
   const mark = activeBudget(entries);
   if (!mark) return undefined;
   const p = mark.pending;
+  // A pause at a turn's figure says the turn's own figures, as its park recorded them: no raise of the cap is computed
+  // from them.
+  if (p.limit === "turn") {
+    const { whole_ask: _, ...turn } = p;
+    return { ...turn, limit: "turn", said: mark.words, at: meaningful(run.rows)?.timestamp ?? run.updatedAt };
+  }
   const cap = run.meta.max_cost_usd ?? p.cap_usd;
   const held = p.held_usd ?? 0;
   const ceiling = p.ceiling ?? Infinity;
@@ -500,6 +511,8 @@ export interface RunView {
   approvals?: ReadonlyMap<string, Approval>;
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
   pausedWords?: string;
+  /** That park is at what the turn may cost: the moment's `turnPaused`. */
+  turnPaused?: true;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
   pause?: string;
   /** A pane (runner/pane-loop.ts), whose messages are its session's own and never its rows: where its session stands, by
@@ -635,7 +648,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; broke_off?: true } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;
@@ -789,6 +802,8 @@ export interface RunMoment {
   /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which
    *  the refusal carries, or undefined when it is not paused. */
   readonly pausedWords?: string;
+  /** That pause is at what its turn may cost (pending.limit "turn"): a message opens it, and takes it as a follow-up. */
+  readonly turnPaused?: true;
   /** The run is paused at its cap (pausedAt): raising the cap resumes it. */
   readonly paused: boolean;
   /** The cap park it stands at (its agentrun.budget entry's id, activePauseOf), when the store knows it: a raise's answer
@@ -864,6 +879,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     ...(run.meta.max_cost_usd !== undefined ? { maxCostUsd: run.meta.max_cost_usd } : {}),
     ...(run.meta.limits !== undefined ? { limits: run.meta.limits } : {}),
     ...(pausedWords !== undefined ? { pausedWords } : {}),
+    ...(pausedWords !== undefined && run.turnPaused ? { turnPaused: true as const } : {}),
     paused: pausedWords !== undefined,
     ...(pausedWords !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
     live,

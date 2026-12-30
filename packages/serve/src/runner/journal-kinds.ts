@@ -10,6 +10,7 @@ import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import type { PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import { CAP_TOLERANCE } from "@parcha/agentrun-kernel/kernel/cap";
 import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
@@ -90,6 +91,10 @@ export const KINDS = {
    *  takeRaises, all a claim found at once). A budget entry with a raise entry after it is answered. Neither a call nor a
    *  message, so the reader passes over it. */
   raise: "agentrun.raise",
+  /** What the run's turn may cost beside its cap, as a message, a raise or a delivery said it (TurnFigureData): written
+   *  on the root from that command row before anything runs under it, and in force until the next one. Neither a call nor
+   *  a message, so the reader passes over it. */
+  turnFigure: "agentrun.turn.figure",
   /** A workflow run paused by its person (a `pause` row): its commit takes the pause rows and carries the run parked in
    *  the pause's words; a step a pause held was never sent. A pause entry with no resume entry after it is in force.
    *  Neither a call nor a message, so the reader passes over it. */
@@ -244,6 +249,40 @@ export function loweringOf(commands: readonly { readonly id: number; readonly ki
   return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
+/** The field of a message's, a raise's or a delivery's command row that says what a turn may cost: a number, or null where
+ *  it opens a turn without one, the run held to its cap alone. Absent: the figure stays as it is. */
+export const TURN_FIGURE_FIELD = "max_turn_cost_usd";
+
+export interface TurnFigureData {
+  /** The command row that said it. */
+  readonly command: number;
+  /** What the turn may cost, and what the run had spent when the row was taken. Absent: the run's cap alone. */
+  readonly usd?: number;
+  readonly fromUsd?: number;
+  /** The pause at an earlier figure that its message went past: that budget entry's id. */
+  readonly opens?: string;
+}
+
+const turnFigureData = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): TurnFigureData | undefined => entries.findLast((entry) => entry.kind === KINDS.turnFigure)?.data as TurnFigureData | undefined;
+
+/** The figure a run's turn is held to now, from its journal. */
+export function turnFigureOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): { readonly usd: number; readonly fromUsd: number; readonly command: number } | undefined {
+  const said = turnFigureData(entries);
+  return said?.usd === undefined ? undefined : { usd: said.usd, fromUsd: said.fromUsd ?? 0, command: said.command };
+}
+
+/** The newest command row that says what a turn may cost and that no entry holds yet. */
+export function turnFigureDue(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown; readonly refused?: unknown }[], entries: readonly { readonly kind?: string; readonly data?: unknown }[]): { readonly id: number; readonly kind: string; readonly usd: number | null } | undefined {
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny" || command.kind === "raise") && !command.refused && typeof command.body === "object" && command.body !== null && TURN_FIGURE_FIELD in command.body);
+  if (!row || row.id <= (turnFigureData(entries)?.command ?? 0)) return undefined;
+  const usd = (row.body as Record<string, unknown>)[TURN_FIGURE_FIELD];
+  return { id: row.id, kind: row.kind, usd: typeof usd === "number" ? usd : null };
+}
+
+/** The limit a run under `capUsd` winds down to: its turn's figure where that leaves less room than the cap, else the cap. */
+export const boundCapOf = (capUsd: number | undefined, turn: { readonly usd: number; readonly fromUsd: number } | undefined): number | undefined =>
+  capUsd !== undefined && turn && turn.fromUsd + turn.usd < capUsd - CAP_TOLERANCE ? turn.usd : capUsd;
+
 /** A KINDS.raise entry that raised the cap (above 0). */
 const raisedEntry = (entry: { readonly kind: string; readonly data?: unknown }): boolean => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0;
 const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -301,7 +340,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly limit?: "turn" | "run" | "user" | "guard"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic

@@ -318,13 +318,15 @@ const lockCommandsOf = (tx: Tx, runId: string): Promise<void> => tx.dialect.lock
 
 /** Which untaken rows wake a parked run, over `commands`; `summary` reads that run's (claimableIn tells the rule). Binds IDLE_PAUSED_WORDS. */
 const wakesPark = (d: Dialect, summary: string): string =>
-  `((${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["wakes"])}) OR (${summary} = ? AND commands.kind = 'steer' AND commands.refused IS NULL))`;
+  `(((${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} OR ${d.jsonNumber(readableJson(d, "commands.body"), ["max_turn_cost_usd"])} IS NOT NULL) AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["wakes"])}) OR (${summary} = ? AND commands.kind = 'steer' AND commands.refused IS NULL))`;
 
 /** The runs a runner may claim, at the deadlines' clock `n` (fence.ts storeNow), read five times: queued; running with no runner (released) or
  *  its claim run out, once its backoff (an interrupted run's) has passed; parked, once no claim holds it (a run parks
  *  under its claim and is released a few seconds later), with its wake_at passed, an untaken stop or cancel, or an untaken command
  *  that can answer it once its backoff (a failed resume's) has passed. A row marked `answers: false` (a trigger's
  *  follow-up message) answers no park: it waits, untaken, and its loop gets it after the person's answer wakes the run.
+ *  One that carries a figure for its turn (`max_turn_cost_usd`) wakes it whatever it answers: it is written to a waiting
+ *  run only where that wait is at a turn's figure (runs-over-store.ts message).
  *  A message marked `wakes: false` (untaken as its run parked for what no message answers: release `messagesWait`) waits the same way.
  *  A run paused idle (idle-pause.ts) waits on no answer: any steer not taken or refused wakes it, a trigger's included.
  *  With `claimer` (a claim's runner), a parked run whose computer is pinned to another runner (keptElsewhere) is left
@@ -4560,7 +4562,11 @@ class SqliteStore implements Store, LeaseStore {
       if (passOn) await passOnToNewRunner(tx, now, claim.runId);
       if (messagesWait) {
         const waiting = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", claim.runId);
-        for (const { id, body } of waiting) await tx.run("UPDATE commands SET body = ? WHERE id = ?", json({ ...JSON.parse(body), wakes: false }), id);
+        for (const { id, body } of waiting) {
+          const row = JSON.parse(body) as object;
+          // Not one that says a turn's figure: it was sent to open a turn, as the park this claim leaves was already shown.
+          if (!("max_turn_cost_usd" in row)) await tx.run("UPDATE commands SET body = ? WHERE id = ?", json({ ...row, wakes: false }), id);
+        }
       }
       const refused = forMessage && backoffUntil === null ? await waitAtPark(tx, claim.runId, this.#now(), wakesPark(tx.dialect, "(SELECT summary FROM runs WHERE runs.id = commands.run_id)"), IDLE_PAUSED_WORDS) : [];
       // Why the claim let its run go unfinished, on its own row, in the release's transaction: the next claim reads it.

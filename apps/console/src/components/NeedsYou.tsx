@@ -12,19 +12,26 @@ export function capWords(usd: number): string {
   return `$${usd.toFixed(8)}`;
 }
 
+/** A pause at what this turn may cost (the message's `max_turn_cost_usd`), not at the run's cap: its figures are the
+ *  turn's, a message goes on from it, and a raise starts from the run's cap, never from these. */
+export const atTurnFigure = (pending: Pick<BudgetPending, "limit"> | null | undefined): boolean => pending?.limit === "turn";
+
 /** "Paused at its $X spend cap", or without the figure when the run's `pending` names none (a server that sends only its
  *  kind: the console reads what is there, never a field it lacks). */
-export const pausedWords = (pending: BudgetPending): string =>
-  `Paused at its ${typeof pending.cap_usd === "number" && Number.isFinite(pending.cap_usd) ? `${capWords(pending.cap_usd)} ` : ""}spend cap`;
+export const pausedWords = (pending: BudgetPending): string => {
+  const usd = typeof pending.cap_usd === "number" && Number.isFinite(pending.cap_usd) ? capWords(pending.cap_usd) : null;
+  if (atTurnFigure(pending)) return `Paused at ${usd === null ? "what" : `the ${usd}`} this turn may cost`;
+  return `Paused at its ${usd === null ? "" : `${usd} `}spend cap`;
+};
 
 /** A run paused at its spend cap: why, in the cap's own words. It takes no message (409 budget_reached) until its cap is
- *  raised, so it offers no answer. */
+ *  raised, so it offers no answer. One paused at what its turn may cost goes on with its next message. */
 export function BudgetPaused({ pending }: { pending: BudgetPending }) {
   return (
-    <section className="border border-warning/50 bg-warning/5 p-4" aria-label="Paused at its spend cap">
+    <section className="border border-warning/50 bg-warning/5 p-4" aria-label={atTurnFigure(pending) ? "Paused at what this turn may cost" : "Paused at its spend cap"}>
       <p className="caps flex items-center gap-2 text-label text-warning-text"><CircleDollarSign className="size-3.5" aria-hidden /> {pausedWords(pending)}</p>
       {typeof pending.said === "string" && <p className="mt-2 text-prose leading-relaxed">{pending.said}</p>}
-      <p className="mt-1 text-body text-muted-foreground">It waits for its cap to be raised; a message can't go on until then.</p>
+      <p className="mt-1 text-body text-muted-foreground">{atTurnFigure(pending) ? "It waits for your next message, which goes on." : "It waits for its cap to be raised; a message can't go on until then."}</p>
     </section>
   );
 }
@@ -32,11 +39,11 @@ export function BudgetPaused({ pending }: { pending: BudgetPending }) {
 /** The server's suggested new cap for a run paused at its cap (`pending.suggested_cap_usd`), shown as served: the
  *  console computes none, and with none served (a pause that names no `spent_usd` names no raise either) the raise
  *  starts empty. */
-export const suggestedCap = (pending: Pick<BudgetPending, "suggested_cap_usd"> | null | undefined): number | null =>
-  typeof pending?.suggested_cap_usd === "number" && Number.isFinite(pending.suggested_cap_usd) ? pending.suggested_cap_usd : null;
+export const suggestedCap = (pending: Pick<BudgetPending, "suggested_cap_usd" | "limit"> | null | undefined): number | null =>
+  !atTurnFigure(pending) && typeof pending?.suggested_cap_usd === "number" && Number.isFinite(pending.suggested_cap_usd) ? pending.suggested_cap_usd : null;
 /** The least cap that sends the refused request (`pending.least_cap_usd`), as served; none for a pause that names no least. */
-export const leastCap = (pending: Pick<BudgetPending, "least_cap_usd"> | null | undefined): number | null =>
-  typeof pending?.least_cap_usd === "number" && Number.isFinite(pending.least_cap_usd) ? pending.least_cap_usd : null;
+export const leastCap = (pending: Pick<BudgetPending, "least_cap_usd" | "limit"> | null | undefined): number | null =>
+  !atTurnFigure(pending) && typeof pending?.least_cap_usd === "number" && Number.isFinite(pending.least_cap_usd) ? pending.least_cap_usd : null;
 
 /** Why a raise was not taken, in words: the server's own for a 422 (what it wants of the cap), an ended run and a run
  *  it no longer has in the console's, anything else by its message. */

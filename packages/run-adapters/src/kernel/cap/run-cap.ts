@@ -15,7 +15,7 @@ import { freeCeilingEnd, freeRequest, limitedFree } from "./free.js";
 import { decisionAsk, END_MARK_WAIT_MS } from "./admit.js";
 import { CapRefused, DecisionPriceUnreadable } from "./errors.js";
 import { type Allowance, type TurnBudget, admissionLimit, beforeRequestOf, capRequestOf, DECISION_KEY, type PricedRequest } from "./port.js";
-import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled } from "./types.js";
+import type { Admission, CapModel, DecisionCapRequest, ModelCapRequest, RefusalFigures, Settled, TurnFigure } from "./types.js";
 
 /** A verdict of the run's rule, as a decision's admission reads it. */
 type Verdict = { reservation?: { id: string }; refuse?: string; forGood?: boolean; figures?: RefusalFigures; holdUsd?: number };
@@ -31,6 +31,8 @@ export interface RunCapOptions {
   readonly sessions: RunSessions;
   /** The run's cap, read before every check, so a raise holds from the next one. Undefined: no cap. */
   capUsd(): number | undefined;
+  /** What the run's turn may cost beside its cap (BeforeRequestOptions.turnFigure), read before every check. */
+  turnFigure?(): TurnFigure | undefined;
   /** The admission ceiling during host-funded learning, otherwise the run cap. */
   learningCeilingUsd?(capUsd: number): number;
   /** Host scope, checked again by the reservation owner under its lock. */
@@ -202,6 +204,7 @@ export function runCap(options: RunCapOptions): RunCap {
     turn,
     ...(options.servedBy && turn?.routedRate && { routedRate: turn.routedRate }),
     capUsd: options.capUsd,
+    ...(options.turnFigure && { turnFigure: options.turnFigure }),
     ...(options.learningCeilingUsd && { learningCeilingUsd: options.learningCeilingUsd }),
     ...pricing,
     keyRateOf: options.keyRateOf,

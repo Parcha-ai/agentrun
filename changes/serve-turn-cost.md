@@ -1,0 +1,5 @@
+---
+packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
+kind: feature
+---
+A message that opens a turn may say what that turn may cost at most: `max_turn_cost_usd` on `POST /runs/{run_id}/messages`, beside the run's cap. A step goes out only if it fits both. At the figure the run waits (`pending.kind` budget, `limit` turn) until a message, a raise of the cap, or a firing delivered with a figure. Check `features.messages.turn_cost` before sending it.

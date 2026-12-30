@@ -343,6 +343,23 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
   await refuseWhileEarlierRunner(runners, build, compatible, "max_cost_usd", LOWER_CAP_FLOOR, "it would run the turn under the run's old cap");
 }
 
+/** The first release whose runner holds a turn to what a message says it may cost (turncost/1): one before it would run
+ *  the turn under the run's cap alone. Set past the newest release as the change was written (v0.1.0-beta.1669), by
+ *  LOWER_CAP_FLOOR's rule. */
+export const TURN_COST_FLOOR = "0.1.0-beta.1800";
+const knowsTurnCost = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(TURN_COST_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+
+/** Refuses a message or a raise sent with `max_turn_cost_usd` while a runner that does not know it is there. 503
+ *  `unavailable`, retryable: nothing is written. */
+export async function refuseTurnCostWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsTurnCost(beside), "max_turn_cost_usd", TURN_COST_FLOOR, "it would run the turn under the run's cap alone");
+}
+/** features.messages.turn_cost (GET /capabilities): true while such a message is not refused for a runner there. */
+export async function turnCostKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsTurnCost(beside)(row.version, build, row));
+}
+
 /** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes
  *  the version and leaves a harness's conversation on the instructions and tools it began with. Set past
  *  the newest release as the change lands, by LOWER_CAP_FLOOR's rule. */

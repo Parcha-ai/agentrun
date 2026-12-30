@@ -9,7 +9,7 @@ import { MODEL_LOGIN_FAILURES, modelLoginStop } from "./model-access.js";
 import type { RunLaunch } from "./run-launch.js";
 import type { RunStatus } from "./run-status.js";
 import type { FailureCause } from "./runner/failure-cause.js";
-import { type EndData, KINDS } from "./runner/journal-kinds.js";
+import { boundCapOf, type EndData, KINDS, turnFigureOf } from "./runner/journal-kinds.js";
 import { ANSWER_CUT_REASONS, CAP_CUT } from "./runner/loop-contract.js";
 import { withoutFeedbackRounds } from "./store-reads/journal.js";
 import { CAP_REFUSED, CAP_WRAPUP, isMessageRow, rootAnswerRow, type TimelineEvent } from "./timeline/index.js";
@@ -20,19 +20,26 @@ import { WORKFLOW_FAILED_REASON } from "./workflow-run.js";
  *  wound down under the cap it has now (`capUsd`, its newest raise's, else its start's): its model was told to wrap up
  *  under that cap (a CAP_WRAPUP naming it; the free-request limit's note names none, and is no dollar cap's; the note a
  *  low cap is told before anything is priced, `nonePriced`, tells its budget, and is no wind-down), or a call was
- *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. `skip`: entries not
+ *  refused under it. A cap raised past a wrap-up is a new cap the run has not wound down under. Where the turn's figure
+ *  leaves less room than the cap (boundCapOf), it is the figure the run wound down under, since it was given alone: what
+ *  an earlier turn was told under the same amount is not this one's. `skip`: entries not
  *  the job's (its end-of-run turn's), which count for neither. The view's `stopped_for` and `budget_refused_calls`. */
 export function windDownOf(entries: readonly { readonly kind?: string; readonly id?: unknown; readonly data?: unknown }[], capUsd: number | undefined, skip?: (id: number) => boolean): { readonly refusedCalls: number; readonly woundDown: boolean } {
-  const underCap = (cap: unknown): boolean => capUsd !== undefined && typeof cap === "number" && Math.abs(cap - capUsd) <= CAP_TOLERANCE;
+  const figure = turnFigureOf(entries);
+  const limit = boundCapOf(capUsd, figure);
+  const turn = limit === capUsd ? undefined : figure;
+  const since = turn ? entries.findLastIndex((entry) => entry.kind === KINDS.turnFigure) : -1;
+  const underCap = (cap: unknown): boolean => limit !== undefined && typeof cap === "number" && Math.abs(cap - limit) <= CAP_TOLERANCE;
   const calls = new Set<string>();
   let woundDown = false;
-  for (const entry of entries) {
+  for (const [at, entry] of entries.entries()) {
     if (entry.kind !== CAP_REFUSED && entry.kind !== CAP_WRAPUP) continue;
     if (skip?.(Number(entry.id))) continue;
-    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown };
+    const data = (entry.data ?? {}) as { callId?: unknown; capUsd?: unknown; nonePriced?: unknown; turn?: unknown };
     if (entry.kind === CAP_REFUSED && typeof data.callId === "string") calls.add(data.callId);
     if (entry.kind === CAP_WRAPUP && data.nonePriced === true) continue;
-    if (underCap(data.capUsd)) woundDown = true;
+    // A note told under a turn's figure (`turn`, the row that gave it) counts for that figure alone.
+    if (at > since && (data.turn === undefined || data.turn === turn?.command) && underCap(data.capUsd)) woundDown = true;
   }
   return { refusedCalls: calls.size, woundDown };
 }

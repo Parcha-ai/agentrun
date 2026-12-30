@@ -2436,7 +2436,7 @@ class _AgentRunsTopPending3Required(TypedDict):
 
 
 class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -3263,7 +3263,7 @@ class _GetAgentResponseRunsTopPending3Required(TypedDict):
 
 
 class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -4821,7 +4821,7 @@ class _RunSummaryPending3Required(TypedDict):
 
 
 class RunSummaryPending3(_RunSummaryPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -8884,7 +8884,7 @@ class _RunPending3Required(TypedDict):
 
 
 class RunPending3(_RunPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -11487,6 +11487,7 @@ class _MessageCreateRequired(TypedDict):
 class MessageCreate(_MessageCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
+    max_turn_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
     goal: MessageCreateGoal
@@ -11538,6 +11539,7 @@ class _QuestionAnswerCreateRequired(TypedDict):
 class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     file_ids: list[Id]
     max_cost_usd: float
+    max_turn_cost_usd: float
     after_message_id: str | None
     goal: QuestionAnswerCreateGoal
     follow_up_after: str
@@ -11614,6 +11616,7 @@ class PauseRunResponse(TypedDict):
 
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
+    max_turn_cost_usd: float
     ceiling_usd: float
     max_cost_usd: float
     limits: RaiseRunCapBodyLimits
@@ -12642,6 +12645,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
+    turn_cost: bool
     revision: bool
     files: bool
     durable_after_message: bool

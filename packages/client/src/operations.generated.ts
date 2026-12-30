@@ -51,7 +51,7 @@ export type Agent = {
         destructive?: true;
       } | {
         kind: "budget";
-        limit?: "user" | "guard";
+        limit?: "turn" | "run" | "user" | "guard";
         cap_usd: number;
         spent_usd?: number;
         held_usd?: number;
@@ -741,7 +741,7 @@ export type RunSummary = {
     destructive?: true;
   } | {
     kind: "budget";
-    limit?: "user" | "guard";
+    limit?: "turn" | "run" | "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -1257,7 +1257,7 @@ export type Run = {
     destructive?: true;
   } | {
     kind: "budget";
-    limit?: "user" | "guard";
+    limit?: "turn" | "run" | "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -1591,6 +1591,7 @@ export type MessageCreate = {
   content: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
+  max_turn_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
   goal?: {
@@ -1634,6 +1635,7 @@ export type QuestionAnswerCreate = {
   }>;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
+  max_turn_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
   goal?: {
@@ -2226,6 +2228,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    turn_cost?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -7569,6 +7572,7 @@ export type PauseRunResponse = {
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
+  max_turn_cost_usd?: number;
   ceiling_usd?: number;
   max_cost_usd?: number;
   limits?: {

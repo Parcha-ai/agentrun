@@ -1,5 +1,5 @@
 import { CAP_REFUSAL_CODE, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
-import { BUDGET_PAUSED } from "../run-view.js";
+import { BUDGET_PAUSED, TURN_PAUSED } from "../run-view.js";
 
 /** The words a park refuses the request about to leave with (adapter-loop.ts). */
 export const PARKED_BEFORE_SEND = "the run parked before the request could be sent";
@@ -12,7 +12,7 @@ export const PARKED_BEFORE_SEND = "the run parked before the request could be se
 export const capSaid = (text: unknown): string | undefined =>
   typeof text !== "string" ? undefined
     : text.includes(PARKED_BEFORE_SEND) ? "The run paused before this request was sent."
-    : !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${BUDGET_PAUSED}.` : "The run's cap stopped this request.";
+    : !text.includes(SPEND_CAP_REACHED) ? undefined : text.includes(CAP_REFUSAL_CODE) ? `${text.includes("Not sent: this turn ") ? TURN_PAUSED : BUDGET_PAUSED}.` : "The run's cap stopped this request.";
 
 type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null;
