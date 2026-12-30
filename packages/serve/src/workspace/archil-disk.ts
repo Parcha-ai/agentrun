@@ -154,13 +154,14 @@ export interface ArchilDisk {
    *  206, or 200 when the gateway ignored the range (the bytes before a are dropped as they stream, and none after b
    *  are read); a 206 whose Content-Range is another slice is refused; 416 (an empty body) when it starts past the
    *  end. The body holds only those bytes. One whose connection breaks is read again from a, up to READ_TRIES requests in
-   *  all; past that it throws ReadBroke. `signal`: ends it, a pause between two tries included. `log` receives one line if the resumed range completes. */
+   *  all; past that it throws ReadBroke. `signal`: ends it, a pause between two tries included. */
   getRange(key: string, range: string, signal?: AbortSignal): Promise<{ readonly status: number; readonly body: Uint8Array }>;
   /** The bytes getRange gives, as one GET's body streams, each chunk handed on as it comes: so a large read is one
    *  request, never many ranges (each of which a gateway that ignores Range would answer from the object's start).
    *  One whose connection breaks goes on from there on a new request, while the object's version (ETag, size,
    *  Last-Modified) is the same, up to READ_TRIES requests in all; past that, or where it is another, it throws ReadBroke.
-   *  `signal`: ends it, a pause between two tries included. `log` receives one line if the resumed range completes. */
+   *  `signal`: ends it, a pause between two tries included.
+   *  `log` receives one line if the resumed range completes. */
   getRangeStream(key: string, range: string, signal?: AbortSignal, log?: (line: string) => void): AsyncIterable<Uint8Array>;
   /** Resolves once the disk answered 200: the object is committed. */
   putObject(key: string, body: Uint8Array): Promise<void>;
