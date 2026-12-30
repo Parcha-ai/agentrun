@@ -1851,12 +1851,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (claimPhase.reflecting) return { later: "the run has answered and is ending: the message opens it again as a new turn once its end is in" };
     if (handingBack) return { later: "the run has answered and waits for its computer to be handed back before it ends: the message opens it again as a new turn once its end is in" };
     const text = typeof (command.body as { text?: unknown } | null)?.text === "string" ? (command.body as { text: string }).text : "";
-    if (cliRecord && command.id === savedPrompt) {
-      const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
-      gate.expect(writesCliMessage(origin, requestId), { take: [command.id], run: { summary: null } }).catch(() => undefined);
-      await cliRecord.followUp(text, requestId, origin);
-      return { taken: true };
-    }
     // A message that answers nothing (a trigger's, answers: false) waits for the turn's end and runs as a turn of its
     // own, never steering the turn in flight, and never as a waiting call's answer. A team's (mid_turn) is read at the
     // turn's next step instead, where no person's answer can be due: the run asks none, and no call waits for one.
@@ -1870,10 +1864,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // this one may have started that turn again, and its session then reads idle.
     const record = cliRecord;
     const team = answersNothing && message?.mid_turn === true && !specNow?.asksPerson;
-    const anyAsk = (record !== undefined || team) && root !== undefined && openAsk(await entriesOf(gate.journal, root.id, context), (callId) => record?.endOf(callId) !== undefined);
+    const rootRecord = (record !== undefined || team) && root !== undefined ? await entriesOf(gate.journal, root.id, context) : undefined;
+    const anyAsk = rootRecord !== undefined && openAsk(rootRecord, (callId) => record?.endOf(callId) !== undefined);
     const askOpen = record !== undefined && anyAsk;
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
-    const endedOnAsk = (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
+    const endedOnAsk = command.id === savedPrompt && rootRecord
+      ? turnEndedOnAsk(rootRecord as never) !== undefined
+      : (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
     // An earlier claim's turn, resumed with this very message in it, waits at its question (askCut): the message is that
     // turn's, whose request carries it, and no turn of its own after it. The session is asked whether it holds the message
     // (by its id): its CLI says it took one only later.
@@ -1885,6 +1882,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // The claim parks on its question (askParking), its seal still to come: the message is the resume's answer.
     if (askParking) return { later: "the run is parking on its question: the message answers it on the resume" };
+    const clearSummary = (reopen !== undefined && reopen === waitTurn) || endedOnAsk || specNow?.attached?.woken;
+    const followUpTake = { take: [command.id], ...(clearSummary ? { run: { summary: null } } : {}) };
+    if (cliRecord && command.id === savedPrompt) {
+      const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
+      gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
+      await cliRecord.followUp(text, requestId, origin);
+      return { taken: true };
+    }
     const followUp = answersNothing && !(team && !anyAsk && session.state === "open_turn");
     // A message that may not answer a person (a trigger's), delivered once the run waits on its person (in its claim, or
     // between the question's turn end and that wait): never the wait's answer, never placed now. Its firing reads sent (the
@@ -1941,23 +1946,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       // end, so its claim reads as reopened). Left until the end commit, the answer's turn reads running, held and "Waiting
       // for your reply", and the server tells that ask again.
       const placedBy = theRecord ? writesCliMessage(by, requestId) : writesSubmission(sendId);
-      const taken = gate.expect(placedBy, { take: [command.id], ...(reopen === waitTurn || endedOnAsk || specNow?.attached?.woken ? { run: { summary: null } } : {}) });
+      const taken = gate.expect(placedBy, followUpTake);
       taken.catch(() => undefined);
       const mine = reopen;
       mine.sent = (async () => {
         // A CLI is handed the text before its row is taken, so its intent mark is stored and flushed first (as sendAfterTurn
         // does): a stop in between refuses the row as "may have started", and a runner lost in between sends it again, said.
+        let firstLine = first;
         if (theRecord && command.id !== undefined) {
-          await theRecord.sending(command.id);
+          const again = await theRecord.sending(command.id);
+          // Settling a combined first prompt leaves Codex idle. Its retry still owes the original input
+          // on the record, even though the session already carries it.
+          if (again && specNow?.adapter.id === "codex" && rootRecord && !rootRecord.some((entry) => entry.kind === KINDS.turnStart)) firstLine = specNow;
           await deps.flush();
         }
         await theSession.send(content, { id: sendId, ...(by ? { origin: by } : {}) });
         mine.begun = true;
         const stopping = stopIfStopped(given);
         // A CLI's record: the original input as its writer's (the launch's origin, else the person's), then the message.
-        if (first?.input.trim()) {
-          if (first.inputOrigin) await theRecord?.input(first.input, first.inputOrigin, false);
-          else await theRecord?.person(first.input, false);
+        if (firstLine?.input.trim()) {
+          if (firstLine.inputOrigin) await theRecord?.input(firstLine.input, firstLine.inputOrigin, false);
+          else await theRecord?.person(firstLine.input, false);
         }
         await theRecord?.followUp(text, requestId, by);
         await stopping?.();

@@ -4,6 +4,7 @@
 // that refuses the run's key as LiteLLM does.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { boundary } from "./fixtures/codex-send-table.mjs";
 import { RunStorage } from "../dist/store/journal/storage.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -31,7 +32,7 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  refused: request 1 is answered, and the next turn's request gets nothing ("silent"), the first words of an answer
  *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
  *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first } = {}) {
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
@@ -55,7 +56,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  const at = await serve(t, { faux: undefined, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
   // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
   // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
   const past = new Map();
@@ -84,11 +85,29 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       return commit.call(this, batches, ...rest);
     });
   }
+  // Keep the first claim behind the stop so the run never starts its input.
+  const start = Promise.withResolvers();
+  if (stopBeforeInput) {
+    const claim = commands.claim;
+    t.mock.method(commands, "claim", async function (...args) {
+      await start.promise;
+      return claim.apply(this, args);
+    }, { times: 1 });
+  }
   const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: 5, tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, ...(opened ? {} : { model_key: KEY_ONE, on_model_key_spent: "wait" }) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const id = started.body.run_id;
+  if (stopBeforeInput) {
+    const stopped = await at.api("POST", `/runs/${id}/stop`, {});
+    start.resolve();
+    assert.equal(stopped.status, 200);
+    await until(async () => {
+      const run = await at.store.runs.get(id);
+      return run.state === "stopped" && run.runner === null;
+    }, 60_000, "the stop before the first input");
+  }
   const read = async () => (await at.api("GET", `/runs/${id}`)).body;
   const posts = () => gw.requests.filter((request) => request.method === "POST");
   const say = async (content, key) => {
@@ -351,7 +370,10 @@ function loseAtMessage(t, when, position) {
   return {
     arm: (server) => { at = server; },
     saved: (n) => until(() => saved >= n, 60_000, `Codex saved message ${n}`),
-    lost: () => until(() => before, 60_000, "the runner lost at the session write"),
+    lost: async () => {
+      await until(() => before !== undefined, 60_000, "the runner lost at the session write");
+      return before;
+    },
   };
 }
 
@@ -407,3 +429,55 @@ for (const [from, what] of [
     });
   }
 }
+
+for (const wake of [false, true]) {
+  test(`codex: a ${wake ? "wake" : "follow-up"} appears once with an answer when another runner takes over after Codex answers`, { timeout: 120_000 }, async (t) => {
+    const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
+    const at = await running(t, "codex", { first: "answered", harnessTable });
+    const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+    await at.request(1);
+    if (!wake) {
+      at.letGo();
+      await completed();
+    }
+    // The session has finished but the sender has yet to record the message or its answer.
+    const saved = Promise.withResolvers();
+    t.mock.method(boundary, "sent", async (session) => {
+      const end = await session.turnEnd();
+      await at.crashRunner();
+      saved.resolve(end);
+      throw new Error("the runner died");
+    }, { times: 1 });
+    const words = "Also say the word crane.";
+    if (wake) {
+      const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+      await at.store.command(at.id, { kind: "steer", body: { text: words, message_id: "firing:1", origin, answers: false } });
+      await at.taken("firing:1");
+      at.letGo();
+    } else await at.say(words, KEY_ONE);
+    assert.equal((await saved.promise).status, "completed");
+    assert.equal(at.posts().length, 2);
+    assert.equal(times(at.posts()[1], words), 1);
+    await completed();
+    const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+    assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), [wake ? "trigger" : "user_message"]);
+    const after = rows.slice(rows.findIndex((row) => row.text === words) + 1);
+    assert.ok(after.some((row) => row.kind === "final_answer" && row.text === "Answered."), "the message has an answer");
+    assert.ok(at.posts().length <= 3, "at most one more request");
+  });
+}
+
+test("codex: the first input and the follow-up each appear once when another runner takes over after an early stop", { timeout: 120_000 }, async (t) => {
+  const loss = loseAtMessage(t, "submitted");
+  const at = await running(t, "codex", { first: "answered", stopBeforeInput: true });
+  assert.equal(at.posts().length, 0);
+  loss.arm(at);
+  const words = "Also say the word crane.";
+  await at.say(words, KEY_ONE);
+  assert.equal(await loss.lost(), 0);
+  await at.request(1);
+  at.letGo();
+  await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  assert.deepEqual(rows.filter((row) => row.kind === "user_message").map((row) => row.text), ["Remember the word heron.", words]);
+});

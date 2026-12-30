@@ -9,8 +9,11 @@ import { findData, type Gate } from "../loop.js";
  *  in the main session is this command's, even when Codex assigned its own id. An open session delivers
  *  pending prompts and checks its mirrored thread for placed ones on recover(). */
 export async function savedCodexPrompt(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context): Promise<number | undefined> {
+  // Only an open turn can still deliver an answer. Before the first turn, the prompt also carries the
+  // original input, so leave both lines to the normal first-input path.
+  if (session.state !== "open_turn" || !session.holds || !root.some((entry) => entry.kind === KINDS.turnStart)) return;
   const mark = root.findLast((entry) => entry.kind === KINDS.messageSending || entry.kind === KINDS.turnStart || entry.kind === KINDS.end);
-  if (mark?.kind !== KINDS.messageSending || !session.holds) return;
+  if (mark?.kind !== KINDS.messageSending) return;
   const command = (mark.data as { commandId?: number }).commandId;
   const log = findData<SessionKeyData>(root, KINDS.sessionKey, (data) => data.key === key);
   if (command === undefined || !log) return;
@@ -29,6 +32,5 @@ export async function savedCodexPrompt(root: readonly EntryRecord[], key: string
     if (page.next === undefined || Number(page.items.at(-1)?.id) <= Number(mark.id)) break;
     cursor = page.next;
   }
-  if (!prompt || !session.holds(prompt)) return;
-  if (session.state === "open_turn" || (await session.lost?.(prompt)) === false) return command;
+  if (prompt && session.holds(prompt)) return command;
 }
