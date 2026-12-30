@@ -1642,7 +1642,7 @@ const FRESH_MS = 2_000;
 type Quiet = { readonly call: string; readonly seconds: number } & ({ readonly box: "answers" | "silent" } | { readonly then: "answered" | "failed" | "reconnected"; readonly code?: string });
 /** The calls that change nothing, so one whose connection went silent is asked again on the next: a program's output is
  *  read from its offset and its end from its id, so a command goes on and is never run twice. */
-const ASKED_AGAIN: ReadonlySet<string> = new Set<DaemonMethod>(["ping", "files.stat", "files.list", "files.read", "process.read", "process.list"]);
+const ASKED_AGAIN: ReadonlySet<string> = new Set<DaemonMethod>(["ping", "files.stat", "files.list", "files.read", "process.read", "process.list", "process.wait"]);
 /** Calls made for the screen as it was last seen: one that waited for a desktop's connection is not run after it. */
 const FOR_THE_SCREEN = /^(?:input|ui|apps)\./;
 /** How long an unanswered ask for a sign of life stands before the computer is asked again. */

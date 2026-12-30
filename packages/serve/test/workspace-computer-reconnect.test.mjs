@@ -622,11 +622,12 @@ function hush(machine, ...but) {
 }
 const sentAs = (seen, name) => seen.sent.filter(([, method, params]) => method === name || params.argv?.[0] === name).length;
 
-test("a connection that stands and answers nothing while a command runs: a second one takes its place, the command's output and end come over it once, and it is never run a second time", { timeout: 20_000 }, async (t) => {
+for (const [when, step, ...before] of [["while a command runs", "process.read", "process.start"], ["as a finished command's exit code is asked for", "process.wait", "process.start", "process.read"]])
+test(`a connection that stands and answers nothing ${when}: a second one takes its place, the command's output and end come over it once, and it is never run a second time`, { timeout: 20_000 }, async (t) => {
   const { seen, answer, as, client, root, pass, machine } = await claim(t, { reconnect: SILENT });
-  const free = hush(machine, "process.start");
+  const free = hush(machine, ...before);
   const command = as("command", () => attachedWorkspace(localWorkspace(root), { id: "c", client, readBack: async () => ok({}) }).exec(["sh", "-c", "build secret-name"], { timeoutMs: 15_000 }));
-  await until(() => sentAs(seen, "process.read") > 0);
+  await until(() => sentAs(seen, step) > 0);
   pass(5_000);
   const ran = await command;
   assert.equal(Buffer.from(ran.stdout).toString(), "out", "its output once");
