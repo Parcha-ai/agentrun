@@ -260,7 +260,8 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
     }
     if ('error' in reply) return fail(reply.error.status, reply.error.type, reply.error.message);
     const blocks: Block[] = [];
-    if ('thinking' in reply && reply.thinking) blocks.push({ type: 'thinking', thinking: reply.thinking, signature: `sig_fake_${requests.length}` });
+    // An empty string is a block too: thinking whose text is not shown comes with its signature alone.
+    if ('thinking' in reply && typeof reply.thinking === 'string') blocks.push({ type: 'thinking', thinking: reply.thinking, signature: `sig_fake_${requests.length}` });
     if ('redacted' in reply && reply.redacted) blocks.push({ type: 'redacted_thinking', data: reply.redacted });
     if ('text' in reply && reply.text) blocks.push({ type: 'text', text: reply.text });
     const calls = 'tool' in reply ? [reply.tool] : 'tools' in reply ? reply.tools : [];
@@ -290,7 +291,7 @@ export async function fakeAnthropic(options: FakeAnthropicOptions): Promise<Fake
     blocks.forEach((b, index) => {
       if (b.type === 'thinking') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'thinking', thinking: '', signature: '' } });
-        ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: b.thinking } });
+        if (b.thinking) ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'thinking_delta', thinking: b.thinking } });
         ev('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'signature_delta', signature: b.signature } });
       } else if (b.type === 'redacted_thinking') {
         ev('content_block_start', { type: 'content_block_start', index, content_block: { type: 'redacted_thinking', data: b.data } });
