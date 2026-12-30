@@ -45,7 +45,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
       expect(text).not.toContain("Needs you");
       expect(text).toContain(wrong);
       expect(text.split(`Wakes ${when(AT)}`)).toHaveLength(2);
-      const stays = shown(run({ ...over, wake: null }));
+      const stays = shown(run({ ...over, wake: undefined }));
       expect(stays).toContain("Needs you");
       expect(stays).not.toContain("Resting");
     }

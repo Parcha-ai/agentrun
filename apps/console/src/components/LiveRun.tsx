@@ -20,7 +20,7 @@ import { costOf, headerStatus, type RunGraph, usd } from "@/workflow-ui/lib/runG
 import { latest } from "@/lib/viewing";
 import { pollSettled } from "@/lib/needs";
 import { runTitle } from "@/lib/format";
-import { isOpen, lastWords, mayLead, teamState, workerOf } from "@/lib/team";
+import { isOpen, lastWords, mayLead, teamState, teamWaits, workerOf } from "@/lib/team";
 import { useTeam } from "@/lib/useTeam";
 import { wakeOf } from "@/lib/wake";
 import { useLearningSettle } from "@/lib/useLearningSettle";
@@ -271,7 +271,9 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
   // An ended workflow run's record carries its final cost (its graph's totals agree); while it goes, only the graph has it.
   const costed = pageCost && !final ? { ...run, cost: pageCost } : run;
   const headed = run.kind === "workflow" ? headerStatus(run.status, graphData?.run) as Run["status"] : run.status;
-  const shown = headed === run.status ? costed : { ...costed, status: headed };
+  // The lead's word follows from its workers, as this page has read them.
+  const waiting = teamWaits(team.workers, team.starts);
+  const shown = { ...costed, status: headed, ...(waiting > 0 ? { team: { ...run.team, waiting } } : {}) };
   return (
     <div className="flex h-full min-h-0 flex-col short:h-auto">
       {failed && <div className="border-b p-3"><RunError title={failed.title} error={failed.api} /></div>}

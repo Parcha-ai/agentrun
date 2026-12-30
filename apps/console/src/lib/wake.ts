@@ -16,7 +16,7 @@ const isCode = (reason: string) => /^[a-z0-9_]*$/.test(reason);
 export const wakeReason = (reason: string) => (isCode(reason) ? "It couldn't be woken." : reason);
 
 /** The wake a completed run missed, if the server names one: it does until somebody writes to the run or it goes on. */
-export const missedWakeOf = (run: Pick<Run, "status" | "wake_missed">): MissedWake | null =>
+export const missedWakeOf = (run: Pick<Run, "status"> & { wake_missed?: MissedWake | null }): MissedWake | null =>
   run.status === "completed" ? run.wake_missed ?? null : null;
 
 /** A code is a refusal: that wake didn't run. A sentence speaks for itself: it can say that nobody knows. */
@@ -34,12 +34,13 @@ const brokeOff = ({ status, error, pending }: Sleeper) =>
  *  and one that waits for a person's review, which comes first. */
 export const wakeOf = (run: Sleeper): Wake | null => ((run.status === "completed" && !run.review) || brokeOff(run) ? run.wake ?? null : null);
 
-/** What a run's page says of its wakes. */
-export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null };
+/** What a run says of its wakes, and a lead of its team: how many of its workers wait for their person while none is at
+ *  work (`team.waiting`). */
+export type Wakes = { wake?: Wake | null; wake_missed?: MissedWake | null; archived_at?: string | null; team?: { workers?: number; waiting?: number } };
 
 /** The wake that left a run lying: it came and couldn't start it, and no other is to come, which the server's own wake for
  *  its workers' news is while one of them is open. Null for an archived run, which nobody can write to. */
-export const stuckWakeOf = (run: Sleeper & Wakes): MissedWake | null => (run.review || run.archived_at || wakeOf(run) ? null : missedWakeOf({ status: run.status, wake_missed: run.wake_missed ?? undefined }));
+export const stuckWakeOf = (run: Sleeper & Wakes): MissedWake | null => (run.review || run.archived_at || wakeOf(run) ? null : missedWakeOf(run));
 
 /** How long past its time a wake still reads as waking now. */
 const OVERDUE_MS = 120_000;

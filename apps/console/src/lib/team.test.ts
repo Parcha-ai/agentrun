@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { faceCells } from "@/components/Face";
-import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, STATE_WORDS, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, tileSize, withStarts, workersCount } from "./team";
+import { inOrder, keepPlace, mayLead, readTeam, plainWords, startsOf, STATE_WORDS, stepsOf, handedIn, taskOf, tasksOf, teamCostWords, teamState, teamWaits, tileSize, withStarts, workersCount } from "./team";
 import { madeRow, madeRun, madeStart, madeTeam } from "./team.fixture";
 import type { Run } from "./v2";
 
@@ -22,6 +22,17 @@ describe("a run's team", () => {
     const { asleep } = madeTeam(), wake_missed = { at: "2026-11-18T06:02:03Z", reason: "The run failed: no wake goes on with it." };
     expect(teamState({ ...asleep, wake_missed })).toBe("asleep");
     expect(STATE_WORDS[teamState({ ...asleep, wake: undefined, wake_missed })]).toBe("Needs you");
+  });
+  it("counts the workers that wait for their person only while no other is at work, starting or asleep", () => {
+    const t = madeTeam();
+    const waits = (pending: object) => ({ ...t.done, status: "input_required", pending }) as unknown as typeof t.done;
+    const all = [{ kind: "approval", id: "a", tool: "bash" }, { kind: "browser" }, { kind: "computer" }, { kind: "budget" }, { kind: "model_key_spent" }, { kind: "stopped", reason: "plan_limit_reached" }].map(waits);
+    expect(teamWaits([t.done, t.failed, ...all])).toBe(6);
+    expect(teamWaits([t.done, waits({ kind: "question", question: "Which?" }), waits({ kind: "stopped" }), waits({ kind: "stopped", by_team: true })])).toBe(0);
+    for (const busy of [t.working, t.asleep]) expect(teamWaits([...all, busy])).toBe(0);
+    const start = { id: "s", name: "two", agent_id: "a", why: null };
+    expect(teamWaits(all, [{ ...start, state: "starting" }])).toBe(0);
+    expect(teamWaits(all, [{ ...start, state: "not_started" }])).toBe(6);
   });
   it("leaves the open worker in its place when the others move", () => {
     expect(keepPlace(["c", "a", "b"], ["a", "b", "c"], ["b"])).toEqual(["c", "b", "a"]);

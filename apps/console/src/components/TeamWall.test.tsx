@@ -292,6 +292,19 @@ describe("the page of a run that leads a team", () => {
     expect(about.textContent).toBe("coder · $1.84 reported");
     expect((await tile("currency-switch")).lastElementChild!.textContent).toContain("48 min");
   });
+  it("says that a resting lead needs you while a worker waits for you and no other works", async () => {
+    history.replaceState(null, "", "#/runs/lead");
+    const waits = { ...t.asks, pending: { kind: "approval", id: "ap1", tool: "bash", args_preview: "{}", requested_at: new Date().toISOString() } } as unknown as Run;
+    const header = () => document.querySelector("[data-title-block]")!.textContent!;
+    await page(t.lead, [waits, t.done]);
+    await until(() => header().includes("One of its workers waits for you."));
+    expect(header()).toContain("Needs you");
+    act(() => root?.unmount());
+    await page(t.lead, [waits, t.working]);
+    await tile("cart-totals");
+    expect(header()).toContain("Resting");
+    expect(header()).not.toContain("Needs you");
+  });
   it("asks for an approval with its buttons before the field for a reason", async () => {
     const pending = { kind: "approval", id: "ap1", tool: "bash", args_preview: '{"command":"npm test"}', requested_at: new Date().toISOString() };
     await page(t.lead, [{ ...t.asks, pending } as unknown as Run]);

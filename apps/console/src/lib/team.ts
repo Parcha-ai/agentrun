@@ -48,6 +48,12 @@ export function teamState(run: Run): TeamState {
 /** Whether a worker still has something to do by itself, or waits for somebody: what stopping its team would end. */
 export const isOpen = (run: Run): boolean => ["needs_you", "working", "starting", "between", "asleep"].includes(teamState(run));
 const moving = (run: Run) => ["working", "starting", "between"].includes(teamState(run));
+/** How many of a team's workers wait for what a person alone settles, while none is at work or asleep: nothing brings the
+ *  lead news then. A question goes to the lead, so it isn't counted. */
+export function teamWaits(workers: readonly Run[], starts: readonly Start[] = []): number {
+  if (starts.some((s) => s.state === "starting") || workers.some((run) => moving(run) || teamState(run) === "asleep")) return 0;
+  return workers.filter(({ status, pending }) => status === "input_required" && !!pending && pending.kind !== "question" && (pending.kind !== "stopped" || !!pending.reason)).length;
+}
 /** Whether the team may change by itself soon: its page then reads it often. */
 export const teamMoves = (workers: readonly Run[]): boolean => workers.some(moving);
 

@@ -33,6 +33,9 @@ const ROWS: [string, object, string, string | null][] = [
   ["it failed and says nothing", { status: "failed", state: "idle", error: null }, "Needs you", "It failed, and gave no reason."],
   ["to be reviewed", { status: "completed", state: "idle", review: { reason: "Two totals differ." } }, "Needs you", "Two totals differ."],
   ["put away with nothing to do", { status: "working", state: "idle", idle_paused: true }, "Resting", "A message wakes it."],
+  ["leading workers, one of which waits for its person", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null }, team: { workers: 3, waiting: 1 } }, "Needs you", "One of its workers waits for you."],
+  ["leading workers, two of which wait for their person", { status: "completed", state: "idle", team: { workers: 3, waiting: 2 } }, "Needs you", "2 of its workers wait for you."],
+  ["at work while a worker waits", { status: "working", state: "working", team: { workers: 3, waiting: 1 } }, "Working", null],
   ["leading workers", { status: "completed", state: "idle", wake: { trigger_id: "t", why: "Your workers' news.", at: null } }, "Resting", "Wakes when a worker has news."],
   ["a workflow somebody paused", { status: "paused", state: "idle", kind: "workflow" }, "Paused", null],
   // Nothing wakes a cancelled run, and one in line does not work yet: no other word is true of them.
