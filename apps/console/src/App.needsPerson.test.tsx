@@ -29,6 +29,8 @@ type Server = {
   /** An earlier build: it refuses the scope. */
   older?: boolean;
   version?: string;
+  /** The read of the runs that ask, by status, fails. */
+  questionsFail?: boolean;
   /** The answer to the scope read at `cursor`, in place of the one made of `runs`. */
   scope?: (cursor: string | null) => Page | Response;
   asked: URLSearchParams[];
@@ -69,6 +71,7 @@ function serve(server: Server) {
         const answer = server.scope?.(cursor) ?? paged(newestFirst(server.runs.filter(inScope)), cursor, limit);
         return answer instanceof Response ? answer : json(200, { ...answer, scope, observed_at: ago(0) });
       }
+      if (server.questionsFail && status === "input_required") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
       return json(200, paged(newestFirst(server.runs.filter((r) => !status || r.status === status)), cursor, limit));
     }
     return json(404, { error: { code: "not_found", message: `no route ${u.pathname}`, retryable: false } });
@@ -227,6 +230,25 @@ describe("Mission Control's Needs you, from the server's needs_person scope", ()
     expect(strip(host)!.querySelector('[role="alert"]')).not.toBeNull();
     expect(olderLine(host)).toBeDefined();
     expect(moreLine(host)).toBeUndefined();
+  });
+
+  it("takes away the answer box of a run that failed since, though the read of the questions fails", async () => {
+    fakeTimers();
+    let row = question("q", HOUR);
+    // The server has older runs than are read, so the questions are read by themselves each round.
+    const server: Server = { runs: [row], asked: [], scope: (cursor) => ({ runs: cursor ? [] : [row], next_cursor: "on" }) };
+    const host = open(server);
+    const box = () => host.querySelector('input[aria-label^="Answer "]');
+    await wait(() => cards(host).includes("q") && !!box(), "the question with its answer box");
+    row = failure("q", HOUR);
+    server.runs = [row];
+    server.questionsFail = true;
+    await tick(11_000);
+    expect(strip(host)!.querySelector('[role="alert"]')!.textContent).toBe("The runs asking a question could not be read: The store could not be read.");
+    expect(cards(host)).toEqual([]);
+    expect(box()).toBeNull();
+    expect(failedHead(host)).toMatch(/^Failed in the last 24 h · 1/);
+    expect(host.querySelector("[data-failed-group]")!.textContent).toContain("Run q");
   });
 
   it("keeps a run listed while the server can't check it", async () => {

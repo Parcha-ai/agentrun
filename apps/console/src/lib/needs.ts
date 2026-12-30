@@ -115,14 +115,15 @@ const NEEDS_PAGES_MOST = 5;
 export type NeedsPage = Pick<FactoryRunPage, "next_cursor" | "scope" | "wake_unreadable"> & { runs: Run[] };
 
 /** What a round reads of the scope: the rows Needs you lists, newest start first; whether there may be more; the runs the
- *  server couldn't check (`wake_unreadable`); and every failed run on the pages read, listed or not. */
-export type Needed = { runs: Run[]; more?: Unlisted; unreadable: string[]; failures: string[] };
+ *  server couldn't check (`wake_unreadable`); and, listed or not, every row read, by run id, and every failed run among
+ *  them. */
+export type Needed = { runs: Run[]; more?: Unlisted; unreadable: string[]; read: Map<string, Run>; failures: string[] };
 
 /** Reads GET /v2/runs?scope=needs_person on by its `next_cursor`, also past a short or an empty page. The server's list
  *  holds failures of any age, so only rows Needs you lists count towards NEEDS_MOST. Null from a server of an earlier
  *  build: it refuses the scope (400), or answers without naming it. */
 export async function readNeeded(page: (cursor: string | null) => Promise<NeedsPage>, now: number): Promise<Needed | null> {
-  const runs = new Map<string, Run>();
+  const runs = new Map<string, Run>(), rows = new Map<string, Run>();
   const unreadable = new Set<string>(), failures = new Set<string>();
   let cursor: string | null = null;
   let over = false;
@@ -136,6 +137,7 @@ export async function readNeeded(page: (cursor: string | null) => Promise<NeedsP
     if (i === 0 && read.scope !== "needs_person") return null;
     for (const id of read.wake_unreadable ?? []) unreadable.add(id);
     for (const run of read.runs) {
+      rows.set(run.run_id, run);
       if (run.status === "failed") failures.add(run.run_id);
       if (runs.has(run.run_id) || !sectionOf(run, now)) continue;
       if (runs.size < NEEDS_MOST) runs.set(run.run_id, run); else over = true;
@@ -143,7 +145,7 @@ export async function readNeeded(page: (cursor: string | null) => Promise<NeedsP
     cursor = read.next_cursor;
     if (!cursor || over) break;
   }
-  return { runs: [...runs.values()], more: over ? "left_out" : cursor ? "older" : undefined, unreadable: [...unreadable], failures: [...failures] };
+  return { runs: [...runs.values()], more: over ? "left_out" : cursor ? "older" : undefined, unreadable: [...unreadable], read: rows, failures: [...failures] };
 }
 const SECTIONS = [["asking", "The runs asking a question"], ["failed", "The failed runs"], ["live", "The running runs"], ["paused", "The paused runs"]] as const;
 
@@ -164,7 +166,9 @@ const said = (name: string, read: PromiseRejectedResult) => `${name} could not b
 
 /** mergeNeeds for a round that reads the scope. A read that failed keeps the last answer, and so does a run the server
  *  couldn't check. `questions`: where there are more runs than the scope's rows, the runs of status input_required; the
- *  ones asking are listed first. They and the runs kept take their place in the NEEDS_MOST rows before any other. */
+ *  ones asking are listed first. They and the runs kept take their place in the NEEDS_MOST rows before any other. Where
+ *  their read failed, a question of the last round stands only as long as the scope says nothing newer of its run: a row
+ *  read of it counts instead. */
 export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Needed>, questions: PromiseSettledResult<Run[]> | null, live: PromiseSettledResult<Run[]>, now: number): { needs: Needs; problem: string | null } {
   const held = prev ? [...prev.asking, ...prev.failed, ...prev.paused] : [];
   const problems: string[] = [];
@@ -182,7 +186,9 @@ export function mergeNeeded(prev: Needs | null, needed: PromiseSettledResult<Nee
   }
   if (questions) {
     if (questions.status === "rejected") problems.push(said("The runs asking a question", questions));
-    const asked = questions.status === "fulfilled" ? questions.value : held.filter((r) => r.status === "input_required");
+    const read = needed.status === "fulfilled" ? needed.value.read : undefined;
+    const asked = questions.status === "fulfilled" ? questions.value
+      : held.filter((r) => r.status === "input_required").map((r) => read?.get(r.run_id) ?? r).filter((r) => r.status === "input_required");
     const asking = asked.filter((r) => sectionOf(r, now) === "asking");
     for (const r of asking) first.add(r.run_id);
     rows = [...asking, ...rows.filter((r) => !asking.some((q) => q.run_id === r.run_id))];

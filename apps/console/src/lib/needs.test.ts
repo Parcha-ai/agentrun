@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
+import { choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type Needs, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -48,6 +48,62 @@ describe("readNeeded and mergeNeeded, where not all is listed", () => {
     expect(needs.asking.map((r) => r.run_id)).toEqual(["q"]);
     expect(needs.failed).toHaveLength(99);
     expect(needs.more).toBe("left_out");
+  });
+});
+
+// With more than is listed the questions are read by themselves too. Where that read fails, a question of the last round
+// stays only while the scope says nothing newer of its run.
+describe("mergeNeeded, where the read of the questions fails", () => {
+  const now = Date.parse("2026-11-03T17:00:00Z");
+  const asks = (id: string, question = "Which?", over: object = {}) =>
+    run(id, { status: "input_required", state: "waiting", ended_at: null, pending: { kind: "question", question, asked_at: "2026-11-03T16:08:00Z" }, ...over } as unknown as Partial<Run>);
+  const reviews = (id: string) => run(id, { status: "completed", kind: "workflow", review: { reason: "The totals don't add up." } } as unknown as Partial<Run>);
+  const prev: Needs = { asking: [asks("q")], failed: [], live: [], paused: [] };
+  const none: PromiseSettledResult<Run[]> = { status: "fulfilled", value: [] };
+  const refused: PromiseRejectedResult = { status: "rejected", reason: new Error("The store could not be read.") };
+  /** The round after `prev`: the scope holds `rows` and more behind them, and the read of the questions fails. */
+  const round = async (rows: Run[]) => {
+    const needed = (await readNeeded(async () => ({ scope: "needs_person", runs: rows, next_cursor: "on" }), now))!;
+    const { needs, problem } = mergeNeeded(prev, { status: "fulfilled", value: needed }, refused, none, now);
+    expect(problem).toBe("The runs asking a question could not be read: The store could not be read.");
+    return needs;
+  };
+  const ids = (runs: Run[]) => runs.map((r) => r.run_id);
+
+  it("takes the scope's row of a run it lists, in that row's section", async () => {
+    const stopped = await round([failed("q", "boom")]);
+    expect([ids(stopped.asking), ids(stopped.failed)]).toEqual([[], ["q"]]);
+    // A run to review asks nothing: it keeps its place in the scope's order.
+    const done = await round([asks("n"), reviews("q")]);
+    expect(done.asking.map((r) => [r.run_id, r.status])).toEqual([["n", "input_required"], ["q", "completed"]]);
+    // One that still asks is listed first, as the scope has it now.
+    const still = await round([reviews("n"), asks("q", "Which one now?")]);
+    expect(ids(still.asking)).toEqual(["q", "n"]);
+    expect(still.asking[0]!.pending).toMatchObject({ question: "Which one now?" });
+  });
+
+  it("drops the question of a run the scope read as failed and didn't list", async () => {
+    const needs = await round([failed("q", "boom", { ended_at: "2026-11-01T09:00:00Z" })]);
+    expect([ids(needs.asking), ids(needs.failed)]).toEqual([[], []]);
+  });
+
+  it("drops the question of a run the scope read past the rows it lists", async () => {
+    const needs = await round([...Array.from({ length: 100 }, (_, i) => failed(`f${i}`, "boom")), reviews("q")]);
+    expect(ids(needs.asking)).toEqual([]);
+    expect(needs.failed).toHaveLength(100);
+  });
+
+  it("keeps the question of a run the scope says nothing of", async () => {
+    const needs = await round([failed("f", "boom")]);
+    expect([ids(needs.asking), ids(needs.failed)]).toEqual([["q"], ["f"]]);
+  });
+
+  it("keeps everything where the read of the scope failed too", () => {
+    const last: Needs = { asking: [asks("q")], failed: [failed("f", "boom")], live: [], paused: [run("p", { status: "paused", kind: "workflow" })] };
+    const { needs, problem } = mergeNeeded(last, refused, refused, none, now);
+    expect([ids(needs.asking), ids(needs.failed), ids(needs.paused)]).toEqual([["q"], ["f"], ["p"]]);
+    expect(problem).toContain("The runs that need you could not be read");
+    expect(problem).toContain("The runs asking a question could not be read");
   });
 });
 
