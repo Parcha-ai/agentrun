@@ -143,10 +143,6 @@ import { computerViewerLink, type LiveFamily, type LiveHandover, liveViewerById,
 import { liveViewRoutes } from "./routes/live-view.js";
 import { runComputerRoutes } from "./routes/run-computer.js";
 import { type ComputerOf, computerView, type JournalEntry, lapsedOf, offeredViewer, sessionIn } from "./computer-view.js";
-import { forgetCount } from "./run-count-left.js";
-import { forgetKeysEnded, keyEnded, KEYS_ENDED_AT_ONCE, keySum } from "./run-keys-ended.js";
-import { heldFields } from "./run-census.js";
-import { agentFolderMounted, forgetAgentFolderMark, forgetFolderMark, runFolderMounted } from "./workspace/folder-mounted.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { dialHost, liveReachOf, reachForRun, refusedHostWords, RELAY_SIGNING_KEY_ENV } from "./live-reach.js";
 import { screenWaitEnded } from "./browser-wait-ended.js";
@@ -171,7 +167,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
-import { existingComputerKnown, filesFromRunAnyFolderKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
+import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
@@ -203,7 +199,7 @@ import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
 import { cutHeldOver, heldValuesOver } from "./message-guards.js";
 import { listRollouts, runRollouts } from "./rollouts.js";
-import { type RunCut, runCutValues } from "./run-cut.js";
+import { runCutValues } from "./run-cut.js";
 import { mediaLaunch, readLaunchBody, type StartCheck } from "./run-launch.js";
 import { defaultTools, runTools } from "./default-tools.js";
 import { serverKeyMissing } from "./run-model-key.js";
@@ -216,8 +212,7 @@ import { modelLoginCheck } from "./model-login-claim.js";
 import { phoneCallKeys, phoneCallsKeyGap, phoneCallsOf, writePhoneCalls } from "./phone-calls.js";
 import { modelLoginStore, SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { exportReadsOverStore } from "./run-export-store.js";
-import { checkedFile } from "./run-file-checked.js";
-import { runFileSource, runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
+import { runGraphView, type RunReadsDeps } from "./run-reads-over-store.js";
 import { type CutScrub, runExport } from "./run-export.js";
 import { exportOffLoop } from "./export-pool.js";
 import { shareHost } from "./share-host.js";
@@ -1206,8 +1201,6 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
        *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
       files_from_run: false as boolean,
-      /** `files_from_run` takes an earlier run's folder of any kind (filesfromrun/2). The capabilities route answers it. */
-      files_from_run_any_folder: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
       run_mcp_grants: true,
@@ -3008,7 +3001,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runFacts: (_store, runId) => factsOverStore(store, runId, viewDepsFor(ownOriginOf())),
     withheld: (_store, runId) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf())),
     cutValues: (_store, runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
-    mounted: (_store, runId) => runFolderMounted(store, runId),
     context: ctx,
     sealKey,
     liveViewer: (runId: string) => liveViewerLink(store, sealKey, runId, answers(runId)),
@@ -3697,9 +3689,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // longer there and then the row: removed here, the computer would have nothing left to reach it.
       await forgetSdkInbox(store.settings, runId);
       await forgetRunDisk(store.settings, runId);
-      await forgetFolderMark(store.settings, runId);
-      await forgetCount(store.settings, runId);
-      await forgetKeysEnded(store.settings, runId);
       await store.settings.remove(earlierFolderKey(runId));
       await forgetLearningWork(store.settings, runId);
       await forgetKept("run", runId);
@@ -3718,7 +3707,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       await forgetRunLearning(store.settings, agentId);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
       await forgetSourceAuthority(store.settings, agentId);
-      await forgetAgentFolderMark(store.settings, agentId);
       await forgetKept("agent", agentId);
     },
     // The replay runs of its input, its audit's shadow run and a learning run it names (the store's), and its audit's shadow
@@ -4268,7 +4256,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const { handedLaunchSecrets, carriedOf, startSeal, messageSeal } = runLaunchSecrets({
     store, mcpStore, mcpServers, options, stopping, sealKey, getEnv: () => env,
     refuseRunOnePassword: () => refuseRunOnePasswordWhileEarlierRunner(store.runners),
-    saidFor: (runId) => startDeps.earlierRuns!.saidFor(runId),
   });
 
   /** The fetch group a start's request names (fetch-group.ts), as its start's option: written with the run it makes, never
@@ -4597,24 +4584,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
     jsonBody, bodyOf, bytesOf, byHost,
-    runFileSource: (runId, folder, rel) => runFileSource(store, runId, folder, rel, runReadsDeps),
-    paneFileSource: async (dir, folder, rel, spill) => {
-      // What commands run on the disk printed is beside the workspace.
-      const of = await agentFolderMounted(store, dir) ?? (spill ? "unreadable" : undefined);
-      if (of === undefined) return folder;
-      // No one run's: what this server holds, and what each pane of the agent that has not ended holds.
-      const cutValues = async (): Promise<RunCut> => {
-        if (of === "unreadable") return of;
-        const cuts = await Promise.all((await store.runs.livePanes(of.agentId)).map(({ runId }) => runReadsDeps.cutValues(store, runId)));
-        const values = new Set(serverSecrets());
-        for (const cut of cuts) {
-          if (cut === "unreadable") return cut;
-          for (const value of cut.values) values.add(value);
-        }
-        return { values: [...values] };
-      };
-      return checkedFile(store, `workspace of ${dir}`, folder, rel, { cutValues, sealKey });
-    },
   });
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
@@ -4758,7 +4727,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (provider === GO_HOST_LOGIN && !runsOpenCode) continue;
         if ((await loginEgressUnkept(store.runners, store.settings, base, provider).catch(() => "unread")) === undefined) loginProviders.push(provider);
       }
-      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), files_from_run_any_folder: await filesFromRunAnyFolderKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
+      const doc = { ...answer, sandbox, run_isolation: kept, learning_model: servedLearningModel(answer.learning_model, servesConnectedLearning(options.apiOnly === true)), harnesses, workflows: withListedModels(answer.workflows), learning: { ...answer.learning, ...learningKeptOf(options.apiOnly === true, options.launchHook !== undefined) }, tools: withHeld(answer.tools), ...storeSchema, runner_refused: runnerRefused, features: { ...answer.features, files_from_run: await filesFromRunKnown(store.runners).catch(() => false), ...readyRunFeatures, ...(deviceAnswers.length ? { device_answers: deviceAnswers } : {}), ...(liveOn ? { live_location: true } : {}), webhooks: { ...answer.features.webhooks, env: options.envWebhook !== undefined }, push_devices: pushOn, messages: { ...answer.features.messages, ...messageFields, files: messageFiles, revision: revisionMoves, ...(options.apiOnly && messageFields.expect_mode ? { durable_answer: true } : {}) }, computers: { kinds: computerView.kinds.filter((kind) => kind.offered).map((kind) => kind.kind) }, triggers: { ...answer.features.triggers, public_url: Boolean(options.publicUrl) }, claude_login: loginServed, api_keys: { ...answer.features.api_keys, routes: !options.apiOnly }, workspaces: { ...answer.features.workspaces, ...(liveOn ? { routes: [...answer.features.workspaces.routes, ...LIVE_ROUTES.map((route) => route.name)].sort() } : {}), enforced: options.apiOnly === true, required_for_tokens: (options.workspaceTokens ?? []).length > 0, echoed: options.apiOnly === true, accounts: options.apiOnly === true }, tool_quota_check: options.launchHook !== undefined, github_operator: options.launchHook !== undefined, model_login: loginStarts, model_login_providers: loginProviders, model_login_move: loginTaken, model_login_generation: loginStarts, model_login_store: (await modeNow().catch(() => 1)) === 2, message_check: messageChecks.on && (await messageCheckKnown(store.runners).catch(() => false)), run_tool_denies: runToolDenies, run_onepassword: runOnePassword, media_program: mediaReady, inline_media_program: options.apiOnly === true && mediaReady, operator_system: await operatorSystemKnown(store.runners).catch(() => false), egress_open: egressOpenHere(boxAllow, explicitNetwork, computerView, claimRegistry().PROVIDERS), existing_computer: await existingComputersHere().catch(() => false) } };
       // Whom it serves now (serves-others.ts), its API keys as they are counted now among the facts: a key made since its start counts.
       if (readsRemedies({ servesOthers: await servesOthersOf(serverFacts()), writesSecrets: mayHoldSecrets(req) })) return send(res, 200, doc);
       // An unsigned caller reads no variable of the server's by name either; a signed one (an API-only server's backend)
@@ -5098,25 +5067,6 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await triggerApi.handPullRequestEvent(req, res, () => needRun(id));
       case "handWakeEvent":
         return await triggerApi.handWakeEvent(req, res, () => needRun(id));
-      case "endRunKeys": {
-        if (!byHost(req)) throw new ApiError("forbidden", "Which keys of a run ended is taken only from a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller).");
-        const run = await needRun(id);
-        const body = await bodyOf(req);
-        const extra = unknownFields(body, BODY_FIELDS.endRunKeys);
-        if (extra.length) throw invalid(extra);
-        const { sha256 } = body;
-        if (!Array.isArray(sha256) || !sha256.length || sha256.length > KEYS_ENDED_AT_ONCE || !sha256.every((one) => typeof one === "string" && /^[0-9a-f]{64}$/.test(one))) {
-          throw invalid([{ field: "sha256", reason: sha256 === undefined ? "missing" : "wrong_type", message: `sha256 is a list of 1 to ${KEYS_ENDED_AT_ONCE} SHA-256 hashes, each 64 lowercase hex digits.` }]);
-        }
-        const sums = (sha256 as string[]).map((one) => keySum(sealKey, run.id, one));
-        const took = await keyEnded(store, run.id, sums);
-        // By the field each was handed in, never the key or a hash of it.
-        const fields = await heldFields(store, sealKey, run.id, new Set(sums)).catch(() => []);
-        const said = logLine("run_keys_ended", { run: run.id, fields: fields.join(",") || "none", full: String(!took) });
-        log ? log(said) : void process.stderr.write(`agentrun-serve: ${said}\n`);
-        if (!took) throw new ApiError("payload_too_large", "This run keeps no more ended keys: what waits for these goes on waiting.");
-        return send(res, 200, { run_id: run.id });
-      }
       case "raiseRunCap": {
         // The run is read once its body is in, right before the raise row is written: the pause the answer names
         // (raiseFollowUpId) is the one the run stands at when its runner takes that row, never one an earlier raise ended
