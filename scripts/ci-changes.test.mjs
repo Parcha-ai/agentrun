@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { JOBS, jobsFor, outputName } from './ci-changes.mjs';
+import { skipIfMissing } from './test-program.mjs';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const script = join(repo, 'scripts/ci-changes.mjs');
@@ -170,7 +171,8 @@ test('ci.yml: each gated job waits for the changes job and starts on its own out
   assert.equal(jobs['serve-postgres'].if, "needs.plan.outputs.release_only != 'true' && needs.plan.outputs.pg_shards != '[]'");
 });
 
-test('verify needs every job but lean: in the merge queue each must pass, and a pull request may only leave out a job of its own choosing', () => {
+test('verify needs every job but lean: in the merge queue each must pass, and a pull request may only leave out a job of its own choosing', (t) => {
+  if (skipIfMissing('jq', t)) return;
   const { jobs } = parse(readFileSync(join(repo, '.github/workflows/ci.yml'), 'utf8'));
   const { verify } = jobs;
   assert.deepEqual([...verify.needs].sort(), Object.keys(jobs).filter((job) => !['verify', 'lean'].includes(job)).sort());

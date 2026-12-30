@@ -796,6 +796,8 @@ export interface RunMoment {
   /** The same time where this server can't read the run's words too, so its question is withheld: that it asks, and since
    *  when, is none of them. */
   readonly asksSince?: string;
+  /** That question's words, as `pending` says them. */
+  readonly questionWords?: string;
   readonly questions?: Question[];
   readonly ambiguousQuestion?: true;
   /** The run's harness takes a message mid-turn (pi and every workflow run): else a message to a working run follows the
@@ -876,7 +878,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
     ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
-    ...(question?.kind === "question" ? { questionAskedAt: question.asked_at } : {}),
+    ...(question?.kind === "question" ? { questionAskedAt: question.asked_at, questionWords: question.question } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at
       && (!lastAsk || event === lastAsk || !sameRound(event, lastAsk))).length > 1

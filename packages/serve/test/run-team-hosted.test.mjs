@@ -362,9 +362,10 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   const at = await hosted(t);
   /** The lead is told `words`, step by step: kept on its wake, handed to its host, and brought by the host to the lead,
    *  which reads it and ends its turn. Until a wake is brought, the lead's later news waits behind it. */
-  const leadTold = async (words) => {
+  const leadTold = async (words, news) => {
     await until(async () => (await at.store.triggers.firings(teamWakeId(at.lead))).some((one) => String(one.payload).includes(words)), 60_000, `the news is kept: ${words}`);
     const wake = await until(async () => (await at.tick(), at.hook.got.map((one) => one.sent).find((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(words))), 60_000, `the lead is told: ${words}`);
+    assert.deepEqual(wake.news, [news], "its host reads the same as fields");
     const brought = await at.take(wake);
     assert.ok(brought.status < 300, JSON.stringify(brought.body));
     await until(async () => (await at.told(at.lead)).some((text) => text.includes(words)), 60_000, `the lead read: ${words}`);
@@ -376,7 +377,7 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   assert.equal((await at.listed("a")).state, "ended: did not start: team_cap_over: The team's cost cap does not fit $5 more.");
   const offered = async () => (await at.call({ action: "list" })).you_may_start;
   assert.deepEqual((await offered()).map((one) => [one.agent_id, one.last_start_refused]), [["w1", "team_cap_over: The team's cost cap does not fit $5 more."]], "the agent is named with why");
-  await leadTold("A worker you started did not start");
+  await leadTold("A worker you started did not start", { team: "not_started" });
   assert.doesNotMatch(at.news(), /cost cap/, "in fixed words");
   assert.equal(at.sent(undefined).length, 1);
 
@@ -387,13 +388,13 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   at.host.no = undefined;
   const b = await until(async () => (await at.tick(120_000), (await at.store.runs.list({ labels: { started_by: at.lead } }))[0]?.id), 60_000, "started later");
   await follow(at.api, b, ["completed"], { deadlineMs: 60_000 });
-  await leadTold(`Run ${b} ended: completed.`);
+  await leadTold(`Run ${b} ended: completed.`, { run_id: b, ended: "completed" });
 
   at.host.no = { message: answers(409, { code: "team_words_refused", message: "Not sent." }) };
   await at.call({ action: "message", name: "b", content: "bad words" });
   await until(async () => (await at.tick(), (await at.listed("b")).messages_not_delivered), 60_000, "refused");
   assert.deepEqual((await at.listed("b")).messages_not_delivered, ["team_words_refused: Not sent."]);
-  await leadTold("A message in your team was not delivered");
+  await leadTold("A message in your team was not delivered", { team: "not_delivered" });
   assert.equal(at.sent("message").length, 1);
 });
 

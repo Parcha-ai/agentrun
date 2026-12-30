@@ -342,9 +342,10 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
   if (ran.failed !== undefined || !tree || ![tree, ...(git ? [git] : [])].every((line) => line.length === 3 && line.every(isSize))) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
   const [size, bytes, code] = tree as [number, number, number];
   if (size > most) tooMuch(`${Math.floor(most / 1024 / 1024)} MB`);
+  const gitFits = git !== undefined && git[0]! <= most - size;
+  const gitGoes = gitFits && git[2]! <= 1;
   // 1: tar saw a file change as it read it, which may be there as a mix of both; 2: one could not be read, or is gone.
-  if (code > 0) notes.push("Some files changed or went while they were copied.");
-  const gitGoes = git !== undefined && git[0]! <= most - size && git[2]! <= 1;
+  if (code > 0 || (gitGoes && git[2]! > 0)) notes.push("Some files changed or went while they were copied.");
   call.lap("pack");
 
   // Held here whole where there is room: read once, and what is sent is what was checked.
@@ -395,7 +396,8 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
   call.lap("check");
   const copy = { tree: { path: `${tmp}/tree.gz`, bytes, unpacked: size, go: goes }, sum: checked.digest("hex"), ...(held ? { held } : {}) };
   if (gitGoes) return { ...copy, git: { path: `${tmp}/history.gz`, bytes: git![1]!, unpacked: git![0]!, go: new Set(history) } };
-  notes.push(history.length ? "Git's history was too large to copy with the files, so git doesn't work there." : "Git's history was not copied (it is kept outside the repository's folder), so git doesn't work there.");
+  if (gitFits) notes.push("Git's history could not be read whole, so git doesn't work there.");
+  else notes.push(history.length ? "Git's history was too large to copy with the files, so git doesn't work there." : "Git's history was not copied (it is kept outside the repository's folder), so git doesn't work there.");
   return copy;
 }
 

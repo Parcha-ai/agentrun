@@ -1,6 +1,7 @@
 // kyb-documents, a bundled decision-workflow package: its outcomes, each chosen (helpers: template-decision-support.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 
@@ -10,6 +11,7 @@ import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 // different entities (0.3, under the 0.5 fail line) go to a person, since a mismatch is a question, not a forgery; and a
 // registry answer of active held at 0.4 confidence (under 0.7) goes to a person too, however clean the documents.
 test("kyb-documents: a clean, consistent packet is approved, a forged-looking document rejected, and a mismatch between documents or an unsure registry answer sent to a person", { timeout: 240_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const clear = { coi_altered: 0.1, ein_altered: 0.1, bank_altered: 0.1, coi_sealed: 0.9, coi_signed: 0.9, bank_signed: 0.9, same_entity: 0.95, same_state: 0.95, dates_consistent: 0.9 };
   // Parallel's registry answer is keyed on the company its state names; Jev's on the packet's file names.

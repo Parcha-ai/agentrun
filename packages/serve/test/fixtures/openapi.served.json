@@ -63,6 +63,7 @@
         "PATCH /runs/{run_id}",
         "POST /runs/{run_id}/pull-request-events",
         "POST /runs/{run_id}/wake-events",
+        "POST /runs/{run_id}/keys-ended",
         "POST /runs/{run_id}/pause",
         "POST /runs/{run_id}/resume",
         "GET /embedded-device",
@@ -629,6 +630,7 @@
         "Features.operator_system",
         "Features.egress_open",
         "Features.files_from_run",
+        "Features.files_from_run_any_folder",
         "Features.existing_computer",
         "Features.run_files_incomplete",
         "Features.run_mcp_grants",
@@ -655,6 +657,7 @@
         "Features.slack",
         "Features.triggers",
         "Features.launch_hook",
+        "Features.launch_hook_news",
         "Features.email",
         "Features.sdk_runs",
         "Features.agents.revisions",
@@ -10683,6 +10686,94 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          }
+        },
+        "x-agentrun-audience": "machine"
+      }
+    },
+    "/runs/{run_id}/keys-ended": {
+      "post": {
+        "x-agentrun-serve": "runkeysended/1",
+        "operationId": "endRunKeys",
+        "tags": [
+          "runs"
+        ],
+        "summary": "Say which keys handed to a run open nothing any more",
+        "description": "From a server token that names no person: the host that handed a run keys of its own (`model_key`, `keys`, `mcp_auth`) says which of them ended. Say it once a key is refused where it was used. A file a later turn wrote is read once every key the turns before were handed has ended or was handed again. It may come before, while or after the run works another turn, and more than once.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RunId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sha256"
+                ],
+                "properties": {
+                  "sha256": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}$"
+                    },
+                    "description": "The SHA-256 of each key, in lowercase hex: of the token alone, without an authorization header's scheme."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Taken.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "run_id"
+                  ],
+                  "properties": {
+                    "run_id": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
           }
         },
         "x-agentrun-audience": "machine"
@@ -68441,6 +68532,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `files_from_run` (RunCreate `files_from_run`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1700 or later. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "files_from_run_any_folder": {
+            "type": "boolean",
+            "description": "Whether `files_from_run` takes an earlier run's folder of any kind: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1760 or later. Earlier servers omit this feature.",
+            "x-agentrun-serve": "filesfromrun/2"
+          },
           "existing_computer": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `computer` (RunCreate `computer`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last 30 seconds runs release 0.1.0-beta.1670 or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 `unavailable`, nothing written. Earlier servers omit this feature and refuse the field (422).",
@@ -69013,6 +69109,11 @@
             "type": "boolean",
             "description": "Whether this server has its launch hook (`AGENTRUN_LAUNCH_HOOK_URL` and `AGENTRUN_LAUNCH_HOOK_SECRET`): each trigger firing that would start a run is handed to the hook's host, which decides on it and starts its run, and on a server that serves the run API only (`AGENTRUN_API_ONLY=1`) so is a workspace's repository scan. False on a server with no hook: on one that serves the run API only, nothing is handed to a host, and its start says so in one error-level line, `launch_hook_off`, naming each. Absent on an earlier server, which doesn't say.",
             "x-agentrun-serve": "launchhookstate/1"
+          },
+          "launch_hook_news": {
+            "const": true,
+            "description": "A wake that tells a lead of its workers is handed to the launch hook's host with `news`: each thing that woke the lead, as fields. Absent on an earlier server, which sends the text alone.",
+            "x-agentrun-serve": "launchhooknews/1"
           },
           "email": {
             "type": "object",

@@ -12,7 +12,7 @@ import { ensureTeamWake } from "../dist/team-workers.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startRowId } from "../dist/team.js";
 import { openStore } from "../dist/store/index.js";
-import { isWaitsLine, NOT_STARTED, runNewsLine, waitOverLine, wakesLead, workerWaitsLine } from "../dist/wake-run.js";
+import { isWaitsLine, newsAsTold, newsAttrs, newsOf, NOT_STARTED, runNewsLine, waitOverLine, wakesLead, workerWaitsLine, workerWaitsNews } from "../dist/wake-run.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -220,6 +220,23 @@ test("which waits of a worker wake its lead: its question and a turn that broke 
   for (const kind of ["approval", "budget", "browser", "computer", "question", "model_key_spent", "model_login"]) assert.match(workerWaitsLine("w", kind), /^w waits for its person: [a-z ]+\.$/, kind);
   assert.equal(waitOverLine(workerWaitsLine("a waits for its person 2", "budget")), "a waits for its person 2 no longer waits for its person.");
   assert.ok(isWaitsLine(workerWaitsLine("w")) && !isWaitsLine(runNewsLine("r", "input_required", "question")) && !isWaitsLine(runNewsLine("r", "completed")));
+});
+
+test("the news of a lead's wakes as fields: one for each firing, in order, or none when a firing of an earlier version is among them", () => {
+  const [capped, asks, gone] = [{ run_id: "r", ended: "failed", capped: true }, { run_id: "s", waits: "question" }, { team: "not_started" }];
+  assert.deepEqual(newsOf([capped, gone, asks, gone].map(newsAttrs)), [capped, gone, asks, gone], "two starts refused are two");
+  // A firing written before they were kept holds its line alone.
+  for (const earlier of [null, undefined, {}, { closed: "true" }]) assert.equal(newsOf([newsAttrs(capped), earlier]), undefined);
+  assert.equal(newsOf([]), undefined);
+});
+
+test("a lead's news as fields says what its text says: each worker that waits for its person as it stands now, one that was heard and waits no more left out", () => {
+  const ended = { run_id: "r", ended: "completed" }, asks = { run_id: "s", waits: "question" }, broke = { run_id: "t", waits: "stopped" };
+  const heard = [ended, workerWaitsNews("a", "budget"), asks, broke].map(newsAttrs);
+  assert.deepEqual(newsAsTold(heard, [{ run: "b", kind: "approval" }, { run: "c" }]), [ended, asks, broke, { run_id: "b", waits: "approval" }, { run_id: "c", waits: "person" }]);
+  assert.deepEqual(newsAsTold(heard, []), [ended, asks, broke]);
+  assert.deepEqual(newsAsTold(heard), newsOf(heard), "as it was heard");
+  assert.equal(newsAsTold([...heard, {}], [{ run: "b", kind: "approval" }]), undefined, "a list that is there names every line");
 });
 
 test("the last open worker at its spend cap wakes its lead once, by its name and why; after a raise its end does", { timeout: 240_000 }, async (t) => {
