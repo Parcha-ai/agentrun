@@ -1203,6 +1203,23 @@ test("a folder that can't be read and held nothing saved rules out the archives 
 	assert.equal(written(sink).length, 6);
 });
 
+test("a folder that held nothing saved and whose own listing fails another way fails the sync with that code, before anything is read, written or removed", async () => {
+	for (const code of ["timeout", "unreachable"]) {
+		const { state, sink, client, sync } = overCap(sorted([dir("was"), file("was/a"), file("old")]));
+		assert.equal((await sync.baseline()).ok, true);
+		const { call } = client;
+		let fails = true;
+		client.call = (method, params) => (method === "files.list" && params.path === "/workspace/n/own" ? (fails ? { ok: false, error: { code, message: "no answer" } } : { ok: true, value: { entries: [], truncated: false } }) : call(method, params));
+		state.entries = sorted([dir("n"), dir("n/own", 0o700), ...many("n/src", 6), file("was")]);
+		const { error } = await sync.sync();
+		assert.deepEqual([error.code, error.message], [code, "files.list of /workspace/n/own: no answer"]);
+		assert.deepEqual([sink.calls, state.reads, state.tars], [[], [], []]);
+		fails = false;
+		assert.equal((await sync.sync()).ok, true);
+		assert.equal(written(sink).length, 7);
+	}
+});
+
 test("a folder that can't be read at the depth a listing ends at is left out alone too, though its own listing is refused", async () => {
 	const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join("/");
 	const parents = Array.from({ length: 16 }, (_, i) => dir(deep.split("/").slice(0, i + 1).join("/")));
@@ -1247,6 +1264,25 @@ test("the baseline of a folder that holds such a name is taken without it: the n
 	state.entries = [file("a\\b"), file("n"), file("p")];
 	assert.equal((await sync.sync()).error.message, keptOut(`"a\\\\b" (${BACKSLASH})`));
 	assert.deepEqual(written(sink), ["n"]);
+});
+
+test("while a name holds deletes back, a saved folder or file replaced by another kind stays as it was saved, its place named; one that held no file is replaced; the name mended, all are", async () => {
+	const { state, sink, sync } = overCap(sorted([...many("was-dir", 2), file("was-file"), dir("empty")]));
+	assert.equal((await sync.baseline()).ok, true);
+	const put = sink.put;
+	sink.put = async (path, body) => (path.startsWith("was-") ? { ok: false, error: { code: "timeout", message: "no answer" } } : put(path, body));
+	const now = [file("was-dir"), dir("was-file"), file("was-file/in"), file("empty"), file("n")];
+	state.entries = sorted([...now, file("a\\b")]);
+	const { error } = await sync.sync();
+	assert.deepEqual([written(sink, "remove"), written(sink).sort()], [["empty"], ["empty", "n"]]);
+	const kept = (kind) => `the saved copy holds a ${kind} of that name, which is kept until the others are mended`;
+	assert.equal(error.message, keptOut(`"a\\\\b" (${BACKSLASH}), "was-dir" (${kept("folder")}), "was-file/" (${kept("file")})`));
+	assert.deepEqual(["was-dir", "was-file", "was-file/in", "empty", "n"].map((path) => error.unsaved.left(path)), [true, true, true, false, false]);
+	sink.put = put;
+	state.entries = sorted([...now, file("ab")]);
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(written(sink, "remove").slice(1).sort(), ["was-dir", "was-dir/f000000", "was-dir/f000001", "was-file"]);
+	assert.deepEqual(written(sink).slice(2).sort(), ["ab", "was-dir", "was-file/in"]);
 });
 
 test("a path outside the synced folder still refuses the whole sync, a backslash in it or not", async () => {

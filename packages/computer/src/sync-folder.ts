@@ -215,12 +215,13 @@ function unsavedWords(paths: readonly string[]): string {
 	return `${names.join(", ")}${paths.length > names.length ? ` and ${paths.length - names.length} more` : ""} ${one ? "is" : "are"} not saved; files deleted since are kept in the saved copy until ${one ? "it is" : "they are"}`;
 }
 
-/** An entry no sync can keep, whatever its size: `problem`, what its name holds that no sink takes (none: a directory the
- *  computer's user can't read); `inside`, how many of the listing's entries are under it; `bytes`, what its files hold. */
+/** An entry no sync can keep, whatever its size: `problem`, what its name holds that no sink takes; `holds`, what the sink
+ *  holds in its place while deletes wait for the others (neither: a directory the computer's user can't read); `inside`, how many of the listing's entries are under it; `bytes`, what its files hold. */
 interface Unkept {
 	readonly path: string;
 	readonly dir: boolean;
 	readonly problem?: string;
+	readonly holds?: "file" | "folder";
 	inside: number;
 	bytes: number;
 }
@@ -237,7 +238,12 @@ function quoted(path: string, end: string): string {
 
 /** Entries no sync can keep, by name: why each is not saved, and what mends it. */
 function unkeptWords(entries: readonly Unkept[]): string {
-	const shown = entries.slice(0, 3).map(({ path, dir, problem }) => `${quoted(path, dir ? "/" : "")} (${problem === undefined ? "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it" : `its name ${problem}: rename or remove it`})`);
+	const why = ({ problem, holds }: Unkept) => {
+		if (problem !== undefined) return `its name ${problem}: rename or remove it`;
+		if (holds !== undefined) return `the saved copy holds a ${holds} of that name, which is kept until the others are mended`;
+		return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+	};
+	const shown = entries.slice(0, 3).map((one) => `${quoted(one.path, one.dir ? "/" : "")} (${why(one)})`);
 	return `${shown.join(", ")}${entries.length > shown.length ? ` and ${entries.length - shown.length} more` : ""}`;
 }
 
@@ -248,6 +254,22 @@ function unkeptAt(path: string): string | undefined {
 	const parts = path.split("/");
 	if (parts.some((part) => part === "" || part === "." || part === "..")) return "";
 	return parts.slice(0, parts.findIndex((part) => folderPathProblem(part) !== undefined) + 1).join("/");
+}
+
+/** The topmost entries of `listing` that stand where `manifest` holds a file, or a directory with one under it, of another kind. */
+function replacingSaved(listing: ReadonlyMap<string, FileEntry>, manifest: ReadonlyMap<string, Known>): Unkept[] {
+	const retyped = [...listing].filter(([path, entry]) => manifest.has(path) && manifest.get(path)?.type !== entry.type);
+	if (retyped.length === 0) return [];
+	const holding = new Set([...manifest].filter(([, known]) => known.type === "file").flatMap(([path]) => [path, ...ancestorsOf(path)]));
+	const found = new Map<string, Unkept>();
+	for (const [path, entry] of retyped) {
+		if (holding.has(path)) found.set(path, { path, dir: entry.type === "dir", holds: manifest.get(path)?.type === "dir" ? "folder" : "file", inside: 0, bytes: 0 });
+	}
+	for (const path of listing.keys()) for (const dir of ancestorsOf(path)) {
+		const one = found.get(dir);
+		if (one !== undefined) one.inside++;
+	}
+	return [...found.values()];
 }
 
 /** A folder, or files of one (`files`), a sync over a cap left out: by the folder's path ("" the synced folder itself). */
@@ -795,10 +817,17 @@ export class FolderSync {
 			signal,
 		);
 		if (!unreadable.ok) return unreadable;
-		const unkept: readonly Unkept[] = [...got.value.unkept, ...unreadable.value.map((path) => ({ path, dir: true, inside: 0, bytes: 0 }))];
+		const unkept: Unkept[] = [...got.value.unkept, ...unreadable.value.map((path) => ({ path, dir: true, inside: 0, bytes: 0 }))];
 		// Its own entry too, so the sink keeps the mode it was saved with: one shut would shut it for a later claim.
-		const readable = unreadable.value.length === 0 ? listed : new Map(listed);
+		let readable = unreadable.value.length === 0 ? listed : new Map(listed);
 		for (const path of unreadable.value) (readable as Map<string, FileEntry>).delete(path);
+		// Nor is what is saved deleted to make room for an entry of another kind: that one waits as the deletes do.
+		const replacing = unkept.length === 0 ? [] : replacingSaved(readable, manifest);
+		if (replacing.length > 0) {
+			unkept.push(...replacing);
+			const waits = new Set(replacing.map(({ path }) => path));
+			readable = new Map([...readable].filter(([path]) => !atOrUnder(path, waits)));
+		}
 
 		// Over a cap, or with an entry no sync can keep, what fits is saved and nothing is deleted: what an earlier sync saved
 		// stays, there or gone, and so does what is under a directory left out.
@@ -819,6 +848,20 @@ export class FolderSync {
 		const heavy = got.value.unkept.reduce((sum, { bytes }) => sum + bytes, 0) > SYNC_WINDOW_BYTES ? got.value.unkept.flatMap(({ path }) => ancestorsOf(path)) : [];
 		/** The directories no archive takes whole, downloaded or not; `cut` below has those over a file being written too. */
 		const never = new Set([...(over?.cut ?? NO_PATHS), ...shut, ...heavy]);
+		/** Whether a file is listed as another than the one saved, and whether one listed as saved is due its second read. */
+		const differs = (path: string, entry: FileEntry) => {
+			const known = manifest.get(path);
+			return known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs;
+		};
+		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
+		// One that can't be read ends such an archive too where nothing of it was saved, so it is looked for beside what is
+		// read, before anything is written. Only one whose mode shuts someone out is asked for: any other can be read.
+		const beside = new Set<string>();
+		for (const [path, entry] of listing) if (entry.type === "file" && (differs(path, entry) || due(path))) for (const dir of ancestorsOf(path)) beside.add(dir);
+		const hidden = [...listing].filter(([path, entry]) => entry.type === "dir" && !holdsNow.has(path) && !heldBefore.has(path) && (closed.has(path) || (entry.mode & 0o555) !== 0o555) && ancestorsOf(path).some((dir) => beside.has(dir))).map(([path]) => path);
+		const alsoShut = await this.#unreadable(hidden, closed, signal);
+		if (!alsoShut.ok) return alsoShut;
+		for (const path of alsoShut.value) for (const dir of [path, ...ancestorsOf(path)]) never.add(dir);
 
 		// What changed: a type that differs is removed first, with what the manifest holds under it.
 		// Each test below walks a path's ancestors against a set, never a list of directories against every path: a sync runs
@@ -846,14 +889,12 @@ export class FolderSync {
 		const open = (path: string) => stuck.size === 0 || !atOrUnder(path, stuck);
 
 		const newDirs = new Set([...listing].filter(([path, entry]) => entry.type === "dir" && manifest.get(path)?.type !== "dir" && open(path)).map(([path]) => path));
-		const due = (path: string) => manifest.get(path)?.settled === false && at - (this.#racy.get(path) ?? Number.POSITIVE_INFINITY) >= RACY_MS;
 		let files: [string, FileEntry][] = [];
 		// Those the listing shows as they were saved, due their second read alone.
 		let again: [string, FileEntry][] = [];
 		for (const [path, entry] of listing) {
 			if (entry.type !== "file" || !open(path) || unsaved.has(path) || moving.has(path)) continue;
-			const known = manifest.get(path);
-			if (known?.type !== "file" || known.size !== entry.size || known.mtimeMs !== entry.mtimeMs) files.push([path, entry]);
+			if (differs(path, entry)) files.push([path, entry]);
 			else if (due(path)) again.push([path, entry]);
 		}
 		// Few bytes are read with the rest. More are summed in the computer while the rest is read, and only one whose sum is
@@ -861,15 +902,6 @@ export class FolderSync {
 		if (again.reduce((sum, [, entry]) => sum + entry.size, 0) < SUMMED_BYTES) {
 			files.push(...again);
 			again = [];
-		}
-		// One that can't be read ends such an archive too where nothing of it was saved, so it is looked for beside what is
-		// read. Only one whose mode shuts someone out is asked for: any other can be read.
-		const beside = new Set([...files, ...again].flatMap(([path]) => ancestorsOf(path)));
-		const hidden = [...listing].filter(([path, entry]) => entry.type === "dir" && !holdsNow.has(path) && !heldBefore.has(path) && (closed.has(path) || (entry.mode & 0o555) !== 0o555) && ancestorsOf(path).some((dir) => beside.has(dir))).map(([path]) => path);
-		if (hidden.length > 0) {
-			const found = await this.#unreadable(hidden, closed, signal);
-			// Not told, an archive above one stops at it, and what it did not reach is read file by file.
-			if (found.ok) for (const path of found.value) for (const dir of [path, ...ancestorsOf(path)]) never.add(dir);
 		}
 		const cut: ReadonlySet<string> = above.size > 0 ? new Set([...never, ...above]) : never;
 		// A new directory whose parent is no new one is pulled whole, as one tar, where it holds a file: each file is filed
@@ -1216,8 +1248,9 @@ export class FolderSync {
 	}
 
 	/** Of `dirs`, the ones a files.list of their own refuses: unreadable, so what the listing left out of them is unknown.
-	 *  One of `closed` refused already, in the listing. One gone since the listing (not_found, not_dir) holds nothing, and is not one. A call that failed any other way (the
-	 *  computer away, the signal aborted) says nothing of its directory, and is the answer. */
+	 *  One of `closed` refused already, in the listing. One gone since the listing (not_found, not_dir) holds nothing, and
+	 *  is not one. A call that failed any other way (the computer away, the signal aborted) says nothing of its directory,
+	 *  and is the answer. */
 	async #unreadable(dirs: readonly string[], closed: ReadonlySet<string>, signal?: AbortSignal): Promise<Result<string[]>> {
 		const slots = new Slots(IN_FLIGHT);
 		const listed = await Promise.all(
