@@ -45,8 +45,12 @@ export class WorkspaceError extends Error {
   readonly words: string | undefined;
   /** An exec's whose command was followed to its end and whose folder was then not saved (attach.ts): what it answers
    *  when the save is good. An own field only where there is one, and enumerable, so it crosses the run's channel. It
-   *  holds the command's output as written, so no print of the error shows it. */
+   *  holds the command's output as written, so no print of the error shows it (`unprinted`). What reads the field, as
+   *  JSON.stringify or a spread does, still has it. */
   declare readonly ran?: ExecResult;
+  /** The fields no print of the error may show: each is an accessor, made so by the constructor, and by the run's channel
+   *  on the side it hands the error to (run-channel.ts). */
+  static readonly unprinted: readonly string[] = ["ran"];
   constructor(code: WorkspaceErrorCode, message: string, options?: { path?: string; cause?: unknown; words?: string; ran?: ExecResult }) {
     super(message, options?.cause === undefined ? undefined : { cause: options.cause });
     this.name = "WorkspaceError";

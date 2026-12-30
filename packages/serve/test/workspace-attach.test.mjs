@@ -1309,6 +1309,9 @@ test("attached: the output a failed save's error carries is in no print of it, n
   const crossed = await rejection(sh(files, command));
   assert.ok(crossed instanceof WorkspaceError, String(crossed));
   assert.deepEqual([crossed.ran.stderr, crossed.ran.code, Buffer.from(crossed.ran.stdout).toString()], [MADE_UP, 3, MADE_UP]);
-  unshown(crossed, {}, "the error across the channel");
-  unshown(await around({ ...workspace, exec: (argv, options) => files.exec(argv, options) }), {}, "the ExecutionError around it, across the channel");
+  const rewrapped = await around({ ...workspace, exec: (argv, options) => files.exec(argv, options) });
+  for (const customInspect of [true, false]) {
+    unshown(crossed, { customInspect }, "the error across the channel");
+    unshown(rewrapped, { customInspect }, "the ExecutionError around it, across the channel");
+  }
 });
