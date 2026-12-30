@@ -37,7 +37,7 @@ export type Team = { workers: Run[]; /** Those that have no run (startsOf). */ s
  *  sleeping one wakes by itself). The archived ones, whose cost is the team's too, and the rows of its starts (each worker's
  *  task, and the starts that have no run) are read when the page opens and each time the lead starts or ends a turn
  *  (`live` changes), those rows for a new worker too, and on the clock only while a start
- *  is under way. A read that failed keeps the last answer, and says so (`failed`). None is read while
+ *  is under way or the lead works, which may start another. A read that failed keeps the last answer, and says so (`failed`). None is read while
  *  `on` is false: a run that leads nobody costs nothing. */
 export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): Team {
   const [listed, setListed] = useState<Run[]>([]);
@@ -89,8 +89,10 @@ export function useTeam(v2: Client, lead: string, on: boolean, live: boolean): T
   useEffect(() => {
     if (!on) return;
     let mine = true;
-    const read = async () => { if (starting && document.hidden) return; const { triggers } = await v2.listTriggers(); if (mine) setRows(triggers); };
-    const stop = starting ? pollSettled(read, SOON_MS) : readOnce(read);
+    // A hidden page rests its clock; its first read still comes, or its tiles would have no tasks.
+    let had = false;
+    const read = async () => { if (had && document.hidden) return; const { triggers } = await v2.listTriggers(); had = true; if (mine) setRows(triggers); };
+    const stop = starting || live ? pollSettled(read, starting ? SOON_MS : LATER_MS) : readOnce(read);
     return () => { mine = false; stop(); };
   }, [lead, on, live, more, starting, again]); // eslint-disable-line react-hooks/exhaustive-deps
   return { workers, starts, tasks: tasksOf(rows ?? [], lead), failed, reload: useCallback(() => setAgain((n) => n + 1), []) };

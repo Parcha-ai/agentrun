@@ -7,7 +7,8 @@
 // claims, as a vendor's account does; the clock is the test's.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -1017,9 +1018,10 @@ for (const placed of [false, true]) test(`a paused Archil agent box resumes, det
   assert.deepEqual(calls, [[region, key], [region, key], [region, key]]);
 });
 
-async function parkedRegionalBox(t) {
+async function regionalBox(t, log, before, close) {
   const { withArchilRegion } = await import("../dist/archil-settings.js");
   const region = "aws-us-east-1", key = "fake-regional-key";
+  let disk;
   const defaults = { region: "gcp-us-central1", s3Url: "https://s3.default.example" };
   const control = archilControlFetch({ region, strict: true, disks: [{ id: DISK }] });
   const one = await server({ mode: 2, setting: { provider: "archil", kind: "sandbox" }, groups: ["exec", "files", "processes"], keys: { ARCHIL_API_KEY: DEFAULT_KEY } });
@@ -1029,24 +1031,158 @@ async function parkedRegionalBox(t) {
   await store.settings.put(agentDiskKey("agent-1"), { diskId: DISK, region, scope: { kind: "agent", id: "agent-1" } });
   const claim = await archilClaim({ settings: defaults, keys: store.sealedKeys, sealKey, env, signal: new AbortController().signal,
     run: { agentId: "agent-1", store }, mount: { runId: "run-1", epoch: 3, ttlMs: MOUNT_TTL_MS },
-    control: { fetch: control.fetch }, makeDisk: options => Object.assign(new FakeArchilDisk(), { id: options.disk }) });
+    control: { fetch: control.fetch }, makeDisk: options => (disk = Object.assign(new FakeArchilDisk(), { id: options.disk })) });
   const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: "run-1", archil: claim, redact: Object.assign(text => text, { heldValues: () => [] }) });
   t.after(async () => { await opened.end(); claim.release(); });
   const made = [];
   const providers = { archil: options => { made.push([options.region, options.apiKey]); return one.account.provider; } };
-  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true,
+  await before?.(one);
+  const computer = await one.claim(3, { providers, workspace: opened.workspace, startNow: true, ...(log ? { log } : {}), ...(close ? { close } : {}),
     settings: withArchilRegion({}, claim), ...archilMount(claim) });
   assert.deepEqual(made, [[region, key]]);
   const mount = one.account.computers.get("c1").mount;
   assert.equal(mount.region, region);
   assert.equal(mount.disk, DISK);
   assert.ok(!JSON.stringify(mount).includes(key), "the mount holds only the minted credential");
+  return { one, store, sealKey, env, control, defaults, region, key, made, providers, computer, disk, claim, workspace: opened.workspace };
+}
+
+async function parkedRegionalBox(t) {
+  const { computer, ...box } = await regionalBox(t);
+  const { store, region, key } = box;
   assert.equal(await computer.park("approval"), true);
   const kept = await readKept(store.settings, "run-1");
   assert.deepEqual([kept.disk, kept.region], [DISK, region]);
   assert.ok(!JSON.stringify(kept).includes(key));
-  return { one, store, sealKey, env, control, defaults, region, key, made, providers };
+  return box;
 }
+
+test("a runner's shutdown keeps a computer that mounts the folder also where its modes and links could not be recorded: the next claim takes the same one back, or says it was replaced where it no longer answers, and a park for another reason keeps nothing", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  for (const [cause, kept, answers] of [["shutdown", true, true], ["shutdown", true, false], ["approval", false]]) {
+    const lines = [];
+    const { one, computer, disk, claim, workspace, providers } = await regionalBox(t, (line) => lines.push(line));
+    const refused = [];
+    disk.putObject = async (name) => { refused.push(name); throw new FakeDiskError(503, "ServiceUnavailable", "the disk is away"); };
+    // A mode of its own, so there is something to record.
+    one.account.computers.get("c1").plant?.file("/workspace/run.sh", "x", 0o755);
+    if (kept) assert.equal(await computer.park(cause), true);
+    else await assert.rejects(computer.park(cause), /modes and links were not recorded/);
+    assert.ok(refused.length > 0, "the record was tried");
+    assert.deepEqual(deletes(one.account), kept ? [] : ["c1"], cause);
+    const said = lines.filter((line) => line.includes("event=mount_kept_unrecorded"));
+    assert.equal(said.length, kept ? 1 : 0, cause);
+    if (!kept) continue;
+    assert.match(said[0], /event=mount_kept_unrecorded run=run-1 provider=archil level=warn code=[a-z_]+$/);
+    delete disk.putObject;
+    if (!answers) one.account.computers.delete("c1");
+    const next = await one.claim(5, { providers, workspace, startNow: true, hadComputer: async () => true, settings: withArchilRegion({}, claim), ...archilMount(claim) });
+    assert.deepEqual([creates(one.account), next.replaced], answers ? [["c1"], undefined] : [["c1", "c2"], { kind: "sandbox", folder: "archil" }]);
+    await next.release();
+  }
+});
+
+/** `account` as a vendor whose box runs real processes, whose pause freezes them, to the resume (attach), and whose
+ *  connection drops what is still on its way once it is closed: a signal takes `lineMs` to arrive. */
+async function freezing(t, account, lineMs = 100) {
+  const { streamingSandbox } = await import("./fixtures/streaming-sandbox.mjs");
+  const { provider, computer } = account;
+  const box = streamingSandbox(scratch());
+  t.after(() => box.release());
+  for (const [method, answer] of Object.entries(box.computer.computer.overrides)) if (method.startsWith("process.")) computer.overrides[method] = answer;
+  // As computerd's: the signal goes to the command's whole group.
+  computer.overrides["process.signal"] = ({ id, signal }) => {
+    const one = computer.overrides["process.list"]({}).processes.find((entry) => entry.id === id);
+    if (one?.running) process.kill(-one.pid, `SIG${signal}`);
+    return {};
+  };
+  const running = async () => (await computer.client.call("process.list", {})).value.processes.filter((one) => one.running);
+  const all = async (signal) => { for (const { pid } of [...(await running()), ...execs]) process.kill(-pid, signal); };
+  // A run of its own (exec.run), as computerd's client has it: a cancelled one is answered `aborted` at once, its whole group
+  // is told to end once the cancel has arrived, and `late` is told once it has ended.
+  const execs = new Set();
+  const exec = ({ argv }, { signal, late } = {}) => new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), { detached: true, stdio: "ignore" });
+    execs.add(child);
+    child.once("exit", (exitCode) => {
+      execs.delete(child);
+      const aborted = { ok: false, error: { code: "aborted", message: "exec.run was cancelled; the program and everything it started were ended" } };
+      if (signal?.aborted) late?.(aborted);
+      else resolve({ ok: true, value: { exitCode, stdout: "", stderr: "", timedOut: false, truncated: false } });
+    });
+    signal?.addEventListener("abort", () => {
+      resolve({ ok: false, error: { code: "aborted", message: "exec.run was aborted" } });
+      setTimeout(() => process.kill(-child.pid, "SIGTERM"), lineMs);
+    }, { once: true });
+  });
+  t.after(() => { for (const { pid } of execs) process.kill(-pid, "SIGKILL"); });
+  const { connect, attach, release, capabilities } = provider;
+  provider.capabilities = () => ({ ...capabilities(), release: ["stop", "delete"], parks: "pause" });
+  provider.connect = async (ref) => {
+    const got = await connect(ref);
+    if (!got.ok) return got;
+    const { client, close } = got.value;
+    let open = true;
+    const call = async (method, ...rest) => {
+      if (method === "process.signal") await new Promise((done) => setTimeout(done, lineMs));
+      if (open && method === "exec.run" && !rest[0].argv?.[2]?.includes("/proc/1/stat")) return exec(...rest);
+      return open ? client.call(method, ...rest) : { ok: false, error: { code: "gone", message: "the connection was closed" } };
+    };
+    return { ok: true, value: { ...got.value, client: { ...client, call }, close: async () => { open = false; await close(); } } };
+  };
+  provider.release = async (ref, how) => {
+    if (how === "stop") await all("SIGSTOP");
+    return release(ref, how);
+  };
+  provider.attach = async (ref, context) => {
+    await all("SIGCONT");
+    return attach(ref, context);
+  };
+  return { running, execs };
+}
+
+test("a command cut by its runner's stop has ended before its Archil sandbox is paused: once the next claim resumes it, nothing of the command runs on", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  const { runHands } = await import("../dist/workspace/run-tools.js");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  let box, closing = false;
+  const { one, computer, claim, workspace, providers } = await regionalBox(t, undefined, async ({ account }) => { box = await freezing(t, account); }, { closing: () => closing });
+  const hands = await runHands(workspace, computer.computer, { mode: 2, noExec: undefined, context: BACKGROUND_CONTEXT });
+  const stop = new AbortController();
+  const cut = hands.workspace.exec(["/bin/sh", "-c", "sleep 2; echo again > ran-on.txt"], { env: { PATH: "/usr/bin:/bin" }, timeoutMs: 60_000, signal: stop.signal }).then(() => "ended", (error) => error);
+  for (const until = Date.now() + 5_000; (await box.running()).length === 0 && Date.now() < until;) await new Promise((done) => setTimeout(done, 20));
+  assert.equal((await box.running()).length, 1, "the command runs");
+  // The stop's bound is over: the loop is left behind and the computer parked at once, the command's own cut still on its way.
+  closing = true;
+  stop.abort(new Error("the runner is closing"));
+  assert.equal(await computer.park("shutdown"), true);
+  const next = await one.claim(5, { providers, workspace, startNow: true, hadComputer: async () => true, settings: withArchilRegion({}, claim), ...archilMount(claim) });
+  assert.deepEqual([creates(one.account), next.replaced], [["c1"], undefined], "the same sandbox");
+  assert.deepEqual((await box.running()).map(({ argv }) => argv.at(-1)), [], "the cut command does not run on in it");
+  await cut;
+  await next.release();
+});
+
+test("a run of the computer's own (exec.run) cut by its runner's stop has ended by the time the release goes on, and nothing of it runs in the paused and resumed sandbox", async t => {
+  const { withArchilRegion } = await import("../dist/archil-settings.js");
+  let box, closing = false;
+  const { one, computer, claim, workspace, providers } = await regionalBox(t, undefined, async ({ account }) => { box = await freezing(t, account); }, { closing: () => closing });
+  const [stop, late] = [new AbortController(), join(scratch(), "late.txt")];
+  const cut = computer.computer.computer.client.call("exec.run", { argv: ["/bin/sh", "-c", `sleep 1; echo late > ${late}`], timeoutMs: 60_000 }, { signal: stop.signal });
+  assert.equal(box.execs.size, 1, "it runs");
+  closing = true;
+  stop.abort(new Error("the runner is closing"));
+  const ended = await computer.endCommands();
+  assert.equal(box.execs.size, 0, "it has ended before the last save");
+  assert.deepEqual(ended.map((one) => one.ended), ["stopped"]);
+  assert.equal(await computer.park("shutdown"), true);
+  const next = await one.claim(5, { providers, workspace, startNow: true, hadComputer: async () => true, settings: withArchilRegion({}, claim), ...archilMount(claim) });
+  assert.deepEqual([creates(one.account), next.replaced], [["c1"], undefined], "the same sandbox");
+  await new Promise((done) => setTimeout(done, 1_300));
+  assert.equal(existsSync(late), false, "what it would have written is never written");
+  assert.equal((await cut).error.code, "aborted");
+  await next.release();
+});
 
 test("a claim that loses the run before changing regions leaves the parked box and its mount for the new claim", async t => {
   const { withArchilRegion } = await import("../dist/archil-settings.js");

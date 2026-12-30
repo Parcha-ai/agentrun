@@ -103,6 +103,7 @@ import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
 import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import type { CutCommand, RunnerClose } from "./open-commands.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -112,6 +113,8 @@ import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
 import type { RunEgress } from "../run-egress.js";
+import type { ComputerAsk } from "../learning-judge.js";
+import type { ExistingBounds } from "./existing-for-claim.js";
 
 /** Whose claim a run's computer is made for: the run, the claim's epoch, the server whose run it is (its id, serverIdOf:
  *  a run id is a caller's, one run's within one server's store alone), and when the run's row was made (its started_at,
@@ -212,6 +215,8 @@ export interface ComputerForClaimDeps {
   readonly noExec: string | undefined;
   /** The computer module's kind registry (or --faux's). */
   readonly kinds: KindRegistry;
+  /** The runner's own close, as the claim's running commands are ended by it (open-commands.ts). Absent: they are not. */
+  readonly close?: RunnerClose;
   /** The server's seal key: absent, no key is opened, so a provider that needs one is refused in words. */
   readonly sealKey: Buffer | undefined;
   readonly providers: ProviderMakers;
@@ -348,6 +353,12 @@ export interface ComputerForClaimDeps {
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
   readonly turnedOff?: string;
+  /** Asks the server's host for a machine it made that a run needs and that does not run (existing-for-claim.ts). Absent:
+   *  there is no host to ask. */
+  readonly askComputer?: ComputerAsk;
+  /** How long such a machine is waited for, and how often its answers are said. Default: existing-computer.ts's and
+   *  existing-for-claim.ts's. */
+  readonly existingBounds?: ExistingBounds;
   /** The clock a kept computer's time is read by (computer-kept.ts), and its computers' intervals are written on
    *  (computer-intervals.ts). Default Date.now. */
   readonly now?: () => number;
@@ -408,6 +419,11 @@ export interface ClaimComputer {
    *  and a refused one never pauses the run; the settle books the time since the last booking (ComputeMeter.ending).
    *  Absent where nothing is metered, as `settle` is. */
   ending?(): void;
+  /** Ends the commands the run's calls have running in this computer, and sees them ended, as the runner that holds the
+   *  claim closes (open-commands.ts): asked before the folder's final sync, and again by the park. What became of each, in
+   *  5 s at most, once a claim; nothing where the runner isn't closing, or the claim is lost. Absent: a claim with no
+   *  computer of its own that runs any. */
+  endCommands?(): Promise<readonly CutCommand[]>;
   /** Strict durable folder sync for project checkpoints; distinct from metering settlement. */
   syncProject?(signal?: AbortSignal): Promise<void>;
   /** A synced folder's final sync (`provider`: the computer's), made once before the run's end or park is written (the
@@ -625,7 +641,7 @@ export async function settingOf(launch: Pick<ClaimLaunch, "computer" | "revision
  *  computerDenied): the revision's grants and tool settings (with the run's own denies over them) over the server's, as
  *  the run's gate reads them. `shell`: where
  *  the run's shell would be with it. An embedded device requires a readable grant before acquisition. */
-async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
+export async function deniedKind(launch: ClaimLaunch, setting: ComputerSetting, store: Pick<Store, "agents"> & { readonly settings?: Store["settings"] }, shell: ShellPlace): Promise<string | undefined> {
   const unavailable = setting.kind === "embedded" ? setting.kind : undefined;
   if (setting.kind === "none" || !store.settings || !launch.revisionId) return unavailable;
   const revision = await store.agents.revision(launch.revisionId);
@@ -3364,7 +3380,7 @@ export async function computerForClaim(
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
-    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}) });
+    started = await resolved.start({ workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
   } catch (error) {
     await startFailed(error);
     throw error;
@@ -3469,7 +3485,8 @@ export async function computerForClaim(
   /** This runner's hand-over for what this claim would keep, where it is a machine that dials (never this host's). */
   const handoverOf = (keeps: ReturnType<typeof keepsNow>): DialHandover | undefined => (keeps?.pinned === true && keeps.dials ? deps.dialHandover : undefined);
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
-   *  that does not land keeps nothing), then the keep's end stamped on the store's clock (the one the claim rule's pin,
+   *  that does not land keeps nothing, but at a runner's shutdown), then the keep's end stamped on the store's clock (the one
+   *  the claim rule's pin,
    *  every claim's take-back and every janitor judge it by: a runner whose clock is off from the store's never moves it)
    *  and the row written, never over a row pinned to another runner still there (keepKept: that runner's end compares
    *  it). What is written in the folder after the delta landed is the disk's only if a claim takes it back (pullFolder).
@@ -3490,7 +3507,8 @@ export async function computerForClaim(
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
       // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
-      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before.
+      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before; a shutdown keeps its
+      // computer whatever that answered, since the folder is on it, and the next claim's end records them.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
@@ -3502,7 +3520,13 @@ export async function computerForClaim(
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
           if (cause !== "shutdown") return undefined;
         }
-      } else if (started.sync && !(await started.sync()).ok) return undefined;
+      } else if (started.sync) {
+        const recorded = await started.sync();
+        if (!recorded.ok) {
+          if (cause !== "shutdown") return undefined;
+          (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: recorded.error.code }));
+        }
+      }
       try {
         const at = await storeClock();
         const stamped = now();
@@ -3538,6 +3562,7 @@ export async function computerForClaim(
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
+    ...(started.endCommands ? { endCommands: started.endCommands } : {}),
     ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
@@ -3604,6 +3629,9 @@ export async function computerForClaim(
         await release();
         return false;
       }
+      // A command still running would go on in the kept computer behind the run's next claim: ended already by the release's
+      // own step (endCommands, runner/final-sync.ts), or here, where that step was cut or never came.
+      if (cause === "shutdown") await started.endCommands?.();
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.

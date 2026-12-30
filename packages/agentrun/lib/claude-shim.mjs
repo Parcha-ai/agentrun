@@ -610,7 +610,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
 
   const dial = async () => {
     let asked = false;
-    let tries = 0; // for a turn that waits for the wake, since the last session
+    let tries = 0; // wake retries since the last session
     while (!shut) {
       let ws;
       try {
@@ -626,14 +626,13 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
           atCap = waits;
           // A turn that waits for the wake is answered now: no session comes before the cap is raised.
           if (atCap) for (const resolve of live.splice(0)) resolve();
-          // Tried again by itself while a turn typed here waits for it, a longer pause each time and at once for the next
-          // turn typed; else when asked.
-          if (live.length) {
+          // A stale wake can find the run still paused. Otherwise retry while the session starts,
+          // or at once for a turn typed here. Only a waiting turn asks to wake the run.
+          if (live.length || (!now.paused && !waits)) {
             await Promise.race([untilWoken(), new Promise((resolve) => setTimeout(resolve, Math.min(awayMs * 2 ** tries++, 60_000)).unref())]);
-            asked = true;
+            asked = live.length > 0;
             continue;
           }
-          if (!waits) note(error.message);
           asked = await untilWoken();
           continue;
         }

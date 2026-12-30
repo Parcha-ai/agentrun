@@ -233,6 +233,19 @@ test("a key save takes only the provider's declared names, seals each in the sto
   assert.equal(await routes.saveKeys("nope", {}), undefined, "an unknown provider");
 });
 
+test("a browser that needs a list of hosts is a provider of the registry that Settings lists for no kind, and its keys route answers as an unknown provider's, saving nothing", async (t) => {
+  assert.deepEqual(PROVIDERS.find((one) => one.id === "archil-browser").kinds, [], "in the registry, giving no kind");
+  const { store, routes, built } = await setup(t, { settings: { archilRegion: "aws-us-east-1" }, env: { ARCHIL_API_KEY: "fake-test-key" } });
+  const view = await routes.view();
+  assert.deepEqual(view.kinds.flatMap((kind) => kind.providers).filter((one) => one.id === "archil-browser"), [], "its key set and its region named, still no card");
+  assert.ok(providerOf(view, "sandbox", "archil"), "the sandbox of the same account is listed");
+  assert.equal(await routes.saveKeys("archil-browser", { ARCHIL_API_KEY: "good-a" }), undefined);
+  assert.deepEqual(await store.sealedKeys.all(), [], "nothing saved");
+  assert.equal(await routes.test("archil-browser"), undefined);
+  assert.equal(await routes.choices("archil-browser"), undefined);
+  assert.deepEqual(built, [], "and no provider made");
+});
+
 test("a provider's test opens its saved keys, makes it with them through computer-keys, and reads its account once; failures are its plain words, with no key", async (t) => {
   const { routes, built } = await setup(t, { settings: { modalApp: "runs-app" }, unbuilt: ["browserbase"] });
   assert.deepEqual(await routes.test("e2b"), { ok: false, why: "E2B needs E2B_API_KEY saved: save it in Settings → Computers" });

@@ -22,7 +22,7 @@ const CUT = 'interrupted before they finished';
 
 /** A session's world: `script(who, asked, request)` gives each answer, `who` the work the sub-agent was started with
  *  (`CHILD-a`) and `asked` how many requests of its the model had before this one. */
-async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', search = false, subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
+async function world(t, script, { gate = async () => 'allow', call = async () => 'found', replay = 'never', search = false, tools = [], subagents = { maxThreads: 4, maxDepth: 1 } } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-claude-children-'));
   const w = { asked: [], own: [], ran: [], gated: [], events: [], bodies: [], store: memorySessionStore() };
   const provider = await fakeAnthropic({
@@ -40,7 +40,7 @@ async function world(t, script, { gate = async () => 'allow', call = async () =>
   w.open = async (signal = new AbortController().signal, as = gate) => {
     const adapter = claudeAgentAdapter({ model: MODEL, provider: { origin: provider.url, credential: () => 'provider-secret' }, price: () => 0, sessionsDir: mkdtempSync(join(dir, 's-')), ...(subagents ? { subagents: { ...subagents, ...w.notes } } : {}), ...(search ? { webSearch: true } : {}), attach: true });
     const writer = await w.store.open('s1');
-    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup], context: 'fresh' }, {
+    const session = await adapter.open({ key: 's1', label: 'root', system: ['HOST RULES'], tools: [lookup, ...tools], context: 'fresh' }, {
       // Its log takes a while: what a request waits for is there when it leaves, however slow.
       writer: { ...writer, append: async (records) => { await new Promise((r) => setTimeout(r, w.slow ?? 0)); await w.held?.(); return writer.append(records); } }, signal,
       models: { beforeRequest: async ({ conversation: id }) => { w.asked.push(id); if (id && !JSON.stringify(await w.store.read('s1')).includes(`"id":"${id}","run":`)) w.early = id; return { turn: 0 }; }, afterRequest: async () => {} },
@@ -65,6 +65,25 @@ const completed = async (session) => {
   const end = await session.turnEnd();
   assert.equal(end.status, 'completed', JSON.stringify(end));
 };
+
+test('a tool a sub-agent calls through another one is asked about by its own name, as the sub-agent\'s', { skip, timeout: 60_000 }, async (t) => {
+  const ran = [];
+  const tools = [
+    { name: 'wake', description: 'Wake the run later.', inputSchema: { type: 'object', properties: { action: { type: 'string' } } }, replay: 'safe', call: async ({ action }) => (ran.push(action), { text: 'woken' }) },
+    { name: 'tools_call', description: 'Call a tool by its name.', inputSchema: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } } }, replay: 'safe', nests: true, call: ({ name, args }, { nested }) => nested.call(name, args, 'call') },
+  ];
+  const w = await world(t, async (who, k) => {
+    if (who === MAIN) return k === 0 ? { tools: [spawn('a')] } : { text: 'main rests' };
+    return k === 0 ? { tool: { name: 'mcp__hands__tools_call', input: { name: 'wake', args: { action: 'set' } } } } : { text: 'child done' };
+  }, { tools, gate: async ({ tool, conversation }) => (tool === 'wake' && conversation !== undefined ? { deny: 'The main agent alone.' } : 'allow') });
+  const session = await w.open();
+  await session.send('go');
+  await completed(session);
+  const { id } = w.children().get('a');
+  assert.deepEqual(w.gated.map(({ tool, conversation, nested }) => [tool, conversation, nested]), [['tools_call', id, undefined], ['wake', id, true]]);
+  assert.deepEqual(ran, []);
+  assert.match(w.bodies.filter((one) => one.who === 'CHILD-a').at(-1).text, /The main agent alone/);
+});
 
 for (const background of [true, false]) {
   test(`sub-agents ${background ? 'in the background' : 'their caller waits for'} are told, gated and booked apart, and go on after a restart`, { skip, timeout: 120_000 }, async (t) => {

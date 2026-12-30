@@ -33,7 +33,7 @@ const json = (status, body, headers = {}) =>
 	new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 
 /** A fake browser's state, shared by the vendor that made it and the CDP dialer that drives it. */
-function browsers() {
+export function browsers() {
 	/** url → { alive(): boolean } */
 	const byUrl = new Map();
 	return {
@@ -62,7 +62,7 @@ async function lost(loseCreate, id, init) {
  * URL's HTML becomes the page, and Page.loadEventFired follows the answer, as Chrome sends it) and Runtime.evaluate
  * (the page's title, and #x's text, read from that HTML).
  */
-function cdpDialer(known, knobs) {
+export function cdpDialer(known, knobs) {
 	const dialed = [];
 	const dial = async (url) => {
 		dialed.push(url);

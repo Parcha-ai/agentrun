@@ -416,9 +416,9 @@ test('the documents image recipe (packages/computer/documents: its Dockerfile an
   }
 });
 
-test('the listed browser image recipe (packages/computer/browser: its Dockerfile, install.sh and recipe.mjs) is archived and scanned as text', async t => {
+test('the listed browser image recipe (packages/computer/browser: its Dockerfile, install.sh, recipe.mjs and its types) is archived and scanned as text', async t => {
   const f = await fixture(t);
-  const recipe = ['Dockerfile', 'install.sh', 'recipe.mjs'].map(name => `packages/computer/browser/${name}`);
+  const recipe = ['Dockerfile', 'install.sh', 'recipe.mjs', 'recipe.d.mts'].map(name => `packages/computer/browser/${name}`);
   for (const path of recipe) await f.write(path, '// fixture\n');
   await f.run();
   const receipt = JSON.parse(await readFile(join(f.root, '.release/source-export-receipt.json'), 'utf8'));

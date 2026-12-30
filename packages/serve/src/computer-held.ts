@@ -101,6 +101,9 @@ export type Agentless = {
   readonly cap?: { readonly at: number; readonly seconds: number };
   /** Server-only binding, never part of a provider setting, label or agent revision. */
   readonly heldUsage?: { readonly hostScope: import("./host-scope.js").HostScope; readonly digest: string };
+  /** The network rule its start began with (its first attempt's launch: box_allow, and whether the operator set it). A
+   *  later attempt's launch keeps it, or what this server's own rule still allows of it. */
+  readonly startedWith?: { readonly boxAllow: readonly string[] | "none"; readonly set: boolean };
 };
 
 /** Where a held computer is. */

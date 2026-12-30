@@ -1284,6 +1284,42 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   assert.deepEqual(asked, [false, false, true]);
 });
 
+const PAUSED = "agentrun: the run is paused after 10 minutes with nothing to do. A message wakes it. So does your next message here.";
+
+test("a stale wake while the run is still paused says nothing and waits for the next wake", async (t) => {
+  const { shim, run, notices } = await sessionLost(t, { paused: true });
+  run.leave(1000, "the run is paused");
+  await until(() => shim.paused);
+  shim.woken();
+  await until(() => run.dials >= 2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(run.dials, 2);
+  assert.equal(shim.paused, true);
+  assert.deepEqual(await notices(), [PAUSED]);
+
+  run.now = {};
+  run.back();
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(run.wakes, [false, false, false]);
+  assert.deepEqual(await notices(), [PAUSED]);
+});
+
+test("one wake from elsewhere retries quietly until the session is back without asking to wake", async (t) => {
+  const { shim, run, notices } = await sessionLost(t, {}, {
+    state: async () => {
+      if (run.dials === 4) run.back(); // The first attach and three missing sessions.
+      return {};
+    },
+  });
+  run.leave(1000, "the run is paused");
+  await until(() => shim.paused);
+  shim.woken();
+  await until(() => !shim.paused);
+  assert.deepEqual(run.wakes, [false, false, false, false, false]);
+  assert.deepEqual(await notices(), [PAUSED]);
+});
+
 test("a wake that takes longer than the TUI waits: the turns typed are answered before that, said to go in once the run is back, and go in once and in order; one refused then is said", async (t) => {
   const hub = standIn();
   const attach = hub.attach;
@@ -1507,10 +1543,11 @@ test("a run that paused while the connection was lost: the refused dial is told 
  *  run without a session, answered by `run.answers` in turn, else taken. */
 async function sessionLost(t, now, { history, ...options } = {}) {
   const hub = standIn(history && { history, open: false });
-  const run = { now, gone: false, dials: 0, posts: [], to: [], answers: [] };
+  const run = { now, gone: false, dials: 0, wakes: [], posts: [], to: [], answers: [] };
   const attach = hub.attach;
   hub.attach = async ({ wake } = {}) => {
     run.dials += 1;
+    run.wakes.push(wake);
     if (wake && run.now.paused) run.gone = false; // woken, its session is back
     if (run.gone) throw Object.assign(new Error("Attaching a terminal to this run was refused (404)."), { status: 404 });
     return attach();
