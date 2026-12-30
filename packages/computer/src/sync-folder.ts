@@ -1294,14 +1294,16 @@ export class FolderSync {
 
 	/** Whether `removed`, the saved paths `listing` has no more, are gone. A folder shut while it was listed leaves its last
 	 *  names out of a listing that is not empty, so before any is deleted one of them is asked for in each directory that is
-	 *  there still, the synced folder among them: the last by name. A directory gone whole is asked for once, by its own
+	 *  there still, the synced folder among them: the last in a listing's order, by the bytes of its name. A directory gone whole is asked for once, by its own
 	 *  path. Gone: not_found, or not_dir, or an entry the folder doesn't keep (a socket). One that is there, or that is
 	 *  answered `denied`, is not gone; a call that failed any other way is the answer. */
 	async #goneFrom(removed: readonly string[], listing: ReadonlyMap<string, FileEntry>, signal?: AbortSignal): Promise<Result<boolean>> {
 		const last = new Map<string, string>();
 		for (const path of removed) {
 			const dir = parentOf(path);
-			if ((dir === "" || listing.has(dir)) && (last.get(dir) ?? "") < path) last.set(dir, path);
+			if (dir !== "" && !listing.has(dir)) continue;
+			const before = last.get(dir);
+			if (before === undefined || Buffer.compare(Buffer.from(before), Buffer.from(path)) < 0) last.set(dir, path);
 		}
 		const slots = new Slots(IN_FLIGHT);
 		const answers = await Promise.all([...last.values()].map((path) => slots.run(() => this.#client.call("files.stat", { path: `${this.#root}/${path}`, follow: false }, signal ? { signal } : {}))));

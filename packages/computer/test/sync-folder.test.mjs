@@ -1531,6 +1531,16 @@ test("before anything is deleted, one of what a listing has no more is asked for
 			assert.deepEqual(written(sink, "remove").sort(), [`${at}b`, `${at}c`], "gone by the next one");
 		}
 	}
+	// Of three, the second is gone and the third only passed over: the last in the listing's order is the one asked for.
+	for (const [second, third] of [["b", "c"], ["\uffee", "\u{1f600}"]]) {
+		const { state, sink, client, sync } = overCap([dir("d"), file("d/a"), file(`d/${third}`), file(`d/${second}`)]);
+		assert.equal((await sync.baseline()).ok, true);
+		const { call } = client;
+		client.call = (method, params) => (method === "files.stat" && params.path === `/workspace/d/${third}` ? { ok: true, value: file(`d/${third}`) } : call(method, params));
+		state.entries = [dir("d"), file("d/a")];
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual(sink.calls, []);
+	}
 	const { state, sink, client, sync } = overCap([dir("d"), file("d/a"), dir("d/in"), file("d/in/b"), file("k")]);
 	assert.equal((await sync.baseline()).ok, true);
 	const { call } = client;
