@@ -760,13 +760,32 @@ test("a pause that outlasts its request is read again and counts as parked; atta
 	made(await provider.release(computer, "stop"));
 	assert.equal(vendor.records.get(computer.id).status, "pausing", "the pause goes on past the request");
 	const said = [];
-	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status) });
+	const reads = [];
+	const back = provider.attach({ id: computer.id }, { onParking: () => said.push(vendor.records.get(computer.id).status), onParkingRead: (last) => reads.push(last) });
 	await delay(400);
 	assert.deepEqual(vendor.named("resume"), [], "no resume while it is being paused");
+	assert.ok(reads.length > 0 && reads.every((last) => last === "pausing"), `each read that did not end the wait is told: ${reads}`);
 	vendor.endPause(computer.id);
 	assert.equal(made(await back).id, computer.id);
+	assert.equal(reads.at(-1), "paused", "the read that ends the wait is told too");
 	assert.deepEqual(said, ["pausing"]);
 	assert.equal(vendor.records.get(computer.id).status, "running");
+	made(await provider.release(computer, "delete"));
+});
+
+test("a read that fails while a pause goes on is told by its code, and the wait goes on", async () => {
+	const { vendor, provider } = await setup({ timeouts: { requestMs: 300, pollMs: 10 } }, QUIET);
+	const computer = made(await create(provider, archilSpec()));
+	vendor.holdPauses = true;
+	made(await provider.release(computer, "stop"));
+	const reads = [];
+	// The first read finds the pause; the next two fail.
+	vendor.fail("get", { status: 503, times: 2, after: 1 });
+	const back = provider.attach({ id: computer.id }, { onParkingRead: (last) => reads.push(last) });
+	for (const until = Date.now() + 20_000; !reads.includes("pausing") && Date.now() < until; ) await delay(20);
+	vendor.endPause(computer.id);
+	assert.equal(made(await back).id, computer.id);
+	assert.deepEqual([...new Set(reads)], ["limit", "pausing", "paused"], "the failed reads by their code alone, then the pause again, then its end");
 	made(await provider.release(computer, "delete"));
 });
 
