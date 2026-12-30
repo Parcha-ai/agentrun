@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { goalTarget } from "../dist/run-wakes.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { atHost, hostedOn, iso, keep, MINUTE, T, TAKEN } from "./run-wake-host-support.mjs";
+import { atHost, hostedOn, iso, keep, MINUTE, T, TAKEN, waits } from "./run-wake-host-support.mjs";
 import { follow } from "./support.mjs";
 
 const hosted = hostedOn(serverStoreOnTarget);
@@ -51,6 +51,8 @@ test("the host is told whose words a server's wake repeats: the first input unde
   assert.deepEqual(sent.goal, { messages: [{ message_id: null, text: FIRST }, { message_id: id, text: later }] });
   const { before, after } = without(sent);
   assert.ok(!before.includes("Still open") && after.includes(`Still open: ${FIRST}`), sent.input.content);
+  // Its host's seconds count from when the server takes them in: the clock stands until then.
+  await waits(at, goalId(at.run), T + 2 * MINUTE);
   at.host.say = TAKEN;
   await at.on(T + 2 * MINUTE, 2);
   assert.deepEqual(at.hands()[1], { ...sent, fired_at: at.hands()[1].fired_at }, "the same wake");
