@@ -5,8 +5,9 @@
 // its other bounds. No network: the provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { modelPortFor } from '@parcha/agentrun-kernel';
-import { messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { beforeRequestOf } from '@parcha/agentrun-kernel/kernel/cap';
+import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
+import { LOCAL_COUNT_MARGIN, messagesInputAfter, messagesInputAfterMark, messagesInputMark, responsesInputAfter, responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 
 const KEY = 'session-key-for-tests';
@@ -77,12 +78,16 @@ for (const [name, api] of Object.entries(APIS)) {
 
 /** One process over `store`'s journal: a model proxy on a gateway that counts nothing, booked in the run's records, its
  *  policy the Messages one. `billed`: what the next answers bill as input. */
-async function processOn(t, store, { billed = 900, policy: more = {}, room = Infinity, note } = {}) {
+async function processOn(t, store, { billed = 900, policy: more = {}, room = Infinity, note, admit, price = () => 0.001, statuses = [] } = {}) {
   const asked = [];
   const lines = [];
   const booking = await modelPortFor(await store.open('chat:c'), {
     key: 'chat:c',
-    beforeRequest: (request) => { asked.push(request); return request.inputTokensMax > room ? { refuse: 'Not sent.', code: 'spend_cap_reached' } : { holdUsd: 1 }; },
+    beforeRequest: (request) => {
+      asked.push(request);
+      if (admit) return admit(request);
+      return request.inputTokensMax > room ? { refuse: 'Not sent.', code: 'spend_cap_reached' } : { holdUsd: 1 };
+    },
   });
   const policy = {
     id: 'messages', routes: [{ method: 'POST', path: '/v1/messages' }],
@@ -92,7 +97,7 @@ async function processOn(t, store, { billed = 900, policy: more = {}, room = Inf
     usageOf: () => ({ input: 4, output: 10, cacheRead: billed - 4 }),
     inputAfter: messagesInputAfter, inputMark: (body) => messagesInputMark(body), inputAfterMark: messagesInputAfterMark, ...more,
   };
-  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks: { ...booking.models, note }, price: () => 0.001, log: (message, fields) => lines.push({ message, ...fields }), fetch: async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }) }, KEY);
+  const p = await startModelProxy({ policy, model: 'm', origin: 'https://gateway.example/api', credential: () => 'provider-secret', hooks: { ...booking.models, note }, price, log: (message, fields) => lines.push({ message, ...fields }), fetch: async () => new Response('{}', { status: statuses.shift() ?? 200, headers: { 'content-type': 'application/json' } }) }, KEY);
   t.after(() => p.close());
   const send = async (body) => {
     const answer = await fetch(new URL('/v1/messages', p.url), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: JSON.stringify(body) });
@@ -154,19 +159,99 @@ const oldHashes = {
 for (const [name, api] of Object.entries(APIS)) {
   const policy = {
     inputAfter: api.after, inputMark: api.mark, inputAfterMark: api.afterMark,
-    addNote: (body, text) => ({ ...body, [api.list]: [...body[api.list], says('developer', text)] }),
+    addNote: (body, text) => ({ ...body, [api.list]: [...body[api.list], api.list === 'messages' ? { role: 'user', content: text } : says('developer', text)] }),
   };
   for (const kind of ['noted', 'legacy', 'plain']) {
     test(`${name}: a new process reads a ${kind} request safely`, async (t) => {
-      const store = await sentBefore(t, {
-        body: api.first, note: kind === 'noted' ? () => 'Finish.' : undefined,
-        policy: kind === 'legacy' ? { ...policy, inputMark: () => ({ items: 2, hash: oldHashes[name] }) } : policy,
-      });
+      const source = await sentBefore(t, { body: api.first, note: kind === 'noted' ? () => 'Finish.' : undefined, policy });
+      const store = kind === 'legacy' ? await withMark(source, { items: 2, hash: oldHashes[name] }) : source;
       const later = await processOn(t, store, { policy });
       const body = grown(api, api.adds.slice(0, 1));
       assert.equal(await later.send(body), 200);
-      assert.equal(later.asked[0].inputTokensMax, kind === 'plain' ? api.after({ body: api.first, inputTokens: 900 }, body) : bytes(body));
-      assert.equal(later.bounds()[0].by, kind === 'plain' ? 'recorded' : 'bytes');
+      assert.equal(later.asked[0].inputTokensMax, api.after({ body: api.first, inputTokens: 900 }, body));
+      assert.equal(later.bounds()[0].by, 'recorded');
     });
   }
+
+  const thinking = { type: 'thinking', thinking: 'Vérifier.', signature: 's'.repeat(120) };
+  const hidden = { type: 'redacted_thinking', data: 'd'.repeat(240) };
+  const reasoning = { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Résumé' }], encrypted_content: 'x'.repeat(480) };
+  const large = 'x'.repeat(490_000);
+  const messages = api.list === 'messages';
+  const body = grown(api, messages ? [
+    { role: 'assistant', content: [thinking, hidden, { type: 'tool_use', id: 't', name: 'lookup', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: large }] },
+  ] : [reasoning, { type: 'function_call', call_id: 't', name: 'lookup', arguments: '{}' }, { type: 'function_call_output', call_id: 't', output: large }]);
+  const more = api.adds.slice(0, 1);
+  const next = { ...body, [api.list]: [...body[api.list], ...more] };
+  const billed = 300_000;
+  const base = billed + bytes(more) + (messages ? 0 : LOCAL_COUNT_MARGIN.perItem + LOCAL_COUNT_MARGIN.perRequest);
+  const bound = base + (messages ? bytes(thinking) + bytes(hidden) : bytes(reasoning));
+
+  test(`${name}: a fresh process sends the refused step at the exact raise after a noted request`, async (t) => {
+    const store = memorySessionStore();
+    let cap = 0.55;
+    const model = { id: 'm', api: messages ? 'anthropic-messages' : 'openai-responses', price: { input: 1, output: 1 }, outputCeiling: 4096 };
+    const judge = beforeRequestOf({ capUsd: () => cap, modelOf: () => model });
+    let pause;
+    const options = {
+      billed, price: () => (billed + 10) / 1e6,
+      policy: { ...policy, outputAsked: () => 4096, limitOutput: (body, n) => ({ ...body, [messages ? 'max_tokens' : 'max_output_tokens']: n }) },
+      admit: async (request) => {
+        const verdict = await judge(request);
+        if (verdict.refuse) pause = verdict;
+        return verdict;
+      },
+    };
+    const notes = ['Finish.'];
+    const first = await processOn(t, store, { ...options, note: () => notes.shift() });
+    assert.equal(await first.send(body), 200);
+    assert.equal(first.asked[0].noted, true);
+    assert.equal(await first.send(next), 400);
+    assert.equal(pause.code, 'spend_cap_reached');
+    assert.equal(first.asked[1].inputTokensMax, bound);
+    cap = pause.figures.leastCapUsd;
+    const resumed = await processOn(t, store, options);
+    const status = await resumed.send(next);
+    const request = resumed.asked[0];
+    t.diagnostic(`raise ${cap}, bytes ${bytes(next)}, expected ${bound}, resumed ${request.inputTokensMax}, status ${status}`);
+    assert.equal((await judge({ ...request, inputTokensMax: bytes(next) })).code, 'spend_cap_reached');
+    assert.equal(status, 200);
+    assert.equal(request.inputTokensMax, bound);
+    assert.equal(resumed.bounds()[0].by, 'recorded');
+  });
+
+  test(`${name}: a retry keeps the client's mark and records that the note went out`, async (t) => {
+    const store = memorySessionStore();
+    const first = await processOn(t, store, { policy, note: () => 'Finish.', billed, statuses: [503, 200] });
+    assert.equal(await first.send(body), 503);
+    assert.equal(await first.send(body), 200);
+    const records = await store.read('chat:c');
+    const marks = records.filter((r) => r.kind === RUNNER_RECORDS.request).map((r) => r.data.inputMark);
+    const expected = { ...api.mark(body), noted: true };
+    assert.deepEqual(marks, [expected, expected]);
+  });
+
+  test(`${name}: only an explicit false excludes shared reasoning on restart`, async (t) => {
+    const source = await sentBefore(t, { body, policy, billed });
+    const mark = api.mark(body);
+    const records = await source.read('chat:c');
+    assert.deepEqual(records.find((r) => r.kind === RUNNER_RECORDS.request).data.inputMark, { ...mark, noted: false });
+    for (const noted of [false, true, undefined, null, 'false']) {
+      const saved = noted === undefined ? mark : { ...mark, noted };
+      const store = await withMark(source, saved);
+      const resumed = await processOn(t, store, { policy });
+      assert.equal(await resumed.send(next), 200);
+      assert.equal(resumed.asked[0].inputTokensMax, noted === false ? base : bound, JSON.stringify(noted));
+      assert.equal(resumed.bounds()[0].by, 'recorded');
+    }
+  });
+}
+
+async function withMark(source, mark) {
+  const records = await source.read('chat:c');
+  records.find((r) => r.kind === RUNNER_RECORDS.request).data.inputMark = mark;
+  const store = memorySessionStore();
+  await (await store.open('chat:c')).append(records);
+  return store;
 }
