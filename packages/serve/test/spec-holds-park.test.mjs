@@ -93,6 +93,59 @@ for (const [what, how, lost] of [["park", { parked: "shutdown" }, undefined], ["
   });
 }
 
+/** A park that keeps nothing, with a tools' end that says whether the computer answered it, and the close's cut. */
+function letGo({ unanswered = false, cut = new AbortController(), end } = {}) {
+  const asked = [], lines = [], said = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => void lines.push(line));
+  holds.hold({
+    tools: { end: end ?? (async () => void asked.push("tools")), unanswered: () => unanswered },
+    letGoCut: () => cut.signal,
+    stillHolds: () => true,
+    checkout: { end: async () => void asked.push("checkout") },
+    computer: {
+      keeps: "sandbox",
+      park: async (_cause, beforeLetGo) => {
+        said.push(await beforeLetGo().catch((error) => error.message));
+        asked.push("let go");
+        return false;
+      },
+      release: async () => void asked.push("release"),
+    },
+  });
+  return { holds, asked, lines, said, cut };
+}
+
+for (const [why, given, line] of [
+  ["left the run's end unanswered", { unanswered: true }, /left the run's end unanswered, so it is not asked again before it is let go: whether the run's tools ended is not known$/],
+  ["has no time left before the close's cut", { cut: AbortSignal.abort() }, /^no time is left before the close's cut to ask the run's computer before it is let go: whether the run's tools ended is not known$/],
+]) {
+  test(`a computer that ${why} is asked nothing before it is let go, one line says so, and the checkout's removal comes once, after it`, async () => {
+    const run = letGo(given.cut ? { cut: { signal: given.cut } } : given);
+    assert.deepEqual(await run.holds.release({ parked: "shutdown" }), { kind: "released" });
+    assert.deepEqual(run.asked, ["let go", "checkout", "release"]);
+    assert.deepEqual(run.said, [true]);
+    assert.equal(run.lines.length, 1, run.lines.join("\n"));
+    assert.match(run.lines[0], line);
+  });
+}
+
+test("a close that cuts the step while it waits gives the tools' end up: its calls are cut, its late failure says nothing", { timeout: 5_000 }, async () => {
+  let cutSeen, fail, sweep;
+  const run = letGo({ end: (options) => ((sweep = options.sweep), (cutSeen = options.cut), new Promise((_, reject) => void (fail = reject))) });
+  const released = run.holds.release({ parked: "shutdown" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(run.asked, []);
+  run.cut.abort();
+  assert.deepEqual(await released, { kind: "released" });
+  assert.equal(cutSeen, run.cut.signal);
+  assert.match(run.said[0], /did not end before the close's cut$/);
+  assert.equal(await sweep(), false);
+  fail(new Error("the call was aborted"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual([run.asked, run.lines], [["let go", "checkout", "release"], []]);
+});
+
 test("a fulfilled computer release reports success even when it returns a value", async () => {
   const holds = new SpecHolds();
   const lines = [];

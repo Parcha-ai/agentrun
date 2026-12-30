@@ -306,15 +306,31 @@ export function recordedClient(client: ComputerClient): ComputerClient {
  *  ended, its scratch swept through the computer), no call is cut by the claim's signal: each, one in flight included,
  *  is cut by `then` instead (the end's own cut, at the close's releaseBy), so a daemon that never answers holds the end
  *  only until then and the claim's release still lands in the close's window. With no `then`, no call is cut at all.
+ *  `unanswered`: whether the last of those calls to be over got no answer (it timed out, was cut, or its connection was
+ *  gone), so the computer is not asked again before it is let go (spec-holds.ts). An error it answered is an answer.
  *  `signal`: the cut itself, aborted with the claim's until `release(then)` and with `then` after it, for a call of the
  *  computer's that is not the client's (its mount's read-back, AttachableComputer.readBack). */
-export function claimCutClient(client: ComputerClient, signal: AbortSignal): { readonly client: ComputerClient; readonly signal: AbortSignal; release(then?: AbortSignal): void } {
+export function claimCutClient(client: ComputerClient, signal: AbortSignal): { readonly client: ComputerClient; readonly signal: AbortSignal; release(then?: AbortSignal): void; unanswered(): boolean } {
   // Bound: a provider's DaemonClient reads its own fields through `this`.
   const send = client.call.bind(client) as (method: string, params: unknown, options?: { signal?: AbortSignal }) => Promise<unknown>;
   const cut = new AbortController();
   let released = false;
   /** What cuts the calls from the release on: the end's own cut, or none. */
   let after: AbortSignal | undefined;
+  /** Whether the last call made from the release on to be over got no answer (unanswered). */
+  let unheard = false;
+  const heard = (sent: Promise<unknown>): Promise<unknown> =>
+    sent.then(
+      (answer) => {
+        const code = (answer as { error?: { code?: string } }).error?.code;
+        unheard = code === "timeout" || code === "aborted" || code === "gone";
+        return answer;
+      },
+      (error: unknown) => {
+        unheard = true;
+        throw error;
+      },
+    );
   const onAbort = () => {
     if (!released) cut.abort(signal.reason);
   };
@@ -327,11 +343,12 @@ export function claimCutClient(client: ComputerClient, signal: AbortSignal): { r
     client: {
       call: ((method: string, params: unknown, options?: { signal?: AbortSignal }) => {
         if (!released) return send(method, params, cutBy(cut.signal, options));
-        return after ? send(method, params, cutBy(after, options)) : send(method, params, options);
+        return heard(after ? send(method, params, cutBy(after, options)) : send(method, params, options));
       }) as ComputerClient["call"],
       close: () => client.close(),
     },
     signal: cut.signal,
+    unanswered: () => unheard,
     release: (then?: AbortSignal) => {
       if (released) return;
       released = true;

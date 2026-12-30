@@ -19,7 +19,9 @@ import { BEFORE_LET_GO_MS } from "./loop-contract.js";
 type Held = {
   /** `sweep`: asked by the end at its sweep, whether it sweeps the run's scratch (RunTools.end): only where the claim
    *  still holds. */
-  readonly tools?: { end(options: { readonly sweep: () => Promise<boolean> }): Promise<void> };
+  readonly tools?: { end(options: { readonly sweep: () => Promise<boolean>; readonly cut?: AbortSignal }): Promise<void>; unanswered?(): boolean };
+  /** The close's cut of the step before a computer is let go (AdapterRun.letGoCut). */
+  readonly letGoCut?: () => AbortSignal;
   /** The runner's fence on the claim (LoopDeps.stillHolds): whether this runner still holds it, read at the tools' end. */
   readonly stillHolds?: () => boolean | Promise<boolean>;
   /** The run's checkout of its pull request (pr-checkout.ts), removed from its folder while the Workspace still answers. */
@@ -28,7 +30,7 @@ type Held = {
    *  ClaimComputer.park). `leave`: its release at a claim lost while the runner goes on, true when it left the computer
    *  running for the runner's next claim (ClaimComputer.leave). Each runs `beforeLetGo` before it lets a computer go
    *  because it keeps nothing. */
-  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<void>): Promise<boolean>; leave?(beforeLetGo?: () => Promise<void>): Promise<boolean>; readonly keeps?: string };
+  readonly computer?: { release(): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<boolean>): Promise<boolean>; leave?(beforeLetGo?: () => Promise<boolean>): Promise<boolean>; readonly keeps?: string };
   /** The runner's word that it lost the claim while it goes on claiming (LoopDeps.claimLost), read at the release. */
   readonly lost?: () => boolean;
   /** Whether this claim's gate turned the run's computer off for the rest of the run (RunGate.computerOff): a park lets
@@ -68,8 +70,9 @@ export class SpecHolds {
   #releaseReported = false;
   #checkoutEnded: Promise<void> | undefined;
   #toolsEnded: Promise<void> | undefined;
-  /** The step before a computer is let go passed its limit (#endBeforeLetGo): what the tools' end does after is not
-   *  acted on. */
+  /** The checkout removed (or none to remove) and the tools' end over: nothing is left to ask of the computer. */
+  #removed = false;
+  /** The tools' end was given up (#giveUp): what it does after is not acted on. */
   #toolsGivenUp = false;
   /** The claim has a pull request's checkout: the release removes it and only a claim on a new computer can make it
    *  again (the spec holds the checkout's answer after, unmarked). */
@@ -111,10 +114,10 @@ export class SpecHolds {
 
   /** The tools' end, once: the run's background commands stopped, scratch swept while the claim still holds. The end and
    *  the release share it. */
-  #endTools(): Promise<void> {
+  #endTools(cut?: AbortSignal): Promise<void> {
     return (this.#toolsEnded ??= (async () => {
       const tools = this.#held.tools;
-      if (tools) await tools.end({ sweep: async () => (await this.stillHolds()) && !this.#toolsGivenUp });
+      if (tools) await tools.end({ sweep: async () => (await this.stillHolds()) && !this.#toolsGivenUp, ...(cut ? { cut } : {}) });
     })().catch((error: unknown) => {
       if (!this.#toolsGivenUp) this.#log(`the run's tools' end failed: ${words(error)}`);
     }));
@@ -147,10 +150,18 @@ export class SpecHolds {
    *  writing under repo/ would race the removal). The release finds it done and waits for it. A removal that fails is
    *  logged and not kept as done: the release tries it again. */
   endCheckout(): Promise<void> {
+    return this.#endCheckout();
+  }
+
+  #endCheckout(cut?: AbortSignal): Promise<void> {
     if (this.#checkoutEnded) return this.#checkoutEnded;
-    // One given up (#endBeforeLetGo) is no longer the run's: it removes nothing and says nothing from then on.
-    const ending: Promise<void> = this.#endTools()
-      .then(() => (this.#checkoutEnded === ending ? this.#held.checkout?.end() : undefined))
+    // One given up (#giveUp) is no longer the run's: it removes nothing and says nothing from then on.
+    const ending: Promise<void> = this.#endTools(cut)
+      .then(async () => {
+        if (this.#checkoutEnded !== ending) return;
+        await this.#held.checkout?.end();
+        if (this.#checkoutEnded === ending) this.#removed = true;
+      })
       .catch((error: unknown) => {
         if (this.#checkoutEnded !== ending) return;
         this.#log(words(error));
@@ -159,25 +170,50 @@ export class SpecHolds {
     return (this.#checkoutEnded = ending);
   }
 
+  /** What the tools' end and the checkout's removal did not reach goes with the computer: their late answers log and
+   *  sweep nothing, and the endCheckout after the release removes the checkout without waiting for them. */
+  #giveUp(): void {
+    this.#toolsGivenUp = true;
+    this.#toolsEnded = Promise.resolve();
+    this.#checkoutEnded = undefined;
+  }
+
   /** The step a park or a leave that keeps nothing runs before it lets the computer go: endCheckout, waited for
-   *  BEFORE_LET_GO_MS at most. Past that it rejects, and the tools' end is given up as a failed one is: what it did not
-   *  reach goes with the computer, its late answer logs and sweeps nothing, and the endCheckout after the release
-   *  removes the checkout without waiting for it. */
-  async #endBeforeLetGo(): Promise<void> {
+   *  BEFORE_LET_GO_MS at most, and in a close only until its cut (Held.letGoCut), which cuts the end's calls too. Past
+   *  either it rejects, and the end is given up (#giveUp). A computer that left the run's end unanswered is not asked
+   *  again, nor is one with no time left before the cut: one line says whether the tools ended is not known. True where
+   *  the computer left it unanswered or was not asked. */
+  async #endBeforeLetGo(): Promise<boolean> {
+    const silent = (): boolean => this.#held.tools?.unanswered?.() === true;
+    const cut = this.#held.letGoCut?.();
+    const unasked = silent()
+      ? "the run's computer left the run's end unanswered, so it is not asked again before it is let go"
+      : cut?.aborted && !this.#removed ? "no time is left before the close's cut to ask the run's computer before it is let go" : undefined;
+    if (unasked !== undefined) {
+      if (!this.#removed) this.#giveUp();
+      this.#log(`${unasked}: whether the run's tools ended is not known`);
+      return true;
+    }
+    if (this.#removed) return false;
     let timer: NodeJS.Timeout | undefined;
+    let onCut = (): void => {};
     const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        this.#toolsGivenUp = true;
-        this.#toolsEnded = Promise.resolve();
-        this.#checkoutEnded = undefined;
-        reject(new Error(`the run's tools and checkout did not end within ${BEFORE_LET_GO_MS / 1000} s`));
-      }, BEFORE_LET_GO_MS);
+      const giveUp = (within: string): void => {
+        this.#giveUp();
+        reject(new Error(`the run's tools and checkout did not end ${within}`));
+      };
+      timer = setTimeout(() => giveUp(`within ${BEFORE_LET_GO_MS / 1000} s`), BEFORE_LET_GO_MS);
+      onCut = () => giveUp("before the close's cut");
+      // Heard before the end's calls hear it: a call it cuts is answered after the end is given up.
+      cut?.addEventListener("abort", onCut, { once: true });
     });
     try {
-      await Promise.race([this.endCheckout(), late]);
+      await Promise.race([this.#endCheckout(cut), late]);
     } finally {
       clearTimeout(timer);
+      cut?.removeEventListener("abort", onCut);
     }
+    return silent();
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
@@ -193,7 +229,7 @@ export class SpecHolds {
     // beside a kept one it may not be made again (a kept computer is given no token, and its mount holds the folder).
     const keepable = computer?.keeps !== undefined && this.#held.computerOff?.() !== true && !(parked === "shutdown" && this.#checkoutNeedsNewComputer);
     // For a park or a leave that finds it keeps nothing: it lets the computer go itself, which the tools' end asks.
-    const beforeLetGo = (): Promise<void> => this.#endBeforeLetGo();
+    const beforeLetGo = (): Promise<boolean> => this.#endBeforeLetGo();
     const parkedHere = parked !== undefined && keepable && computer?.park
       ? await computer.park(parked, beforeLetGo).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);

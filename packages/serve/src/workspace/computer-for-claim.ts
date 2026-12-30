@@ -495,10 +495,11 @@ export interface ClaimComputer {
 }
 
 /** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
- *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts) so the folder's
- *  last save, the delete and the booking still have their time. Not run where another release is letting the computer go
+ *  tools' end and checkout removal (spec-holds.ts), which reject past BEFORE_LET_GO_MS (loop-contract.ts), or a little
+ *  before the close's releaseBy, so the folder's last save, the delete and the booking still have their time. True, or a
+ *  rejection: the computer left it unanswered or was not asked. Not run where another release is letting the computer go
  *  already, nor where the run's next claim has it. */
-export type BeforeLetGo = () => Promise<void>;
+export type BeforeLetGo = () => Promise<boolean | void>;
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
 export type Reach = "none" | { readonly allow: readonly string[] };
@@ -1643,6 +1644,8 @@ type Renewal = {
   renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
+  /** Whether the step before the claim's computer was let go left it unanswered: then it is asked for no sign of life. */
+  unheard(): boolean;
   /** Told a call of `held`'s has gone unanswered for two asks of the computer, once for all unanswered at the same time,
    *  and whether it answered them, which touch no file (silentFor); then the same call's end, `then`. */
   quiet(held: ProviderComputer, said: Quiet): void;
@@ -1930,6 +1933,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     if (letGoAlive.has(held)) return 0;
     if (lost.has(held) || cutOf(held)) return since();
     if (since() < FRESH_MS) return 0;
+    if (renewal.unheard()) return since();
     const turn = line.turn();
     // One ask serves all who ask at once, or soon after it went unanswered: the run's end asks more than once.
     let sign = signs.get(held);
@@ -2687,6 +2691,9 @@ export async function computerForClaim(
   /** How long each sandbox has been silent (lostAware's silentFor), by provider and id: one with none here is booked up
    *  to now, as any computer is. */
   const signs = new Map<string, () => Promise<number>>();
+  /** The step before this claim's computer was let go got no answer from it, or did not ask it (BeforeLetGo): it is not
+   *  asked for a sign of life after that, which would be waited for past the close's cut. */
+  let unheard = false;
   const signOf = (provider: string, providerId: string): string => `${provider}\u0000${providerId}`;
   /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
@@ -2997,6 +3004,7 @@ export async function computerForClaim(
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
+    unheard: () => unheard,
     untimed: async (held) => {
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
       await meter?.stop(entry.id, held.ref.id);
@@ -3763,7 +3771,13 @@ export async function computerForClaim(
       if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
       // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (one past its
       // limit, a run's process that is gone) never keeps it.
-      if (typeof beforeLetGo === "function") await beforeLetGo().catch((error: unknown) => (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`));
+      if (typeof beforeLetGo === "function") {
+        const said = await beforeLetGo().catch((error: unknown) => {
+          (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`);
+          return true;
+        });
+        if (said === true) unheard = true;
+      }
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();

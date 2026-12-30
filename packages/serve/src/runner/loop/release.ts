@@ -66,25 +66,36 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
    *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
    *  the release's (releaseRearm). So an end on a daemon that never answers (it died mid-run) stops there, and the
    *  claim's release after it (its cut written, the run handed back, the computer let go) lands inside the window. */
-  const endCut = (): AbortSignal => {
-    const began = Date.now();
+  const cutAt = (by: () => number, words: () => string): AbortSignal => {
     const cut = new AbortController();
-    const by = (): number => deps.releaseBy?.() ?? began + bound();
     let timer: NodeJS.Timeout | undefined;
     const arm = (): void => {
       clearTimeout(timer);
       if (Date.now() < by()) {
-        timer = setTimeout(arm, by() - Date.now());
+        const left = by() - Date.now();
+        // No close yet (letGoCut): the close that comes arms it.
+        if (left === Infinity) return;
+        timer = setTimeout(arm, left);
         timer.unref();
         return;
       }
       endCuts.delete(arm);
-      cut.abort(new Error(`the run's end did not finish within ${by() - began} ms`));
+      cut.abort(new Error(words()));
     };
     endCuts.add(arm);
     arm();
     return cut.signal;
   };
+  const endCut = (): AbortSignal => {
+    const began = Date.now();
+    const by = (): number => deps.releaseBy?.() ?? began + bound();
+    return cutAt(by, () => `the run's end did not finish within ${by() - began} ms`);
+  };
+  /** A cut for the step before a computer is let go (AdapterRun.letGoCut): half the release's margin before the close's
+   *  releaseBy, so the folder's last save, the delete and the hand-back after it have that beside the close's reserve.
+   *  Never with no close. */
+  const letGoCut = (): AbortSignal =>
+    cutAt(() => (deps.releaseBy?.() ?? Infinity) - (deps.releaseMarginMs ?? RELEASE_MARGIN_MS) / 2, () => "the step before the computer is let go did not finish before the close's cut");
   /** Ends the hold a shutdown's stop puts on the claim's journal (holdForRelease), while it stands. */
   let releaseHold: (() => void) | undefined;
 
@@ -207,7 +218,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
   };
 
   return {
-    endCuts, endCut, hookTimer, hooksFor, holdForRelease,
+    endCuts, endCut, letGoCut, hookTimer, hooksFor, holdForRelease,
     bindPass(release: PassRelease | undefined) { releaseNow = release; },
     releasePass,
     get releaseRearm() { return releaseRearm; },

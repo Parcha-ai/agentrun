@@ -340,8 +340,8 @@ export interface Loop {
  *  unless the runner is told otherwise (RunnerOptions.releaseMarginMs, LoopDeps.releaseMarginMs). */
 export const RELEASE_MARGIN_MS = 5_000;
 /** How long the run's tools' end and its checkout's removal are waited for before a computer that a park or a lost claim
- *  keeps nothing of is let go (spec-holds.ts): the folder's last save, the delete and the booking come after them, inside
- *  what is left of a closing runner's window. */
+ *  keeps nothing of is let go (spec-holds.ts), at most: a close cuts them sooner where its releaseBy is near
+ *  (loop/release.ts letGoCut). The folder's last save, the delete and the booking come after them. */
 export const BEFORE_LET_GO_MS = 5_000;
 /** How long a loop waits for its claim's tool hosts to let the run go (their beforeRelease), at its end, park or shutdown:
  *  a computer provider's cleanup bound (`cleanupMs`, the providers' default RECOVER_MS: a lost create's recovery may take
