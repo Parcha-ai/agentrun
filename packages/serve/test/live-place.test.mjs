@@ -1,9 +1,9 @@
 // Where a person is while the agent works (livelocation/1): begun by their answer, the newest point alone kept, read by the
 // run that asked, over when the agent is done or somebody else writes. Off, none of it is there. Every place here is the Brandenburg Gate's or beside it.
 import assert from "node:assert/strict";
-import { access, cp, mkdtemp, symlink, writeFile } from "node:fs/promises";
+import { access, cp, mkdir, mkdtemp, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
@@ -31,6 +31,7 @@ import { CommandRaced, openStore } from "../dist/store/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { PROGRAMS } from "./message-programs.mjs";
 import { agent, answered, asOwner, call, follow as followFor, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { onFiles } from "./run-on-files.mjs";
 import { queued } from "./store-helpers.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import * as stored from "./timeline-lib-support.mjs";
@@ -93,6 +94,20 @@ async function until(done, ms = 30_000) {
     assert.ok(Date.now() < end, "in time");
   }
 }
+/** Beside the store no file under `data` has what the agent read once its run is over, nor has what the harness kept of the
+ *  talk; the look finds one the agent wrote it to. */
+async function keptNowhere(data) {
+  const left = async () => {
+    const files = (await readdir(data, { recursive: true, withFileTypes: true })).filter((one) => one.isFile() && !one.name.startsWith("store.sqlite")).map((one) => join(one.parentPath, one.name));
+    const texts = await Promise.all(files.map((file) => readFile(file, "latin1").catch(() => "")));
+    return files.filter((_, index) => /52[.]5[12]/.test(texts[index]));
+  };
+  await until(async () => !(await left()).length);
+  const wrote = join(data, "disk", "agents", "guide", "note.txt");
+  await mkdir(dirname(wrote), { recursive: true });
+  await writeFile(wrote, "At 52.51.");
+  assert.deepEqual(await left(), [wrote]);
+}
 const over = async (answer, why) => assert.deepEqual([(await answer).status, (await answer).body], [200, { sharing: "over", ended_by: why }]);
 /** What putLive or sendLive told, in one word or two. */
 const said = async (telling) => Object.values(await telling).join(" ");
@@ -120,6 +135,28 @@ test("only the person's answer to a question that asked for it begins it", { tim
   // One without `live` is one place.
   await answered(run.post([{ question: 0, given: gate() }]), 202);
   assert.deepEqual([await run.kept(), (await run.put()).status, (await run.stop()).status], [undefined, 404, 404]);
+});
+
+test("where files outlast the run the question says so, and only an answer that says it back begins it", { timeout: 300_000 }, async (t) => {
+  const { api, data, start, store } = await setup(t, READS);
+  const run = await start(live);
+  await follow(api, run.id, ["input_required"]);
+  await onFiles(data, run.id, { device_answers: [], device_answers_told: ["location", "live_location"] });
+  const told = "workspace_files";
+  assert.deepEqual((await run.view()).pending.questions, [{ question: live.question, multiSelect: false, wants_told: "location", stays: told, live: true }]);
+  const answer = { question: 0, given: { ...gate(), live: true } };
+  for (const [more, reason] of [[{}, "missing"], [{ told: "elsewhere" }, "not_an_option"]]) refused(await run.post([{ ...answer, ...more }]), "answers[0].told", reason);
+  await nothing(store, run);
+  assert.equal((await run.put()).status, 404);
+  await answered(run.post([{ ...answer, told }]), 202);
+  await run.works();
+  await on(run.put({ latitude: 52.51, at: at(60_000) }));
+  await run.step("look");
+  await run.step("told");
+  await follow(api, run.id, ["completed"]);
+  assert.equal((await run.view()).result.final_answer, "Just now.");
+  assert.equal(await run.kept(), undefined);
+  await keptNowhere(data);
 });
 
 test("the newest point wins, and the agent reads it on its own call alone", { timeout: 300_000 }, async (t) => {
@@ -882,7 +919,7 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
     AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : "gpt-5.4-mini", AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "fake-test-key",
     ...(harness === "opencode" ? PROGRAMS.opencode.env(gateway.url) : {}),
   }, ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "AGENT_MODEL_STRONG", "AGENT_MODEL_FAST"]);
-  const { api, store } = await serve(t, { ...READS, faux: undefined });
+  const { api, store, data } = await serve(t, { ...READS, faux: undefined });
   await answered(api("POST", "/agents", agent("guide", { harness, tools: ["ask_person"] })), 201);
   const { run_id: id } = (await answered(api("POST", "/agents/guide/runs", { input: { content: "Guide me." } }), 202)).body;
   const kept = () => store.settings.get(liveKey(id));
@@ -912,6 +949,7 @@ for (const harness of Object.keys(PROGRAMS)) test(`${harness}: a question in bet
   assert.equal(await kept(), undefined);
   await over(put({ at: at(5_000) }), "done");
   assert.equal(await kept(), undefined);
+  await keptNowhere(data);
 });
 
 /** A runner started apart, each of its runs a process of its own, as runner/main.ts makes one: all it is told of its server
@@ -1639,8 +1677,8 @@ test("the setting is 1 or 0, and only with location; a launch keeps it beside lo
   assert.throws(() => liveLocationFrom("yes", ["location"]), /AGENTRUN_LIVE_LOCATION is "yes": it is 1 \(on\) or 0 \(off\)/);
   const launch = { input: { content: "x" }, title: "x", place: { mode: "runner" } };
   assert.deepEqual(readLaunchBody({ ...launchBody(launch), device_answers: ["live_location", "location"] })?.deviceAnswers, ["location", "live_location"]);
-  // One that names something of which nothing is left was offered nothing; only one that does not say leaves it to the server.
+  // One that names something of which nothing is left was offered nothing; so was one that does not say, of all that stays with it.
   const none = readLaunchBody({ ...launchBody(launch), device_answers: ["live_location"] });
-  assert.deepEqual([none.deviceAnswers, offeredTo(["location", "live_location"], none.deviceAnswers)], [[], []]);
+  assert.deepEqual([none.deviceAnswers, offeredTo(["location", "live_location"], none)], [[], []]);
   assert.ok(!("deviceAnswers" in readLaunchBody(launchBody(launch))));
 });

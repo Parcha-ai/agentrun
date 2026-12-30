@@ -2897,6 +2897,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
+    keepsOnDisks: async () => (await loadArchilSettings(store, process.env)) !== undefined,
     launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
         const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));

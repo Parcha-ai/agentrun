@@ -1,13 +1,16 @@
 // Where the person is, given from their device as the answer to a question (deviceanswers/1). Off, none of it is there.
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { deviceAnswersFrom } from "../dist/device-answers.js";
+import { ARCHIL_SETTINGS_KEY, keepRunDisk, runDiskKept, saveArchilSettings } from "../dist/archil-settings.js";
+import { deviceAnswersFrom, offeredTo, offersOfRun } from "../dist/device-answers.js";
 import { kindSpec } from "../dist/device-kinds/index.js";
 import { holdsPlace } from "../dist/given-place.js";
+import { givenUntold, launchNow } from "../dist/given-untold.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { askParameters, fitQuestions, prepareAsk, questionsOf, unaskable } from "../dist/questions.js";
@@ -18,10 +21,12 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { messagesOf, ownerWords, traceOf } from "../dist/runner/learning-end.js";
 import { shownMessage } from "../dist/timeline/timeline.js";
 import { askPerson, askPersonWith } from "../dist/tools.js";
+import { runFolder } from "../dist/workspace/paths.js";
 import { hostToolsOf } from "./host-tools-of.mjs";
 import { agentOf, box, OFFERS } from "./revision-move-support.mjs";
-import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, answered, follow, serve, withEnv } from "./support.mjs";
+import { onFiles } from "./run-on-files.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
+import { agent, answered, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
 
 const faux = new URL("./fixtures/faux-question-choices.mjs", import.meta.url).pathname;
 const WHERE = { faux, deviceAnswers: "location" };
@@ -409,29 +414,51 @@ test("a proposed entry's title and place are covered as a question's words are",
   }
 });
 
-const launched = async (definition, body = {}, deviceAnswers = OFFERS) => {
+const launched = async (definition, body = {}, deviceAnswers = OFFERS, more = {}) => {
   const { deps, entry } = agentOf(definition);
-  return (await prepareLaunch({ ...deps, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
+  return (await prepareLaunch({ ...deps, ...more, deviceAnswers }, entry, { input: { content: "Start." }, ...body })).launch;
 };
 
-test("nothing that stays with a run is asked for where what the run writes may outlast it", async () => {
+test("what stays with a run is asked for only with the word on files where what the run writes may outlast it, and not at all on a person's own computer", async () => {
   for (const [what, definition] of Object.entries({
     "no computer said": {}, none: { computer: { kind: "none" } }, sandbox: { computer: box }, "not kept": { computer: { ...box, persistent: false } }, place: { place: { mode: "sandbox", box: "docker" } },
-    "a person's own computer": { computer: { kind: "desktop", provider: "paired-1" } },
-  })) assert.deepEqual((await launched(definition)).deviceAnswers, OFFERS, what);
-  const left = ["calendar_entry", "confirm"];
-  for (const [what, definition, body] of [
+  })) {
+    const { deviceAnswers, toldAnswers } = await launched(definition);
+    assert.deepEqual([deviceAnswers, toldAnswers], [OFFERS, undefined], what);
+  }
+  const left = ["calendar_entry", "confirm"], told = ["location", "contact", "free_times", "live_location"];
+  const disk = (kind) => ({ launchDiskOf: async () => ({ kind, diskId: "dsk-1" }) });
+  for (const [what, definition, more] of [
     ["a sandbox the agent keeps", { computer: { ...box, persistent: true } }],
     ["a desktop the agent keeps", { computer: { kind: "desktop", provider: "e2b", persistent: true } }],
-    ["a board", { computer: { kind: "embedded", provider: "board-1" } }],
     ["named volumes", { computer: { ...box, volumes: { "/data": "shared" } } }],
-    ["one that does not read", { computer: "box" }],
-    ["one of no kind known", { computer: { kind: "tank", provider: "x" } }],
     ["kept in no word known", { computer: { ...box, persistent: "yes" } }],
+    ["the workspace's disk", { computer: box }, disk("workspace")],
+    ["the workspace's disk and no computer", { computer: { kind: "none" } }, disk("workspace")],
+    ["the agent's disk", { computer: box }, disk("agent")],
+    ["a disk of the start's own", { computer: { kind: "none" } }, disk("launch")],
+    ["a disk made as the run is taken", { computer: box }, { keepsOnDisks: async () => true }],
+  ]) {
+    const launch = await launched(definition, {}, OFFERS, more), kept = launchBody(launch);
+    assert.deepEqual([launch.deviceAnswers, launch.toldAnswers], [left, told], what);
+    // Apart from the others, so what reads a launch and doesn't know it offers none of them.
+    assert.deepEqual([kept.device_answers, kept.device_answers_told, readLaunchBody(kept).toldAnswers], [left, told, told], what);
+    const none = launchBody(await launched(definition, {}, [], more));
+    assert.deepEqual([none.device_answers, none.device_answers_told], [[], undefined], what);
+  }
+  for (const [what, definition, body] of [
+    ["a person's own computer", { computer: { kind: "desktop", provider: "cmp-1" } }],
+    ["a board", { computer: { kind: "embedded", provider: "board-1" } }],
+    ["one that does not read", { computer: "box" }],
+    ["a place that does not read", { place: "box" }],
+    ["one of no kind known", { computer: { kind: "tank", provider: "x" } }],
     ["a computer there already", {}, { computer: { kind: "sandbox", provider: "e2b", existing: "sbx-1", folder: "/work/repo" } }],
     ["a terminal", { harness: "codex", computer: box }, { pane: "codex" }],
   ]) {
-    assert.deepEqual((await launched(definition, body)).deviceAnswers, left, what);
+    for (const more of [{}, { keepsOnDisks: async () => true }]) {
+      const { deviceAnswers, toldAnswers } = await launched(definition, body, OFFERS, more);
+      assert.deepEqual([deviceAnswers, toldAnswers], [left, undefined], what);
+    }
     // Said where the server offers nothing yet, for it may later; an ordinary run's launch is as it was.
     assert.deepEqual(launchBody(await launched(definition, body, [])).device_answers, [], what);
   }
@@ -468,20 +495,89 @@ test("a run that may hold what stays with it is not moved to a version whose com
   assert.equal((await revisionMoveOf(deps, entry, run, launch, old, { revision: agentOf({ computer: kept, instructions: "Ask again." }, "r2").revision, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false })).revision.to, "r2");
 });
 
-test("a question of a run whose launch does not say what it was offered is read by what the server offers, as it was", { timeout: 120_000 }, async t => {
+test("a run whose launch does not say what it was offered is asked for nothing that stays with it, whatever the server offers since", { timeout: 120_000 }, async t => {
   const before = await setup(t, { faux });
   const { id } = await before.ask(where);
   assert.ok(!("device_answers" in (await before.store.runs.launch(id)).body));
   await before.stop();
-  const { api } = await serve(t, { ...WHERE, data: before.data });
-  const { pending } = (await api("GET", `/runs/${id}`)).body;
-  assert.deepEqual(pending.questions, [{ question: "Where are you?", multiSelect: false, wants: "location" }]);
-  assert.equal((await api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: place }], question_asked_at: pending.asked_at })).status, 202);
+  const { api } = await serve(t, { faux, deviceAnswers: "location,confirm", data: before.data });
+  const { pending } = (await api("GET", `/runs/${id}`)).body, words = [{ question: "Where are you?", multiSelect: false }];
+  assert.deepEqual(pending.questions ?? words, words);
+  const post = (answer) => api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...answer }], question_asked_at: pending.asked_at });
+  assert.equal((await post({ given: place })).status, 422);
+  assert.equal((await post({ text: "In Lisbon." })).status, 202);
+  assert.deepEqual([undefined, {}].map((launch) => offeredTo(["location", "live_location", "confirm"], launch)), [["confirm"], ["confirm"]]);
+});
+
+const SETTINGS = { region: "aws-us-east-1", s3Url: "https://s3.example.test" };
+test("a run that is on a disk its start did not know of is asked for nothing that stays with it, also by a question already open", { timeout: 120_000 }, async t => {
+  const { api, ask, store } = await setup(t, WHERE);
+  const [run, kept, plain] = [await ask(where), await ask(where), await ask(where)];
+  const read = async ({ id }) => (await api("GET", `/runs/${id}`)).body.pending.questions?.[0]?.wants;
+  assert.deepEqual([await read(run), await read(kept)], ["location", "location"]);
+  // Its runner knows of the disks and the server does not.
+  await keepRunDisk(store, kept.id, "dsk-0000000000000001");
+  assert.deepEqual([await read(run), await read(kept)], ["location", undefined]);
+  await saveArchilSettings(store, SETTINGS);
+  assert.equal(await read(run), undefined);
+  assert.equal((await run.post([{ question: 0, given: place }])).status, 422);
+  assert.ok(!JSON.stringify((await api("GET", `/runs/${run.id}/timeline`)).body).includes('"wants":"location"'));
+  assert.equal((await run.post([{ question: 0, text: "In Lisbon." }])).status, 202);
+  // What the agent is offered goes by the same.
+  const launch = { deviceAnswers: ["location", "confirm"] }, now = async (id, more = {}, env = {}) => (await launchNow(store, id, { ...launch, ...more }, env)).deviceAnswers;
+  assert.deepEqual([await now(plain.id), await now(plain.id, { hold: { agent: false } })], [["confirm"], launch.deviceAnswers]);
+  await store.settings.remove(ARCHIL_SETTINGS_KEY);
+  assert.deepEqual([await now(plain.id), await now(kept.id), await now(plain.id, { archilDisk: { kind: "agent", diskId: "dsk-1" } })], [launch.deviceAnswers, ["confirm"], ["confirm"]]);
+  assert.deepEqual(await now(plain.id, {}, { AGENTRUN_ARCHIL_REGION: SETTINGS.region, AGENTRUN_ARCHIL_S3_URL: SETTINGS.s3Url }), ["confirm"]);
+});
+
+// The second is sent with the word on files beside it, which its question had not said: it counts as given without.
+for (const [place_, more, word] of [["in its runner", {}, {}], ["in a process of its own", { childRuns: {} }, { told: "workspace_files" }]]) test(`given something before its server kept files on disks, a run ${place_} goes on no more: its message is given back in words, and its files stay where they are`, { timeout: 180_000 }, async t => {
+  withEnv(t, { ARCHIL_API_KEY: "fake-archil-account-key-0001" });
+  const { api, ask, store, data, closeRunner } = await setup(t, WHERE);
+  const { id, post } = await ask(where);
+  await closeRunner();
+  assert.equal((await post([{ question: 0, given: place, ...word }])).status, 202);
+  const folder = runFolder(data, (await store.runs.get(id)).agentId, id);
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "note.txt"), "So far.");
+  await saveArchilSettings(store, SETTINGS);
+  const close = await startInProcessRunner(data, { faux, ...more });
+  t.after(() => close());
+  let run;
+  for (const until = Date.now() + 90_000; Date.now() < until; await sleep(200)) if ((run = (await api("GET", `/runs/${id}`)).body).refused_messages?.length) break;
+  assert.match(run.refused_messages?.[0]?.reason ?? "", /they were not told that it may stay there: start a new run/);
+  // It stands at its question, which asks for nothing of the device any more.
+  assert.deepEqual([run.status, run.pending?.questions], ["input_required", [{ question: "Where are you?", multiSelect: false }]]);
+  assert.equal(await readFile(join(folder, "note.txt"), "utf8"), "So far.");
+  assert.equal(await runDiskKept(store, id), undefined);
+});
+
+test("a server that keeps its runs on disks starts them with the word on files", { timeout: 120_000 }, async t => {
+  const { api, store } = await setup(t, { ...WHERE, runner: false });
+  const start = async () => {
+    const { run_id: id } = (await answered(api("POST", "/agents/forms/runs", { input: { content: "Start." } }), 202)).body;
+    const { device_answers, device_answers_told } = (await store.runs.launch(id)).body;
+    return [device_answers, device_answers_told];
+  };
+  assert.deepEqual(await start(), [["location"], undefined]);
+  await saveArchilSettings(store, SETTINGS);
+  assert.deepEqual(await start(), [[], ["location"]]);
+});
+
+test("what somebody gave who was not told of files counts, and what somebody gave who was told does not", async () => {
+  const runs = { lead: [], worker: [] };
+  const store = { runs: { get: async (id) => ({ id, labels: {} }), list: async () => [] }, triggers: { all: async () => [] }, commands: async (id) => runs[id] ?? [] };
+  const says = async (...answers) => { runs.lead = [{ body: { answers } }]; return givenUntold(store, "lead"); };
+  assert.deepEqual([await says(), await says({ question: 0, text: "Here." }), await says({ question: 0, given: place, told: "workspace_files" }), await says({ question: 0, given: { added: true } })], [false, false, false, false]);
+  assert.deepEqual([await says({ question: 0, given: place }), await says({ question: 0, given: place, told: "workspace_files" }, { question: 1, given: ada })], [true, true]);
 });
 
 test("a run started while the setting was off and given a place once it was on is not moved to where that outlasts it; given nothing, it moves", { timeout: 120_000 }, async t => {
   const before = await setup(t, { faux });
   const [given, words] = [await before.ask(where), await before.ask(where)];
+  // As a run was started once whose launch did not say so, given its place since.
+  for (const { id } of [given, words]) await onFiles(before.data, id, { device_answers: ["location"] });
   await before.stop();
   const { api, store } = await serve(t, { ...WHERE, data: before.data });
   const { deps, entry, revision } = agentOf({ computer: box });
@@ -490,7 +586,7 @@ test("a run started while the setting was off and given a place once it was on i
     const { pending } = (await api("GET", `/runs/${id}`)).body;
     assert.equal((await api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...answer }], question_asked_at: pending.asked_at })).status, 202);
     await follow(api, id, ["completed"]);
-    const [row, { body }] = [await store.runs.get(id), await store.runs.launch(id)];
+    const [row, { body: { device_answers: _, ...body } }] = [await store.runs.get(id), await store.runs.launch(id)];
     const move = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: next, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(store, id) });
     return move.relaunch(body, { messageId: "m", afterTurn: `${row.epoch}.${row.endedAt}`, at: row.endedAt + 1 }).device_answers;
   };
@@ -502,10 +598,7 @@ test("a question of a run that was not offered it is one in words, whatever its 
   const before = await setup(t, { faux });
   const { id } = await before.ask(where);
   // As a run on a computer the agent keeps is started.
-  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(before.data, "store.sqlite"));
-  const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", id);
-  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(body), device_answers: [] }), id);
-  await db.close();
+  await onFiles(before.data, id, { device_answers: [] });
   await before.stop();
   const { api } = await serve(t, { ...WHERE, data: before.data });
   const { pending } = (await api("GET", `/runs/${id}`)).body;
@@ -515,6 +608,94 @@ test("a question of a run that was not offered it is one in words, whatever its 
   const answer = (given) => api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...given }], question_asked_at: pending.asked_at });
   assert.equal((await answer({ given: place })).status, 422);
   assert.equal((await answer({ text: "In Lisbon." })).status, 202);
+});
+
+test("where the answer may stay in files the question says so, and an answer that does not say it back gives nothing", { timeout: 120_000 }, async t => {
+  const { api, ask, store, data } = await setup(t, { faux, deviceAnswers: "location,contact,confirm" });
+  const asked = async (...questions) => {
+    const { id } = await ask(...questions);
+    await onFiles(data, id, { device_answers: ["confirm"], device_answers_told: ["location"] });
+    const { pending } = (await api("GET", `/runs/${id}`)).body;
+    return { id, pending, post: (...answers) => api("POST", `/runs/${id}/messages`, { answers, question_asked_at: pending.asked_at }) };
+  };
+  const told = "workspace_files";
+  const run = await asked({ ...where, exact: true }, { question: "Shall I?", wants: "confirm" }, { question: "Who?", wants: "contact" });
+  // A client from before finds no `wants`, so it asks in words.
+  assert.deepEqual(run.pending.questions, [
+    { question: where.question, multiSelect: false, wants_told: "location", stays: told, exact: true },
+    { question: "Shall I?", multiSelect: false, wants: "confirm" },
+    { question: "Who?", multiSelect: false },
+  ]);
+  const given = { question: 0, given: place };
+  for (const [answer, field, reason] of [
+    [given, "answers[0].told", "missing"],
+    [{ ...given, told: "elsewhere" }, "answers[0].told", "not_an_option"],
+    [{ ...given, told: true }, "answers[0].told", "not_an_option"],
+    [{ question: 2, given: ada, told }, "answers[0].given", "not_allowed"],
+  ]) {
+    const no = await run.post(answer);
+    refused(no, field, reason);
+    assert.doesNotMatch(JSON.stringify(no.body), /52\.52|Ada/);
+  }
+  assert.deepEqual([await store.commands(run.id, 0), (await api("GET", `/runs/${run.id}`)).body.pending], [[], run.pending], "nothing is kept, and the question stays open");
+  assert.equal((await run.post({ ...given, told })).status, 202);
+  const row = (await follow(api, run.id, ["completed"])).rows.findLast((one) => one.kind === "user_message");
+  assert.deepEqual(row.answers, [{ ...given, told }]);
+  assert.match(row.text, /Given: where they were at /);
+  // Words answer it with no such word, and beside a question that says nothing of files it does no harm.
+  assert.equal((await (await asked(where)).post({ question: 0, text: "In Lisbon." })).status, 202);
+  assert.equal((await (await ask(where)).post([{ ...given, told }])).status, 202);
+});
+
+test("what was given with the word on files stays as close with its run as without it, whichever kind it is", { timeout: 120_000 }, async t => {
+  const { api, ask, store, data } = await setup(t, { faux, deviceAnswers: "location,contact,free_times" });
+  await Promise.all([
+    [where, place], [{ question: "Whom do I call?", wants: "contact", fields: ["phone"] }, { name: ada.name, phones: ada.phones }],
+    [free, { free: [{ from: "2027-01-04T09:00:00+01:00", to: "2027-01-04T10:30:00+01:00" }] }],
+  ].map(async ([question, given]) => {
+    const kind = question.wants, { id } = await ask(question);
+    await onFiles(data, id, { device_answers: [], device_answers_told: ["location", "contact", "free_times"] });
+    const { pending } = (await api("GET", `/runs/${id}`)).body, { wants, ...rest } = pending.questions[0];
+    assert.deepEqual([wants, rest.wants_told, rest.stays], [undefined, kind, "workspace_files"]);
+    const post = (more) => api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given, ...more }], question_asked_at: pending.asked_at });
+    refused(await post({}), "answers[0].told", "missing");
+    assert.equal((await post({ told: "workspace_files" })).status, 202, kind);
+    await follow(api, id, ["completed"]);
+    assert.equal((await api("GET", `/runs/${id}`)).body.not_exportable, kind);
+    assert.equal((await api("GET", `/runs/${id}/export`)).body.error?.details?.reason, kind);
+    assert.equal((await api("POST", "/agents/forms/runs", { input: { content: "Go on." }, files_from_run: id })).body.error?.details?.reason, "earlier_run_not_exportable", kind);
+    assert.equal((await store.commands(id, 0))[0].body.learn, false, kind);
+  }));
+});
+
+test("what stood on the question holds, whatever the server offers since: off it is one in words, and on again it says the same", { timeout: 120_000 }, async t => {
+  const before = await setup(t, WHERE);
+  const { id } = await before.ask(where);
+  await onFiles(before.data, id, { device_answers: [], device_answers_told: ["location"] });
+  await before.stop();
+  const read = async (options, then = async () => {}) => {
+    const server = await serve(t, { faux, data: before.data, ...options });
+    const { pending } = (await server.api("GET", `/runs/${id}`)).body;
+    await then((answer) => server.api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, ...answer }], question_asked_at: pending.asked_at }));
+    await server.stop();
+    return pending.questions?.[0];
+  };
+  const words = { question: where.question, multiSelect: false }, says = { ...words, wants_told: "location", stays: "workspace_files" };
+  assert.deepEqual(await read({}, async (post) => assert.equal((await post({ given: place, told: "workspace_files" })).status, 422)) ?? words, words);
+  assert.deepEqual(await read({ deviceAnswers: "contact" }) ?? words, words);
+  assert.deepEqual(await read({ deviceAnswers: "location", liveLocation: "1" }, async (post) => refused(await post({ given: place }), "answers[0].told", "missing")), says);
+});
+
+test("the agent asks with `wants` as ever, and is told what the person reads before they give it", () => {
+  const offers = offersOfRun({ deviceAnswers: ["confirm"], toldAnswers: ["location", "contact"] }), tool = askPersonWith(offers);
+  const { wants, wants_told } = tool.parameters.properties.questions.items.properties;
+  assert.deepEqual([wants.enum, wants_told], [["location", "contact", "confirm"], undefined]);
+  assert.match(wants.description, /Before they answer one that wants location or contact they read that the answer may stay in this workspace's files, for its people and agents to use later/);
+  assert.deepEqual(tool.prepareArguments({ questions: [where] }).questions, [{ question: where.question, multiSelect: false, wants: "location" }]);
+  assert.doesNotMatch(JSON.stringify(askPersonWith(["location"]).parameters), /workspace's files/);
+  // The document names it only where such a kind is on.
+  const document = (...kinds) => JSON.stringify(openapiDocument(() => undefined, undefined, kinds));
+  assert.deepEqual([document("location"), document("confirm")].map((one) => ["wants_told", "workspace_files"].map((word) => one.includes(word))), [[true, true], [false, false]]);
 });
 
 test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {

@@ -1,6 +1,6 @@
 import { ApiError, invalid } from "./errors.js";
-import { ANY_GIVEN_MAX, givenMax, kindSpec } from "./device-kinds/index.js";
-import { type Answer, ANSWERED, type Question, serverLine } from "./questions.js";
+import { ANY_GIVEN_MAX, givenMax, IN_FILES, kindSpec } from "./device-kinds/index.js";
+import { type Answer, ANSWERED, type Question, serverLine, wantedOf } from "./questions.js";
 import type { RunMoment } from "./run-view.js";
 import { visibleQuestionPlaces } from "./timeline/question-places.js";
 
@@ -27,7 +27,7 @@ export function readAnswers(body: Record<string, unknown>, max: number, device =
     const path = `answers[${i}]`;
     if (!item || typeof item !== "object" || Array.isArray(item)) refuse(path, "wrong_type");
     for (const key of Object.keys(item)) {
-      if (!["question", "picked", "text", "note", ...(device ? ["given"] : [])].includes(key))
+      if (!["question", "picked", "text", "note", ...(device ? ["given", "told"] : [])].includes(key))
         refuse(/^[a-zA-Z0-9_]{1,64}$/.test(key) ? `${path}.${key}` : path, "not_allowed");
     }
     if (item.question === undefined) refuse(path + ".question", "missing");
@@ -39,6 +39,7 @@ export function readAnswers(body: Record<string, unknown>, max: number, device =
     }
     if (item.picked !== undefined && (!Array.isArray(item.picked) || item.picked.some((s: unknown) => typeof s !== "string")))
       refuse(path + ".picked", "wrong_type");
+    if (item.told !== undefined && item.told !== IN_FILES) refuse(path + ".told", "not_an_option");
     if (item.given !== undefined) {
       const { given } = item;
       if (!given || typeof given !== "object" || Array.isArray(given)) refuse(path + ".given", "wrong_type");
@@ -79,13 +80,21 @@ export function validateAnswers(run: RunMoment, asked: unknown, answers: Answer[
     if (!q.multiSelect && labels.length > 1) refuse(path + "picked", "not_allowed");
     if (labels.length && !q.multiSelect && a.text?.trim()) refuse(path + "text", "not_allowed");
     if (!a.given) continue;
-    if (!q.wants) refuse(path + "given", "not_allowed");
-    if (JSON.stringify(a.given).length > givenMax(q.wants)) refuse(path + "given", "too_long");
-    const wrong = kindSpec(q.wants).check(a.given, q);
+    const wanted = wantedOf(q);
+    if (!wanted) refuse(path + "given", "not_allowed");
+    // Only from an app that showed the person where it may stay: one that doesn't know that shows a question in words.
+    if (q.stays && a.told !== q.stays) refuse(path + "told", "missing");
+    if (JSON.stringify(a.given).length > givenMax(wanted)) refuse(path + "given", "too_long");
+    const wrong = kindSpec(wanted).check(a.given, q);
     if (wrong) refuse(path + "given" + (wrong.field && `.${wrong.field}`), wrong.reason);
   }
   return run.questions;
 }
+
+/** `answers` as they are kept: with the word on files only where the question said it. Beside another question an app may
+ *  send it all the same, and it does not say there that the person read anything. */
+export const toldWhereAsked = (questions: readonly Question[], answers: readonly Answer[]): Answer[] =>
+  answers.map(({ told, ...one }) => (told !== undefined && questions[one.question]?.stays ? { ...one, told } : one));
 
 // Each field occupies a quoted string on one line. Escape line separators and direction controls too.
 const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf}\p{Cc}]/gu,
@@ -117,7 +126,7 @@ export function answerText(questions: Question[], answers: Answer[]): string {
     }
     const labels = picks(a).map(label => q.options!.find(o => o.label === label)!.label);
     if (labels.length) lines.push("Picked: " + labels.map(quote).join(", "));
-    if (a.given) lines.push(GIVEN + kindSpec(q.wants!).line(a.given, q));
+    if (a.given) lines.push(GIVEN + kindSpec(wantedOf(q)!).line(a.given, q));
     if (a.text?.trim()) lines.push("Text: " + quote(a.text));
     if (a.note?.trim()) lines.push("Note: " + quote(a.note));
   }
