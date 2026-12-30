@@ -39,7 +39,6 @@ const NO_SHELL_HANDS = hostToolDefs({ maxExecS: 60, shell: "none" }).map((def) =
 const HOST_TOOL = WEB_FETCH_TOOL;
 /** The agent is granted every hand and the host tool: the first request offers exactly these, by name, and none of the host's three (a run of this size is not offered them). */
 const GRANTED = [...HANDS, HOST_TOOL];
-const OFFERED = [...GRANTED, "codemode"].sort();
 
 /** On each wire, a source whose route speaks it to the gateway, and where its requests land. */
 const SOURCES = {
@@ -54,8 +53,15 @@ test("the table names every wire pi speaks", () => {
   assert.deepEqual(Object.keys(SOURCES).sort(), [...PI_WIRES].sort());
 });
 
-for (const [wire, source] of Object.entries(SOURCES)) {
-  test(`${wire}: a pi run through the dispatch offers the hands and its granted host tool by name, and the model's call of one returns its result to the run`, { timeout: 120_000 }, async (t) => {
+for (const [wire, granted] of [
+  ...Object.keys(SOURCES).map((wire) => [wire, GRANTED]),
+  ["anthropic-messages", ["bash"]],
+]) {
+  const source = SOURCES[wire];
+  const title = granted.includes("bash_background")
+    ? "a pi run through the dispatch offers the hands and its granted host tool by name, and the model's call of one returns its result to the run"
+    : "an agent granted only bash sees the cleanup warning without a background tool suggestion";
+  test(`${wire}: ${title}`, { timeout: 120_000 }, async (t) => {
     const gateway = await startFauxGateway({
       call: (request) => (JSON.stringify(request.body ?? {}).includes(SAID) ? undefined : { name: "bash", input: { command: `echo ${SAID}` } }),
       usage: { input: 10, output: 2 },
@@ -69,7 +75,7 @@ for (const [wire, source] of Object.entries(SOURCES)) {
       await server.close().catch(() => {});
       rmSync(dir, { recursive: true, force: true });
     });
-    await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Run the command.", tools: GRANTED } });
+    await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Run the command.", tools: granted } });
     await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Run it." }, title: "t", place: { mode: "runner" }, harness: "pi", ...(source.launched ? { model: source.launched } : {}) } });
     const asked = [];
     const sandbox = sandboxForClaim();
@@ -95,7 +101,13 @@ for (const [wire, source] of Object.entries(SOURCES)) {
     assert.equal(row.state, "ended", JSON.stringify(row));
     assert.ok(asked.length >= 1 && asked.every((wires) => wires.includes(wire)), `the route was asked on ${wire}: ${JSON.stringify(asked)}`);
     assert.ok(gateway.requests.length >= 2 && gateway.requests.every((request) => request.path === source.path), JSON.stringify(gateway.requests.map((request) => request.path)));
-    assert.deepEqual(toolsOf(gateway.requests[0]), OFFERED, "the first request offers the hands and the granted host tool, by name");
+    const first = gateway.requests[0];
+    assert.deepEqual(toolsOf(first), [...granted, "codemode"].sort(), "the first request offers the granted tools by name");
+    if (!granted.includes("bash_background")) {
+      const bash = first.body.tools.find((tool) => tool.name === "bash");
+      assert.match(bash.description, /leaves running .* is ended with it\./);
+      assert.doesNotMatch(JSON.stringify(bash), /bash_background/);
+    }
     assert.ok(JSON.stringify(gateway.requests.at(-1).body).includes(SAID), "the bash call's result went back to the model");
     assert.ok(sandbox.made.length === 1 && sandbox.made[0].methods().includes("process.start"), "the bash ran in the run's sandbox");
   });
