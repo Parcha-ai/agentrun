@@ -574,7 +574,8 @@ export async function keepWithdrawn(settings: Pick<KeptSettings, "get" | "remove
 /** `row`, a keep this claim wrote, with another end: as written, or `row` itself where it changed since. */
 export async function restampKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, row: Kept, until: number, claim?: Claim): Promise<Kept> {
   const next = rowOf({ ...row, until });
-  return (await settings.replaceIf(keptKeyOf(runId), row, next, claim)) ? next : row;
+  // Either text is this claim's: the new end may have landed though its answer was lost.
+  return tried(async () => ((await settings.replaceIf(keptKeyOf(runId), row, next, claim)) || (await settings.replaceIf(keptKeyOf(runId), next, next, claim)) ? next : row));
 }
 
 /** The claim that marked `taking` (takeKept) reached its machine: the row taken off, only while it still reads so. True

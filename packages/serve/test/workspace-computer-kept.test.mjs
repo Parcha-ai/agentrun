@@ -4022,6 +4022,35 @@ test("a computer whose folder takes longer to save than its row's hour is kept w
   await b.release();
 });
 
+test("a computer whose later end the store took, its answer lost, is still its claim's once its folder is saved", async (t) => {
+  const { one, a, on } = await cutShort(30, 5);
+  assert.equal(await a.park("shutdown"), true);
+  on();
+  const { settings } = one.store;
+  const { replaceIf } = settings;
+  let lost = 0;
+  settings.replaceIf = async (...args) => {
+    const took = await replaceIf.apply(settings, args);
+    if (took && lost === 0 && args[1]?.taker?.saving && args[2].until > args[1].until) throw ((lost += 1), new Error("the answer was lost"));
+    return took;
+  };
+  const put = one.disk.putObject;
+  let at = Date.now();
+  t.mock.method(Date, "now", () => at);
+  one.disk.putObject = async (...args) => {
+    at += 6 * 60_000;
+    one.clock.now += 6 * 60_000;
+    const landed = await put.apply(one.disk, args);
+    for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+    return landed;
+  };
+  const b = await one.claim(5, { hadComputer: async () => true }, { holder: RUNNER_B });
+  assert.equal(lost, 1);
+  assert.deepEqual([b.savedWhole, creates(one.account), deletes(one.account)], ["c1", ["c1"], []]);
+  assert.equal(await readKept(settings, "run-1"), undefined, "its own once saved");
+  await b.release();
+});
+
 test("a disk that can't be listed as a kept computer's folder is saved leaves the computer to the next claim", async () => {
   const { one, a, on } = await cutShort(30, 5);
   assert.equal(await a.park("shutdown"), true);
