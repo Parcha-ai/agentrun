@@ -6,10 +6,12 @@ import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { Cron } from "croner";
 import { ApiError } from "../dist/errors.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
+import { StoreConstraint } from "../dist/store/index.js";
 import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { firingKey } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
-import { armed, body, held, heldHost, hookBody, hostRun, overStore, run9, through, toRun9, until } from "./trigger-engine-support.mjs";
+import { armed, body, held, heldHost, hookBody, hostRun, overStore, run9, storeReads, through, toRun9, until } from "./trigger-engine-support.mjs";
 import { onlyLooks } from "./trigger-support.mjs";
 
 const { engine, shared } = overStore(storeOn);
@@ -1027,4 +1029,260 @@ test("a firing in the hand of a server that went down is another's once its hold
   clock.to("2026-06-01T00:01:01Z");
   await until(() => starts.length === 1, "its start");
   assert.deepEqual(starts, [key]);
+});
+
+// Work with no time of its own (a firing another server has in hand, a failure whose trigger.failed is not queued, a wake
+// its host has not delivered) is looked at 5 s after this server first passed it over, however often the timer is armed.
+
+const T = Date.parse("2026-06-01T00:00:00Z");
+const past = (seconds) => new Date(T + seconds * 1000).toISOString();
+const daily = body({ every_s: 86_400 });
+const still = (triggers) => until(() => !triggers.ticking && triggers.driving.size === 0, "no tick and no turn at work");
+
+/** An engine whose looks at each firing are noted by key in `looks`, in seconds past T: the hold its turn takes, and a
+ *  wake taken back from its host. */
+async function watched(t, deps = {}, on) {
+  const opened = on ?? (await shared(t, past(0)));
+  const looks = new Map();
+  const note = (key, now) => looks.set(key, [...(looks.get(key) ?? []), (now - T) / 1000]);
+  const store = through(opened.store, {
+    triggers: {
+      hold: (call, _id, hold, { now }) => (hold.kind === "drive" && hold.holder !== "other" && note(hold.key, now), call()),
+      wakesBack: (call, now) => (note("wakes", now), call()),
+    },
+  });
+  return { ...(await engine(t, deps, { on: { ...opened, store } })), store: opened.store, looks };
+}
+
+/** Other work every 3 s of the engine's clock: the clock moved, which fires the timer once its time has come, then an edit
+ *  of trigger `other`, which arms it again. Until `done()`, at most to `most` s past T: when it was. */
+async function otherWork({ clock, triggers }, other, most, done) {
+  for (let s = (clock.now() - T) / 1000 + 3; s <= most; s += 3) {
+    clock.to(past(s));
+    await still(triggers);
+    if (await done()) return s;
+    await triggers.update(other, { name: `other-${s}` });
+  }
+  return undefined;
+}
+
+/** Firing `key` of trigger `id` in the hand of another server, `holder`, until `until` s past T. */
+async function handOf(store, id, key, until, holder = "other", from = 0) {
+  for (const kind of ["drive", "room"]) await store.triggers.hold(id, { key, holder, kind }, { now: T + from * 1000, until: T + until * 1000 });
+}
+
+test("a firing another server has in hand is looked at every 5 s while other work arms the timer every 3 s, and starts within 5 s of that hand passing", async (t) => {
+  const on = await watched(t);
+  const { clock, triggers, store, looks } = on;
+  const made = await triggers.create(hookBody);
+  const other = await triggers.create(daily);
+  const key = firingKey("webhook", made.id, "evt-1");
+  await handOf(store, made.id, key, 61);
+  await triggers.receive(made.id, "evt-1", "{}");
+  await armed(clock, past(5));
+  const started = await otherWork(on, other.id, 90, async () => (await store.triggers.firing(made.id, key)).status === "started");
+  assert.equal(started, 66);
+  assert.deepEqual(looks.get(key), [0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60, 66], "each look the first chance 5 s after the one before");
+});
+
+test("the first look at a firing that was passed over comes 5 s after, not before, whatever armed the timer meanwhile", async (t) => {
+  const { clock, triggers, store, looks } = await watched(t);
+  const made = await triggers.create(hookBody);
+  const other = await triggers.create(daily);
+  const key = firingKey("webhook", made.id, "evt-1");
+  await handOf(store, made.id, key, 61);
+  await triggers.receive(made.id, "evt-1", "{}");
+  await armed(clock, past(5));
+  clock.to(past(3));
+  await triggers.update(other.id, { name: "edited" });
+  assert.equal(clock.timer.at - T, 5_000, "the time kept, not 5 s from the edit");
+  clock.to(past(4.999));
+  await still(triggers);
+  assert.deepEqual(looks.get(key), [0]);
+  clock.to(past(5));
+  await still(triggers);
+  assert.deepEqual(looks.get(key), [0, 5]);
+});
+
+test("a look due for one passed over firing does not look at another passed over less than 5 s before", async (t) => {
+  const { clock, triggers, store, looks } = await watched(t);
+  const [first, second] = [await triggers.create(hookBody), await triggers.create({ ...hookBody, name: "second" })];
+  const [a, b] = [first, second].map((made) => firingKey("webhook", made.id, "evt-1"));
+  await handOf(store, first.id, a, 61);
+  await handOf(store, second.id, b, 61);
+  await triggers.receive(first.id, "evt-1", "{}");
+  await armed(clock, past(5));
+  clock.to(past(3));
+  await triggers.receive(second.id, "evt-1", "{}");
+  await still(triggers);
+  for (const time of [5, 8, 10]) {
+    await armed(clock, past(time));
+    clock.to(past(time));
+    await still(triggers);
+  }
+  assert.deepEqual([looks.get(a), looks.get(b)], [[0, 5, 10], [3, 8]]);
+});
+
+test("a failure whose trigger.failed is not queued yet is told again 5 s on while other work arms the timer every 3 s", async (t) => {
+  const told = [];
+  let answer = "unsaved";
+  const on = await watched(t, { start: async () => { throw new ApiError("input_invalid", "no"); }, notify: () => (told.push((on.clock.now() - T) / 1000), answer) });
+  const { clock, triggers, store } = on;
+  const made = await triggers.create(hookBody);
+  const other = await triggers.create(daily);
+  const key = firingKey("webhook", made.id, "evt-1");
+  await triggers.receive(made.id, "evt-1", "{}");
+  await armed(clock, past(5));
+  await otherWork(on, other.id, 12, () => false);
+  assert.deepEqual(told, [0, 6, 12]);
+  answer = "queued";
+  assert.equal(await otherWork(on, other.id, 30, async () => (await store.triggers.firing(made.id, key)).notified), 18);
+  assert.deepEqual(told, [0, 6, 12, 18]);
+});
+
+/** A wake of run-9 that its host took at T - 60 s and may deliver until `startBy` s past T. */
+async function wakeAtHost(on, startBy) {
+  await run9(on.store);
+  await on.store.triggers.create({ id: "trg-wake", agentId: "a", name: "wake", enabled: true, source: { kind: "schedule", at: past(-60) }, target: { ...toRun9, wake: { by: "run", reason: "Look again.", until: past(86_400) } }, nextAt: null, catchupWindowS: 3_600 });
+  await on.store.triggers.record("trg-wake", [{ key: "fir_wake", by: "schedule", nominalAt: T - 60_000, status: "due" }]);
+  await on.store.triggers.settle("trg-wake", "fir_wake", { status: "sent", runId: "run-9", startBy: T + startBy * 1000 });
+}
+/** An engine that wakes runs and hands to a host. Run-9 has not ended, so its wake, due again, waits for its turn: the host
+ *  is asked nothing. */
+const waking = (t, on) => watched(t, { wakes: true, launchHook: { url: "http://127.0.0.1:9/", secret: mintSecret() } }, on);
+const wakeState = async (store) => (await store.triggers.firing("trg-wake", "fir_wake")).state.kind;
+
+test("a wake its host has not delivered is taken back within 5 s of its window's end while other work arms the timer every 3 s, and a delivery that comes after all goes in once", async (t) => {
+  const opened = await shared(t, past(0));
+  await wakeAtHost(opened, 60);
+  const on = await waking(t, opened);
+  const { clock, triggers, store, looks } = on;
+  const other = await triggers.create(daily);
+  await armed(clock, past(60.001));
+  assert.equal(await otherWork(on, other.id, 90, async () => (await wakeState(store)) === "due"), 63);
+  assert.deepEqual(looks.get("wakes"), [63]);
+  const deliver = async ({ key, admittedAt }) => void (await store.triggers.message({ triggerId: "trg-wake", key, admittedAt }, "run-9", { kind: "steer", body: { text: "Wake." } }, { max: 10, reason: "full" }));
+  const firing = { trigger_id: "trg-wake", firing_id: "fir_wake" };
+  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: "fir_wake", replayed: false });
+  assert.deepEqual(await triggers.handedMessage(firing, "run-9", deliver), { key: "fir_wake", replayed: true });
+  assert.equal((await store.commandsOf([{ runId: "run-9", after: 0 }])).get("run-9").length, 1);
+  await triggers.update(other.id, { name: "after" });
+  assert.equal(triggers.passed.size, 0, "nothing is kept for it");
+});
+
+test("a wake first seen 2 s before its window ends is taken back 5 s after it was seen, not before", async (t) => {
+  const opened = await shared(t, past(0));
+  await wakeAtHost(opened, 2);
+  const { clock, triggers, store } = await waking(t, opened);
+  const other = await triggers.create(daily);
+  await armed(clock, past(5));
+  clock.to(past(3));
+  await triggers.update(other.id, { name: "edited" });
+  assert.equal(clock.timer.at - T, 5_000);
+  clock.to(past(4.999));
+  await still(triggers);
+  assert.equal(await wakeState(store), "awaiting_host_delivery");
+  clock.to(past(5));
+  await still(triggers);
+  assert.equal(await wakeState(store), "due");
+});
+
+/** A server's start of a firing's run, `run-<name>`, under the firing's key as the run port writes it: the run the key
+ *  already has, when another start wrote it first. `before` is waited for first. */
+const startsAs = (on, name, did, before) => async (target, _input, origin) => {
+  await before?.();
+  const key = origin.firing_key;
+  try {
+    await on.store.triggers.fire({ triggerId: origin.id, key }, { id: `run-${name}`, agentId: target.agent_id, revisionId: `rev-${target.agent_id}`, origin: { key } });
+  } catch (error) {
+    if (!(error instanceof StoreConstraint)) throw error;
+    did.push(`${name} found it started`);
+    return { run_id: (await on.store.runOfOrigin(key)).runId };
+  }
+  did.push(`${name} started it`);
+  return { run_id: `run-${name}` };
+};
+/** The runs among `run-<name>`, and trigger `id`'s firings with the run each names. */
+const written = async (store, id, names) => [
+  (await Promise.all(names.map(async (name) => (await store.runs.get(`run-${name}`))?.id))).filter(Boolean),
+  (await store.triggers.firings(id)).map((f) => [f.status, f.runId]),
+];
+
+for (const when of ["after the other server started it", "while the other server still passes it over"]) {
+  test(`one run: a server that was only slow with a firing comes through ${when}`, async (t) => {
+    const opened = await shared(t, past(0));
+    const [hand, back, did] = [held(), held(), []];
+    const one = await engine(t, { start: startsAs(opened, "one", did, () => (hand.resolve(), back.promise)), ...storeReads(opened) }, { on: opened });
+    const made = await one.triggers.create(hookBody);
+    const key = firingKey("webhook", made.id, "evt-1");
+    await one.triggers.receive(made.id, "evt-1", "{}");
+    await hand.promise;
+    const two = await watched(t, { start: startsAs(opened, "two", did), ...storeReads(opened) }, opened);
+    const other = await two.triggers.create(daily);
+    await armed(two.clock, past(5));
+    const started = async () => (await opened.store.triggers.firing(made.id, key)).status === "started";
+    const late = when.startsWith("after");
+    // The slow server's hand lasts 120 s.
+    const at = await otherWork(two, other.id, late ? 150 : 12, started);
+    if (late) assert.ok(at >= 120 && at <= 126, `started by the other server at ${at} s`);
+    else assert.deepEqual(two.looks.get(key), [0, 6, 12]);
+    back.resolve();
+    await still(one.triggers);
+    await otherWork(two, other.id, two.clock.now() / 1000 - T / 1000 + 30, () => false);
+    assert.deepEqual(did, late ? ["two started it", "one found it started"] : ["one started it"]);
+    const run = late ? "run-two" : "run-one";
+    assert.deepEqual(await written(opened.store, made.id, ["one", "two"]), [[run], [["started", run]]]);
+  });
+}
+
+test("one run: a firing another server took meanwhile is passed over again at the look, and left to it", async (t) => {
+  const did = [];
+  const opened = await shared(t, past(0));
+  const on = await watched(t, { start: startsAs(opened, "here", did), ...storeReads(opened) }, opened);
+  const { clock, triggers, store, looks } = on;
+  const made = await triggers.create(hookBody);
+  const other = await triggers.create(daily);
+  const key = firingKey("webhook", made.id, "evt-1");
+  await handOf(store, made.id, key, 4);
+  await triggers.receive(made.id, "evt-1", "{}");
+  await armed(clock, past(5));
+  // A third server takes it before this one's look.
+  await handOf(store, made.id, key, 60, "third", 4);
+  await otherWork(on, other.id, 9, () => false);
+  assert.deepEqual(looks.get(key), [0, 6]);
+  await startsAs(opened, "third", did)(hookBody.target, undefined, { id: made.id, firing_key: key });
+  await otherWork(on, other.id, 90, () => false);
+  assert.deepEqual(looks.get(key), [0, 6]);
+  assert.deepEqual(did, ["third started it"]);
+  assert.deepEqual(await written(store, made.id, ["here", "third"]), [["run-third"], [["started", "run-third"]]]);
+});
+
+test("nothing is kept for firings that are over: started here, settled by another server, or failed and told", async (t) => {
+  let runs = 0, answer = "unsaved";
+  const on = await watched(t, {
+    start: async (_target, _input, origin) => {
+      if (origin.id === failing.id) throw new ApiError("input_invalid", "no");
+      return { run_id: `run-${++runs}` };
+    },
+    notify: () => answer,
+  });
+  const { clock, triggers, store } = on;
+  const mine = await triggers.create(hookBody);
+  const theirs = await triggers.create({ ...hookBody, name: "theirs" });
+  const failing = await triggers.create({ ...hookBody, name: "failing" });
+  const other = await triggers.create(daily);
+  const events = Array.from({ length: 4 }, (_, i) => `evt-${i}`);
+  for (const event of events) {
+    for (const [made, until] of [[mine, 20], [theirs, 600]]) await handOf(store, made.id, firingKey("webhook", made.id, event), until);
+    for (const made of [mine, theirs, failing]) await triggers.receive(made.id, event, "{}");
+  }
+  await still(triggers);
+  await triggers.update(other.id, { name: "all passed over" });
+  assert.equal(triggers.passed.size, 12);
+  for (const event of events) await store.triggers.settle(theirs.id, firingKey("webhook", theirs.id, event), { status: "skipped", reason: "over" });
+  answer = "queued";
+  await armed(clock, past(5));
+  assert.ok(await otherWork(on, other.id, 90, async () => (await store.triggers.pending()).length === 0), "every firing is over");
+  await triggers.update(other.id, { name: "all over" });
+  assert.equal(triggers.passed.size, 0);
 });
