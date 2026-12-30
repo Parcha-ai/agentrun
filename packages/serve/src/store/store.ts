@@ -14,7 +14,7 @@ import type { CommandEvent, CommandReply } from "../native/remote-command-state.
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryRecord, Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
-import type { CopyLostNote, JournalPage } from "./journal/storage.js";
+import type { CopyLostNote, FolderSavedNote, JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
 import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
@@ -1777,6 +1777,9 @@ export interface Runs {
    *  only while the run stands at that claim's own end; it changes no figure of the run (journal/storage.ts
    *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
   copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
+  /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer
+   *  (workspace/kept-save.ts), by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
+  folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
