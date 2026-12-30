@@ -500,3 +500,67 @@ for (const [name, client, lives] of [["", undefined, false], [" under the client
     assert.deepEqual(asked, { "runner-a": 0, "runner-b": 1 }, "only the next runner asks the model with it, once");
   });
 }
+
+// A message that answers nothing comes to a turn in flight, held in its first call of two. A team's (mid_turn) is in that
+// turn's next request; any other's, and a team's to a run that may ask its person, is a turn of its own after it.
+const HARNESSES = [
+  ["claude-agent", claudeAgentSpec, closeOpenSessions],
+  ["codex", codexSpec, closeCodexSessions],
+];
+for (const [kind, specOf, closeAll] of HARNESSES) {
+  for (const [what, body, asks, turns] of [
+    ["a team's message is read at the turn's next step", { answers: false, mid_turn: true }, false, 1],
+    ["a team's message to a run that may ask its person waits for the turn's end", { answers: false, mid_turn: true }, true, 2],
+    ["a trigger's message waits for the turn's end", { answers: false }, false, 2],
+  ]) {
+    test(`${kind}: ${what}`, { timeout: 60_000 }, async (t) => {
+      const { server, runners } = await stores({ runners: 1 });
+      const { tools, slowStarted, letSlowGo } = suiteTools();
+      const text = "leave the rest";
+      const spec = specOf({ script: [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }], tools, hooks: quiet });
+      const createLoop = createAdapterLoop(async (...args) => Object.assign(await spec(...args), asks ? { asksPerson: true } : {}));
+      await queue(server, "run");
+      const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+      t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+      await slowStarted;
+      const row = await sendCommand(server, "run", { kind: "steer", body: { text, origin, ...body } });
+      // The runner hands it to the session within its poll; the call in flight is let go after that.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      letSlowGo();
+      const run = () => server.runs.get("run");
+      await until(async () => (await run()).state === "ended", "the run ended", 30_000);
+      const { epoch, state } = await run();
+      const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+      const at = (name) => entries.flatMap((entry, n) => (entry.kind === name ? [n] : []));
+      assert.equal(at("agentrun.turn.start").length, turns);
+      assert.equal(at("agentrun.input").length, 1, "on the record once");
+      assert.ok(at("agentrun.input")[0] > at("agentrun.call.end")[0], "after the call in flight");
+      assert.match(entries.filter((entry) => entry.kind === "agentrun.message").at(-1).data.text, /leave the rest/, "and answered");
+      const { takenAt, refused } = await commandRow(server, "run", row.id);
+      assert.ok(takenAt !== null && refused === null, "its row is taken");
+    });
+  }
+  test(`${kind}: a person's stop before the model read a team's message ends the run stopped, and the message opens no turn`, { timeout: 60_000 }, async (t) => {
+    const { server, runners } = await stores({ runners: 1 });
+    const { tools, slowStarted, letSlowGo } = suiteTools();
+    const createLoop = createAdapterLoop(specOf({ script: [{ call: "slow" }, { sayLastSteer: true }], tools, hooks: quiet }));
+    await queue(server, "run");
+    const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+    await slowStarted;
+    // The lead's message is a one-shot trigger's (team.ts): a stop refuses it by that row.
+    await server.triggers.create({ id: origin.trigger_id, agentId: "agent-1", name: "message", enabled: true, source: { kind: "schedule", at: new Date(Date.now() + 3_600_000).toISOString() }, target: { kind: "message_run", run_id: "run", input: { content: "leave the rest" }, team: { lead: "lead-run", name: "w", from: "lead" } }, nextAt: Date.now() + 3_600_000, catchupWindowS: 3600 });
+    const row = await sendCommand(server, "run", { kind: "steer", body: { text: "leave the rest", origin, answers: false, mid_turn: true } });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await sendCommand(server, "run", { kind: "stop", body: {} });
+    const run = () => server.runs.get("run");
+    await until(async () => (await run()).runner === null, "the run came to rest", 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const { epoch, state, runner: held } = await run();
+    const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+    assert.deepEqual([state, held], ["stopped", null]);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.turn.start").length, 1);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.input").length, 0, "never on its record");
+    assert.equal((await commandRow(server, "run", row.id)).refused, "the run was stopped before this command was taken");
+  });
+}

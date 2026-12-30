@@ -2052,18 +2052,19 @@ export class Triggers {
       if (one.source !== RUN) return [one];
       // The workers that wait for their person are said as they stand now, but for those the other news names itself.
       const news = (one.news ?? []).filter((line) => !isWaitsLine(line));
+      let left: readonly Waiting[] | undefined; // the one read that decides says the waits too
       if (one.news?.length && news.length === 0) {
         // It has waits alone to tell. With none of them left it is a turn for nothing, whoever else waits: the lead heard of
         // each other one under its own mark. Where that can't be read, it is told as heard; where its host has the message
         // already, in words that hold now.
-        const left = await waitingWorkers(this.store, runId, true).catch(() => undefined);
+        left = await waitingWorkers(this.store, runId, true).catch(() => undefined);
         if (left === undefined) return [one];
         if (!left.some((wait) => mine.some((f) => isObject(f.attrs) && f.attrs[WAIT_ATTR] === waitEvent(wait)))) {
           waitsOver = true;
           return asked ? [{ ...one, news: one.news.map(waitOverLine) }] : [];
         }
       }
-      const waiting = (await waitingWorkers(this.store, runId)).filter(({ run }) => !news.some((line) => line.startsWith(`Run ${run} `)));
+      const waiting = (left ?? (await waitingWorkers(this.store, runId))).filter(({ run }) => !news.some((line) => line.startsWith(`Run ${run} `)));
       const all = [...news, ...waiting.map(({ name, kind }) => workerWaitsLine(name, kind))];
       if (all.length) waitsTold = waiting;
       return [all.length ? { ...one, news: all } : one];

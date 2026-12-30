@@ -1824,7 +1824,7 @@ const RUN_COMPUTER = {
         state: { enum: ["starting", "waiting", "started", "ended", "released"], description: "`starting` until the run's computer comes up; `waiting`, up and held, the agent not started (POST /runs/{run_id}/start); `started`, the agent runs; `ended`, the agent is done or was stopped and the run keeps the computer for its owner; `released`, let go (POST /runs/{run_id}/computer/release, no call for `minutes`, or the run's end)." },
         minutes: { type: "integer", minimum: 1, maximum: HOLD_MAX_MINUTES, description: "How long the hold waits with no call from its owner (the run's `hold_minutes`)." },
       }, {
-        until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. Absent once released." },
+        until: { type: "string", format: "date-time", description: "When the hold lets the computer go if no call comes first. On a computer held with no agent (POST /computers/held), its `limits.max_seconds`' time where that is sooner. Absent once released." },
         why: { enum: ["release", "cancel", "timeout", "lost", "cap"], description: "Why it was let go: `release`, its owner's release; `cancel`, a cancel of its run (POST /runs/{run_id}/cancel) while it held it; `timeout`, no call came for `minutes`; `lost`, the runner that held it lost the run, or the run failed while it held it, and its computer went with it; `cap`, a computer held with no agent (POST /computers/held) reached its `limits.max_seconds`." },
         agent: { const: false, description: "Present on a computer held with no agent (POST /computers/held): its run's start and every message are 409 `agent_not_runnable`, and its computer holds no run folder, so nothing of this server or the run's disk is in it and the run's files are none. Absent on an agent's run." },
       }),
@@ -3184,6 +3184,15 @@ const HOME_HOST_ENTRY = {
     host_owned: { type: "boolean", const: true, description: "A path of `capabilities.home.host_owned`: only the server writes it, and what is in it is never listed or served here: `learning` is read through the learning API (`/v2/agents/{agent_id}/learning`, on a server that has it), `sign-ins` (sealed pointers) only as GET /agents/{agent_id}'s `sign_ins`, never a pointer." },
   },
 };
+/** Why the last save of a run's folder did not land, as the run's view and its list of files say it (run-view.ts
+ *  folderSyncFailedOf). */
+const FOLDER_SYNC_FAILED = closedWith({
+  reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
+  message: { type: "string", description: "The same in words, to print." },
+  at: { type: ["string", "null"], format: "date-time", description: "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it." },
+}, {
+  left_out: { type: "integer", minimum: 1, description: "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known." },
+});
 const HOME_FILES = {
   type: "object", additionalProperties: false, required: ["agent_id", "files", "complete", "truncated"],
   properties: { agent_id: ref("schemas/Id"), files: { type: "array", items: { oneOf: [HOME_FILE, HOME_HOST_ENTRY] } }, complete: { type: "boolean", description: "Always true here: the home is on this server's disk." }, truncated: { type: "boolean", description: "The list stopped at the server's cap: its count of files, or a directory more than 16 deep." } },
@@ -5924,7 +5933,7 @@ const pendingSchema = (listed: boolean): Json => ({
         needs_usd: { type: "number", minimum: 0, description: "The least the refused request needs, at its worst case: every input token priced uncached (at the cache-write rate when that is dearer) and its least output. A cap above `spent_usd` + `held_usd` + `needs_usd` sends it. Absent with `spent_usd`." },
         fresh_needs_usd: { type: "number", minimum: 0, description: "What the refused request needs by itself: its input counted without this run's earlier answers and uncached, and the least output a run that has seen none needs. It is what a new run that carries the same input needs. Never below `needs_usd`, which this run's earlier answers can set lower. A figure to read: nothing is held at it. Absent when it is not known, and for a paid call." },
         work_needs_usd: { type: "number", minimum: 0, description: "Room under the cap assuming uncached input and the least output for the standalone request. At that cost the request goes without a wrap-up note and its first tool call passes the wrap-up gate whether the answer is booked before or after the call. A more expensive answer can raise the typical cost further, so the gate may still refuse the call. Never below `fresh_needs_usd`. Add spent and held amounts. Also allow for any computer hold renewed on wake, and for the extra input of the raise message at three times its uncached cost, since the request, a typical step and the answer kept back each count it. Absent when unknown, for paid tool refusals and on a plan." },
-        least_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The least cap that sends the refused request: the figure `said` names (\"Raise the cap to at least $X\"), carried from the refusal that wrote those words, so the two never differ. Whole cents, always above `cap_usd`. Absent with `spent_usd`." },
+        least_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The least cap that sends the refused request, in the same dollars as `max_cost_usd`. Use this figure for a raise. With `host_cap`, `said` can name a different amount or omit it. Whole cents, always above `cap_usd`. Absent with `spent_usd`." },
         suggested_cap_usd: { type: "number", exclusiveMinimum: 0, description: "The raise this run is offered: `spent_usd` + `held_usd` + 10 × `needs_usd`, rounded up to a whole dollar, and always above `cap_usd`, so `PATCH /runs/{run_id}` with it as `max_cost_usd` is a raise that resumes the run. On a run that parked under its ceiling because a model request would otherwise have been sent with less output than it asked, it is the larger of that figure and `least_cap_usd` (which is in whole cents, not rounded up to a dollar), so the raise sends that request whole and stays within the ceiling. Absent with `spent_usd`." },
         allowance: {
           type: "object", additionalProperties: false, required: ["provider", "allowance_left_usd", "pool_left_usd"],
@@ -6251,7 +6260,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
         usd: { oneOf: [{ type: "number", exclusiveMinimum: 0 }, { const: "none" }], description: "The run's cap in the host's own dollars; `none` when none was named." },
         rate: { type: "number", minimum: 1, description: "The host's own dollars for one of this server's." },
       },
-      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. Only the `team` tool reads it, for the sums it checks and says; the run is held to `max_cost_usd` as without it. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
+      description: "For a host that keeps its budgets in dollars of its own: the run's cap in them, beside `max_cost_usd`. The `team` tool and cap refusals use the host's dollars. A refusal names no sum for `usd: \"none\"` or when the converted minimum would not raise the displayed cap. Admission and numeric pause fields use the dollars of `max_cost_usd`. Only a server token may send it (403 otherwise), and no read answers it. Not beside `limits.rates` (422 `not_allowed`). Check `capabilities.budgets.host_cap` first, and `budgets.host_cap_with_caller` before sending it with AgentRun-Caller.",
       "x-agentrun-serve": "hostcap/1",
     },
     operator_system: { type: "string", minLength: 1, description: "First system section for this agent run, ahead of the environment and definition. Only a server token may supply it, including when naming a caller. A console key or session receives 403. Check features.operator_system before sending it.", "x-agentrun-serve": "operatorsystem/1" },
@@ -6471,13 +6480,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     after_message_id: { type: ["string", "null"], description: "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.", "x-agentrun-serve": "lowercap/1" },
     folder_sync_failed: {
-      ...closedWith({
-        reason: { enum: ["timeout", "computer_gone", "failed"], description: "Why it did not land: `timeout`, it did not finish in its time; `computer_gone`, the computer was no longer there; `failed`, any other reason." },
-        message: { type: "string", description: "The same in words, to print." },
-        at: { type: ["string", "null"], format: "date-time", description: "When it failed. A run reopened by a follow-up keeps naming an earlier turn's until a later one fails, so compare it with when the turn began. Null for one that failed on a server that did not record it." },
-      }, {
-        left_out: { type: "integer", minimum: 1, description: "How many files and folders the copy left out, where it saved every other one: those that did not fit under the folder's limits, and those it can't keep by their name or because the computer's user can't read them. A folder that can't be read counts as one. Absent when the copy failed in any other way, so what is missing is not known." },
-      }),
+      ...FOLDER_SYNC_FAILED,
       description: "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
       "x-agentrun-serve": "foldersync/1",
     },
@@ -6807,6 +6810,14 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   },
   ErrorBody: {
     problems: { type: "array", items: PROBLEM, description: "`bad_request` from a write of a learned workflow draft only (its approval or restore): each check it fails, printable (never a secret).", "x-agentrun-serve": "learning/1" },
+  },
+  RunFileList: {
+    folder_sync_failed: {
+      ...FOLDER_SYNC_FAILED,
+      required: ["reason", "at"],
+      description: "The run view's `folder_sync_failed`, with the list: files written last in the run's computer may be missing from it. Absent where the last save landed. With `cut`, its `message` is cut as the names are, and absent where the list has no `name`.",
+      "x-agentrun-serve": "foldersync/2",
+    },
   },
   RunFile: {
     unreadable: { type: "boolean", const: true, description: "Present when this server cannot read the file: a tool in the run's box created it private (owner-only). Reading it answers 403 `system_file_forbidden` with `details.reason` `unreadable`.", "x-agentrun-serve": "unreadable/1" },
@@ -7752,7 +7763,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   // ErrorBody.fields beyond `input_invalid`: a 409 agent_not_runnable names each thing that keeps the run from starting.
   const errorBody = schemas.ErrorBody as Json & { properties: Record<string, Json> };
   errorBody.properties.fields = { ...errorBody.properties.fields, "x-agentrun-serve-note": "Also on `agent_not_runnable` (409) here: each thing that keeps the run from starting, by the field it is about, its reason, its message and the fix when there is one (such as AGENT_MODEL_PRICE or AGENT_MODEL_PRICES for a capped run on a model with no price), as a 422 names each field." };
-  const noted = ["DefinitionInput.max_cost_usd", "DefinitionInput.input_schema", "DefinitionInput.output_schema", "Run.result", "RunResult.output", "DefinitionInput.instructions", "DefinitionInput.workflow", "DefinitionInput.version", "DefinitionInput.skills", "DefinitionInput.tools", "DefinitionInput.name", "DefinitionInput.description", "TimelineRow.usage", "ErrorBody.fields", "RunCreate.file_ids"];
+  const noted = ["DefinitionInput.max_cost_usd", "DefinitionInput.input_schema", "DefinitionInput.output_schema", "Run.result", "RunResult.output", "RunFileList.complete", "DefinitionInput.instructions", "DefinitionInput.workflow", "DefinitionInput.version", "DefinitionInput.skills", "DefinitionInput.tools", "DefinitionInput.name", "DefinitionInput.description", "TimelineRow.usage", "ErrorBody.fields", "RunCreate.file_ids"];
   // PUT .../definition takes the contract's body (the definition itself) or this server's own, POST /agents' body with a
   // note: exactly one, as only this server's holds `definition` and both are closed. If-Match is the contract's
   // precondition for its body; this server's own body may leave it out.
@@ -7856,6 +7867,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     query("cut", "`run`: each file also has its `name`, its path under the run's own cut (each value the cut holds and each secret shape replaced by `[redacted]` in place, as a cut read cuts a file's text), whatever its type. A run whose end erased what its caller handed it lists no `name`. A run whose cut can't be read is `403 forbidden`, as without `cut`. A server that doesn't know `cut` lists no `name`.", { type: "string", enum: ["run"] }),
   ];
   listFilesOp["x-agentrun-serve-changed"] = { ...(listFilesOp["x-agentrun-serve-changed"] as Json), parameters: "filecut/2" };
+  // A list of a run whose last save did not land is not whole, and says why (RunFileList.folder_sync_failed).
+  const fileList = ((doc.components as Json).schemas as Record<string, Json>).RunFileList as Json & { properties: Record<string, Json> };
+  fileList.properties.complete = { ...fileList.properties.complete, "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait." };
   // An agentic run's cancel is its end at once: the 202 reads `cancelled`, and no later end of its turn moves it.
   const cancel = (doc.paths["/runs/{run_id}/cancel"] as Json).post as Json;
   cancel.description = `${String(cancel.description).trimEnd()}\nHere an agentic run reads \`cancelled\` from the 202 on, \`final\` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads \`cancelled\` once its workflow has stopped.\n`;

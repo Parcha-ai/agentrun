@@ -437,6 +437,25 @@ test("a wait that is over before the lead is woken takes no turn of it, though a
   assert.ok(more.length === 0 && last.includes(`Run ${asks} ended: completed.`) && last.includes("agent-3 waits for its person"), last);
 });
 
+test("a lead woken by a wait alone is told what the one read that found it says: a wait settled a moment later changes no word of it", { timeout: 240_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const asks = await one.worker([list], { tools: ["wake"] });
+  await pendingOf(one, asks);
+  await one.heard(1);
+  const { runs } = one.held();
+  const { list: read } = runs;
+  t.after(() => (runs.list = read));
+  let looked = 0;
+  // Every look at the lead's waiting workers after the one that finds this one finds none.
+  runs.list = function (...query) {
+    return new Error().stack.includes("waitingWorkers") && looked++ > 0 ? Promise.resolve([]) : read.apply(this, query);
+  };
+  await one.settle();
+  const [, told, ...more] = await one.messages(2);
+  assert.ok(more.length === 0 && told.split("agent-2 waits for its person: a tool call waits for approval.").length === 2, told);
+  assert.equal(looked, 1, "looked at once");
+});
+
 test("a worker's end told in one message with a wait of it that is over: the lead's turn opens, and tells the end alone", { timeout: 240_000 }, async (t) => {
   const one = await leading(t, asking);
   const asks = await one.worker([list], { tools: ["wake"] });

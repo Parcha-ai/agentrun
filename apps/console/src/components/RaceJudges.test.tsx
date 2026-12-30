@@ -101,6 +101,8 @@ describe("RaceJudges", () => {
     const quick = host.querySelector("[data-quick-judge]")!;
     expect(quick.textContent).toContain("Paused at its $0.25 spend cap");
     expect(quick.textContent).toContain("needs at least $0.07");
+    expect(quick.textContent!.split("Paused at its")).toHaveLength(2);
+    expect(quick.querySelector("[data-run-why]")).toBeNull();
     expect(quick.textContent).not.toContain("Jev is judging");
     expect(quick.querySelector(".animate-spin")).toBeNull();
     const link = [...quick.querySelectorAll("a")].find((a) => a.textContent === "Open its run");
@@ -171,5 +173,42 @@ describe("RaceJudges", () => {
     expect(started[2].key).not.toBe(started[0].key);
     expect(started[2].agent).toMatch(/^race-bench-judge-[0-9a-f]{12}$/);
     expect(uploads).toHaveLength(8);
+  });
+
+  const ERROR = "The judge's model refused the request.";
+  const failed = (id: string, labels: Record<string, string>) => run(id, labels, { status: "failed", result: null, error: { code: "run_failed", message: ERROR, retryable: false } });
+  /** The judges, shown over ended lanes with `judge` already started; `api` adds what the judge's own lane reads. */
+  async function shown(judge: Run) {
+    const { v2, whole } = server(lanes);
+    whole.set(judge.run_id, judge);
+    const api = { ...v2, getTimeline: async () => ({ run_id: judge.run_id, status: judge.status, state: judge.state, rows: [], drop: [], reset: false, unchanged: false, final: true, has_more: false, next_after: 0 }) };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, { v2: api as never, label: "bench", lanes: lanes.map(listed), judges: [listed(judge)], harnesses: [], now: Date.now(), onStarted: () => {} })));
+    await settle();
+    return host;
+  }
+
+  it("a failed quick judge says its run's own error beside its link, once", async () => {
+    const quick = (await shown(failed("q", { race: "bench", role: QUICK_JUDGE }))).querySelector("[data-quick-judge]")!;
+    expect(quick.textContent!.split(ERROR)).toHaveLength(2);
+    expect(quick.querySelector("[data-run-why]")?.className).toContain("line-clamp-2");
+    expect(quick.querySelector("a[href='#/runs/q']")).toBeTruthy();
+  });
+
+  it("a failed deep judge says why once in its box, in its lane's head", async () => {
+    const box = (await shown(failed("d", { race: "bench", role: "deep-judge" }))).querySelector("[data-deep-judge]")!;
+    expect(box.textContent!.split(ERROR)).toHaveLength(2);
+    expect(box.querySelector("[data-race-lane='d'] header [data-run-why]")).toBeTruthy();
+    expect(box.querySelector("summary [data-run-why]")).toBeNull();
+  });
+
+  it.each(["working", "completed"] as const)("judges that are %s, with no wake, write no sentence", async (status) => {
+    for (const role of [QUICK_JUDGE, "deep-judge"]) {
+      const host = await shown(run("j", { race: "bench", role }, status === "working" ? { status, state: "working", ended_at: null, result: null } : {}));
+      expect(host.querySelector("[data-race-judges]")).toBeTruthy();
+      expect(host.querySelector("[data-run-why]")).toBeNull();
+      act(() => root!.unmount()); root = undefined; document.body.innerHTML = "";
+    }
   });
 });

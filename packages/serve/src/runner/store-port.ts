@@ -24,7 +24,7 @@ export type RunnerStore = Partial<Pick<Store, "usageSnapshots" | "snapshot" | "c
   readonly runners?: Store["runners"];
   /** Each claim's turn and attempt: the runner says a claim it lost was cut by its lease's lapse, and reads a run's claims
    *  to count the runners its turn lost in a row (runner.ts lostInARow). A store without it (a test's) keeps none. */
-  readonly runAttempts?: Pick<Store["runAttempts"], "lapsed"> & Partial<Pick<Store["runAttempts"], "forRun" | "forRuns">>;
+  readonly runAttempts?: Pick<Store["runAttempts"], "lapsed"> & Partial<Pick<Store["runAttempts"], "forRun" | "forRuns" | "drained">>;
   /** What a run's computers are owed of their time, booked at an end written with no loop (book-cut.ts). A store without
    *  it (a test's) owes none. */
   readonly computerIntervals?: Pick<Store["computerIntervals"], "owedForRun" | "paidOwed">;

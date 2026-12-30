@@ -1230,7 +1230,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       } finally {
         await journal.close(BACKGROUND_CONTEXT);
       }
-    } : undefined);
+    } : undefined, launch.hostCap);
   // What the claim's learning work reads for its room under the turn's guard (learning-end.ts RoomReads): its own fenced
   // turn budget, never a later claim's, and what the runner's ledger and the run's process's own (a browser session's
   // reserve, HeldEndOfRunInput.openHolds, filled by the end step) hold open. Before the end step hands it, or where it

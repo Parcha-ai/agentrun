@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { ANSWER_IS_REPORT, storeOn, T0 } from "./store-helpers.mjs";
 
-const { viewOverStore, summaryOverStore, momentOverStore, answerOf } =await import("../dist/store-view.js");
+const { factsOverStore, viewOverStore, summaryOverStore, momentOverStore, answerOf } =await import("../dist/store-view.js");
 const { raiseCap, approve } = await import("../dist/runs-over-store.js");
 
 const context = BACKGROUND_CONTEXT;
@@ -121,6 +121,8 @@ test("a completed run whose last copy of its files did not land says so in folde
   await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Written.", costUsd: 0.25, endedAt: T0 + 5_000 });
   const view = await viewOverStore(store, "run-1", deps);
   assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed.", at: iso(T0 + 4_000) });
+  assert.deepEqual((await factsOverStore(store, "run-1", deps)).folderSyncFailed, view.folder_sync_failed, "and so its list of files says it too (run-reads-over-store.ts listRunFiles)");
+  assert.equal(await store.settings.get("folder_unsaved:run-1"), true, "the mark that list reads first is written with the note");
   assert.equal(view.status, "completed");
   assert.equal(view.result.final_answer, "Written.");
   assert.equal(view.error, null);

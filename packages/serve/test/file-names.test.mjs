@@ -335,11 +335,29 @@ test("another checkout in this one, or a new file gone before it is read, is lef
 });
 
 test("the diff accounts for files beyond 200", async (t) => {
-  const { put, ask } = await checkout(t);
+  const { git, put, commit, head, ask } = await checkout(t);
   for (let i = 0; i < 203; i++) await put("file" + i, "new\n");
+  const check = async (kind) => {
+    const diff = await ask();
+    assert.equal(diff.source.kind, kind);
+    assert.equal(diff.perFileStats.length, 200);
+    assert.deepEqual(diff.stats, { filesCount: 203, linesAdded: 200, linesRemoved: 0 });
+    assert.deepEqual(diff.omitted, { files: 3, exact: true });
+  };
+  await check("working-tree");
+  git("update-ref", "refs/repo/head", head);
+  commit();
+  await check("branch");
+});
+
+test("a name left out of a diff of 200 files counts as omitted only", async (t) => {
+  const { put, ask } = await checkout(t);
+  await put("a\nb", "new\n");
+  for (let i = 0; i < 199; i++) await put("file" + i, "new\n");
   const diff = await ask();
-  assert.equal(diff.perFileStats.length, 200);
-  assert.deepEqual(diff.omitted, { files: 3, exact: true });
+  assert.equal(diff.perFileStats.length, 199);
+  assert.deepEqual(diff.stats, { filesCount: 199, linesAdded: 199, linesRemoved: 0 });
+  assert.deepEqual(diff.omitted, { files: 1, exact: true });
 });
 
 test("the diff caps lines per file and counts UTF-8 bytes across files", async (t) => {
