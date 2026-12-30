@@ -1489,7 +1489,7 @@ test("at the last sync a folder filled between its two listings is synced once m
 		state.entries = [dir("d"), file("n")];
 		const { ok, error } = await sync.sync({ last: true });
 		if (settles) assert.deepEqual([ok, looks, written(sink), written(sink, "remove").sort()], [true, 1, ["n", "d/c"], ["d/b", "old"]]);
-		else assert.deepEqual([looks, error.code, error.unsaved, error.message, written(sink), written(sink, "remove")], [2, "refused", undefined, "a folder was still changing at the last save, so files in it may be missing", ["n"], []]);
+		else assert.deepEqual([looks, error.code, error.changing, error.unsaved, error.message, written(sink), written(sink, "remove")], [2, "refused", true, undefined, "a folder was still changing at the last save, so files in it may be missing", ["n"], []]);
 	}
 });
 

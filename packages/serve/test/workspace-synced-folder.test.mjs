@@ -24,7 +24,7 @@ import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
 import { heldRedactorOf, keepText, secretRedactor } from "../dist/runner/redact.js";
 import { heldCutsPooled, heldFilesWorkspace } from "../dist/workspace/held-files.js";
 import { apartWith } from "../dist/workspace/checks-apart.js";
-import { holdSynced, recordMeta, recordMetaOnDisk, recordWords, storedFolder, unkeptWords } from "../dist/workspace/synced-folder.js";
+import { holdSynced, lostOf, recordMeta, recordMetaOnDisk, recordWords, storedFolder, syncOf, unkeptWords } from "../dist/workspace/synced-folder.js";
 import { computerdListening } from "../../computer/test/computerd-listening.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { holdChecks } from "./fixtures/checks-held.mjs";
@@ -206,6 +206,15 @@ test("a name reads as a name, whatever it says: in a command's answer and on the
   }
   names.forEach((name) => rmSync(join(root, name)));
   await run.release();
+});
+
+test("a last save that ends because a folder was still changing keeps saying so as data, and is not made again here", async () => {
+  let tries = 0;
+  const sync = syncOf({ folder: { sync: async () => (tries++, { ok: false, error: { code: "refused", message: "still changing", changing: true } }) } });
+  const answered = await sync(undefined, { last: true });
+  assert.deepEqual([answered.error, tries], [{ code: "refused", message: "still changing", changing: true }, 1]);
+  assert.deepEqual(lostOf(answered.error), { code: "refused", changing: true });
+  assert.deepEqual(lostOf({ code: "refused" }), { code: "refused" });
 });
 
 test("a name that can't be kept is on no log line of the run, nor in the words its release fails in: how many there are is; with no redactor a command's note only counts them", async () => {

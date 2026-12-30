@@ -781,7 +781,7 @@ export class FolderSync {
 		// made here, once.
 		const missing = () => options.last === true && this.#behind && (synced.ok || synced.error.unsaved !== undefined);
 		if (missing() && !options.signal?.aborted) synced = await this.#sync(options);
-		if (missing()) return fail("refused", "a folder was still changing at the last save, so files in it may be missing");
+		if (missing()) return { ok: false, error: { code: "refused", message: "a folder was still changing at the last save, so files in it may be missing", changing: true } };
 		return synced;
 	}
 

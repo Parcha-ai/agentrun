@@ -66,7 +66,7 @@ async function sayLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "comp
 
 /** `lost` said where both its readers look: one alertable line on the runner's log, then the run's root. */
 async function tellLost(lost: LostCopy, final: Pick<FinalSync, "provider" | "computer">, deadlineMs: number, told: Told, harness: Pick<Harness, "commit">): Promise<void> {
-  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs, ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }) }));
+  told.log(finalSyncFailedLine({ run: told.runId, provider: final.provider, code: lost.code, deadlineMs, ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }) , ...(lost.changing ? { changing: true } : {}) }));
   await sayLost(lost, final, deadlineMs, told.redact, harness);
 }
 

@@ -134,6 +134,8 @@ export interface ComputerError {
 	 * `unkept`: entries left out whatever the caps, `left` and `found` as with a cap (code refused where nothing is over one).
 	 */
 	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
+	/** The folder's last sync, made once more, still passed over what a folder holds: files in it may be missing. */
+	readonly changing?: true;
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 	/**

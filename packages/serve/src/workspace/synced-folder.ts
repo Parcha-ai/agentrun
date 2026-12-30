@@ -558,10 +558,10 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
-          // would fail the same way.
+          // would fail the same way; one with a folder still changing was made again already.
           const folder = held.folder;
           let synced = await once();
-          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && held.folder === folder) synced = await once();
+          if (!synced.ok && synced.error.code !== "limit" && !synced.error.unsaved && !synced.error.changing && held.folder === folder) synced = await once();
           if (mayLeave) owed ||= left.files > 0;
           // One that failed whole left it unsaved still; one over a cap, or that only skipped files, saved what it could.
           else if (synced.ok || synced.error.code === "limit" || synced.error.unsaved) owed = false;
@@ -577,7 +577,7 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           open?.close();
         }
       })
-      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}) } }), (error: unknown) => fail("refused", message(error)));
+      .then((synced) => (synced.ok ? ok(undefined) : { ok: false as const, error: { code: synced.error.code, message: synced.error.message, ...(synced.error.unsaved ? { unsaved: synced.error.unsaved } : {}), ...(synced.error.changing ? { changing: true as const } : {}) } }), (error: unknown) => fail("refused", message(error)));
     before = run;
     // A teller that throws is never the save's failure, nor the run's.
     if (failed) void run.then((synced) => void (synced.ok || failed(String(synced.error.code)))).catch(() => undefined);
@@ -772,23 +772,24 @@ export const folderSaveFailedLine = (failed: { readonly run: string; readonly pr
   logLine("folder_save_failed", { run: failed.run, provider: failed.provider, level: "warn", code: failed.code });
 
 /** A last copy of a run's folder that did not land, as one alertable log line: a code, never the provider's words, and how
- *  many entries it left out where all the rest is saved (LostCopy.leftOut), never which. */
-export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs?: number; readonly leftOut?: number }): string =>
-  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, ...(lost.deadlineMs === undefined ? {} : { deadline_ms: lost.deadlineMs }), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }) });
+ *  many entries it left out where all the rest is saved (LostCopy.leftOut), never which; `changing=1`, LostCopy.changing. */
+export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs?: number; readonly leftOut?: number; readonly changing?: true }): string =>
+  logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, ...(lost.deadlineMs === undefined ? {} : { deadline_ms: lost.deadlineMs }), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(lost.changing ? { changing: 1 } : {}) });
 
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
  *  a cap, all of it that fits saved: how many of its entries are not. `unkept`: the entries no save can keep, by their name
  *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
- *  line. `leftOut`: how many entries both come to, only where every other one is saved. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number };
+ *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
+ *  at the last save (ComputerError.changing), for the log line alone. */
+export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = ({ code, unsaved }: { readonly code: string; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
   const left = code === "limit" ? unsaved?.leftEntries : undefined;
   const unkept = unsaved?.unkept;
   const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
-  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}) };
+  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
 };
 
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */

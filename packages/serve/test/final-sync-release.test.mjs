@@ -359,6 +359,7 @@ test("a copy that left out entries names them on the run's root, across the run'
     [answer("limit", { leftEntries: 7, unkept }), `${over} ${shown}`, 10],
     [answer("refused", { unkept, paths: ["slow.bin"] }), shown, undefined],
     [{ ok: false, error: { code: "unreachable", message: "the computer is away" } }, "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", undefined],
+    [{ ok: false, error: { code: "refused", message: "a folder was still changing", changing: true } }, "The run's final sync failed, so files written in its computer since the last sync may be missing from the run's folder.", undefined],
   ]) {
     const root = await runRoot(t);
     const lines = [];
@@ -366,6 +367,8 @@ test("a copy that left out entries names them on the run's root, across the run'
     assert.deepEqual((await root.said()).map(({ data }) => [data.words, data.left_out, "left_out" in data]), [[words, leftOut, leftOut !== undefined]]);
     assert.equal(lines.length, 1);
     assert.equal(/ left_out=(\d+)/.exec(lines[0])?.[1], leftOut?.toString());
+    assert.equal(/ changing=(\d+)/.exec(lines[0])?.[1], final.error.changing ? "1" : undefined, "only where a folder was still changing");
+    assert.ok(!("changing" in (await root.said())[0].data), "on the log alone");
     assert.doesNotMatch(lines[0], /backslash|made-up/);
   }
   const root = await runRoot(t);
