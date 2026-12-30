@@ -67,6 +67,14 @@ const typedNow = (again) => {
   ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "user", uuid: again ? "typed-2" : "typed-1", message: { role: "user", content: "fix the tests" } } }] }), (text) => (once && (typedNow(true)), process.env.FAKE_SAID && (writeFileSync(process.env.FAKE_SAID + ".next", text), renameSync(process.env.FAKE_SAID + ".next", process.env.FAKE_SAID))));
   if (!once) sent();
 };
+// FAKE_PICKS: the answers given to each of Claude Code's own pickers the shim opens.
+if (process.env.FAKE_PICKS) {
+  const picked = new Set();
+  setInterval(() => {
+    const ids = existsSync(process.env.FAKE_READS) ? [...readFileSync(process.env.FAKE_READS, "utf8").matchAll(/"request_id":"([^"]+)","request":\{"subtype":"can_use_tool"/g)] : [];
+    for (const [, id] of ids) if (!picked.has(id) && picked.add(id)) ask("POST", "/events", JSON.stringify({ events: [{ payload: { type: "control_response", response: { subtype: "success", request_id: id, response: { behavior: "allow", updatedInput: { answers: JSON.parse(process.env.FAKE_PICKS) } } } } }] }), () => {});
+  }, 100);
+}
 const after = process.env.FAKE_SENDS_AFTER;
 if (process.env.FAKE_SENDS && !after) setTimeout(() => typedNow(), 500);
 else if (process.env.FAKE_SENDS) {
@@ -699,6 +707,26 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
   assert.match(question, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
+});
+
+test("a run that asks with choices while its session is gone: what is picked in Claude Code's own picker goes to the run as the answer to that question", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp("claude-away-picks");
+  const asked_at = "2026-01-01T00:00:00.000Z";
+  const questions = [{ question: "Which color?", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }];
+  const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, messageAnswers: [{ status: 502, message: "bad gateway" }], endsWith: { status: "input_required", pending: { kind: "question", question: "Which color? [Red, Green]", asked_at, questions } } });
+  const reads = join(dir, "reads.txt");
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_PICKS: JSON.stringify({ "Which color?": "Green" }), FAKE_STAY_MS: "50000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length > 1, 45_000);
+  const [{ key, ...message }, second] = seen.messages;
+  assert.deepEqual(second, { key, ...message }, "the first got no answer: the picker came back, and the same pick is the same message");
+  assert.match(readFileSync(reads, "utf8"), /agentrun: the server did not answer, and may have what you picked\. If the question opens again, pick again: it is still one answer/);
+  assert.deepEqual(message, { answers: [{ question: 0, picked: ["Green"] }], question_asked_at: asked_at });
+  assert.match(key, /^[0-9a-f-]{36}$/);
+  assert.doesNotMatch(readFileSync(reads, "utf8"), /the run asks you/);
+  job.kill("SIGTERM");
+  await closed;
 });
 
 test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {

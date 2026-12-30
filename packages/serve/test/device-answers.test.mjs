@@ -111,7 +111,7 @@ test("off, the tool, the questions, an answer and the document are as without it
   // A document served with it leaves the next one without it as it was.
   const before = JSON.stringify(openapiDocument(() => undefined));
   const on = JSON.stringify(openapiDocument(() => undefined, undefined, ["location"]));
-  assert.ok(["deviceanswers/1", "not_exportable\":{", "latitude"].every((word) => on.includes(word)));
+  assert.ok(["deviceanswers/1", "latitude"].every((word) => on.includes(word)));
   assert.equal(JSON.stringify(openapiDocument(() => undefined)), before);
   assert.ok(!before.includes("deviceanswers/1"));
 });
@@ -254,10 +254,10 @@ test("the tool tells the agent never to say more than the calendars do", () => {
 
 test("the served document names every kind a run can hold, whichever is on now", () => {
   const held = (...kinds) => openapiDocument(() => undefined, undefined, kinds).components.schemas.Run.properties.not_exportable;
-  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times"]);
+  for (const on of [["location"], ["contact"], ["location", "contact"], ["free_times"]]) assert.deepEqual(held(...on).enum, ["location", "contact", "free_times", "files_incomplete"]);
   // An entry that was added holds nothing the agent did not write itself.
-  assert.equal(held("calendar_entry"), undefined);
-  assert.equal(held(), undefined);
+  // With no kind on that stays with a run, one given earlier still reads as it did: any word is allowed, this one is named.
+  for (const none of [held("calendar_entry"), held()]) assert.deepEqual([none.type, none.enum, none.examples], ["string", undefined, ["files_incomplete"]]);
 });
 
 const pay = { question: "Send the letter to Lakeside?", wants: "confirm" }, yes = { yes: true, at: "2026-12-29T20:03:00Z" };
@@ -364,12 +364,13 @@ test("a proposed entry's title and place are covered as a question's words are",
 });
 
 test("two questions in one ask for nothing from the device, and an entry goes only with a question that is read whole", () => {
-  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm"];
+  const kinds = ["location", "contact", "free_times", "calendar_entry", "confirm", "live_location"];
   const read = (...questions) => questionsOf({ questions }, undefined, kinds);
   const where = { question: "Where are you?", wants: "location", exact: true }, who = { question: "Who?", wants: "contact", fields: ["phone"] };
-  for (const one of [where, who, free, entry, pay]) {
+  const moving = { ...where, live: true };
+  for (const one of [where, moving, who, free, entry, pay]) {
     const alone = read(pay, pay, pay, one)[3];
-    assert.equal(alone.wants, one.wants);
+    assert.deepEqual([alone.wants, alone.live], [one.wants, one.live]);
     for (const fifth of [{ question: "And the invoice?" }, one]) {
       const last = read(pay, pay, pay, one, fifth)[3];
       assert.deepEqual(Object.keys(last).sort(), ["multiSelect", "question"], JSON.stringify(last));

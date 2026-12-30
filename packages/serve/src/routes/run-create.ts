@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { BROWSER_SENDS_HEADER } from "../browser-sends.js";
 import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
@@ -244,7 +245,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutStart(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        // Only a handed start distinguishes the operator's explicit "none" from an omitted header. Neither is stored.
+        const limits = { ...fetchGroupStart(req), ...(req.headers[BROWSER_SENDS_HEADER] === "none" ? { browserSends: "none" as const } : {}) };
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...limits });
       }, { deviceBackend });
       if (run.replayed && body.host_scope !== undefined &&
           !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {

@@ -1,0 +1,20 @@
+import type { RunLaunch } from "../src/run-launch.js";
+
+// A worker must respect these bounds or its start must be refused. Classify any new launch field here
+// so it cannot silently bypass the checks in team-rows.ts and trigger-targets.ts.
+type MustHold =
+  | "features" | "repo" | "maxCostUsd" | "limits" | "raises" | "subagents" | "ceilingUsd" | "hostCap"
+  | "toolsLeftOut" | "toolQuotas" | "toolSettings" | "browserSends";
+// `egress` has one value, "open", which only widens. A narrower value would be a limit, so it would move to MustHold.
+type NoLimit =
+  | "deviceAnswers" | "heldUsageDigest" | "hostScope" | "turnRates" | "initialTurnId" | "mediaProgram"
+  | "sdk" | "cli_learning" | "native" | "input" | "operatorSystem" | "title" | "place" | "harness" | "model"
+  | "effort" | "onModelKeySpent" | "ownKey" | "capPricing" | "github" | "modelAccess" | "modelAccessMoved"
+  | "modelAccessMoves" | "revisionMoves" | "subagentsDefault" | "subagentsOffered" | "plane" | "defaultTools"
+  | "approvers" | "documents" | "boxAllow" | "boxAllowSet" | "egress" | "unreadEgress" | "existingComputer"
+  | "filesFromRun" | "heldNetwork" | "files" | "filesPlaced" | "sourceProject" | "learning" | "workflowFirst"
+  | "replay" | "audit" | "trigger" | "caller" | "inputOrigin" | "followUp" | "archilDisk" | "hold" | "pane"
+  | "paneName" | "paneMcpPin" | "paneDiskRegion";
+
+type Classified<Field extends MustHold | NoLimit> = Field;
+export type TeamLaunchFields = Classified<keyof RunLaunch>;

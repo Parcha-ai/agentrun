@@ -42,7 +42,7 @@ describe("factory session projection", () => {
     ], name);
     expect(cards.map((c) => [c.lane, c.stateLabel, c.reason])).toEqual([
       ["attention", "Needs you", "The plan's limit is reached."],
-      ["attention", "Needs you", "The key's budget is spent. The next message goes on, with a new model key."],
+      ["attention", "Needs you", "The key's budget is spent. It goes on once a message brings a new model key."],
     ]);
   });
 

@@ -3261,8 +3261,9 @@ is `ollama/<tag>` in `harnesses[].models` and `harnesses[].free_models` for pi a
 route translates, and the console names it
 `<tag> · local (Ollama)`, on a run's page too (from the run's `tokens` usage line, `provider` `ollama` and `model` the
 tag), so a run on the default says which model it ran on. An embedding model is left out. A model pulled after the server shows in capabilities
-within half a minute (the listing is kept that long, and asked again behind the next answer). A down or stuck Ollama
-slows nothing: the listing has 2 seconds in all and follows no redirect. A listing that fails is never kept as one:
+within half a minute (the listing is kept that long, one with no models 3 seconds, and asked again behind the next
+answer). A down or stuck Ollama slows nothing: the listing has 2 seconds in all and follows no redirect. A listing
+that fails is never kept as one:
 past its deadline or with an answer of the wrong shape, the models listed before it stay; refused (Ollama is not
 running), none do. Either way Ollama is asked again behind the next answer, so an Ollama that comes back or starts
 after the server shows in the answer after that. A run never waits on the listing: one on `ollama/<tag>` asks that model's `/api/show` alone (10
@@ -3487,8 +3488,10 @@ loop), at most 200 MiB in at most 10 minutes, into the run's Workspace (a bare n
 absolute path and a link are refused, and a path already in use is refused, never overwritten. The file is written once,
 after the whole download, so a failed one leaves nothing. An image, audio or video is saved only when its bytes, the
 declared type and the path's extension agree (`media/card.png`, never `media/card`); audio is mp3, wav, Ogg (Opus
-among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. Any other type is saved only to a path whose
-extension names the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
+among it, saved to an `.ogg` or an `.opus`), m4a, FLAC or AAC in ADTS frames. The run offers 3D and motion files as downloads.
+Binary glTF (`.glb`) keeps its own type. Files ending in `.fbx`, `.obj`, `.stl`, `.ply`, `.usdz`, `.gltf`, `.mtl` or `.bvh`
+are served as `application/octet-stream`. A response that declares HTML or starts with markup is refused for those files.
+Other types need an extension matching the declared type. A saved mp3, wav, mp4 or m4a answers its length in seconds, `duration_s`, read from
 its bytes (`media-duration.ts`); other files answer none. It makes no paid request and is never run again after a crash.
 Only an agent that names `web_save` has it; no workflow node or call node may name it.
 
@@ -3505,6 +3508,10 @@ with the server token, `AgentRun-Workspace`, an `Idempotency-Key` and these JSON
   It makes at most 64 media calls: each `media.list`, `search`, `upload`, `run` and `save` counts as one.
   Its script may take 180 seconds in all, waits for a model apart. Going over either limit ends the run with
   `media_failed`, and files saved and jobs charged before it stay as they are.
+
+For a model or motion output with MIME type `application/octet-stream`, `media.save` keeps the original
+extension. For example, save an OBJ output as `mesh.obj`. These files are available for download only
+and cannot be staged as inputs to another job.
 
 The server builds a fixed definition granting fal. Its internal reference and revision never appear in
 the workspace's agent list. The program runs under the supplied cap. Follow the returned run ID as
@@ -3578,9 +3585,9 @@ is used in its place.
   request routes (`/fal-requests/<owner>/<app>/requests/<id>`), built from the model and the request id, never from the
   URLs fal answers. For one release, a gateway whose `/fal-submit` answers 404 gets the submit once more on its older
   queue route (`/fal-queue/<model>`), and that job is read there (`/fal-queue/<owner>/<app>/requests/<id>`).
-  Every request carries the run's key, and a redirect is an error, never followed. Each image, audio or video file the
-  result names (at most 16) is saved under `media/` through `web_save`'s guard, and the key never goes to fal's file
-  host. Any other output (a JSON file, a 3D model) is answered unsaved with its URL, for `web_save` to save.
+  Every request carries the run's key, and a redirect is an error, never followed. Images, audio, video and the model
+  and motion files listed under `web_save` are saved under `media/` (at most 16) through the same download guard.
+  The key never goes to fal's file host. Other outputs, including ZIP archives, keep their URL in `unsaved`.
 - **Failed results.** When fal returns an error for a submitted job, use `request_id` to identify it and check the run's
   settled usage for the final charge. A host can credit the submission after the error. The tool reports
   `billable_units` when fal supplies a count, including zero. An unknown count is `null`.
@@ -4404,7 +4411,7 @@ not waited on to the two minutes; a stop monid does not take (a 409) reads the r
 answers as it ended, its output and cost. The model reads each answer as JSON cut at
 60,000 characters, the whole of it then filed under the run's `work/evidence/monid/`. A file an answer names (a
 `download_link` in its output, on monid's own storage) is saved in the run's files under `media/` before the link expires,
-with no shell needed: images, audio, video and `.glb` models, at most 16 an answer and two minutes in all, by the download
+with no shell needed: images, audio, video and the same model and motion files as fal, at most 16 an answer and two minutes in all, by the download
 `web_save` makes (public addresses alone, on every redirect, and its size limit). The answer then begins with
 `saved_files` (`file`, `path`, `bytes`, `content_type`) and, for a file that was not saved, `unsaved_files` (`file`, and
 why as `refused` or `error`); `file` is its place among the answer's download links, from 1, and neither list repeats a
@@ -5635,8 +5642,15 @@ revision saved it, another computer than the lead's (none at all is fine) or one
 provider, another harness than the lead's or pi, a `checkout` or `repo` beyond the lead's (a shell with no `repo` is beyond
 a lead held to one), sub-agents where the lead's agent or its start turned them off, a saved sign-in, a connected source, or a weaker gate: a permission, pin, policy, scope, provider or `jev` setting that holds
 back less than the lead's, or `approvals: "never"` where the lead asks. A workflow agent is no worker. `team` and `wake`
-don't count. A run whose start gave it tool quotas, send limits or a budget for each turn starts no workers, nor does one
+don't count. A run whose start gave it tool quotas or a budget for each turn starts no workers, nor does one
 that is denied the tool `wake`: no wake would tell it of their end.
+
+A lead with browser send limits can start workers only through a launch hook, and starts none if its start named
+no account. The host must send `AgentRun-Browser-Sends` for the same account (workspace or fetch group).
+For each of `run` and `day`, the worker keeps the lower limit when both the lead and host name one, or the only
+limit named. If the account no longer has limits, a server token can send `none` alone, without a note, on servers
+advertising `features.browser_sends.none`. The worker then runs without limits on sends. If the header is missing
+or the account differs, the worker does not start and the lead sees why in the team list.
 
 A limit that hangs on how the lead was started holds for its workers. A lead an email started reads that email's thread
 alone, so a worker with an email tool is refused unless the lead's agent says `scope: "mailbox"`. A worker's repository
@@ -6859,6 +6873,7 @@ the workspace or their account ends. A removal ends the token for good and close
 runner of the store. Another person, or the same person in another workspace, gets the answer for an unknown id.
 Removing them all also works with the switch off, for computers paired before, and leaves nothing a computer said of
 itself in the store, its name included, also for ones removed earlier.
+A run whose own computer is removed from its account is stopped.
 
 A run has the computer only when it, its agent and the computer are in one workspace, and the computer's owner started it.
 This is read again at every claim. A trigger, a key, another run or a request that names nobody has no such computer, and
@@ -7905,11 +7920,14 @@ Such a question can also ask to follow the person while the agent works (experim
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
 servers on one store have it on, or all have it off: one that has it off removes every shared place from the store at its
 start and each minute after, also those shared through the others, and shows a question that was asked while it was on as one
-for a single place. An agent reads a shared place only where its runner is told that the server offers this, as the runner
-beside a server is. A runner started apart is not told, so its agents read none. The
-question then carries `live: true`, and only an answer whose `given` has `live: true` too begins it: one without gives the
-one place. From then on the client that answered sends `PUT /v2/runs/{id}/location` with `latitude`, `longitude`,
-`accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
+for a single place. A runner started apart (`agentrun-serve runner`) takes both settings from its own environment:
+without them its agents are not offered this, a question that asks for it all the same is not asked, no shared place is
+read there, and one that is on ends as such a runner takes the run or the answer. Set both on the runners first and on
+the server last; to turn it off, begin with the server. Turn it on only once no runner of a build from before this
+setting works on the store: one that ends a run leaves the shared place there, and a message that opens the run again
+would find it, till its time is over. The question then carries `live: true`, and only an answer whose `given` has
+`live: true` too begins it: one without gives the one place. From then on the client that answered sends
+`PUT /v2/runs/{id}/location` with `latitude`, `longitude`, `accuracy_m` and `at`, every 15 seconds at most, and reads what became of it: `{"sharing": "on"}`; `"held"` while the run
 waits for a person's answer (that point is thrown away); or `"over"`. The newest `at` wins. A point is no finer than the
 answer's own place was, and one sooner than 5 seconds after the last is `429` with `Retry-After`. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
@@ -7961,7 +7979,8 @@ gave it and approves no tool call: one that waits for an approval still waits. A
 the whole question, unchanged and alone: one with a covered word in it and one longer than 2,000 characters are to be
 answered in words.
 
-A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted.
+A fourth question that a fifth was added to is two questions, and is to be answered in words, whatever either wanted or
+offered.
 
 A run names up to `limits.max_files_per_run`, 20, ready files in `file_ids`: an unknown, pending or repeated one is
 `422` at `file_ids` before anything starts. Each is copied, never linked, into the run's `work/inputs/` at its `path`,
@@ -8676,13 +8695,17 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API uses `GET /v2/runs?scope=active` and `scope=review` (also on an agent's runs route), with `limit`
-and opaque `next_cursor`. Scope is filtered before pagination; cursors are tied to the scope and agent filters.
+The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
+route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
+If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
+The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+a short or empty page. Cursors are bound to scope, agent, revision and label.
 Do not combine scope with `status` or `archived`. Scoped summaries add `factory` source/control, observation,
 activity, GitHub provenance and reported-child metadata. A lifecycle version captured inside each run snapshot
-orders overlapping observations across the two scopes. A run's summary is built once per change of the run and
+orders overlapping observations across scopes. A run's summary is built once per change of the run and
 kept on its row, as the runs list keeps its items, so a refresh builds no view of a run that has not changed;
-only who observes the run and its computer are read at each request (a computer's read opens the run's journal
+wakes, who observes the run and its computer are read at each request (a computer's read opens the run's journal
 only for a desktop or phone that is up, or a computer held for its owner). GitHub provenance is what the server
 saved of the delivery that fired the run, never a payload tag found in its input; a run started before servers
 saved it (0.1.0-beta.39) shows no GitHub link. An online connector is transport health, not a heartbeat for each

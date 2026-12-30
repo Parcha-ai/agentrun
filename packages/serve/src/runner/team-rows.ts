@@ -21,7 +21,7 @@ import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
+import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
 import { runRevision } from "../default-tools.js";
 import { teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
@@ -227,11 +227,12 @@ async function dueNow(store: Store, id: string, agentId: string, name: string, t
 async function leadOf(store: Store, runId: string) {
   const claimed = await store.runs.get(runId);
   const revision = claimed && (await store.agents.revision(claimed.revisionId));
-  const launch = readLaunchBody((await store.runs.launch(runId))?.body);
+  const stored = (await store.runs.launch(runId))?.body;
+  const launch = readLaunchBody(stored);
   if (!revision || !launch) return undefined;
   const mine = runRevision(revision, launch);
   const body = mine.body as { tools?: string[]; toolSettings?: unknown };
-  return { mine, launch, startable: body.tools?.includes(TEAM_TOOL) ? teamListOf(body.toolSettings) : [] };
+  return { mine, launch, stored, startable: body.tools?.includes(TEAM_TOOL) ? teamListOf(body.toolSettings) : [] };
 }
 
 /** Agent `agentId`, where it is there for a lead of `workspace` to start. */
@@ -263,10 +264,13 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   if (!own) return refuse(UNREAD);
   const { mine, launch, startable } = own;
   if (!startable.length) return refuse(NO_LIST);
-  // A replay or an audit of a lead compares answers: it starts nothing. And a worker would not carry the limits a start
-  // put on this run alone.
+  // A replay or an audit of a lead compares answers: it starts nothing.
   if (launch.replay || launch.audit) return refuse("a run that replays or audits another starts no workers.");
-  if (launch.toolQuotas?.length || launch.browserSends) return refuse("your run holds limits a worker would not, so it starts none.");
+  // Only a launch hook can supply the worker's browser send limits. The server checks them again at the start.
+  if (launch.toolQuotas?.length || !knownWorkerLimits(own.stored) ||
+      (launch.browserSends && (!(await hooked(store.settings)) || !(await store.runs.fetchScope(run.runId))))) {
+    return refuse("your run holds limits a worker would not, so it starts none.");
+  }
   // Nor would a worker's computer be held to no network (run-egress.ts): its start is the server's, with no egress.
   if (launch.egress === RUN_EGRESS_NONE) return refuse("your run's computer has no network and a worker's would, so it starts none.");
   // Only its person's next message opens such a run again (store.runs.reopen), so no worker's news would reach it.

@@ -7,7 +7,8 @@ import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { capNowOf, ceilingNowOf, keyNowOf, KINDS } from "../dist/runner/journal-kinds.js";
-import { rowCutBudget } from "../dist/row-cut-pool.js";
+import { rowCutBudget, RowCutUnserved } from "../dist/row-cut-pool.js";
+import { WorkerPool } from "../dist/worker-pool.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { message } from "../dist/runs-over-store.js";
 import { CapFenced, lastMessageId, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
@@ -666,6 +667,11 @@ async function unread(t, at, extra) {
   const { ms } = rowCutBudget;
   t.after(() => { rowCutBudget.ms = ms; });
   rowCutBudget.ms = 0;
+  // Refused here, or a worker already up may answer before the timer of 0 ms fires.
+  const { run } = WorkerPool.prototype;
+  t.mock.method(WorkerPool.prototype, "run", function (job, timeMs, late) {
+    return timeMs === 0 ? Promise.reject(new RowCutUnserved("the test refuses it")) : run.call(this, job, timeMs, late);
+  });
   const runId = await at.start(extra);
   let now;
   const row = await until(async () => {
