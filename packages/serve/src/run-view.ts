@@ -502,6 +502,10 @@ export interface RunView {
   ofChild?: (row: TimelineEvent) => boolean;
   turns: Pick<Turns, "end" | "open">;
   approvals?: ReadonlyMap<string, Approval>;
+  /** What a person answered in a command row the run's runner has neither taken nor refused yet: waited on no more.
+   *  `calls`: the calls an approve or a deny names. `raise`: the cap park the run stands at has a raise. An answer taken
+   *  is the journal's (`meta.approvals`, the park cleared); a refused one counts as none, and the run waits again. */
+  answersSent?: { readonly calls: ReadonlySet<string>; readonly raise: boolean };
   /** Words from the cap park entry, used when `pausedAt` finds no turn refusal. */
   pausedWords?: string;
   /** The cap park the run stands at (activePauseOf), when the store-backed view knows it: the moment's `pause`. */
@@ -552,10 +556,15 @@ export const stopped = (run: Pick<RunView, "meta" | "rows">) => run.meta.stopped
 export const stoppedTurn = (run: Pick<RunView, "meta" | "rows">, read: { status: Status; state: State }): boolean =>
   read.status === "input_required" && read.state === "idle" && stopped(run);
 
-/** The tool call that waits for a person's answer: requested in the run's store, not resolved there, not answered. */
-export const waitingApproval = (run: Pick<RunView, "approvals" | "meta">): Approval | undefined => [...(run.approvals?.values() ?? [])].find((a) => !a.resolved && !run.meta.approvals?.[a.id]);
-/** One answered (allow or deny) whose answer the run's process has not acted on yet. */
-export const actingOn = (run: Pick<RunView, "approvals" | "meta">) => [...(run.approvals?.values() ?? [])].some((a) => !a.resolved && run.meta.approvals?.[a.id] && !withdrawn(run.meta.approvals[a.id]));
+/** The tool call that waits for a person's answer: requested in the run's store, not resolved there, and not answered,
+ *  neither in its journal nor by a command its runner has still to take (`answersSent`). */
+export const waitingApproval = (run: Pick<RunView, "approvals" | "meta" | "answersSent">): Approval | undefined => [...(run.approvals?.values() ?? [])].find((a) => !a.resolved && !run.meta.approvals?.[a.id] && !run.answersSent?.calls.has(a.id));
+/** One answered (allow or deny) whose answer the run's process has not acted on yet. A withdrawal in the journal stands
+ *  over an answer still on its way. */
+export const actingOn = (run: Pick<RunView, "approvals" | "meta" | "answersSent">) => [...(run.approvals?.values() ?? [])].some((a) => {
+  const taken = run.meta.approvals?.[a.id];
+  return !a.resolved && (taken ? !withdrawn(taken) : run.answersSent?.calls.has(a.id) === true);
+});
 /** What is shown of a call's arguments: the whole of them redacted with the run's redactor, then cut (previewOf), so
  *  no cut leaves the head of a held key. An ACP agent's call shows the agent's own arguments (acpOwnArgs), never the
  *  gate's wrapper around them, through the same redactor. */
@@ -669,7 +678,7 @@ function summaryOf(approval: Pick<Approval, "tool" | "args_json">, redact: (text
   const summary = summarize(args);
   return summary === undefined ? {} : { summary: redact(summary) };
 }
-export const approvalOf = (run: Pick<RunView, "approvals" | "meta">, redact: (text: string) => string): PendingApproval | undefined => {
+export const approvalOf = (run: Pick<RunView, "approvals" | "meta" | "answersSent">, redact: (text: string) => string): PendingApproval | undefined => {
   const waiting = waitingApproval(run);
   return waiting ? { kind: "approval", id: waiting.id, tool: waiting.tool, call_id: waiting.call_id, args_preview: shownArgs(waiting, redact), ...summaryOf(waiting, redact), ...(waiting.asks_because !== undefined ? { asks_because: redact(waiting.asks_because) } : {}), ...(waiting.child !== undefined ? { child: redact(waiting.child) } : {}), requested_at: waiting.requested_at, ...(waiting.price !== undefined ? { price: waiting.price } : {}), ...(waiting.destructive ? { destructive: true as const } : {}) } : undefined;
 };
@@ -693,7 +702,8 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
   // runner's claim, queued.
   if (run.pane) return run.pane === "live" ? { status: "working", state: run.paneBusy ? "working" : "idle" } : run.pane === "parked" ? { status: "input_required", state: "idle" } : { status: "queued", state: "working" };
   // A paused workflow finishes what is in flight. A workflow parked at its cap waits for a raise.
-  if (run.kind === "workflow") return facts.budgetWaiting() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
+  const atCap = () => facts.budgetWaiting() && !run.answersSent?.raise;
+  if (run.kind === "workflow") return atCap() ? { status: "input_required", state: "waiting" } : facts.paused() ? { status: "paused", state: "idle" } : { status: run.working ? "working" : "queued", state: "working" };
   // Paused with nothing to do (idle-pause.ts): between turns, as it read held for its clients. Never input_required, which
   // a host reads as a run waiting for input it cannot give; `idle_paused` on the run says no runner holds it. A person's stop
   // of it reads as one from its request on, with no runner there yet to end it.
@@ -710,8 +720,8 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
     if (waitingApproval(run)) return { status: "input_required", state: "waiting" };
     if (actingOn(run)) return { status: "working", state: "working" };
   }
-  // An active agentrun.budget park makes the run wait for a raise.
-  if (facts.budgetWaiting()) return { status: "input_required", state: "waiting" };
+  // An active agentrun.budget park makes the run wait for a raise, until one is written.
+  if (atCap()) return { status: "input_required", state: "waiting" };
   // Every message's turn is over and the newest one's ended interrupted, with no stop of the person's saying so (the
   // harness ended it on its own): the run waits for the person, as after a stop, never working for good. Not while a
   // runner still holds it: a client's interrupt (an attached TUI's Esc) ends the turn alone, and the loop holds the run
@@ -790,10 +800,10 @@ export interface RunMoment {
   readonly paneCeilingUsd?: number;
   /** The budgets that cap is split into, as they stand (RunViewMeta.limits), or undefined for a run started without. */
   readonly limits?: RunLimits;
-  /** The run is paused at its cap: a message is refused for the same room (raise the cap first). The pause's words, which
-   *  the refusal carries, or undefined when it is not paused. */
+  /** The run is paused at its cap with no raise written: a message is refused for the same room (raise the cap first).
+   *  The pause's words, which the refusal carries; else undefined. */
   readonly pausedWords?: string;
-  /** The run is paused at its cap (pausedAt): raising the cap resumes it. */
+  /** The run is paused at its cap (pausedAt), a raise written and not taken yet too: raising the cap resumes it. */
   readonly paused: boolean;
   /** The cap park it stands at (its agentrun.budget entry's id, activePauseOf), when the store knows it: a raise's answer
    *  names the follow-up message the runner sends for it (raiseFollowUpId). */
@@ -834,11 +844,15 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   const { status, state } = statusOf(run, facts);
   const terminal = isTerminalStatus(status);
   const waiting = waitingApproval(run);
-  const pausedWords = pausedAt(run) ?? run.pausedWords;
+  // The park stands until the runner takes a raise of it (`paused`, which a retry of the raise answers by), but a raise
+  // written is the person's answer: no message is refused for that room, and nobody is waited on. A stopped run is as it was.
+  const park = pausedAt(run) ?? run.pausedWords;
+  const raised = run.answersSent?.raise === true && !stopped(run);
+  const pausedWords = raised ? undefined : park;
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const asks = canReadQuestion && waiting === undefined && park === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
   const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
   const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
@@ -868,12 +882,12 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     ...(run.meta.max_cost_usd !== undefined ? { maxCostUsd: run.meta.max_cost_usd } : {}),
     ...(run.meta.limits !== undefined ? { limits: run.meta.limits } : {}),
     ...(pausedWords !== undefined ? { pausedWords } : {}),
-    paused: pausedWords !== undefined,
-    ...(pausedWords !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
+    paused: park !== undefined,
+    ...(park !== undefined && run.pause !== undefined ? { pause: run.pause } : {}),
     live,
     // Whether it waits on a person (runs.ts waitsOnPerson): a parked approval, a pause at its cap (read through a message
     // counted but not shown), or a question its turn ended on.
-    waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || pausedAt(run, { inFlight: false }) !== undefined || (status === "input_required" && state === "waiting")),
+    waitsOnPerson: run.kind === "agentic" && (waiting !== undefined || (!raised && pausedAt(run, { inFlight: false }) !== undefined) || (status === "input_required" && state === "waiting")),
     ...(waiting ? { waitingApprovalId: waiting.id } : {}),
     ...(run.approvals ? { approvalIds: new Set(run.approvals.keys()), destructiveIds: new Set([...run.approvals.values()].filter((one) => one.destructive).map((one) => one.id)), approvalCards: new Map([...run.approvals.values()].map((one) => [one.id, cardDigestOf(one)])) } : {}),
     ...(answered ? { answeredApprovals: Object.fromEntries(Object.entries(answered).map(([id, a]) => [id, { decision: a.decision, ...(a.ended ? { ended: true as const } : {}) }])) } : {}),

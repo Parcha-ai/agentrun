@@ -86,8 +86,11 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     return { state: `ended: ${run.outcome ?? (run.state === "ended" ? "completed" : run.state)}`, open: false };
   }
   if (run.state === "queued") return { state: "working", open: true };
-  if ((await momentOverStore(store as Store, run.id))?.awaitingAnswer) return { state: "asks", open: true };
-  return { state: run.state === "running" && run.runner !== null ? "working" : "waits", open: true };
+  const moment = await momentOverStore(store as Store, run.id);
+  if (moment?.awaitingAnswer) return { state: "asks", open: true };
+  // At work with no runner on it too: an answered run its runner has still to take waits for nobody.
+  const atWork = (run.state === "running" && run.runner !== null) || moment?.working === true;
+  return { state: atWork ? "working" : "waits", open: true };
 }
 
 /** Whether run `id` waits for its person now: one its model login stopped, or whose key is spent, too, whose turn is over. One
