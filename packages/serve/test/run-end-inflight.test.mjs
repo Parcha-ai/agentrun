@@ -1183,6 +1183,10 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     const sideWriting = Promise.withResolvers();
     const finishSideWrite = Promise.withResolvers();
     const overlap = mode === "cut" ? Promise.withResolvers() : undefined;
+    // The retry sends its generation and a compaction side by side. Its generation is answered once the compaction is
+    // booked, so its end has no request of its own left to wait for.
+    const ownCompaction = oldAdmission ? Promise.withResolvers() : undefined;
+    let ownCompactionTurn;
     const retryAdmissions = [], retrySends = [], fixtureSideTurns = [];
     const writer = new AsyncLocalStorage();
     t.after(retryOpened.resolve);
@@ -1213,11 +1217,11 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
       cap: 5, answer: () => Promise.resolve(), waitForCompaction: oldWriter, storeOf: flush?.storeOf ?? held.tapStore, last: { call: "read_page" },
       // The kernel's handoffs use the runner, run ID and session key. Each fixture has its own store but reuses run-1.
       runnerName: `runner-booking-${mode.replace(" ", "-")}`,
-      beforeFetch: overlap && ((pass, body) => {
-        if (pass === 2) retrySends.push({
-          kind: JSON.stringify(body.system ?? "").includes(SUMMARY) ? "compaction" : "generation",
-          fingerprint: createHash("sha256").update(JSON.stringify(body)).digest("hex"),
-        });
+      beforeFetch: (overlap || ownCompaction) && (async (pass, body) => {
+        if (pass !== 2) return;
+        const kind = JSON.stringify(body.system ?? "").includes(SUMMARY) ? "compaction" : "generation";
+        if (overlap) retrySends.push({ kind, fingerprint: createHash("sha256").update(JSON.stringify(body)).digest("hex") });
+        else if (kind === "generation") await withinAdmissionTest(ownCompaction.promise, "the retry's own compaction to be booked");
       }),
       beforeLast: () => withinAdmissionTest(oldWriter ? oldWriting.promise : flush?.flushing ?? held.entered),
       afterEnd: async () => {
@@ -1302,8 +1306,13 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
                 ...io,
                 models: {
                   ...io.models,
+                  async afterRequest(usage, ticket, ended) {
+                    await io.models.afterRequest(usage, ticket, ended);
+                    if (ticket?.turn === ownCompactionTurn) ownCompaction?.resolve();
+                  },
                   async beforeRequest(request) {
                     const ticket = await io.models.beforeRequest(request);
+                    if (ownCompaction && request.unanswered) ownCompactionTurn = ticket.turn;
                     const eligible = !oldAdmission && !request.side && request.host === undefined;
                     if (overlap && eligible) {
                       retryAdmissions.push({ turn: ticket?.turn, kind: request.unanswered ? "compaction" : "generation" });
@@ -1371,7 +1380,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
           },
         };
       },
-    }).finally(() => { overlap?.resolve(); flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
+    }).finally(() => { overlap?.resolve(); ownCompaction?.resolve(); flush?.release(); held.release(); sideResponse.resolve(); retryOpened.resolve(); finishOldWrite.resolve(); finishSideWrite.resolve(); });
     if (earlyEnd) {
       assert.equal(got.row.state, "failed");
       assert.match(got.row.summary, /replacement computer did not open/);
@@ -1399,8 +1408,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     assert.equal(inherited.turns[0].bookedUsd, inherited.request.heldUsd, "retry recovery still books the old request at its hold");
     assert.equal(got.row.costUsd, null, "the inherited cut leaves the stored cost unknown");
     if (oldAdmission) {
-      // The end may wait for a booking of the retry's own ("end waited"), never for an admission.
-      assert.deepEqual(order.filter((what) => what !== "end waited"), [], "the new end did not wait for the abandoned admission");
+      assert.deepEqual(order, [], "the new end did not wait for the abandoned admission");
       assert.equal(await held.result, "refused");
       return;
     }

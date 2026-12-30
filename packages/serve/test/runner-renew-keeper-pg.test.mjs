@@ -93,7 +93,7 @@ test("without a keeper, a hold longer than the lease loses the run: another runn
   const { opened, events } = await held(t, { keeper: false });
   const other = otherRunner(opened.schema, "run-1", CLAIM_BOUND_MS + 2_000);
   await other.started;
-  // Runner A may be held inside a transaction, whose lock on the run stands until the database ends it.
+  // Held until runner B has the run, however late its claim comes through.
   const hold = Atomics.wait(other.claimed, 0, 0, CLAIM_BOUND_MS);
   assert.notEqual(hold, "timed-out", `runner B never got the run: runner A's loop was held ${CLAIM_BOUND_MS} ms for it`);
   assert.equal(await other.answer, 2, "runner B claimed the run at the next epoch while runner A's loop was held");
