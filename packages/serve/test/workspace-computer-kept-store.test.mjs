@@ -170,7 +170,7 @@ async function unsavedRun(t, { programs, keepsUnsaved = true } = {}) {
     const waiting = (await store.commandsOf([{ runId: claim.runId, after: 0 }])).get(claim.runId) ?? [];
     await store.runs.update(claim, patch, { take: waiting.map(({ id }) => id) });
     // As the claim's holder asks them: the release comes after a keep too.
-    await got.parkUnsaved();
+    await got.parkUnsaved?.();
     await got.release("ended");
     await store.release(claim);
     await ended({ runId: claim.runId, epoch: claim.epoch, startedAt });
@@ -320,7 +320,7 @@ test("a save beside the turn that fails is made again at the turn's end, and whe
 test("a server that keeps no computer for unsaved files ends the run as ever: its computer goes, no row and no note of a keep", async (t) => {
   const one = await unsavedRun(t, { keepsUnsaved: false });
   const first = await one.turn("runner-a");
-  assert.equal("keepUnsaved" in first.got.finalSync, false);
+  assert.deepEqual(["keepUnsaved" in first.got.finalSync, "parkUnsaved" in first.got], [false, false]);
   one.disk.away = true;
   assert.equal(await one.end(first), false);
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);

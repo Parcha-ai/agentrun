@@ -313,14 +313,13 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       log(`run ${runId} is over, but its browser sessions could not be read: ${redactedProviderText(error instanceof Error ? error : String(error), secrets)}`);
     }
   };
-  /** The run's kept computer with its agent, where an end of the run kept it for files its last save left. */
-  const unsavedOf = async (runId: string): Promise<{ readonly agentId: string; readonly kept: Kept } | undefined> => {
-    try {
-      const [run, kept] = [await store.runs.get(runId), await readKept(store.settings, runId)];
-      return run && kept && !kept.ended && (await keptUnsaved(store.settings, { agentId: run.agentId, runId }, kept)) ? { agentId: run.agentId, kept } : undefined;
-    } catch {
-      return undefined;
-    }
+  /** The end of `kept`, once it is gone, where an end of the run kept it for files its last save left: said on the log, its
+   *  note removed. */
+  const unsavedGone = async (runId: string, kept: Kept): Promise<void> => {
+    const agentId = (await store.runs.get(runId))?.agentId;
+    if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
+    log(unsavedKeepOver(runId, kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
+    await store.settings.remove(unsavedKeepKeyOf(agentId, runId));
   };
   /** The run's kept computer its end leaves for its next message (keptPastEnd), its time still ahead. A read that
    *  fails leaves nothing: the end goes on as at any stop. */
@@ -409,7 +408,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (held) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
     // The note names one keep, so one left behind matches no other: a failed remove holds up nothing.
     else await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);
-    const unsaved = held ? undefined : await unsavedOf(runId);
     const marked = held ? { kind: "left" as const, id: held.id } : await endingKept(store.settings, runId, epoch, startedAt);
     if (marked.kind === "unmarked") {
       log(`run ${runId} is over, but its kept computer's row could not be marked ending (${marked.why}): ${marked.id === undefined ? "no computer of the run is let go here, and the computer janitor's next sweep ends them" : `${marked.id} is left for its row's time, which ends it`}`);
@@ -440,9 +438,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       if (finished || !kept) return;
       finished = true;
       await finishedKept(store.settings, runId, kept, revoked);
-      if (!unsaved) return;
-      log(unsavedKeepOver(runId, unsaved.kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
-      await store.settings.remove(unsavedKeepKeyOf(unsaved.agentId, runId)).catch(() => undefined);
+      await unsavedGone(runId, kept).catch(() => undefined);
     };
     const endAccount = async (account: EndAccount) => {
       // Box ids are local to an account. Deleting a namesake in the new region cannot

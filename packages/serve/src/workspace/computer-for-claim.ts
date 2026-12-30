@@ -4067,7 +4067,7 @@ export async function computerForClaim(
       await intoRow(keeps, kept, { parked: cause, until: kept.stamped + kept.keepMs }, handover);
       return true;
     },
-    async parkUnsaved(): Promise<boolean> {
+    ...(deps.keepsUnsaved ? { parkUnsaved: async (): Promise<boolean> => {
       const kept = (await unsavedKeep) ? await closing.reserved() : undefined;
       const keeps = closing.available(keepsNow());
       if (!kept || !keeps || !settings) return false;
@@ -4077,7 +4077,7 @@ export async function computerForClaim(
         await settings.remove(unsavedKeepKeyOf(launch.agentId!, launch.runId));
       });
       return true;
-    },
+    } } : {}),
   };
 }
 

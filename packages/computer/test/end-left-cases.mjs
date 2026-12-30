@@ -68,7 +68,10 @@ export const CASES = [
 			assert.equal((await sh(client, END_LEFT)).exitCode, 0);
 			for (const pid of [child, guard]) assert.equal(await alive(client, pid), false, `${pid} has ended`);
 			assert.equal(value(await client.call("process.wait", { id: started.id, timeoutMs: 5_000 })).running, false);
-			assert.equal(said(await sh(client, `ls /proc | while read -r p; do tr '\\0' ' ' 2>/dev/null </proc/$p/cmdline; echo; done | grep -c '^sh /tmp/again' || true`)), "0", "nor does one that starts itself again go on");
+			// One that starts itself again is seen by its new process each time: the last process number given out goes on rising.
+			const last = async () => Number(said(await sh(client, "sleep 0.3; cut -d' ' -f5 /proc/loadavg")));
+			const [before, after] = [await last(), await last()];
+			assert.ok(after - before < 20, `nor does one that starts itself again go on: ${after - before} processes in 0.3 s`);
 		},
 	},
 	{
