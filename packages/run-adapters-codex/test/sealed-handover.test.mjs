@@ -6,7 +6,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { modelPortFor, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
-import { startModelProxy } from '@parcha/agentrun-kernel/host';
+import { responsesInputAfterMark, responsesInputMark, startModelProxy } from '@parcha/agentrun-kernel/host';
 import { beforeRequestOf, capRequestOf, noteFor } from '@parcha/agentrun-kernel/kernel/cap';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { codexPolicy, usageOf } from '../dist/host/policy.js';
@@ -38,7 +38,7 @@ const answered = (items, { input = 500_000, output = 250 } = {}) => stream([
 
 /** One process over `store`'s journal: a Codex model proxy booked in the run's records. `answers`: what the provider
  *  answers, in order. `more`: more of the booking's options. */
-async function processOn(t, store, { answers = [], key = 'chat:c', ...more } = {}) {
+async function processOn(t, store, { answers = [], key = 'chat:c', policy = codexPolicy({ model: MODEL, tools: ['lookup'] }), ...more } = {}) {
   const asked = [];
   const events = [];
   const lines = [];
@@ -49,7 +49,7 @@ async function processOn(t, store, { answers = [], key = 'chat:c', ...more } = {
   await booking.bookCut();
   const sent = [];
   const p = await startModelProxy({
-    policy: codexPolicy({ model: MODEL, tools: ['lookup'] }), model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret',
+    policy, model: MODEL, origin: 'https://provider.invalid', credential: () => 'provider-secret',
     price: (_model, usage) => (usage.input + usage.cacheRead + usage.output) / 1e6,
     hooks: booking.models, log: (line, fields) => lines.push({ line, ...fields }),
     fetch: async (_url, init) => { sent.push(JSON.parse(init.body)); return new Response(answers.shift() ?? answered([]), { status: 200, headers: { 'content-type': 'text/event-stream' } }); },
@@ -270,4 +270,150 @@ test('the hashes stay on the record: in no event, log line or request to the pro
   assert.deepEqual(records.filter((record) => record.kind === RUNNER_RECORDS.turn).slice(0, 3).map((record) => record.data.sealed), hashes.map((hash) => [hash]));
   const outside = JSON.stringify([run.events, run.lines, run.sent, later.events, later.lines, later.sent]);
   for (const hash of hashes) assert.ok(!outside.includes(hash));
+});
+
+// The rows a Responses client meets when another process takes its run.
+const bytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+const lineOf = (process) => process.lines.find((line) => /input bound$/.test(line.line));
+const SAVED = PIECE_BYTES - 250;
+/** What a provider bills for `input`, standing in: a token for every four bytes of all but the sealed pieces, and each
+ *  piece at the output of its answer. */
+const billFor = (input) => Math.ceil(bytes(input.map((item) => (item.type === 'reasoning' ? { ...item, encrypted_content: '' } : item))) / 4) + 250 * input.filter((item) => item.type === 'reasoning').length;
+/** A history long enough that the last bill and what is added is a lower bound than a count of its own. */
+const HISTORY = message('Read this. '.repeat(4_000));
+
+/** Three steps over a long history, billed as `billFor` says, then what `after` asks of the old process. */
+async function longRun(t, { head = [], more = {}, note } = {}) {
+  const store = memorySessionStore();
+  const pieces = [piece(1), piece(2), piece(3)];
+  const carried = [...head, ...BASE.input, HISTORY];
+  const inputs = [];
+  for (let i = 0; i < 3; i++) {
+    inputs.push([...carried]);
+    carried.push(pieces[i], call(i + 1), result(i + 1));
+  }
+  const run = await processOn(t, store, { ...more, ...(note ? { note } : {}), answers: pieces.map((one, i) => answered([one, call(i + 1)], { input: billFor(inputs[i]) })) });
+  for (const input of inputs) assert.equal(await run.send(input), 200);
+  return { store, run, pieces, carried, billed: billFor(inputs[2]), last: inputs[2] };
+}
+
+/** The bound the last bill gives `input`, which appends to `last`: what it appends at its bytes, with the local count's
+ *  margin for each item and the request. */
+const fromBill = (billed, last, input) => billed + bytes(input.slice(last.length)) + 16 * (input.length - last.length) + 256;
+
+test('killed in the middle of an answer: the next process counts every answered piece at its output, the cut one at its bytes', async (t) => {
+  const { store, pieces } = await longRun(t);
+  const cut = piece(4);
+  let arrived;
+  const streamed = new Promise((resolve) => (arrived = resolve));
+  // The fourth answer streams its piece and never ends, and its process is never closed.
+  const dying = await processOn(t, store, { answers: [new ReadableStream({ start: (stream_) => stream_.enqueue(new TextEncoder().encode(stream([{ type: 'response.output_item.done', item: cut }]))), pull: () => arrived() })] });
+  const carried = [...BASE.input, HISTORY, pieces[0], call(1), result(1), pieces[1], call(2), result(2), pieces[2], call(3), result(3)];
+  void dying.send(carried).catch(() => {});
+  await streamed;
+  const next = await processOn(t, store);
+  assert.equal(await next.send([...carried, cut, message('Go on.')]), 200);
+  assert.equal(lineOf(next).matched, 3);
+  assert.ok(next.bound() < bytes(carried), String(next.bound()));
+  assert.ok(next.bound() >= billFor([...carried, cut, message('Go on.')]));
+});
+
+test('a clean pause at the cap, then a raise: the new process admits the refused request by the known pieces', async (t) => {
+  const model = { id: MODEL, api: 'openai-responses', price: { input: 1, output: 1 }, outputCeiling: 4096 };
+  let cap = 1;
+  const judge = () => beforeRequestOf({ capUsd: () => cap, modelOf: () => model });
+  const { store, carried, run } = await longRun(t, { more: { beforeRequest: judge() } });
+  cap = 0.001;
+  assert.notEqual(await run.send(carried), 200, 'refused: paused at its cap');
+  cap = 0.1;
+  const raised = await processOn(t, store, { beforeRequest: judge() });
+  assert.equal(await raised.send(carried), 200);
+  assert.equal(lineOf(raised).matched, 3);
+  assert.ok(raised.bound() >= billFor(carried));
+});
+
+test('a run at rest woken in a new process: the bill and what is added, the known pieces at their output', async (t) => {
+  const { store, carried, billed, last, run } = await longRun(t);
+  const woken = [...carried, message('And the capital of Spain?')];
+  const later = await processOn(t, store);
+  assert.equal(await later.send(woken), 200);
+  assert.equal(run.asked.length, 3);
+  assert.equal(lineOf(later).matched, 3);
+  assert.equal(later.bound(), Math.min(fromBill(billed, last, woken), lineOf(later).local));
+  assert.ok(later.bound() >= billFor(woken));
+});
+
+/** The Codex policy taking `instructions`, as a Responses client that sends its system prompt there does: every bound
+ *  and count the policy states is its own. */
+const instructed = () => {
+  const codex = codexPolicy({ model: MODEL, tools: ['lookup'] });
+  return { ...codex, apply: ({ instructions, ...rest }, route, context) => ({ ...codex.apply(rest, route, context), instructions }) };
+};
+
+test('the instructions changed: the recorded bound holds, a known piece at its output in place of its bytes', async (t) => {
+  const store = memorySessionStore();
+  const policy = instructed();
+  const fields = { instructions: 'You look things up.' };
+  const pieces = [piece(1), piece(2), piece(3)];
+  const carried = [...BASE.input, HISTORY];
+  const run = await processOn(t, store, { policy, answers: pieces.map((one, i) => answered([one, call(i + 1)], { input: 9_000 + 1_000 * i })) });
+  let billed, last;
+  for (let i = 0; i < 3; i++) {
+    last = [...carried];
+    billed = 9_000 + 1_000 * i;
+    assert.equal(await run.send([...carried], fields), 200);
+    carried.push(pieces[i], call(i + 1), result(i + 1));
+  }
+  const changed = { instructions: 'Your previous turn was interrupted. You look things up.' };
+  const later = await processOn(t, store, { policy });
+  assert.equal(await later.send(carried, changed), 200);
+  const atBytes = fromBill(billed, last, carried) + carried.filter((item) => item.type === 'reasoning').slice(0, 2).reduce((sum, item) => sum + bytes(item), 0) + bytes(changed.instructions);
+  assert.equal(lineOf(later).by, 'recorded_prompt_changed');
+  assert.equal(later.bound(), atBytes - 3 * SAVED);
+  assert.ok(later.bound() < lineOf(later).local, `under its own count ${lineOf(later).local}`);
+});
+
+test('the last recorded request carried a note: the pieces that may come back count at their output', async (t) => {
+  let asked = 0;
+  const { store, carried, billed, last } = await longRun(t, { note: () => (++asked === 3 ? 'Wrap up now.' : undefined) });
+  const next = [...carried, message('Go on.')];
+  const later = await processOn(t, store);
+  assert.equal(await later.send(next), 200);
+  const atBytes = fromBill(billed, last, next) + next.filter((item) => item.type === 'reasoning').slice(0, 2).reduce((sum, item) => sum + bytes(item), 0);
+  assert.equal(lineOf(later).by, 'recorded');
+  assert.equal(later.bound(), atBytes - 3 * SAVED);
+  assert.ok(later.bound() >= billFor(next));
+});
+
+test('an earlier item that differs: the own count is used, known pieces still at their output, and the line says the mark was not used', async (t) => {
+  const { store, carried } = await longRun(t, { head: [PROMPT] });
+  const later = await processOn(t, store);
+  assert.equal(await later.send(reprompted(carried)), 200);
+  assert.deepEqual([lineOf(later).by, lineOf(later).mark, lineOf(later).matched], ['local', 'changed', 3]);
+});
+
+test('the line says why a recorded mark was not used: fewer items, a figure no lower, a file, no bill', async (t) => {
+  // A file leaves a Codex request unmeasured, with no line: that word, and a record with no bill, at the function.
+  const marked = { mark: responsesInputMark({ model: MODEL, input: [message('a')] }), inputTokens: 10 };
+  const word = (recorded, input) => { const context = {}; assert.equal(responsesInputAfterMark(recorded, { model: MODEL, input }, context), undefined); return context.unused; };
+  assert.equal(word(marked, [message('a'), { type: 'message', role: 'user', content: [{ type: 'input_file', file_id: 'file-1' }] }]), 'file');
+  assert.equal(word({ ...marked, inputTokens: 0 }, [message('a')]), 'bill');
+  for (const [word, inputOf] of [
+    ['shorter', ({ last }) => last.slice(0, 2)],
+    ['higher', ({ carried }) => [...carried, message('x '.repeat(100_000))]],
+  ]) {
+    const made = await longRun(t);
+    const later = await processOn(t, made.store);
+    assert.equal(await later.send(inputOf(made)), 200, word);
+    assert.equal(lineOf(later).mark, word);
+  }
+});
+
+test('a next request really larger than the last is never bounded below its bill', async (t) => {
+  const { store, carried, billed } = await longRun(t);
+  const grown = [...carried, call(4), { ...result(4), output: 'The answer is long. '.repeat(20_000) }];
+  const later = await processOn(t, store);
+  assert.equal(await later.send(grown), 200);
+  assert.ok(billFor(grown) > 2 * billed, 'it is far larger than the last one');
+  assert.ok(later.bound() >= billFor(grown), `${later.bound()} under ${billFor(grown)}`);
 });
