@@ -260,6 +260,25 @@ test("each replay run has its earlier run's list with its egress, never the clai
   assert.equal(seen.size, 2, "both an open and a listed run's input were replayed");
 });
 
+// No network (egress "none", run-egress.ts) only narrows, so a replay of a run that had it has it, and so does every replay
+// a claim of such a run makes of another: its input was handed to a run whose computer reaches nothing.
+test("a replay of a run with no network has none, and so does every replay a run with no network makes of another run", { timeout: 240_000 }, async (t) => {
+  const offlinePrior = (i) => i % 2 === 0;
+  for (const claimed of [undefined, "none"]) {
+    const { server, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (offlinePrior(i) ? { egress: "none" } : {}) });
+    await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { ...launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha), ...(claimed ? { egress: claimed } : {}) } });
+    await ended("run-1");
+    const seen = new Set();
+    for (const row of await replaysEnded(6)) {
+      const launch = readLaunchBody((await server.runs.launch(row.id)).body);
+      const prior = Number(/^prior-(\d+)$/.exec(launch.replay.of)?.[1]);
+      assert.equal(launch.egress, claimed ?? (offlinePrior(prior) ? "none" : undefined), `the replay of ${launch.replay.of}, claimed run ${claimed ?? "on the list"}`);
+      seen.add(offlinePrior(prior));
+    }
+    assert.equal(seen.size, 2, "both kinds of run were replayed");
+  }
+});
+
 // An earlier run whose launch keeps an egress this server does not read (a later server's "open-v2", or a damaged
 // "closed") is no input of a check: its replay's claim would be refused (workspace/computer-deps.ts claimComputer), and
 // the refused run scored a failed input of a workflow that never ran, holding a right one and spending its attempt.
@@ -480,6 +499,23 @@ test("a relaunched replay keeps its run's open egress only when its reservation 
     const body = await until(async () => (await server.runs.launch(id).catch(() => undefined))?.body, `${name}: its replay run relaunched`);
     const read = readLaunchBody(body);
     assert.deepEqual([read.egress, read.boxAllow, read.boxAllowSet], [egress, ["src.example"], true], `${name}: ${JSON.stringify(body)}`);
+  }
+});
+
+test("a relaunched replay of a run with no network has none, whoever its reservation names", { timeout: 240_000 }, async (t) => {
+  const { server, start, replaysEnded } = await world(t, { priorExtra: () => ({ egress: "none" }) });
+  await start("run-1", "What is six times seven");
+  await replaysEnded(6);
+  const [reserved] = await promotionsOf(server.learning, "agent-1");
+  const { initiator: _named, ...legacy } = reserved.launch;
+  let n = 2;
+  for (const [name, launch] of [["legacy", legacy], ["server", { ...legacy, initiator: "server" }], ["owner", { ...legacy, initiator: "owner" }]]) {
+    const id = `relaunched-${name}`;
+    const record = { ...reserved, at: new Date(Date.now() - 10 * 60_000).toISOString(), runs: [id], inputs: ["prior-0"], replay_id: `relaunch-${name}`, launch };
+    assert.equal((await recordPromotion(server.learning, "agent-1", record, () => true)).won, true);
+    await start(`run-${n++}`, "What is seven times six");
+    const body = await until(async () => (await server.runs.launch(id).catch(() => undefined))?.body, `${name}: its replay run relaunched`);
+    assert.equal(readLaunchBody(body).egress, "none", `${name}: ${JSON.stringify(body)}`);
   }
 });
 
