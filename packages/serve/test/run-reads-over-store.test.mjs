@@ -12,6 +12,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { localWorkspace } = await import("../dist/workspace/index.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+const { folderUnsavedKey } = await import("../dist/store/folder-unsaved-mark.js");
 const { listRunFiles, readRunFile, runBrowserState, runGraphView, runTimelines } = await import("../dist/run-reads-over-store.js");
 
 const dirs = [];
@@ -53,6 +54,7 @@ test("listRunFiles lists a run's files through its Workspace, path-sorted", asyn
 test("listRunFiles says why files are missing in words cut as the files' names are: a file left out that is named by a held value is named only where the run's view names it, and where the run's end erased its values the reason and the time stand alone", async () => {
   const store = await freshStore();
   await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  await store.settings.put(folderUnsavedKey("run-1"), true);
   const work = tempDir("agentrun-ws-left-out-");
   writeFileSync(join(work, "a.txt"), "A");
   const failed = { reason: "failed", message: "Not saved: cache/held-value-1234.bin is too large.", at: "2026-12-30T11:00:00.000Z" };
@@ -74,6 +76,7 @@ test("listRunFiles lists none for a run with no folder", async () => {
 test("listRunFiles says a list is not complete, and why, where the run's last save did not land, also one that failed while the folder was read; a run whose saves landed says neither", async () => {
   const store = await freshStore();
   await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  await store.settings.put(folderUnsavedKey("run-1"), true);
   const work = tempDir("agentrun-ws-unsaved-");
   writeFileSync(join(work, "a.txt"), "A");
   const failed = { reason: "failed", message: "The run's final sync failed.", at: "2026-12-30T11:00:00.000Z" };

@@ -18,6 +18,7 @@ import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
 import { fileUnderCut } from "./file-under-cut.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
+import { folderUnsavedKey } from "./store/folder-unsaved-mark.js";
 import { graphPaused } from "./run-pause-state.js";
 import { CANCEL_PHASE_ID, type FolderSyncFailed, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
@@ -33,7 +34,7 @@ import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
 
 /** The store slice these reads need. */
-export type RunReadsStore = Pick<Store, "runs" | "agents">;
+export type RunReadsStore = Pick<Store, "runs" | "agents" | "settings">;
 
 /** What the run read routes need beyond the store: the run's Workspace for a server-side read (Mode 1 local, Mode 2 Archil
  *  read, or null when the run has no folder), the environment the plane re-check reads, and the run's open browser viewer
@@ -89,7 +90,8 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  const unsaved = async () => (await deps.runFacts(store, runId))?.folderSyncFailed;
+  // The run's journal is read for it only where a copy that did not land left its mark (store/folder-unsaved-mark.ts).
+  const unsaved = async () => ((await store.settings.get(folderUnsavedKey(runId))) === undefined ? undefined : (await deps.runFacts(store, runId))?.folderSyncFailed);
   const before = await unsaved();
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);

@@ -35,6 +35,7 @@ async function runList(workspace, expected, truncated, cut = false) {
   const trace = [];
   const routes = fileRoutes({
     needRun: async () => trace.push("run"),
+    store: { settings: { get: async () => { trace.push("mark"); return undefined; } } },
     runReadsDeps: {
       withheld: async () => { trace.push("withheld"); return false; },
       runFacts: async () => { trace.push("facts"); return undefined; },
@@ -46,7 +47,7 @@ async function runList(workspace, expected, truncated, cut = false) {
   const url = new URL(cut ? "http://localhost/?cut=run" : "http://localhost/");
   await checkReply((res) => routes.listRunFiles(res, url, "report"),
     { run_id: "report", files: expected, complete: true, truncated });
-  assert.deepEqual(trace, ["run", "withheld", "facts", "gone", "workspace", "facts", ...(cut ? ["cut", "cut"] : [])]);
+  assert.deepEqual(trace, ["run", "withheld", "mark", "gone", "workspace", "mark", ...(cut ? ["cut", "cut"] : [])]);
 }
 
 test("a run with no folder or exactly 2,000 files has a complete, untruncated list", async () => {

@@ -122,6 +122,7 @@ test("a completed run whose last copy of its files did not land says so in folde
   const view = await viewOverStore(store, "run-1", deps);
   assert.deepEqual(view.folder_sync_failed, { reason: "computer_gone", message: "It failed.", at: iso(T0 + 4_000) });
   assert.deepEqual((await factsOverStore(store, "run-1", deps)).folderSyncFailed, view.folder_sync_failed, "and so its list of files says it too (run-reads-over-store.ts listRunFiles)");
+  assert.equal(await store.settings.get("folder_unsaved:run-1"), true, "the mark that list reads first is written with the note");
   assert.equal(view.status, "completed");
   assert.equal(view.result.final_answer, "Written.");
   assert.equal(view.error, null);
