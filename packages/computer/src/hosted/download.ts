@@ -7,15 +7,15 @@
 // takes the same way out: once the daemon has begun it (its check), the tar is made as the daemon's user (tree-stage)
 // and downloaded whole, and its reads are answered from that copy. The copy is the calling user's alone (read-stage's
 // comment, ./scripts.ts), the user the vendor's download opens it as. A copy that fails leaves the read the daemon's,
-// and says why once per connection (note).
+// and says why (note), in this file's own words.
 import { randomBytes } from "node:crypto";
 import { posix } from "node:path";
 import type { MachineHost } from "../host.js";
 import type { ComputerConnection } from "../provider.js";
 import { type ComputerClient, type DaemonMethod, type DaemonMethods, type FilesReadParams, MAX_CHUNK_BYTES, type TarPullBeginParams, type TarPullBeginResult, type TarPullReadParams } from "../protocol.js";
-import { ok, type Result } from "../result.js";
+import { type ComputerError, ok, type Result } from "../result.js";
 import { MAX_READ_BYTES } from "../surface/core.js";
-import { hostCall, runToExit, untilAborted } from "./process.js";
+import { hostCall, type RunResult, runToExit, untilAborted } from "./process.js";
 import { READ_COPIES, readStage, readUnstage, treeStage } from "./scripts.js";
 
 export interface DownloadBounds {
@@ -52,6 +52,28 @@ export const TREE_COPY_BYTES = 256 * 1024 * 1024;
  * is the bound of a host's download given none.
  */
 export const MAX_DOWNLOAD_BYTES = Math.max(TREE_COPY_BYTES, MAX_READ_BYTES);
+
+/** A copy that fails for a reason said less than this long ago on its connection is counted, and said with the next. */
+export const SAY_AGAIN_MS = 60_000;
+
+/**
+ * Why a stage made no copy, in one of these few words: its own output names files of the run, and the words here go to
+ * the server's log. Both streams are looked at: a host whose one-shot run joins them (Daytona's) gives all in stdout. tar says a file changed, shrank or went while it read it, and fails for each; so does find.
+ */
+function stageWords({ exitCode, stdout, stderr }: RunResult): string {
+	const said = `${stdout}\n${stderr}`;
+	if (/changed as we read it|removed before we read it|shrank by/i.test(said)) return "it changed while it was copied";
+	if (/file too large|file size limit/i.test(said)) return "it is past the room left for copies";
+	if (/no space left/i.test(said)) return "the computer has no space left for the copy";
+	if (/permission denied|operation not permitted/i.test(said)) return "a part of it may not be read or copied";
+	if (/no such file|not found/i.test(said)) return "a file or a program of the copy was not there";
+	return `the copy exited ${exitCode}`;
+}
+
+/** A failed call's words, without what it was called for: its code, and the vendor's status where it gave one. */
+function callWords(step: string, { code, status }: ComputerError): string {
+	return `${step} failed: ${code}${status === undefined ? "" : ` ${status}`}`;
+}
 
 /** A pull the daemon began: the copy of its tar starts at its first read, and stop ends it; read is how far it was read. */
 interface TreeCopy {
@@ -94,9 +116,10 @@ interface Copy {
  * daemon's, from its first byte, since nothing of the copy was answered yet. A call of another method does not let a
  * pull's copy go: once read from, the daemon's pull is ended, and the copy is the one tar of the pull there is.
  *
- * note: the first copy of the connection that fails, of a file's or a pull's, is said there once, in the step's words and
- * the vendor's or the script's (its last line of stderr), never a byte of a file: the reads still answer, through the
- * daemon, only slower. A copy let go (stopped, or the connection closed) did not fail and says nothing.
+ * note: a copy that fails, of a file's or a pull's, is said there with its reason (stageWords, callWords, or that the
+ * copies still held left it no room), never with a path or a byte of a file: the reads still answer, through the daemon,
+ * only slower. The same reason is said again SAY_AGAIN_MS later at the earliest, with how many copies failed for it
+ * meanwhile. A copy let go (stopped, or the connection closed) did not fail and says nothing.
  */
 export function downloadingConnection(
 	host: MachineHost,
@@ -114,19 +137,21 @@ export function downloadingConnection(
 	let treeTurn: Promise<unknown> = Promise.resolve();
 	let closed = false;
 	let user: Promise<[string, string] | undefined> | undefined;
-	let said = false;
+	/** When each reason was last said, and how many copies failed for it since. */
+	const said = new Map<string, { at: number; more: number }>();
 
-	/** Why a copy failed, said on note once per connection; nothing where signal aborted (the copy was let go). */
-	const failed = (signal: AbortSignal, why: string): undefined => {
-		if (said || closed || signal.aborted || note === undefined) return undefined;
-		said = true;
-		note(`reads past one chunk on this connection come through the daemon, not a downloaded copy: ${why}`);
+	/** Why the copy of a file or a pull failed, said on note; nothing where signal aborted (the copy was let go). */
+	const failed = (signal: AbortSignal, what: "file" | "pull", why: string, room?: number): undefined => {
+		if (closed || signal.aborted || note === undefined) return undefined;
+		const reason = `${what}: ${why}`;
+		const last = said.get(reason);
+		if (last !== undefined && Date.now() - last.at < SAY_AGAIN_MS) {
+			last.more += 1;
+			return undefined;
+		}
+		said.set(reason, { at: Date.now(), more: 0 });
+		note(`a ${what} is read through the daemon, not a downloaded copy: ${why}${room === undefined ? "" : ` (room for ${room} bytes)`}${last?.more ? `; ${last.more} more since this was last said` : ""}`);
 		return undefined;
-	};
-	/** A stage's exit, in its code and the last line of what it printed on stderr (an error's words, never the file's). */
-	const exited = (what: string, { exitCode, stderr }: { exitCode: number; stderr: string }) => {
-		const last = stderr.trim().split("\n").pop()?.trim().slice(0, 300);
-		return `${what} exited ${exitCode}${last ? `: ${last}` : ""}`;
 	};
 
 	/** The daemon's uid and gid, from its own /proc/self/status: each of its four ids the same, else none. */
@@ -150,7 +175,7 @@ export function downloadingConnection(
 	 */
 	const copyOf = async (path: string, size: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
 		const who = await userOf();
-		if (who === undefined) return failed(signal, "the daemon's user could not be read from its /proc/self/status");
+		if (who === undefined) return failed(signal, "file", "the daemon's user could not be read");
 		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
 		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the copy of ${path}` });
 		const what = `copying ${path} as the daemon's user`;
@@ -158,12 +183,12 @@ export function downloadingConnection(
 		if (!staged.ok || staged.value.exitCode !== 0) {
 			// One that never answered may yet write its copy.
 			if (!staged.ok) unstage();
-			return failed(signal, staged.ok ? exited(what, staged.value) : staged.error.message);
+			return failed(signal, "file", staged.ok ? stageWords(staged.value) : callWords("the copy", staged.error));
 		}
 		const got = await hostCall(host, `downloading the copy of ${path}`, (ctx) => download(id, copy, ctx, size), bounds.downloadMs, signal);
 		unstage();
-		if (!got.ok) return failed(signal, got.error.message);
-		return got.value.length === size ? got.value : failed(signal, `the copy of ${path} came ${got.value.length} bytes long, where the daemon read ${size}`);
+		if (!got.ok) return failed(signal, "file", callWords("the download", got.error));
+		return got.value.length === size ? got.value : failed(signal, "file", got.value.length > size ? "it grew while it was copied" : "its copy came short");
 	};
 
 	/** The tar of path's pull, made as the daemon's user within `blocks` 512-byte blocks and downloaded until signal
@@ -171,18 +196,18 @@ export function downloadingConnection(
 	const treeCopyOf = async (path: string, blocks: number, signal: AbortSignal): Promise<Uint8Array | undefined> => {
 		const who = await userOf();
 		if (signal.aborted) return undefined;
-		if (who === undefined) return failed(signal, "the daemon's user could not be read from its /proc/self/status");
+		if (who === undefined) return failed(signal, "pull", "the daemon's user could not be read");
 		const copy = `${READ_COPIES}/${randomBytes(16).toString("hex")}`;
 		const unstage = () => void runToExit(host, id, readUnstage(copy), { ms: bounds.execMs, what: `removing the tar of ${path}` });
 		const what = `making the tar of ${path} as the daemon's user`;
 		const staged = await runToExit(host, id, treeStage(who[0], who[1], path, copy, blocks), { ms: bounds.execMs, signal, what });
 		if (!staged.ok || staged.value.exitCode !== 0) {
 			if (!staged.ok) unstage();
-			return failed(signal, staged.ok ? exited(what, staged.value) : staged.error.message);
+			return failed(signal, "pull", staged.ok ? stageWords(staged.value) : callWords("the copy", staged.error), blocks * 512);
 		}
 		const got = await hostCall(host, `downloading the tar of ${path}`, (ctx) => download(id, copy, ctx, blocks * 512), bounds.downloadMs, signal);
 		unstage();
-		return got.ok ? got.value : failed(signal, got.error.message);
+		return got.ok ? got.value : failed(signal, "pull", callWords("the download", got.error));
 	};
 
 	/** The 512-byte blocks the copies still held leave of TREE_COPY_BYTES. */
@@ -197,7 +222,8 @@ export function downloadingConnection(
 	const treeBytes = (pullId: string, tree: TreeCopy): Promise<Uint8Array | undefined> => {
 		const made = treeTurn.then(() => {
 			const blocks = roomBlocks();
-			return tree.stop.signal.aborted || blocks < 1 ? undefined : treeCopyOf(tree.path, blocks, tree.stop.signal);
+			if (blocks < 1) return failed(tree.stop.signal, "pull", "the copies still held leave it no room");
+			return tree.stop.signal.aborted ? undefined : treeCopyOf(tree.path, blocks, tree.stop.signal);
 		});
 		// The turn waits for the copy and keeps none of its bytes.
 		treeTurn = made.then(

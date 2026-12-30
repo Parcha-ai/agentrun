@@ -49,13 +49,21 @@ const DAYTONA_EGRESS = { keys: { DAYTONA_API_KEY: DAYTONA_KEY, DAYTONA_ARCHIL_EG
 /** The snapshot with Archil's client the operator names for Daytona (its descriptor's imageEnv), saved beside its keys. */
 const SNAPSHOT_NAMED = { AGENTRUN_DAYTONA_SNAPSHOT: "agentrun-box-archil" };
 
+/** `loaded` (each provider's id and the options it was built from) without the notes hook: given to each provider whose
+ *  descriptor declares notes, and to no other, since what such a provider says goes on this server's log. */
+const withoutNotes = (loaded) => loaded.map(([id, options]) => {
+  const { onNote, ...rest } = options;
+  assert.equal(typeof onNote, PROVIDERS.find((one) => one.id === id).notes?.option === "onNote" ? "function" : "undefined", `${id}'s notes hook`);
+  return [id, rest];
+});
+
 test("computerProviderMakers builds each provider through the computer package's providerFor, with the options the keys fill", async () => {
   const loaded = [];
   const makers = computerProviderMakers({ load: async (id, options) => (loaded.push([id, options]), { id }) });
   const ledger = { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} };
   const daytona = await makers.daytona({ apiKey: DAYTONA_KEY }, { ledger });
   assert.equal(daytona.id, "daytona");
-  assert.deepEqual(loaded, [["daytona", { apiKey: DAYTONA_KEY }]], "providerFor('daytona', its options), and nothing else");
+  assert.deepEqual(withoutNotes(loaded), [["daytona", { apiKey: DAYTONA_KEY }]], "providerFor('daytona', its options), and nothing else");
   await makers["phone-harness"]({ apiKey: "pk" }, { ledger });
   assert.deepEqual(loaded[1], ["phone-harness", { apiKey: "pk", ledger }], "the phone provider takes the store's ledger");
   assert.deepEqual(Object.keys(makers), PROVIDERS.map(({ id }) => id), "one maker per registry provider");
@@ -147,7 +155,7 @@ async function fullArchilPath(t, provider, keyed = PROVIDER_KEYS[provider], name
   t.after(() => { for (const [name, value] of Object.entries(saved)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; } });
   const { run, record, control, server } = await archilSandbox(t, provider, { saved: keyed, named });
   const answer = await run();
-  assert.deepEqual(record.loaded, [[provider, keyed.options]], `built by providerFor('${provider}') from its saved keys`);
+  assert.deepEqual(withoutNotes(record.loaded), [[provider, keyed.options]], `built by providerFor('${provider}') from its saved keys`);
   const spec = record.created[0];
   // The mount's exact shape (the computer package's archil mount, #1994): the per-run minted token goes only here.
   assert.deepEqual(spec.mount, { kind: "archil", disk: SETTINGS.diskId, region: SETTINGS.region, folder: "agents/a/runs/run-1/work", token: "fake-minted-token-1" });
@@ -199,7 +207,7 @@ test("Settings → Computers' factories are built from the same makers: one plac
   const factories = computerProviderFactories(computerProviderMakers({ load: async (id, options) => (loaded.push([id, options]), { id }) }), (id) => (ledgers.push(id), { id }));
   assert.equal((await factories.daytona({ apiKey: DAYTONA_KEY })).id, "daytona");
   await factories["phone-harness"]({ apiKey: "pk" });
-  assert.deepEqual(loaded, [["daytona", { apiKey: DAYTONA_KEY }], ["phone-harness", { apiKey: "pk", ledger: { id: "phone-harness" } }]]);
+  assert.deepEqual(withoutNotes(loaded), [["daytona", { apiKey: DAYTONA_KEY }], ["phone-harness", { apiKey: "pk", ledger: { id: "phone-harness" } }]]);
   assert.deepEqual(ledgers, ["daytona", "phone-harness"]);
 });
 
@@ -219,7 +227,7 @@ test("a Mode 2 Daytona sandbox on the real registry holds the run's folder as a 
   for (const saved of [PROVIDER_KEYS.daytona, DAYTONA_EGRESS]) {
     const { run, record, control } = await archilSandbox(t, "daytona", { saved });
     const answer = await run();
-    assert.deepEqual(record.loaded, [["daytona", saved.options]], "built by providerFor('daytona') from its saved keys");
+    assert.deepEqual(withoutNotes(record.loaded), [["daytona", saved.options]], "built by providerFor('daytona') from its saved keys");
     assert.deepEqual(record.created[0].mount, { kind: "sync" }, "no disk, region or token goes to the computer");
     assert.equal(answer.computer.check.sync, true, "attach reads back a synced folder");
     assert.equal(control.users.size, 0, "no token minted");
@@ -231,7 +239,7 @@ test("a Mode 2 Daytona sandbox on the real registry holds the run's folder as a 
 test("a Mode 2 Modal run whose machines dial this server (modalConnect dial) gets a synced folder, not a refusal: no Archil mount its provider refuses, no token minted", async (t) => {
   const { run, record, control } = await archilSandbox(t, "modal", { settings: { modalConnect: "dial" }, checked: true });
   const answer = await run();
-  assert.deepEqual(record.loaded, [["modal", { ...PROVIDER_KEYS.modal.options, connect: "dial" }]], "built on dial");
+  assert.deepEqual(withoutNotes(record.loaded), [["modal", { ...PROVIDER_KEYS.modal.options, connect: "dial" }]], "built on dial");
   assert.deepEqual(record.created[0].mount, { kind: "sync" }, "a synced folder, which a machine that dials takes");
   assert.equal(answer.computer.check.sync, true);
   assert.equal(control.users.size, 0, "no token minted");
