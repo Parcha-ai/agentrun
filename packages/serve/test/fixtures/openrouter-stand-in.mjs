@@ -15,7 +15,7 @@ globalThis.fetch = async (input, init) => {
   const body = typeof init?.body === "string" ? init.body : init?.body ? new TextDecoder().decode(init.body) : await input.text();
   appendFileSync(`${dir}/sent.jsonl`, `${JSON.stringify({ program: process.argv[1], path: url.pathname, body })}\n`);
   if (existsSync(`${dir}/no-host`)) return Response.json({ error: { code: 404, message: "No endpoints found matching your data policy (Paid model training)." } }, { status: 404 });
-  const usage = { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9, cost: 0.000001 };
+  const usage = { prompt_tokens: 7, completion_tokens: 2, total_tokens: 9, cost: 0.000002, is_byok: false };
   const chunk = (fields) => `data: ${JSON.stringify({ id: "gen-1", object: "chat.completion.chunk", model: "stand-in", ...fields })}\n\n`;
   const events = chunk({ choices: [{ index: 0, delta: { role: "assistant", content: "Done." } }] }) + chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage }) + "data: [DONE]\n\n";
   return new Response(events, { headers: { "content-type": "text/event-stream" } });

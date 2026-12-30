@@ -63,6 +63,8 @@ test("a run on the server's key asks only for hosts that do not train; with no h
   for (const request of sent()) assert.equal(JSON.parse(request.body).provider?.data_collection, "deny", request.body);
   assert.ok(sent().some((request) => request.program.includes("run-child")), JSON.stringify(sent().map((request) => request.program)));
 
+  // Booked at what the answer says it cost, not at the catalog price.
+  assert.deepEqual([done.cost.usd, done.cost.basis], [0.000002, "reported"], JSON.stringify(done.cost));
   writeFileSync(noHost, "");
   const before = sent().length;
   const failed = await run("no-host");
