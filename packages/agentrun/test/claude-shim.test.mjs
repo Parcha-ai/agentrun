@@ -1792,6 +1792,27 @@ test("messages the run refused because it had ended, its line then closed: the f
   }
 });
 
+test("messages that wait for a run that has ended: none goes in behind one it refused, typed before its line closed or after", async (t) => {
+  const ended = { ended: "stopped", end: "2026-01-01T00:00:01.000Z" };
+  for (const after of [false, true]) {
+    const sent = [];
+    const post = async (content) => {
+      sent.push(content);
+      await sleep(80);
+      return content === "one" ? { refused: "No budget is left." } : { id: `message-${sent.length}` };
+    };
+    const { run, hub, type } = await sessionLost(t, ended, { holdMs: 5_000, endingMs: 60_000, post });
+    if (after) run.leave(1000, "the run ended"), await sleep(100);
+    const typed = await typedWhileEnding(t, hub, type, ["one", "two", "three"]);
+    if (!after) run.leave(1000, "the run ended");
+    const told = (await Promise.all(typed)).map((one) => [one.status, one.json?.error?.message]);
+    const behind = [422, "agentrun: your message was not sent: the one before it did not go in"];
+    assert.deepEqual([sent, told], [["one"], [[422, "agentrun: No budget is left."], behind, behind]], `typed after its line closed: ${after}`);
+    // One typed once that is known goes to it.
+    assert.deepEqual([(await type("0a0a0a0a-1111-4222-8333-444444444459", "four")).status, sent], [200, ["one", "four"]]);
+  }
+});
+
 test("a message the run refused because it had ended is told once when the run does not take it as its next one either", async (t) => {
   const { run, hub, type } = await sessionLost(t, { ended: "stopped", end: "2026-01-01T00:00:01.000Z" });
   run.answers.push({ refused: "No budget is left." });

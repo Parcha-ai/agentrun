@@ -355,7 +355,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   let answered; // the question answered here, by its id: a read from before the answer names it once more
   let keeping; // while a message is kept for the server's wait: resolves once it went in or was given back
   let doubted; // a kept message's first words, when an earlier send of it got no answer: the run may have it
-  let givenBack = 0; // `typings` when a kept message was last given back: what was typed up to then does not go in
+  let givenBack = 0; // `typings` when a message sent with no session up was last given back: what was typed up to then does not go in
   let unsure; // the last message `post` got no answer for: the same words typed again go under its key, so they are one message
   // Said here with no session: the run's own copy comes in the next history under another uuid, on a new day with a line
   // that names the day above it (DAY_LINE), and is not shown again.
@@ -925,11 +925,8 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     }
     const { id, moved, unsure: lostAnswer } = sent;
     const refused = (settle && sent.words) || sent.refused;
-    if (settle) {
-      if (moved || refused) givenBack = typings;
-      keeping = undefined;
-      settle();
-    }
+    if (moved || refused) givenBack = typings;
+    if (settle) (keeping = undefined), settle();
     // One sent again keeps its key past a refusal for now (`about`), which says nothing of the first try.
     if (!moved) unsure = lostAnswer || (again && sent.about) ? { text, key, to: was.id } : undefined;
     if (moved || refused) {
