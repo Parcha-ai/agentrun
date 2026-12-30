@@ -111,7 +111,7 @@ const SWITCHES = {
   [RUN_WAKES_ENV]: ["a run that completed is woken by its triggers and may set its own wakes; only when every server and runner of the store is new", "wakes stay in the store, none fired and none lost; set it before going back to an earlier build"],
   [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
-  [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store"],
+  [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 

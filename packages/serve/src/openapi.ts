@@ -3876,7 +3876,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     delete: {
       operationId: "withdrawOwnedComputers", tags: ["local"], summary: "Remove every computer of a person in the workspace",
-      description: OWNED_BACKEND + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet.",
+      description: OWNED_BACKEND.replace("Only with AGENTRUN_OWNED_COMPUTERS=1, and a server token", "With AGENTRUN_OWNED_COMPUTERS on or off. Only for a server token") + " For a person who may no longer have them here. Ends each one's token, its connection and a run's hold on it, and a code not used yet. What each computer said of itself, its name too, is not kept.",
       responses: { "200": json(closed({ removed: { type: "array", items: EMBEDDED_PROVIDER } }), "The computers removed."), ...errors(400, 401, 403, 404, 429, 500) },
       ...ATTACH_MARK,
     },

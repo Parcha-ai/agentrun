@@ -3932,7 +3932,7 @@ class SqliteStore implements Store, LeaseStore {
         db.transaction(async (tx) => {
           await tx.run("DELETE FROM owned_pairing_codes WHERE workspace = ? AND person = ?", owner.workspace, owner.person);
           const rows = await tx.all<{ id: string; name: string }>("SELECT id, name FROM owned_computers WHERE workspace = ? AND person = ? AND revoked_at IS NULL", owner.workspace, owner.person);
-          await tx.run("UPDATE owned_computers SET revoked_at = ? WHERE workspace = ? AND person = ? AND revoked_at IS NULL", now(), owner.workspace, owner.person);
+          await tx.run("UPDATE owned_computers SET revoked_at = COALESCE(revoked_at, ?), name = '', hello = '{}', driver = '', labels = '{}' WHERE workspace = ? AND person = ?", now(), owner.workspace, owner.person);
           return rows;
         }),
     };

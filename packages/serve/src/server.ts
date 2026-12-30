@@ -5176,7 +5176,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getOwnedComputer":
       case "deleteOwnedComputer":
       case "withdrawOwnedComputers": {
-        if (!servesOwned) throw new ApiError("not_found", "A person's own computers are not served here.");
+        // Their removal is served with the switch off too: a computer paired before is still in the store.
+        if (!servesOwned && found.name !== "withdrawOwnedComputers") throw new ApiError("not_found", "A person's own computers are not served here.");
         const [workspace, person] = [workspaceNow(), personOf(callerNow())];
         if (workspace === undefined || person === undefined || !workspaceTokens.has(tokenUsed.get(req) ?? "")) {
           throw new ApiError("forbidden", `A person's own computers are asked for by the backend that names them: a token listed in AGENTRUN_WORKSPACE_TOKENS, ${WORKSPACE_NAME}, and ${CALLER_NAME} user:<name>.`);
