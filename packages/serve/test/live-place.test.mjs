@@ -638,9 +638,11 @@ test("whose terminal command the agent has still to read about is in no read, li
   const write = (content) => answered(api("POST", `/runs/${run.id}/messages`, { content }, ADA), 202);
   const reads = async () => [await run.view(), (await api("GET", "/runs")).body, await run.rows(), (await api("GET", `/runs/${run.id}/timeline?calls=whole`)).body];
   await store.wroteBeside(run.id, "token:t/bob", true);
-  await write("Come to me.");
+  // Looked at before the message: the agent is at work, and may take that one at any moment, which forgets the name.
   assert.deepEqual(await senders(store, run.id), ["token:t/bob"]);
   const seen = await reads();
+  await write("Come to me.");
+  seen.push(...await reads());
   await run.step("First.");
   await until(async () => (await senders(store, run.id)).length === 0);
   await run.step("Second.");

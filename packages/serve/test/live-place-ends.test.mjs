@@ -240,10 +240,10 @@ test("shared, ended and shared again by the server's own routes, then parked by 
       await follow(api, id, ["input_required", "failed"]);
       const { pending } = (await api("GET", `/runs/${id}`)).body;
       await answered(api("POST", `/runs/${id}/messages`, { answers: [{ question: 0, given: { ...place, live: true } }], question_asked_at: pending.asked_at }), 202);
-      // Taken up again: a runner has the run.
+      // Taken up again: a runner has the run, and the answer with it. One still to be taken would open the parked run at once.
       for (const end = Date.now() + 30_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
         const row = await store.runs.get(id);
-        if (row.state === "running" && row.runner !== null) return row;
+        if (row.state === "running" && row.runner !== null && (await store.commands(id, 0)).every((one) => one.takenAt !== null)) return row;
         assert.ok(Date.now() < end, `the run works again: ${row.state}`);
       }
     };
